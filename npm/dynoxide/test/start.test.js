@@ -14,7 +14,15 @@ const FAKE = path.join(__dirname, "..", "test-fixtures", "fake-server.js");
 const FIXTURES = path.join(__dirname, "..", "test-fixtures");
 const unix = process.platform !== "win32";
 
-const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), "dynoxide-start-"));
+const made = [];
+const tmp = () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dynoxide-start-"));
+  made.push(dir);
+  return dir;
+};
+test.after(() => {
+  for (const dir of made) fs.rmSync(dir, { recursive: true, force: true });
+});
 
 // Starts the Node fake through the internal seam, with short grace periods.
 function fake(mode, extra = {}) {

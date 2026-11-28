@@ -14,6 +14,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   separate service with its own variable, so a Streams client created after
   the export went to AWS. The launcher contract in
   [launcher.md](docs/launcher.md) now lists the variable too. (#362)
+- **Ctrl+C in a Python REPL no longer stops a server from
+  `dynoxide.start()`.** The server ran in the caller's process group, so
+  interrupting a slow statement in IPython or the Python REPL stopped it too,
+  even when the `KeyboardInterrupt` was caught. With Dynoxide 1.7.0 or later
+  it now gets a process group of its own, and `--exit-with-parent` still stops
+  it when Python exits. Older binaries stay in the caller's group, because
+  that is how they're cleaned up. pytest wasn't affected. (#360)
 
 ## [1.8.1] - 2026-11-26
 

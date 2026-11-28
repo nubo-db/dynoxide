@@ -369,6 +369,58 @@ def test_log_gets_the_binary_and_endpoint(start_fake: StartFake) -> None:
     assert str(FAKE) in lines[0] and "the binary argument" in lines[0] and server.endpoint in lines[0]
 
 
+@pytest.mark.skipif(not POSIX, reason="process groups are a POSIX check")
+def test_the_server_has_its_own_process_group(start_fake: StartFake) -> None:
+    server = start_fake()
+    assert os.getpgid(server.pid) != os.getpgid(0)
+
+
+@pytest.mark.skipif(not POSIX, reason="process groups are a POSIX check")
+def test_a_legacy_server_shares_the_callers_process_group(start_fake: StartFake) -> None:
+    server = start_fake("legacy", env={"FAKE_VERSION": "1.6.3"})
+    assert os.getpgid(server.pid) == os.getpgid(0)
+
+
+def _interrupt_survivor(tmp_path: Path, start: str, env: dict[str, str]) -> str:
+    """Runs a script that starts a server and waits, interrupts the script's
+    whole process group as Ctrl+C in a terminal does, and returns what the
+    script, having caught KeyboardInterrupt, says about the server."""
+    import signal
+
+    script = tmp_path / "repl.py"
+    script.write_text(
+        "import sys, time\n"
+        f"{start}\n"
+        "print('ready', flush=True)\n"
+        "try:\n"
+        "    time.sleep(60)\n"
+        "except KeyboardInterrupt:\n"
+        "    time.sleep(0.5)\n"
+        "    print('running' if server.is_running() else 'stopped', flush=True)\n"
+        "    server.stop()\n"
+    )
+    with subprocess.Popen(
+        [sys.executable, str(script)], stdout=subprocess.PIPE, text=True, env=env, start_new_session=True
+    ) as repl:
+        assert repl.stdout is not None
+        try:
+            assert repl.stdout.readline().strip() == "ready"
+            os.killpg(repl.pid, signal.SIGINT)
+            return repl.stdout.readline().strip()
+        finally:
+            if repl.poll() is None:
+                os.killpg(repl.pid, signal.SIGKILL)
+
+
+@pytest.mark.skipif(not POSIX, reason="sends SIGINT to a process group")
+def test_ctrl_c_in_the_caller_leaves_the_server_running(tmp_path: Path, fake_env: dict[str, str]) -> None:
+    start = (
+        "from dynoxide._server import _launch; "
+        f"server = _launch(binary={str(FAKE)!r}, command=[sys.executable], grace=0.5)"
+    )
+    assert _interrupt_survivor(tmp_path, start, {**fake_env, "FAKE_MODE": "ready"}) == "running"
+
+
 # The real binary.
 
 
@@ -434,3 +486,9 @@ def test_real_server_outlives_nothing_when_the_parent_is_killed(real_binary: str
         assert _alive(pid)
         parent.kill()
     assert _gone(pid, within=10)
+
+
+@pytest.mark.skipif(not POSIX, reason="sends SIGINT to a process group")
+def test_real_server_survives_ctrl_c_in_the_caller(real_binary: str, tmp_path: Path) -> None:
+    start = f"import dynoxide; server = dynoxide.start(binary={real_binary!r})"
+    assert _interrupt_survivor(tmp_path, start, dict(os.environ)) == "running"

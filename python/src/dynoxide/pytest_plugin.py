@@ -58,8 +58,8 @@ def worker_db_path(db_path: str, worker: str | None = None) -> str:
 
 @pytest.fixture(scope="session")
 def dynoxide(pytestconfig: pytest.Config) -> Iterator[Server]:
-    """A Dynoxide server for this test session, with AWS_ENDPOINT_URL_DYNAMODB
-    and the dummy credentials exported until the session ends."""
+    """A Dynoxide server for this test session, with the DynamoDB and Streams
+    endpoints and the dummy credentials exported until the session ends."""
     db_path = _setting(pytestconfig, "dynoxide_db_path")
     server = start(
         binary=_setting(pytestconfig, "dynoxide_binary"),

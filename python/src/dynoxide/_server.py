@@ -100,6 +100,17 @@ def start(
     )
 
 
+def _creation_flags(own_group: bool) -> int:
+    """Windows only: no console window, and a process group of its own for a
+    binary that has --exit-with-parent."""
+    if not WINDOWS:
+        return 0
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    if own_group:
+        flags |= getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+    return flags
+
+
 def _launch(
     *,
     binary: str | os.PathLike[str] | None = None,
@@ -157,7 +168,14 @@ def _launch(
             stdout=output.child_stdout,
             stderr=output.child_stderr,
             env=child_env(base),
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if WINDOWS else 0,
+            # Ctrl+C in a terminal interrupts the whole foreground process
+            # group, so a server in the caller's group stops whenever someone
+            # interrupts a slow statement in a REPL. Its own group keeps it
+            # out of that, and --exit-with-parent still stops it when Python
+            # exits. Older binaries have no --exit-with-parent and are only
+            # cleaned up by sharing the group, so they stay in it.
+            start_new_session=found.launcher_flags and not WINDOWS,
+            creationflags=_creation_flags(found.launcher_flags),
         )
     except BaseException as err:
         output.close()

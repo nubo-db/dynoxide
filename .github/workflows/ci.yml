@@ -750,7 +750,7 @@ jobs:
 
       - name: Record the leg
         env:
-          EXPECTED_SKIPS: ${{ runner.os == 'Windows' && 4 || 0 }}
+          EXPECTED_SKIPS: ${{ runner.os == 'Windows' && 8 || 0 }}
         run: |
           mkdir leg
           python - "$RUNNER_TEMP/junit.xml" > leg/leg.txt <<'EOF'

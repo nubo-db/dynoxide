@@ -12,6 +12,7 @@ SECRET_ACCESS_KEY = "dynoxide"
 # Names export() sets or removes, so a caller can save and restore them.
 NAMES = (
     "AWS_ENDPOINT_URL_DYNAMODB",
+    "AWS_ENDPOINT_URL_DYNAMODB_STREAMS",
     "AWS_ACCESS_KEY_ID",
     "AWS_SECRET_ACCESS_KEY",
     "AWS_REGION",
@@ -26,6 +27,9 @@ def environment(endpoint: str) -> dict[str, str]:
     it would send every AWS service to Dynoxide."""
     return {
         "AWS_ENDPOINT_URL_DYNAMODB": endpoint,
+        # The SDKs treat DynamoDB Streams as a service of its own, and Dynoxide
+        # serves it on the same endpoint.
+        "AWS_ENDPOINT_URL_DYNAMODB_STREAMS": endpoint,
         "AWS_ACCESS_KEY_ID": ACCESS_KEY_ID,
         "AWS_SECRET_ACCESS_KEY": SECRET_ACCESS_KEY,
         "AWS_REGION": REGION,

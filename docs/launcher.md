@@ -367,7 +367,10 @@ that also talks to S3 or LocalStack would quietly pick up the dummy pair.
 
 The export call sets:
 
-- `AWS_ENDPOINT_URL_DYNAMODB` to the endpoint
+- `AWS_ENDPOINT_URL_DYNAMODB` and `AWS_ENDPOINT_URL_DYNAMODB_STREAMS` to the
+  endpoint. The SDKs treat DynamoDB Streams as a separate service with its own
+  variable, so without the second one a Streams client goes to AWS. Dynoxide
+  serves both APIs on the same endpoint.
 - `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` to `dynoxide`
 - `AWS_REGION` and `AWS_DEFAULT_REGION` to `us-east-1`. Some SDKs read one and
   some the other, so set both.

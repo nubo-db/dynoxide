@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **`export_env()` in the Python package also sets
+  `AWS_ENDPOINT_URL_DYNAMODB_STREAMS`.** The SDKs treat DynamoDB Streams as a
+  separate service with its own variable, so a Streams client created after
+  the export went to AWS. The launcher contract in
+  [launcher.md](docs/launcher.md) now lists the variable too. (#362)
+
 ## [1.8.1] - 2026-11-26
 
 The crate moves to `dynoxide-rs` 4.1.1. Everything else a user installs

@@ -25,6 +25,7 @@ def isolated_env(monkeypatch: pytest.MonkeyPatch) -> None:
 def test_environment_lists_the_contracts_variables() -> None:
     assert _env.environment(ENDPOINT) == {
         "AWS_ENDPOINT_URL_DYNAMODB": ENDPOINT,
+        "AWS_ENDPOINT_URL_DYNAMODB_STREAMS": ENDPOINT,
         "AWS_ACCESS_KEY_ID": "dynoxide",
         "AWS_SECRET_ACCESS_KEY": "dynoxide",
         "AWS_REGION": "us-east-1",
@@ -76,6 +77,23 @@ def test_a_default_boto3_client_reaches_the_server_despite_a_profile(
         client = boto3.Session().client("dynamodb")
         assert client.meta.endpoint_url == server.endpoint
         assert client.list_tables()["TableNames"] == []
+
+
+def test_a_default_streams_client_reaches_the_server(real_binary: str, tmp_path: Path) -> None:
+    boto3 = pytest.importorskip("boto3")
+    schema = tmp_path / "schema.json"
+    schema.write_text(
+        '{"TableName": "orders",'
+        ' "KeySchema": [{"AttributeName": "id", "KeyType": "HASH"}],'
+        ' "AttributeDefinitions": [{"AttributeName": "id", "AttributeType": "S"}],'
+        ' "BillingMode": "PAY_PER_REQUEST",'
+        ' "StreamSpecification": {"StreamEnabled": true, "StreamViewType": "NEW_IMAGE"}}'
+    )
+    with dynoxide.start(binary=real_binary, schema=schema) as server:
+        server.export_env()
+        streams = boto3.Session().client("dynamodbstreams")
+        assert streams.meta.endpoint_url == server.endpoint
+        assert [s["TableName"] for s in streams.list_streams()["Streams"]] == ["orders"]
 
 
 def test_server_environment_matches(start_fake: Callable[..., Server]) -> None:

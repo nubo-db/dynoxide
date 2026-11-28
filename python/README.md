@@ -56,7 +56,7 @@ server = dynoxide.start()
 server.export_env()
 ```
 
-That sets `AWS_ENDPOINT_URL_DYNAMODB`, the dummy credentials, `AWS_REGION` and `AWS_DEFAULT_REGION`, sets `AWS_IGNORE_CONFIGURED_ENDPOINT_URLS=false`, and removes `AWS_SESSION_TOKEN`. It never sets `AWS_ENDPOINT_URL`, so other AWS services aren't sent to Dynoxide.
+That sets `AWS_ENDPOINT_URL_DYNAMODB` and `AWS_ENDPOINT_URL_DYNAMODB_STREAMS`, the dummy credentials, `AWS_REGION` and `AWS_DEFAULT_REGION`, sets `AWS_IGNORE_CONFIGURED_ENDPOINT_URLS=false`, and removes `AWS_SESSION_TOKEN`. It never sets `AWS_ENDPOINT_URL`, so other AWS services aren't sent to Dynoxide.
 
 The variables apply to the whole process. A test that also talks to S3 picks up the dummy credentials as well, and endpoints configured for other services come back into use if `AWS_IGNORE_CONFIGURED_ENDPOINT_URLS` had switched them off. The credentials and endpoint variables take priority over an `AWS_PROFILE`, so a profile can't send requests elsewhere.
 

@@ -386,14 +386,16 @@ fn validate_add_type(val: &crate::types::AttributeValue) -> Result<(), String> {
     }
 }
 
-/// Validate that a DELETE operand has a compatible type.
+/// Validate that a DELETE operand has a compatible type. The refusal names
+/// DELETE's own type set (captured for a string and a number operand in
+/// eu-west-2 and us-west-2, 2026-11-29).
 fn validate_delete_type(val: &crate::types::AttributeValue) -> Result<(), String> {
     use crate::types::AttributeValue;
     match val {
         AttributeValue::SS(_) | AttributeValue::NS(_) | AttributeValue::BS(_) => Ok(()),
         _ => Err(format!(
             "Invalid UpdateExpression: Incorrect operand type for operator or function; \
-             operator: DELETE, operand type: {}, typeSet: ALLOWED_FOR_ADD_OPERAND",
+             operator: DELETE, operand type: {}, typeSet: ALLOWED_FOR_DELETE_OPERAND",
             add_operand_type_name(val)
         )),
     }

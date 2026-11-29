@@ -125,6 +125,12 @@ The next crate release is `dynoxide-rs` 5.0.0.
   request was about to use isn't there. `BackendError` is
   `#[non_exhaustive]`, so this alone breaks nothing.
 
+### Fixed
+
+- **A DELETE clause with an operand that isn't a set names its own type
+  set.** The refusal ended `typeSet: ALLOWED_FOR_ADD_OPERAND`, and now ends
+  `typeSet: ALLOWED_FOR_DELETE_OPERAND` as DynamoDB's does.
+
 ## [1.8.2] - 2026-12-03
 
 The crate moves to `dynoxide-rs` 4.2.0. `ServerOptions::with_allowed_origins`

@@ -1,5 +1,5 @@
 //! The words UpdateItem uses for three refusals, each captured on DynamoDB in
-//! eu-west-2 and us-west-2, 2026-11-29, with the same answer in both:
+//! eu-west-2, 2026-11-29:
 //!
 //! - a SET `+` or `-`, or an ADD, whose result needs more than 38 significant
 //!   digits is `Number overflow. Attempting to store a number with magnitude
@@ -237,6 +237,36 @@ fn a_set_with_a_member_still_applies() {
     assert_eq!(item["tags"], json!({"SS": ["more", "only"]}));
     assert_eq!(item["nums"], json!({"NS": ["1", "2"]}));
     assert_eq!(item["blobs"], json!({"BS": ["YQ==", "Yg=="]}));
+}
+
+#[test]
+fn a_legacy_add_and_a_transacted_update_refuse_the_same_sum_in_the_same_words() {
+    // Not captured on either route: both run the arithmetic that UpdateItem's
+    // SET and ADD run, so the refusal is the same one.
+    let db = db_with(json!({"pk": {"S": "k"}, "v": {"N": NINES}}));
+    let before = stored(&db);
+    let message = update(
+        &db,
+        json!({"AttributeUpdates": {"v": {"Action": "ADD", "Value": {"N": "9"}}}}),
+    );
+    assert_eq!(message, OVERFLOW);
+
+    let err = db
+        .transact_write_items(request(json!({"TransactItems": [{"Update": {
+            "TableName": "Tbl",
+            "Key": {"pk": {"S": "k"}},
+            "UpdateExpression": "SET v = v + :m",
+            "ExpressionAttributeValues": {":m": {"N": "2"}}
+        }}]})))
+        .unwrap_err();
+    match err {
+        dynoxide::DynoxideError::TransactionCanceledException(_, reasons) => {
+            assert_eq!(reasons[0].code, "ValidationError");
+            assert_eq!(reasons[0].message.as_deref(), Some(OVERFLOW));
+        }
+        other => panic!("expected a cancellation, got {other:?}"),
+    }
+    assert_eq!(stored(&db), before);
 }
 
 #[test]

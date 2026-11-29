@@ -270,7 +270,7 @@ pub fn parse(expr: &str) -> Result<UpdateExpr, String> {
         }
     };
     // `SET n = ((:v))`: parentheses around nothing but another pair, refused
-    // as in a condition (captured eu-west-2 and us-west-2, 2026-11-29).
+    // as in a condition (captured eu-west-2, 2026-11-29).
     check_redundant_parens(&tokens).map_err(invalid)?;
     let mut stream = TokenStream::new(tokens);
     let parsed = match parse_clauses(&mut stream) {
@@ -369,7 +369,7 @@ fn parse_raw_path(stream: &mut TokenStream) -> Result<Vec<PathElement>, String> 
 }
 
 /// Refuse `list_append(list_append(a, b), c)`: a `list_append` cannot be the
-/// first operand of another (captured eu-west-2 and us-west-2, 2026-11-29).
+/// first operand of another (captured eu-west-2, 2026-11-29).
 /// `list_append(if_not_exists(a, b), c)` is fine.
 fn refuse_nested_list_append(expr: &UpdateExpr) -> Result<(), String> {
     fn value_nests(value: &SetValue) -> bool {
@@ -425,7 +425,7 @@ fn wrap_syntax_error(err: String) -> String {
 pub fn track_references(
     expr: &UpdateExpr,
     tracker: &TrackedExpressionAttributes,
-) -> Result<(), String> {
+) -> Result<(), ReferenceRefusal> {
     for action in &expr.set_actions {
         track_path_refs(&action.path, tracker)?;
         track_set_value_refs(&action.value, tracker)?;
@@ -443,7 +443,9 @@ pub fn track_references(
         track_path_refs(&action.path, tracker)?;
         let val = tracker.resolve_value(&action.value_ref)?;
         // Validate DELETE operand type statically
-        validate_delete_type(val)?;
+        if !is_delete_operand(val) {
+            return Err(ReferenceRefusal::DeleteOperand(add_operand_type_name(val)));
+        }
     }
 
     // Static type validation for SET value expressions
@@ -451,7 +453,48 @@ pub fn track_references(
         validate_set_value_types(&action.value, tracker)?;
     }
 
-    check_target_overlaps(expr, tracker)
+    Ok(check_target_overlaps(expr, tracker)?)
+}
+
+/// Why [`track_references`] refused an expression.
+#[derive(Debug)]
+pub enum ReferenceRefusal {
+    /// A DELETE operand that is not a set, by the name its refusal gives the
+    /// operand's type.
+    DeleteOperand(&'static str),
+    /// Any other refusal, in its own words.
+    Message(String),
+}
+
+impl From<String> for ReferenceRefusal {
+    fn from(message: String) -> Self {
+        ReferenceRefusal::Message(message)
+    }
+}
+
+impl ReferenceRefusal {
+    /// Whether the words depend on the key holding an item.
+    pub fn reads_the_item(&self) -> bool {
+        matches!(self, ReferenceRefusal::DeleteOperand(_))
+    }
+
+    /// The refusal's words. A DELETE operand that is not a set is held
+    /// against ADD's type set when the key holds an item (eu-west-2,
+    /// 2026-10-18), and against DELETE's own when it holds none (captured for
+    /// a string and a number operand in eu-west-2 and us-west-2, 2026-11-29).
+    pub fn into_message(self, key_holds_an_item: bool) -> String {
+        match self {
+            ReferenceRefusal::Message(message) => message,
+            ReferenceRefusal::DeleteOperand(type_name) => {
+                let type_set = if key_holds_an_item { "ADD" } else { "DELETE" };
+                format!(
+                    "Invalid UpdateExpression: Incorrect operand type for operator or \
+                     function; operator: DELETE, operand type: {type_name}, typeSet: \
+                     ALLOWED_FOR_{type_set}_OPERAND"
+                )
+            }
+        }
+    }
 }
 
 /// Refuse an update whose target paths overlap or conflict, as DynamoDB does
@@ -485,19 +528,13 @@ fn validate_add_type(val: &crate::types::AttributeValue) -> Result<(), String> {
     }
 }
 
-/// Validate that a DELETE operand has a compatible type. The refusal names
-/// DELETE's own type set (captured for a string and a number operand in
-/// eu-west-2 and us-west-2, 2026-11-29).
-fn validate_delete_type(val: &crate::types::AttributeValue) -> Result<(), String> {
+/// Whether a value is one DELETE can take from a set: a set itself.
+fn is_delete_operand(val: &crate::types::AttributeValue) -> bool {
     use crate::types::AttributeValue;
-    match val {
-        AttributeValue::SS(_) | AttributeValue::NS(_) | AttributeValue::BS(_) => Ok(()),
-        _ => Err(format!(
-            "Invalid UpdateExpression: Incorrect operand type for operator or function; \
-             operator: DELETE, operand type: {}, typeSet: ALLOWED_FOR_DELETE_OPERAND",
-            add_operand_type_name(val)
-        )),
-    }
+    matches!(
+        val,
+        AttributeValue::SS(_) | AttributeValue::NS(_) | AttributeValue::BS(_)
+    )
 }
 
 /// How ADD's and DELETE's refusals name an operand's type: spelled out, with
@@ -870,7 +907,7 @@ const NUMBER_OVERFLOW: &str =
 /// The result of a SET `+` or `-`, or of an ADD, as the number to store, or
 /// `None` when it needs more than 38 significant digits. DynamoDB calls that
 /// an overflow, as it does a sum past the number range: 38 nines plus 2, by
-/// SET or by ADD (captured eu-west-2 and us-west-2, 2026-11-29). 38 nines
+/// SET or by ADD (captured eu-west-2, 2026-11-29). 38 nines
 /// plus 1 is `1` and 38 zeros, one significant digit, and is stored. A sum
 /// past the range itself is refused in the same words when the finished item
 /// is checked.
@@ -1182,8 +1219,8 @@ fn parse_set_value(stream: &mut TokenStream) -> Result<SetValue, String> {
 
     // A sum in parentheses is a whole value: nothing more can be added to it
     // or taken from it. `(a + :x) - :y` stops at the `-`, which the caller
-    // reports as the syntax error DynamoDB gives (captured eu-west-2 and
-    // us-west-2, 2026-11-29).
+    // reports as the syntax error DynamoDB gives (captured eu-west-2,
+    // 2026-11-29).
     if let SetOperand::Group(inner) = &left
         && matches!(**inner, SetValue::Plus(..) | SetValue::Minus(..))
     {

@@ -2526,7 +2526,7 @@ fn test_update_key_null_false_enveloped() {
 fn test_update_eav_empty_set_enveloped() {
     // An empty set in UpdateItem's ExpressionAttributeValues is refused in the
     // set's own words inside the envelope, with no per-key wrapper (captured
-    // on DynamoDB in eu-west-2 and us-west-2, 2026-11-29).
+    // on DynamoDB in eu-west-2, 2026-11-29).
     let db = make_db();
     create_table(&db, "Tbl");
 

@@ -721,8 +721,7 @@ pub(crate) fn key_attribute_update_refusal(attribute: &str) -> DynoxideError {
 /// UpdateItem and the Update of a TransactWriteItems both call this once the
 /// condition has been judged and before anything is applied. A transaction
 /// reports it as a `ValidationError` cancellation reason in the same words
-/// (captured on DynamoDB in eu-west-2 and us-west-2, 2026-11-29, for
-/// `SET pk = :v`).
+/// (captured on DynamoDB in eu-west-2, 2026-11-29, for `SET pk = :v`).
 pub(crate) fn refuse_key_attribute_targets(
     expr: &crate::expressions::update::UpdateExpr,
     key_schema: &KeySchema,
@@ -856,7 +855,7 @@ pub fn validate_expression_params(
 /// [`validate_expression_params`] for UpdateItem, which refuses an empty set
 /// among its values in the set's own words on the current layer, with no
 /// `ExpressionAttributeValues contains invalid value` wrapper and no key
-/// (captured eu-west-2 and us-west-2, 2026-11-29).
+/// (captured eu-west-2, 2026-11-29).
 pub fn validate_update_expression_params(
     ctx: &ExpressionParamContext<'_>,
 ) -> std::result::Result<Option<HashMap<String, AttributeValue>>, ClassifiedValidationError> {

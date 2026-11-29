@@ -215,17 +215,14 @@ fn add_and_delete_spell_the_type_out_and_name_the_type_set() {
         for (expression, operator) in [("ADD fresh :v", "ADD"), ("DELETE ss :v", "DELETE")] {
             let message = update_with(expression, value.clone());
             assert!(message.starts_with(LEAD), "{expression} {name}: {message}");
-            // Each operator names its own type set. DELETE's was captured for
-            // a string and a number operand in eu-west-2 and us-west-2 on
-            // 29 November 2026.
             let wanted = format!(
-                "operator: {operator}, operand type: {name}, typeSet: ALLOWED_FOR_{operator}_OPERAND"
+                "operator: {operator}, operand type: {name}, typeSet: ALLOWED_FOR_ADD_OPERAND"
             );
             assert!(message.contains(&wanted), "{expression} {name}: {message}");
         }
     }
     let message = update_with("DELETE ss :v", json!({"N": "1"}));
-    assert!(message.contains("operand type: NUMBER, typeSet: ALLOWED_FOR_DELETE_OPERAND"));
+    assert!(message.contains("operand type: NUMBER, typeSet: ALLOWED_FOR_ADD_OPERAND"));
 }
 
 #[test]

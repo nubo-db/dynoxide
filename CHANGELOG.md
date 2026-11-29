@@ -87,7 +87,7 @@ The crate moves to `dynoxide-rs` 5.0.0: see Breaking (Rust API).
   its old key with the new key value stored inside it. The transaction is now
   cancelled with one `ValidationError` reason, `One or more parameter values
   were invalid: Cannot update attribute pk. This attribute is part of the
-  key`, as DynamoDB answered in eu-west-2 and us-west-2 on 29 November 2026.
+  key`, as DynamoDB answered in eu-west-2 on 29 November 2026.
   A REMOVE, ADD or DELETE of a key attribute is refused the same way, as
   UpdateItem already refuses it.
 - **An UpdateExpression is held to more of DynamoDB's grammar.** Four shapes
@@ -102,6 +102,24 @@ The crate moves to `dynoxide-rs` 5.0.0: see Breaking (Rust API).
     a syntax error at the `-`
   - a list index above 2,147,483,647, which used to append: `List index is
     not within the allowable range; index: [2147483648]`
+- **UpdateItem no longer creates an item when it has nothing to store.** An
+  update made only of REMOVE and DELETE clauses, or only of legacy
+  `AttributeUpdates` DELETE actions, against a key with no item used to write
+  an item holding just the key, with an index entry and a stream record to
+  match. It now writes nothing and returns no `Attributes`, whatever
+  `ReturnValues` asks for. A REMOVE or DELETE through a nested path such as
+  `REMOVE a.b` is accepted on a missing item too, where it was refused as an
+  invalid document path. SET and ADD still create the item. Captured on
+  DynamoDB in eu-west-2 and us-west-2 on 29 November 2026.
+- **`ReturnValues` UPDATED_OLD and UPDATED_NEW return only the list elements
+  an update touched.** `SET l[1] = :v` used to return the whole of `l`. It now
+  returns a one-element list, and the elements of several clauses come back
+  packed together in index order, with only the addressed children of a map
+  inside a list element. Each target is read at the index the expression
+  wrote, so a SET past the end of the list, which appends, returns nothing,
+  and a REMOVE returns under UPDATED_NEW the element that moved into the
+  index it named. Captured on DynamoDB in eu-west-2 and us-west-2 on
+  29 November 2026.
 
 ### Changed
 
@@ -151,27 +169,12 @@ The next crate release is `dynoxide-rs` 5.0.0.
 - **Overlapping paths in different clauses are named in the order they were
   written.** `REMOVE a SET a.b = :v` reported `path one: [a, b], path two:
   [a]`, and now names `[a]` first.
-- **UpdateItem no longer creates an item when it has nothing to store.** An
-  update made only of REMOVE and DELETE clauses, or only of legacy
-  `AttributeUpdates` DELETE actions, against a key with no item used to write
-  an item holding just the key, with an index entry and a stream record to
-  match. It now writes nothing and returns no `Attributes`, whatever
-  `ReturnValues` asks for. A REMOVE or DELETE through a nested path such as
-  `REMOVE a.b` is accepted on a missing item too, where it was refused as an
-  invalid document path. SET and ADD still create the item. Captured on
-  DynamoDB in eu-west-2 and us-west-2 on 29 November 2026.
-- **`ReturnValues` UPDATED_OLD and UPDATED_NEW return only the list elements
-  an update touched.** `SET l[1] = :v` used to return the whole of `l`. It now
-  returns a one-element list, and the elements of several clauses come back
-  packed together in index order, with only the addressed children of a map
-  inside a list element. Each target is read at the index the expression
-  wrote, so a SET past the end of the list, which appends, returns nothing,
-  and a REMOVE returns under UPDATED_NEW the element that moved into the
-  index it named. Captured on DynamoDB in eu-west-2 and us-west-2 on
-  29 November 2026.
-- **A DELETE clause with an operand that isn't a set names its own type
-  set.** The refusal ended `typeSet: ALLOWED_FOR_ADD_OPERAND`, and now ends
-  `typeSet: ALLOWED_FOR_DELETE_OPERAND` as DynamoDB's does.
+- **A DELETE clause with an operand that isn't a set names DELETE's own type
+  set when the key holds no item.** The refusal always ended `typeSet:
+  ALLOWED_FOR_ADD_OPERAND`. On a key with no item it now ends `typeSet:
+  ALLOWED_FOR_DELETE_OPERAND`, as DynamoDB's did in eu-west-2 and us-west-2
+  on 29 November 2026. On a stored item it keeps the ADD wording captured in
+  eu-west-2 on 18 October 2026.
 - **Three UpdateItem refusals use DynamoDB's words.** All three were refused
   before, in other words:
   - a SET `+` or `-`, or an ADD, whose result needs more than 38 significant

@@ -4,8 +4,10 @@
 //! overlapping paths are named in.
 //!
 //! Every refusal here is DynamoDB's `ValidationException`, raised before the
-//! item is read. Captured in eu-west-2 and us-west-2, 2026-11-29, with the
-//! same answers in both.
+//! item is read. The list index and overlap rows were captured in eu-west-2
+//! and us-west-2, 2026-11-29, with the same answers in both. The first three
+//! rows, and the parentheses and `if_not_exists` that are accepted, were
+//! captured in eu-west-2 the same day.
 
 use dynoxide::Database;
 use serde_json::{Value, json};
@@ -281,6 +283,36 @@ fn the_largest_index_is_accepted_and_appends() {
     assert_eq!(
         stored(&db)["l"],
         json!({"L": [{"S": "a"}, {"S": "b"}, {"S": "c"}, {"S": "X"}]})
+    );
+}
+
+#[test]
+fn a_condition_and_a_projection_read_whitespace_in_an_index_the_same_way() {
+    // Not captured for these two: one tokenizer reads every expression, so
+    // they take the whitespace an UpdateExpression takes.
+    let db = setup();
+    db.update_item(request(json!({
+        "TableName": "Tbl",
+        "Key": {"pk": {"S": "k"}},
+        "UpdateExpression": "SET n = :x",
+        "ConditionExpression": "l[ 1 ] = :v",
+        "ExpressionAttributeValues": {":x": {"N": "6"}, ":v": {"S": "b"}}
+    })))
+    .unwrap();
+    assert_eq!(stored(&db)["n"], json!({"N": "6"}));
+
+    let projected = db
+        .get_item(request(json!({
+            "TableName": "Tbl",
+            "Key": {"pk": {"S": "k"}},
+            "ProjectionExpression": "l[ 2 ]"
+        })))
+        .unwrap()
+        .item
+        .unwrap();
+    assert_eq!(
+        serde_json::to_value(projected).unwrap()["l"],
+        json!({"L": [{"S": "c"}]})
     );
 }
 

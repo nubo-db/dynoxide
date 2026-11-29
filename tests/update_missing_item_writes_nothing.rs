@@ -240,6 +240,36 @@ fn a_delete_whose_operand_is_not_a_set_is_refused_and_creates_nothing() {
 }
 
 #[test]
+fn the_same_delete_names_adds_type_set_once_the_key_holds_an_item() {
+    // The refusal's last word follows the item: ADD's type set when there is
+    // one (eu-west-2, 2026-10-18), DELETE's own when there is none (above).
+    let db = db();
+    db.put_item(request(
+        json!({"TableName": "Tbl", "Item": {"pk": {"S": "k"}, "a": {"SS": ["x"]}}}),
+    ))
+    .unwrap();
+    for target in ["a", "absent"] {
+        let message = update(
+            &db,
+            "k",
+            json!({
+                "UpdateExpression": format!("DELETE {target} :operand"),
+                "ExpressionAttributeValues": {":operand": {"S": "x"}}
+            }),
+        )
+        .unwrap_err();
+        assert_eq!(
+            message,
+            "1 validation error detected: Invalid UpdateExpression: Incorrect operand type for \
+             operator or function; operator: DELETE, operand type: STRING, typeSet: \
+             ALLOWED_FOR_ADD_OPERAND",
+            "{target}"
+        );
+    }
+    assert_eq!(stored(&db, "k").unwrap()["a"], json!({"SS": ["x"]}));
+}
+
+#[test]
 fn add_creates_the_item_when_it_has_a_value_to_store() {
     let db = db();
     let added = update(

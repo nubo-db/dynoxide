@@ -5,8 +5,8 @@
 //! is part of the key`, and leaves the item as it was. Dynoxide used to accept
 //! the transaction and store the new key value under the old key.
 //!
-//! The `SET pk = :v` row was captured on DynamoDB in eu-west-2 and us-west-2,
-//! 2026-11-29. The other rows are the refusals UpdateItem already gives for
+//! The `SET pk = :v` row was captured on DynamoDB in eu-west-2, 2026-11-29.
+//! The other rows are the refusals UpdateItem already gives for
 //! the same target, which the transacted Update now shares.
 
 use dynoxide::Database;

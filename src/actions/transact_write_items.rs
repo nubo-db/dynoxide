@@ -1055,6 +1055,14 @@ async fn execute_update<S: StorageBackend>(
     // Apply update expression
     let parsed = crate::expressions::update::parse(&update.update_expression)
         .map_err(DynoxideError::ValidationException)?;
+    // A key attribute cannot be the target of any clause. The row is stored
+    // under the request's key, so a SET of `pk` would leave another key value
+    // inside it. Reported as this action's cancellation reason.
+    helpers::refuse_key_attribute_targets(
+        &parsed,
+        &key_schema,
+        &update.expression_attribute_names,
+    )?;
     crate::expressions::update::apply(&mut item, &parsed, &tracker)
         .map_err(DynoxideError::ValidationException)?;
 

@@ -82,6 +82,13 @@ pub struct KeySchema {
     pub sort_key_type: Option<ScalarAttributeType>,
 }
 
+impl KeySchema {
+    /// Whether `name` is the table's partition key or its sort key.
+    pub(crate) fn is_key_attribute(&self, name: &str) -> bool {
+        name == self.partition_key || self.sort_key.as_deref() == Some(name)
+    }
+}
+
 /// Require that a table exists, returning its metadata.
 pub async fn require_table<S: StorageBackend>(
     storage: &S,
@@ -704,6 +711,41 @@ pub(crate) fn key_attribute_update_refusal(attribute: &str) -> DynoxideError {
     DynoxideError::ValidationException(format!(
         "{KEY_ATTRIBUTE_UPDATE}{attribute}. This attribute is part of the key"
     ))
+}
+
+/// Refuse an UpdateExpression with a target path that starts at a key
+/// attribute: a SET, REMOVE, ADD or DELETE of the key itself or of a path into
+/// it. The clauses are read in that order and the first key target is the one
+/// named.
+///
+/// UpdateItem and the Update of a TransactWriteItems both call this once the
+/// condition has been judged and before anything is applied. A transaction
+/// reports it as a `ValidationError` cancellation reason in the same words
+/// (captured on DynamoDB in eu-west-2 and us-west-2, 2026-11-29, for
+/// `SET pk = :v`).
+pub(crate) fn refuse_key_attribute_targets(
+    expr: &crate::expressions::update::UpdateExpr,
+    key_schema: &KeySchema,
+    expression_attribute_names: &Option<HashMap<String, String>>,
+) -> Result<()> {
+    let targets = expr
+        .set_actions
+        .iter()
+        .map(|action| &action.path)
+        .chain(&expr.remove_actions)
+        .chain(expr.add_actions.iter().map(|action| &action.path))
+        .chain(expr.delete_actions.iter().map(|action| &action.path));
+    for path in targets {
+        let Some(crate::expressions::PathElement::Attribute(name)) = path.first() else {
+            continue;
+        };
+        let resolved = crate::expressions::resolve_name(name, expression_attribute_names)
+            .map_err(DynoxideError::ValidationException)?;
+        if key_schema.is_key_attribute(&resolved) {
+            return Err(key_attribute_update_refusal(&resolved));
+        }
+    }
+    Ok(())
 }
 
 /// The refusal for a key value larger than a key can be, if it is: over

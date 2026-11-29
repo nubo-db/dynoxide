@@ -802,42 +802,12 @@ async fn execute_inner<S: StorageBackend>(
             let parsed = crate::expressions::update::parse(update_expr)
                 .map_err(DynoxideError::ValidationException)?;
 
-            // Validate: cannot modify key attributes with SET
-            // (key validation uses the free function, not tracked)
-            for action in &parsed.set_actions {
-                validate_not_key_attr(
-                    action.path.first(),
-                    &key_schema,
-                    &request.expression_attribute_names,
-                )?;
-            }
-
-            // Validate: cannot REMOVE key attributes
-            for path in &parsed.remove_actions {
-                validate_not_key_attr(
-                    path.first(),
-                    &key_schema,
-                    &request.expression_attribute_names,
-                )?;
-            }
-
-            // Validate: cannot ADD to key attributes
-            for action in &parsed.add_actions {
-                validate_not_key_attr(
-                    action.path.first(),
-                    &key_schema,
-                    &request.expression_attribute_names,
-                )?;
-            }
-
-            // Validate: cannot DELETE from key attributes
-            for action in &parsed.delete_actions {
-                validate_not_key_attr(
-                    action.path.first(),
-                    &key_schema,
-                    &request.expression_attribute_names,
-                )?;
-            }
+            // A key attribute cannot be the target of any clause.
+            helpers::refuse_key_attribute_targets(
+                &parsed,
+                &key_schema,
+                &request.expression_attribute_names,
+            )?;
 
             crate::expressions::update::apply(&mut item, &parsed, &tracker)
                 .map_err(DynoxideError::ValidationException)?;
@@ -1047,12 +1017,7 @@ fn apply_attribute_updates(
 ) -> Result<()> {
     for (attr_name, update) in updates {
         // Cannot modify key attributes
-        if attr_name == &key_schema.partition_key
-            || key_schema
-                .sort_key
-                .as_ref()
-                .is_some_and(|sk| sk == attr_name)
-        {
+        if key_schema.is_key_attribute(attr_name) {
             return Err(helpers::key_attribute_update_refusal(attr_name));
         }
 
@@ -1171,31 +1136,6 @@ fn extract_named_attrs(
         }
     }
     result
-}
-
-/// Validate that a path element does not target a key attribute.
-fn validate_not_key_attr(
-    first_element: Option<&crate::expressions::PathElement>,
-    key_schema: &helpers::KeySchema,
-    expression_attribute_names: &Option<HashMap<String, String>>,
-) -> crate::errors::Result<()> {
-    if let Some(crate::expressions::PathElement::Attribute(name)) = first_element {
-        let resolved_name = if name.starts_with('#') {
-            crate::expressions::resolve_name(name, expression_attribute_names)
-                .map_err(DynoxideError::ValidationException)?
-        } else {
-            name.clone()
-        };
-        if resolved_name == key_schema.partition_key
-            || key_schema
-                .sort_key
-                .as_ref()
-                .is_some_and(|sk| sk == &resolved_name)
-        {
-            return Err(helpers::key_attribute_update_refusal(&resolved_name));
-        }
-    }
-    Ok(())
 }
 
 #[cfg(test)]

@@ -82,6 +82,15 @@ The crate moves to `dynoxide-rs` 5.0.0: see Breaking (Rust API).
   `Select: ALL_ATTRIBUTES` also stops charging for the row behind the page.
   (#347)
 
+- **An Update in TransactWriteItems can no longer write to a key attribute.**
+  `SET pk = :v` in a transacted Update was accepted, and the item stayed under
+  its old key with the new key value stored inside it. The transaction is now
+  cancelled with one `ValidationError` reason, `One or more parameter values
+  were invalid: Cannot update attribute pk. This attribute is part of the
+  key`, as DynamoDB answered in eu-west-2 and us-west-2 on 29 November 2026.
+  A REMOVE, ADD or DELETE of a key attribute is refused the same way, as
+  UpdateItem already refuses it.
+
 ### Changed
 
 #### Breaking (Rust API)

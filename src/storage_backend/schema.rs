@@ -23,8 +23,15 @@ pub const VECTOR_BILLED_SIZES: u32 = 11;
 /// those prefixes are filled in on open.
 pub const HASH_PREFIXES: u32 = 12;
 
+/// The version that first records where each table's data and index tables
+/// are stored, in `_tables`' `physical_name` and `index_tables` columns. A
+/// database recorded below it stores every table under its own name, and the
+/// open gives a name of its own to each table and index whose name SQLite
+/// could confuse with another's.
+pub const PHYSICAL_NAMES: u32 = 13;
+
 // The version this build writes is the version its last migration records.
-const _: () = assert!(SCHEMA_VERSION == HASH_PREFIXES);
+const _: () = assert!(SCHEMA_VERSION == PHYSICAL_NAMES);
 
 /// What opening a database at a recorded schema version needs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -35,10 +42,14 @@ pub struct OpenMigrations {
     pub recompute_vector_sizes: bool,
     /// Fill in the empty `hash_prefix` of every item that has one.
     pub fill_hash_prefixes: bool,
-    /// The file is open read-only. Only the hash prefix fill looks at this:
-    /// with nothing to fill, it is skipped and the recorded version left as
-    /// it is, so a file that needs no change still opens; with rows to fill,
-    /// the open is refused. The steps before it are unaffected.
+    /// Add the physical name columns to `_tables`, and give a name of its own
+    /// to each table and index whose name SQLite could confuse with another's.
+    pub record_physical_names: bool,
+    /// The file is open read-only. Only the hash prefix fill and the physical
+    /// names look at this: with nothing to change, each is skipped and the
+    /// recorded version left as it is, so a file that needs no change still
+    /// opens; with something to change, the open is refused. The steps before
+    /// them are unaffected.
     pub read_only: bool,
     /// The version a newer build than this one recorded, when one did.
     /// Nothing is migrated, and the open refuses the file.
@@ -57,6 +68,7 @@ pub fn open_migrations(recorded: Option<u32>) -> OpenMigrations {
             rebuild_multi_attribute_gsis: true,
             recompute_vector_sizes: true,
             fill_hash_prefixes: true,
+            record_physical_names: true,
             read_only: false,
             newer_than_this_build: None,
         },
@@ -64,6 +76,7 @@ pub fn open_migrations(recorded: Option<u32>) -> OpenMigrations {
             rebuild_multi_attribute_gsis: version < MULTI_ATTRIBUTE_KEYS,
             recompute_vector_sizes: version < VECTOR_BILLED_SIZES,
             fill_hash_prefixes: version < HASH_PREFIXES,
+            record_physical_names: version < PHYSICAL_NAMES,
             read_only: false,
             newer_than_this_build: (version > SCHEMA_VERSION).then_some(version),
         },
@@ -114,6 +127,26 @@ pub fn read_only_needs_hash_prefixes() -> String {
          permissions when it creates them or finds them empty. Then open it once \
          so this build can bring it up to schema version {HASH_PREFIXES}. The \
          database has not been changed."
+    )
+}
+
+/// What an open says of a database open read-only that holds a table or an
+/// index whose name SQLite could confuse with another's: giving it a name of
+/// its own is a write.
+///
+/// Such a name is left by a CreateTable or UpdateTable that failed part way in
+/// a release before 1.8.1. The `-wal` and `-shm` files need to be writable too, for the
+/// reason [`read_only_needs_hash_prefixes`] gives.
+pub fn read_only_needs_physical_names() -> String {
+    format!(
+        "this database lists a table or an index that has no SQLite table of its \
+         own, or one whose name SQLite can confuse with another's, as a CreateTable \
+         or UpdateTable that failed part way in a release before Dynoxide 1.8.1 can \
+         leave, and it is open read-only. Make the database file writable, and its -wal and -shm files \
+         beside it as well: a read-only open gives them the database file's \
+         permissions when it creates them or finds them empty. Then open it once so \
+         this build can give each of them a name of its own and bring the database \
+         up to schema version {PHYSICAL_NAMES}. The database has not been changed."
     )
 }
 
@@ -171,6 +204,7 @@ mod tests {
         rebuild_multi_attribute_gsis: true,
         recompute_vector_sizes: true,
         fill_hash_prefixes: true,
+        record_physical_names: true,
         read_only: false,
         newer_than_this_build: None,
     };
@@ -195,6 +229,7 @@ mod tests {
                 rebuild_multi_attribute_gsis: false,
                 recompute_vector_sizes: true,
                 fill_hash_prefixes: true,
+                record_physical_names: true,
                 read_only: false,
                 newer_than_this_build: None,
             }
@@ -202,13 +237,29 @@ mod tests {
     }
 
     #[test]
-    fn a_database_at_vector_billed_sizes_only_fills_prefixes() {
+    fn a_database_at_vector_billed_sizes_fills_prefixes_and_records_physical_names() {
         assert_eq!(
             open_migrations(Some(VECTOR_BILLED_SIZES)),
             OpenMigrations {
                 rebuild_multi_attribute_gsis: false,
                 recompute_vector_sizes: false,
                 fill_hash_prefixes: true,
+                record_physical_names: true,
+                read_only: false,
+                newer_than_this_build: None,
+            }
+        );
+    }
+
+    #[test]
+    fn a_database_at_hash_prefixes_only_records_physical_names() {
+        assert_eq!(
+            open_migrations(Some(HASH_PREFIXES)),
+            OpenMigrations {
+                rebuild_multi_attribute_gsis: false,
+                recompute_vector_sizes: false,
+                fill_hash_prefixes: false,
+                record_physical_names: true,
                 read_only: false,
                 newer_than_this_build: None,
             }
@@ -223,6 +274,7 @@ mod tests {
                 rebuild_multi_attribute_gsis: false,
                 recompute_vector_sizes: false,
                 fill_hash_prefixes: false,
+                record_physical_names: false,
                 read_only: false,
                 newer_than_this_build: None,
             }
@@ -237,6 +289,7 @@ mod tests {
                 rebuild_multi_attribute_gsis: false,
                 recompute_vector_sizes: false,
                 fill_hash_prefixes: false,
+                record_physical_names: false,
                 read_only: false,
                 newer_than_this_build: Some(SCHEMA_VERSION + 1),
             }

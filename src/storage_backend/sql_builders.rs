@@ -99,14 +99,140 @@ pub(crate) const TABLE_METADATA_COLUMNS: &str = "table_name, key_schema, attribu
      lsi_definitions, stream_enabled, stream_view_type, stream_label, ttl_attribute, ttl_enabled, \
      created_at, table_status, billing_mode, provisioned_throughput, \
      sse_specification, table_class, deletion_protection_enabled, on_demand_throughput, table_id, \
-     vector_index_definitions";
+     vector_index_definitions, physical_name, index_tables";
+
+/// [`TABLE_METADATA_COLUMNS`] for a database recorded before
+/// [`PHYSICAL_NAMES`](super::schema::PHYSICAL_NAMES), whose `_tables` has no
+/// `physical_name` or `index_tables` column yet: NULL stands in for both, which
+/// is what every row of such a database means.
+pub(crate) const TABLE_METADATA_COLUMNS_BEFORE_PHYSICAL_NAMES: &str = "table_name, key_schema, attribute_definitions, gsi_definitions, \
+     lsi_definitions, stream_enabled, stream_view_type, stream_label, ttl_attribute, ttl_enabled, \
+     created_at, table_status, billing_mode, provisioned_throughput, \
+     sse_specification, table_class, deletion_protection_enabled, on_demand_throughput, table_id, \
+     vector_index_definitions, NULL AS physical_name, NULL AS index_tables";
+
+/// The `_tables` column list to select: [`TABLE_METADATA_COLUMNS`] when the
+/// table has the `physical_name` and `index_tables` columns, and
+/// [`TABLE_METADATA_COLUMNS_BEFORE_PHYSICAL_NAMES`] when it doesn't. Each
+/// backend asks [`PHYSICAL_NAME_COLUMNS_EXIST`] once at open, and again once
+/// the step that adds them has committed.
+pub(crate) fn table_metadata_columns(physical_names: bool) -> &'static str {
+    if physical_names {
+        TABLE_METADATA_COLUMNS
+    } else {
+        TABLE_METADATA_COLUMNS_BEFORE_PHYSICAL_NAMES
+    }
+}
+
+/// Whether `_tables` has both the `physical_name` and `index_tables` columns,
+/// as `0` or `1`.
+pub const PHYSICAL_NAME_COLUMNS_EXIST: &str = "SELECT COUNT(*) = 2 FROM pragma_table_info('_tables') \
+     WHERE name IN ('physical_name', 'index_tables')";
+
+/// Add the `physical_name` column to `_tables`. Tolerated when it is already
+/// there (see [`is_duplicate_column_error`]).
+pub const ADD_PHYSICAL_NAME_COLUMN: &str = "ALTER TABLE _tables ADD COLUMN physical_name TEXT";
+
+/// Add the `index_tables` column to `_tables`. Tolerated when it is already
+/// there (see [`is_duplicate_column_error`]).
+pub const ADD_INDEX_TABLES_COLUMN: &str = "ALTER TABLE _tables ADD COLUMN index_tables TEXT";
+
+/// The name of every table SQLite holds, as stored, its own included.
+pub const SQLITE_TABLE_NAMES: &str = "SELECT name FROM sqlite_master WHERE type = 'table'";
+
+// --- Physical names -------------------------------------------------------
+//
+// A table created before schema version 13 is stored in an SQLite table of
+// its own name, and each of its indexes in `{table}::{kind}::{index}`. SQLite
+// compares table names ignoring case and keeps `sqlite_` names for itself, so
+// those names can clash. A name given from schema version 13 on is encoded
+// instead: `t::` and the lowercase hex of the table name's UTF-8 bytes, and for
+// an index the same followed by `::{kind}::` and the hex of the index name.
+// Hex is injective and never holds an upper-case letter, so two encoded names
+// can't be equal ignoring case, and a DynamoDB name can't hold `:`, so an
+// encoded name can't equal a name from before schema version 13 or one of
+// Dynoxide's own tables.
+
+/// The kinds of index a table can have, each kept in SQLite tables of its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum IndexKind {
+    Gsi,
+    Lsi,
+    Vector,
+}
+
+impl IndexKind {
+    /// Every kind, in the order a table's indexes are visited.
+    pub const ALL: [IndexKind; 3] = [IndexKind::Gsi, IndexKind::Lsi, IndexKind::Vector];
+
+    /// The kind as it appears in an index table's name and an `index_tables`
+    /// key.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            IndexKind::Gsi => "gsi",
+            IndexKind::Lsi => "lsi",
+            IndexKind::Vector => "vector",
+        }
+    }
+}
+
+/// Append the lowercase hex of `s`'s UTF-8 bytes.
+fn push_hex(out: &mut String, s: &str) {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    for byte in s.bytes() {
+        out.push(DIGITS[usize::from(byte >> 4)] as char);
+        out.push(DIGITS[usize::from(byte & 0xf)] as char);
+    }
+}
+
+/// The lowercase hex of `s`'s UTF-8 bytes.
+pub fn hex_name(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() * 2);
+    push_hex(&mut out, s);
+    out
+}
+
+/// The encoded name of `table`'s data table: `t::{hex(table)}`.
+pub fn encoded_table_name(table: &str) -> String {
+    let mut out = String::with_capacity(3 + table.len() * 2);
+    out.push_str("t::");
+    push_hex(&mut out, table);
+    out
+}
+
+/// The encoded name of an index table:
+/// `t::{hex(table)}::{kind}::{hex(index)}`.
+pub fn encoded_index_name(table: &str, kind: IndexKind, index: &str) -> String {
+    let (table_part, index_part) = encoded_index_parts(table, index);
+    format!("{table_part}::{}::{index_part}", kind.as_str())
+}
+
+/// The two parts the GSI, LSI and vector builders join as
+/// `{table}::{kind}::{index}`. Given these in place of a DynamoDB table and
+/// index name, a builder names the encoded index table
+/// [`encoded_index_name`] gives, and its SQLite index after it.
+pub fn encoded_index_parts(table: &str, index: &str) -> (String, String) {
+    (encoded_table_name(table), hex_name(index))
+}
+
+/// The name an index table was stored under before schema version 13:
+/// `{table}::{kind}::{index}`.
+pub fn pre_19_index_name(table: &str, kind: IndexKind, index: &str) -> String {
+    format!("{table}::{}::{index}", kind.as_str())
+}
+
+/// The key an index's table name is stored under in `index_tables`:
+/// `{kind}:{index}`.
+pub fn index_tables_key(kind: IndexKind, index: &str) -> String {
+    format!("{}:{index}", kind.as_str())
+}
 
 /// The schema version this build writes, shared by both backends: the version
 /// its last migration records. Each backend reads the recorded version on
 /// open and runs the migrations it calls for (see
 /// `storage_backend::schema::open_migrations`), then records this one. Every
 /// place that stamps or compares the current version uses this constant.
-pub const SCHEMA_VERSION: u32 = super::schema::HASH_PREFIXES;
+pub const SCHEMA_VERSION: u32 = super::schema::PHYSICAL_NAMES;
 
 /// Add the `vector_index_definitions` column to `_tables`.
 ///
@@ -220,7 +346,9 @@ pub const INIT_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS _config (
                 deletion_protection_enabled INTEGER DEFAULT 0,
                 on_demand_throughput TEXT,
                 table_id TEXT,
-                vector_index_definitions TEXT
+                vector_index_definitions TEXT,
+                physical_name TEXT,
+                index_tables TEXT
             );
 
             CREATE TABLE IF NOT EXISTS _stream_records (
@@ -295,11 +423,35 @@ pub fn insert_table_metadata<'a>(m: &CreateTableMetadata<'a>) -> (String, Vec<Sq
     (sql, params)
 }
 
-/// Select all metadata columns for one table.
-pub fn get_table_metadata(table_name: &str) -> (String, Vec<SqlParam<'_>>) {
+/// Select all metadata columns for one table, with NULL for the physical
+/// names when `_tables` has no columns for them yet (see
+/// [`table_metadata_columns`]).
+pub fn get_table_metadata(table_name: &str, physical_names: bool) -> (String, Vec<SqlParam<'_>>) {
     (
-        format!("SELECT {TABLE_METADATA_COLUMNS} FROM _tables WHERE table_name = ?1"),
+        format!(
+            "SELECT {} FROM _tables WHERE table_name = ?1",
+            table_metadata_columns(physical_names)
+        ),
         vec![SqlParam::text(table_name)],
+    )
+}
+
+/// Record where a table's data and index tables are stored: `physical_name`
+/// for its data table, NULL for its own name, and `index_tables` as a JSON
+/// object from [`index_tables_key`] to an index table's name, NULL for none.
+pub fn set_physical_names<'a>(
+    table_name: &'a str,
+    physical_name: Option<&'a str>,
+    index_tables: Option<&'a str>,
+) -> (String, Vec<SqlParam<'a>>) {
+    (
+        "UPDATE _tables SET physical_name = ?1, index_tables = ?2 WHERE table_name = ?3"
+            .to_string(),
+        vec![
+            SqlParam::opt_text(physical_name),
+            SqlParam::opt_text(index_tables),
+            SqlParam::text(table_name),
+        ],
     )
 }
 
@@ -1409,6 +1561,138 @@ pub fn scan_lsi_items<'a>(
 #[cfg(all(test, any(feature = "native-sqlite", feature = "_has-encryption")))]
 mod tests {
     use super::*;
+
+    /// Names that differ only in case, Dynoxide's own tables in other cases,
+    /// `sqlite_` names, and names outside ASCII.
+    const NAMES: [&str; 12] = [
+        "Users",
+        "users",
+        "USERS",
+        "_tables",
+        "_TABLES",
+        "_config",
+        "_stream_records",
+        "sqlite_x",
+        "SQLITE_X",
+        "a.b-c_0",
+        "é ü 😀",
+        "É Ü 😀",
+    ];
+
+    #[test]
+    fn an_encoded_name_starts_t_and_holds_no_upper_case_letter() {
+        let long = "A".repeat(255);
+        for name in NAMES.iter().copied().chain([long.as_str()]) {
+            let table = encoded_table_name(name);
+            assert!(table.starts_with("t::"), "{table}");
+            assert_eq!(table.len(), 3 + 2 * name.len(), "{name}");
+            for kind in IndexKind::ALL {
+                let index = encoded_index_name(name, kind, name);
+                assert!(index.starts_with("t::"), "{index}");
+                assert!(index.starts_with(&format!("{table}::{}::", kind.as_str())));
+                for encoded in [&table, &index] {
+                    assert!(
+                        !encoded.chars().any(|c| c.is_uppercase()),
+                        "{encoded} holds an upper-case letter"
+                    );
+                }
+            }
+        }
+        assert_eq!(encoded_table_name("Users"), "t::5573657273");
+        assert_eq!(
+            encoded_index_name("Users", IndexKind::Gsi, "byG"),
+            "t::5573657273::gsi::627947"
+        );
+        assert_eq!(encoded_table_name("é"), "t::c3a9");
+    }
+
+    #[test]
+    fn distinct_names_encode_to_names_distinct_ignoring_case() {
+        let mut seen = std::collections::HashMap::new();
+        let mut count = 0;
+        for table in NAMES {
+            let mut encoded = vec![encoded_table_name(table)];
+            for kind in IndexKind::ALL {
+                for index in NAMES {
+                    encoded.push(encoded_index_name(table, kind, index));
+                }
+            }
+            for (i, name) in encoded.into_iter().enumerate() {
+                count += 1;
+                let what = (table, i);
+                if let Some(earlier) = seen.insert(name.to_ascii_lowercase(), what) {
+                    panic!("{name} encodes both {earlier:?} and {what:?}");
+                }
+            }
+        }
+        assert_eq!(count, NAMES.len() * (1 + 3 * NAMES.len()));
+        // Where a table name ends and an index name begins is kept.
+        assert_ne!(
+            encoded_index_name("ab", IndexKind::Gsi, "c"),
+            encoded_index_name("a", IndexKind::Gsi, "bc")
+        );
+    }
+
+    /// The GSI, LSI and vector builders, given the encoded parts, name the
+    /// encoded index table and an SQLite index after it.
+    #[test]
+    fn the_index_builders_given_encoded_parts_name_the_encoded_table() {
+        let (table, index) = encoded_index_parts("Users", "byG");
+        for (kind, sql, suffix) in [
+            (
+                IndexKind::Gsi,
+                create_gsi_table(&table, &index).0,
+                "base_key",
+            ),
+            (
+                IndexKind::Lsi,
+                create_lsi_table(&table, &index).0,
+                "base_key",
+            ),
+            (
+                IndexKind::Vector,
+                create_vector_table(&table, &index).0,
+                "hash_value",
+            ),
+        ] {
+            let name = encoded_index_name("Users", kind, "byG");
+            assert!(sql.contains(&format!("CREATE TABLE \"{name}\"")), "{sql}");
+            assert!(
+                sql.contains(&format!("\"{name}::{suffix}\" ON \"{name}\"")),
+                "{sql}"
+            );
+        }
+        assert!(gsi_insert_sql(&table, &index).contains("\"t::5573657273::gsi::627947\""));
+        assert!(lsi_insert_sql(&table, &index).contains("\"t::5573657273::lsi::627947\""));
+        assert!(vector_insert_sql(&table, &index).contains("\"t::5573657273::vector::627947\""));
+    }
+
+    #[test]
+    fn the_metadata_column_lists_agree_on_every_position() {
+        let full: Vec<&str> = TABLE_METADATA_COLUMNS.split(',').map(str::trim).collect();
+        let before: Vec<&str> = TABLE_METADATA_COLUMNS_BEFORE_PHYSICAL_NAMES
+            .split(',')
+            .map(str::trim)
+            .collect();
+        assert_eq!(full.len(), 22);
+        assert_eq!(full.len(), before.len());
+        assert_eq!(full[..20], before[..20]);
+        assert_eq!(full[20..], ["physical_name", "index_tables"]);
+        assert_eq!(
+            before[20..],
+            ["NULL AS physical_name", "NULL AS index_tables"]
+        );
+        assert!(
+            get_table_metadata("T", false)
+                .0
+                .contains("NULL AS physical_name")
+        );
+        assert!(
+            get_table_metadata("T", true)
+                .0
+                .contains(", physical_name, index_tables FROM")
+        );
+    }
 
     #[test]
     fn escape_table_name_doubles_quotes() {

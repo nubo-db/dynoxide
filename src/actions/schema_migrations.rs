@@ -3,15 +3,20 @@
 
 use std::future::Future;
 
+use std::collections::{BTreeMap, HashSet};
+
 use super::helpers::with_write_transaction;
 use crate::errors::{DynoxideError, Result};
+use crate::storage::TableMetadata;
 use crate::storage_backend::StorageBackend;
 use crate::storage_backend::schema::{self, OpenMigrations};
+use crate::storage_backend::sql_builders::{self, IndexKind};
 
 /// Bring a database an earlier build wrote up to date, as `plan` says: rebuild
 /// its multi-attribute GSIs, recompute the stored sizes of its vector tables,
-/// then fill in the hash prefixes its oldest items lack. A database a newer
-/// build wrote is refused.
+/// fill in the hash prefixes its oldest items lack, then give each table and
+/// index whose name SQLite could confuse with another's a name of its own. A
+/// database a newer build wrote is refused.
 ///
 /// Each step is one write transaction that records the step's version as it
 /// commits, so an open that fails part way leaves the database as the last
@@ -59,6 +64,29 @@ pub(crate) async fn run_open_migrations<S: StorageBackend>(
                 fill_hash_prefixes(storage, true).await.map(|_| ())
             })
             .await?;
+        }
+    }
+    if plan.record_physical_names {
+        if plan.read_only {
+            // As for the hash prefixes: a read-only file with nothing to change
+            // is read as it is, with NULL for the columns it lacks, and one
+            // with something to change is refused.
+            if record_physical_names(storage, false)
+                .await?
+                .changes_anything()
+            {
+                return Err(DynoxideError::InternalServerError(
+                    schema::read_only_needs_physical_names(),
+                ));
+            }
+        } else {
+            migrate_step(storage, schema::PHYSICAL_NAMES, || async {
+                record_physical_names(storage, true).await.map(|_| ())
+            })
+            .await?;
+            // Only once the step has committed, by this open or another, are
+            // the columns there to select.
+            storage.reload_metadata_columns().await?;
         }
     }
     Ok(())
@@ -148,6 +176,261 @@ fn next_page_after(
         )));
     }
     Ok(Some(last))
+}
+
+/// What giving each table and index a name of its own found and did.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PhysicalNames {
+    /// `_tables` rows looked at.
+    pub rows_checked: usize,
+    /// Rows left stored under their own name (`physical_name` NULL).
+    pub rows_kept: usize,
+    /// Rows given an encoded name, with empty data and index tables.
+    pub rows_given_names: usize,
+    /// Indexes of kept rows given an encoded name and rebuilt from the base
+    /// table.
+    pub indexes_given_names: usize,
+    /// SQLite tables created, data and index tables together.
+    pub tables_created: usize,
+    /// Index tables two indexes whose names differ only in case shared,
+    /// dropped once each index has a table of its own.
+    pub tables_dropped: usize,
+}
+
+impl PhysicalNames {
+    /// Whether the step would change the file: a row or an index to give a
+    /// name of its own.
+    pub fn changes_anything(&self) -> bool {
+        self.rows_given_names > 0 || self.indexes_given_names > 0
+    }
+}
+
+/// What one `_tables` row needs for every name it resolves to be a table of
+/// its own.
+struct RowChange {
+    meta: TableMetadata,
+    /// The encoded data table the row is given, when its own name isn't a
+    /// table of its own. Every index of such a row is given an encoded name.
+    physical_name: Option<String>,
+    /// The indexes given an encoded name.
+    mapped: Vec<(IndexKind, String)>,
+    /// The tables before schema version 13 named after an index that two
+    /// indexes whose names differ only in case shared, to drop once each has
+    /// a table of its own.
+    shared: Vec<(IndexKind, String)>,
+}
+
+/// The name of every index `meta` defines, by kind.
+fn index_names(meta: &TableMetadata) -> Result<Vec<(IndexKind, String)>> {
+    let mut names = Vec::new();
+    for def in super::gsi::parse_gsi_defs(meta)? {
+        names.push((IndexKind::Gsi, def.index_name));
+    }
+    for def in super::lsi::parse_lsi_defs(meta)? {
+        names.push((IndexKind::Lsi, def.index_name));
+    }
+    for def in super::vector_index::parse_vector_defs(meta)? {
+        names.push((IndexKind::Vector, def.index_name));
+    }
+    Ok(names)
+}
+
+/// Decide what `meta`'s row needs, given the names of the tables SQLite holds.
+///
+/// A row keeps its own name only when SQLite holds a table of exactly that
+/// name (compared with case, as `tables` holds them) and the name is neither
+/// one of Dynoxide's own tables nor a `sqlite_` name. Otherwise the table it
+/// appears to own is another's, as a CreateTable before 1.8.1 that failed part
+/// way could leave, and the row is given an encoded name of its own.
+///
+/// An index of a row that keeps its name keeps its old name only when SQLite
+/// holds a table of exactly that name and no other index of the same kind on
+/// the row has a name equal to it ignoring case. Otherwise it is given an
+/// encoded name and rebuilt from the base table. A table two such indexes
+/// shared holds both indexes' entries mixed together, and is dropped.
+fn plan_row(meta: TableMetadata, tables: &HashSet<String>) -> Result<RowChange> {
+    let mut change = RowChange {
+        meta,
+        physical_name: None,
+        mapped: Vec::new(),
+        shared: Vec::new(),
+    };
+    if change.meta.physical_name.is_some() {
+        // Already given its names; left as it is.
+        return Ok(change);
+    }
+    let name = change.meta.table_name.as_str();
+    let indexes = index_names(&change.meta)?;
+    if sql_builders::is_reserved_table_name(name) || !tables.contains(name) {
+        change.physical_name = Some(sql_builders::encoded_table_name(name));
+        change.mapped = indexes;
+        return Ok(change);
+    }
+    for (kind, index) in &indexes {
+        let shares = indexes.iter().any(|(other_kind, other)| {
+            other_kind == kind && other != index && other.eq_ignore_ascii_case(index)
+        });
+        let exact = tables.contains(&sql_builders::pre_19_index_name(name, *kind, index));
+        if exact && !shares {
+            continue;
+        }
+        change.mapped.push((*kind, index.clone()));
+        if exact {
+            change.shared.push((*kind, index.clone()));
+        }
+    }
+    Ok(change)
+}
+
+/// Give every table and index whose name SQLite could confuse with another's
+/// a name of its own, recording it in `_tables`, or, when `write` is false,
+/// only work out what that would do. Returns what was, or would be, done.
+///
+/// A healthy file, whose every table and index has a table of exactly its own
+/// name, changes only by the two columns added to `_tables`, whatever its
+/// size: every row keeps NULL in both. The rows and indexes given names are
+/// those [`plan_row`] picks. With `write`, the caller holds the write
+/// transaction the whole step runs in; nothing here opens one.
+pub(crate) async fn record_physical_names<S: StorageBackend>(
+    storage: &S,
+    write: bool,
+) -> Result<PhysicalNames> {
+    if write {
+        storage.add_physical_name_columns().await?;
+    }
+    let tables: HashSet<String> = storage.sqlite_table_names().await?.into_iter().collect();
+    let mut report = PhysicalNames::default();
+    for table_name in storage.list_table_names().await? {
+        let Some(meta) = storage.get_table_metadata(&table_name).await? else {
+            continue;
+        };
+        let change = plan_row(meta, &tables)?;
+        report.rows_checked += 1;
+        match &change.physical_name {
+            Some(_) => {
+                report.rows_given_names += 1;
+                report.tables_created += 1 + change.mapped.len();
+            }
+            None => {
+                report.rows_kept += 1;
+                report.indexes_given_names += change.mapped.len();
+                report.tables_created += change.mapped.len();
+                report.tables_dropped += change.shared.len();
+            }
+        }
+        if write && (change.physical_name.is_some() || !change.mapped.is_empty()) {
+            apply_row_change(storage, &change).await?;
+        }
+    }
+    Ok(report)
+}
+
+/// Create the tables `change` gives its row, fill those of a row that keeps
+/// its name from its base table, drop the tables its indexes shared, and
+/// record the names in `_tables`.
+async fn apply_row_change<S: StorageBackend>(storage: &S, change: &RowChange) -> Result<()> {
+    let meta = &change.meta;
+    let name = meta.table_name.as_str();
+    if let Some(physical) = &change.physical_name {
+        storage.create_data_table(physical).await?;
+    }
+    // Filled only for a row that keeps its name: a row given a data table of
+    // its own has no items yet.
+    let fill = change.physical_name.is_none();
+    let key_schema = super::helpers::parse_key_schema(meta)?;
+    let gsis = super::gsi::parse_gsi_defs(meta)?;
+    let lsis = super::lsi::parse_lsi_defs(meta)?;
+    let vectors = super::vector_index::parse_vector_defs(meta)?;
+    let attr_defs = super::vector_index::parse_attr_defs(meta)?;
+    let mut index_tables = BTreeMap::new();
+    for (kind, index) in &change.mapped {
+        // The builders join these as `{table}::{kind}::{index}`, the encoded
+        // index table's name.
+        let (into_table, into_index) = sql_builders::encoded_index_parts(name, index);
+        let missing = || {
+            DynoxideError::InternalServerError(format!(
+                "table {name} has no {} index {index}",
+                kind.as_str()
+            ))
+        };
+        match kind {
+            IndexKind::Gsi => {
+                storage.create_gsi_table(&into_table, &into_index).await?;
+                if fill {
+                    let def = gsis
+                        .iter()
+                        .find(|d| &d.index_name == index)
+                        .ok_or_else(missing)?;
+                    super::gsi::backfill_gsi_into(
+                        storage,
+                        name,
+                        &key_schema,
+                        def,
+                        &into_table,
+                        &into_index,
+                    )
+                    .await?;
+                }
+            }
+            IndexKind::Lsi => {
+                storage.create_lsi_table(&into_table, &into_index).await?;
+                if fill {
+                    let def = lsis
+                        .iter()
+                        .find(|d| &d.index_name == index)
+                        .ok_or_else(missing)?;
+                    super::lsi::backfill_lsi_into(
+                        storage,
+                        name,
+                        &key_schema,
+                        def,
+                        &into_table,
+                        &into_index,
+                    )
+                    .await?;
+                }
+            }
+            IndexKind::Vector => {
+                storage
+                    .create_vector_table(&into_table, &into_index)
+                    .await?;
+                if fill {
+                    let def = vectors
+                        .iter()
+                        .find(|d| &d.index_name == index)
+                        .ok_or_else(missing)?;
+                    super::update_table::backfill_vector_index(
+                        storage,
+                        name,
+                        &key_schema,
+                        def,
+                        &attr_defs,
+                        (&into_table, &into_index),
+                    )
+                    .await?;
+                }
+            }
+        }
+        index_tables.insert(
+            sql_builders::index_tables_key(*kind, index),
+            sql_builders::encoded_index_name(name, *kind, index),
+        );
+    }
+    // Each table here holds exactly the name of one of this row's indexes, so
+    // the drop can't reach another table's.
+    for (kind, index) in &change.shared {
+        match kind {
+            IndexKind::Gsi => storage.drop_gsi_table(name, index).await?,
+            IndexKind::Lsi => storage.drop_lsi_table(name, index).await?,
+            IndexKind::Vector => storage.drop_vector_table(name, index).await?,
+        }
+    }
+    let index_tables = serde_json::to_string(&index_tables)
+        .map_err(|e| DynoxideError::InternalServerError(e.to_string()))?;
+    storage
+        .set_physical_names(name, change.physical_name.as_deref(), Some(&index_tables))
+        .await?;
+    Ok(())
 }
 
 /// Run `step` and record `version`, in one write transaction.
@@ -923,5 +1206,719 @@ mod tests {
         );
         drop(conn);
         assert_eq!(recorded(&path), current());
+    }
+}
+
+#[cfg(test)]
+mod physical_name_tests {
+    use super::PhysicalNames;
+    use crate::Database;
+    use crate::actions::pre_19_files::{
+        OldTable, assert_physical_names_hold, contents, index_tables, recorded, request,
+        schema_without_tables, sqlite_tables, stored_names, table_rows, tables_before_13,
+        write_pre_19_file,
+    };
+    use crate::storage::Storage;
+    use crate::storage_backend::schema;
+    use crate::storage_backend::sql_builders::{
+        IndexKind, SCHEMA_VERSION, encoded_index_name, encoded_table_name, pre_19_index_name,
+    };
+    use rusqlite::Connection;
+    use serde_json::{Value, json};
+
+    const FIXTURE_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures");
+
+    fn temp_path() -> (tempfile::TempDir, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db").to_str().unwrap().to_string();
+        (dir, path)
+    }
+
+    fn current() -> Option<String> {
+        Some(SCHEMA_VERSION.to_string())
+    }
+
+    fn get(db: &Database, table: &str, key: Value) -> Option<Value> {
+        let response = db
+            .get_item(serde_json::from_value(json!({"TableName": table, "Key": key})).unwrap())
+            .unwrap();
+        serde_json::to_value(response).unwrap().get("Item").cloned()
+    }
+
+    /// What the physical name step would do to the file at `path`, looked at
+    /// without writing, as an open finds it.
+    fn dry_run(path: &str) -> PhysicalNames {
+        let storage = Storage::unmigrated(path).unwrap();
+        pollster::block_on(super::record_physical_names(&storage, false)).unwrap()
+    }
+
+    /// A table with a sort key, a GSI, an LSI and a vector index, and items in
+    /// all of them.
+    fn indexed_table(name: &str) -> OldTable {
+        let request = json!({
+            "TableName": name,
+            "BillingMode": "PAY_PER_REQUEST",
+            "AttributeDefinitions": [
+                {"AttributeName": "pk", "AttributeType": "S"},
+                {"AttributeName": "sk", "AttributeType": "S"},
+                {"AttributeName": "g", "AttributeType": "S"},
+                {"AttributeName": "l", "AttributeType": "S"}
+            ],
+            "KeySchema": [
+                {"AttributeName": "pk", "KeyType": "HASH"},
+                {"AttributeName": "sk", "KeyType": "RANGE"}
+            ],
+            "GlobalSecondaryIndexes": [{
+                "IndexName": "byG",
+                "KeySchema": [{"AttributeName": "g", "KeyType": "HASH"}],
+                "Projection": {"ProjectionType": "ALL"}
+            }],
+            "LocalSecondaryIndexes": [{
+                "IndexName": "byL",
+                "KeySchema": [
+                    {"AttributeName": "pk", "KeyType": "HASH"},
+                    {"AttributeName": "l", "KeyType": "RANGE"}
+                ],
+                "Projection": {"ProjectionType": "KEYS_ONLY"}
+            }],
+            "VectorIndexes": [{
+                "IndexName": "vix",
+                "VectorAttribute": {"AttributeName": "embedding"},
+                "Dimensions": 3,
+                "DistanceFunction": "COSINE",
+                "Projection": {"ProjectionType": "ALL"}
+            }]
+        });
+        let items = (0..12)
+            .map(|i| {
+                json!({
+                    "pk": {"S": format!("p{}", i % 3)},
+                    "sk": {"S": format!("s{i:02}")},
+                    "g": {"S": format!("g{}", i % 4)},
+                    "l": {"S": format!("l{}", 11 - i)},
+                    "embedding": {"L": [{"N": "1"}, {"N": i.to_string()}, {"N": "0"}]}
+                })
+            })
+            .collect();
+        OldTable::new(request, items)
+    }
+
+    /// A table with only a partition key, and `count` items.
+    fn plain_table(name: &str, count: usize) -> OldTable {
+        let items = (0..count)
+            .map(|i| json!({"pk": {"S": format!("k{i}")}, "v": {"S": format!("{name} {i}")}}))
+            .collect();
+        OldTable::new(request(name, json!({})), items)
+    }
+
+    /// A table with a GSI on `g` named `index`, and items in it.
+    fn gsi_table(name: &str, index: &str) -> OldTable {
+        let request = request(
+            name,
+            json!({
+                "AttributeDefinitions": [
+                    {"AttributeName": "pk", "AttributeType": "S"},
+                    {"AttributeName": "g", "AttributeType": "S"}
+                ],
+                "GlobalSecondaryIndexes": [{
+                    "IndexName": index,
+                    "KeySchema": [{"AttributeName": "g", "KeyType": "HASH"}],
+                    "Projection": {"ProjectionType": "ALL"}
+                }]
+            }),
+        );
+        let items = (0..6)
+            .map(|i| json!({"pk": {"S": format!("k{i}")}, "g": {"S": format!("g{}", i % 2)}}))
+            .collect();
+        OldTable::new(request, items)
+    }
+
+    fn row_count(path: &str, table: &str) -> usize {
+        table_rows(&Connection::open(path).unwrap(), table).len()
+    }
+
+    #[test]
+    fn the_schema_6_fixture_reaches_13_and_reads_back() {
+        let (_dir, path) = temp_path();
+        std::fs::copy(format!("{FIXTURE_DIR}/option-a-unencrypted.db"), &path).unwrap();
+        assert_eq!(recorded(&path).as_deref(), Some("6"));
+
+        let db = Database::new(&path).unwrap();
+        let item = get(&db, "Users", json!({"pk": {"S": "user#1"}})).unwrap();
+        assert_eq!(item["name"]["S"], "Alice");
+        drop(db);
+        assert_eq!(recorded(&path), current());
+        assert_eq!(stored_names(&path, "Users"), (None, None));
+        assert_eq!(assert_physical_names_hold(&path), 1);
+    }
+
+    #[cfg(feature = "_has-encryption")]
+    #[test]
+    fn the_encrypted_schema_6_fixture_reaches_13_and_reads_back() {
+        const KEY: &str = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
+        let (_dir, path) = temp_path();
+        std::fs::copy(format!("{FIXTURE_DIR}/option-a-encrypted.db"), &path).unwrap();
+
+        let db = Database::new_encrypted(&path, KEY).unwrap();
+        let item = get(&db, "Users", json!({"pk": {"S": "user#1"}})).unwrap();
+        assert_eq!(item["name"]["S"], "Alice");
+        drop(db);
+        let conn = Connection::open(&path).unwrap();
+        conn.pragma_update(None, "key", format!("x'{KEY}'"))
+            .unwrap();
+        let (version, physical): (String, Option<String>) = conn
+            .query_row(
+                "SELECT (SELECT value FROM _config WHERE key = 'schema_version'), \
+                 (SELECT physical_name FROM _tables WHERE table_name = 'Users')",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(Some(version), current());
+        assert_eq!(physical, None);
+    }
+
+    /// A file from before schema version 10 runs every step: the native ones,
+    /// the GSI rebuild, the vector size recount and the hash prefix fill, all
+    /// on its tables' own names, then reaches 13 with nothing renamed.
+    #[test]
+    fn a_file_below_10_runs_every_step_to_13() {
+        for version in [5, 9] {
+            let (_dir, path) = temp_path();
+            let multi = OldTable::new(
+                json!({
+                    "TableName": "Multi",
+                    "BillingMode": "PAY_PER_REQUEST",
+                    "AttributeDefinitions": [
+                        {"AttributeName": "pk", "AttributeType": "S"},
+                        {"AttributeName": "h", "AttributeType": "S"},
+                        {"AttributeName": "a", "AttributeType": "S"},
+                        {"AttributeName": "b", "AttributeType": "S"}
+                    ],
+                    "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
+                    "GlobalSecondaryIndexes": [{
+                        "IndexName": "gsi",
+                        "KeySchema": [
+                            {"AttributeName": "h", "KeyType": "HASH"},
+                            {"AttributeName": "a", "KeyType": "RANGE"},
+                            {"AttributeName": "b", "KeyType": "RANGE"}
+                        ],
+                        "Projection": {"ProjectionType": "ALL"}
+                    }]
+                }),
+                (0..8)
+                    .map(|i| {
+                        json!({
+                            "pk": {"S": format!("k{i}")},
+                            "h": {"S": "h"},
+                            "a": {"S": format!("a{}", i % 2)},
+                            "b": {"S": format!("b{i}")}
+                        })
+                    })
+                    .collect(),
+            );
+            write_pre_19_file(
+                &path,
+                version,
+                &[multi, indexed_table("Vec"), plain_table("Plain", 5)],
+            );
+            let written = contents(&path);
+            // Put back what an earlier build left: no hash prefixes, the
+            // multi-attribute GSI keyed on its first attributes (here, empty),
+            // and number-rule sizes for the vector table's items.
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "UPDATE \"Multi\" SET hash_prefix = '';
+                 UPDATE \"Plain\" SET hash_prefix = '';
+                 UPDATE \"Vec\" SET hash_prefix = '', item_size = 1;
+                 DELETE FROM \"Multi::gsi::gsi\";",
+            )
+            .unwrap();
+            drop(conn);
+            assert_ne!(contents(&path), written);
+
+            drop(Database::new(&path).unwrap());
+            assert_eq!(contents(&path), written, "from {version}");
+            assert_eq!(recorded(&path), current(), "from {version}");
+            for table in ["Multi", "Vec", "Plain"] {
+                assert_eq!(stored_names(&path, table), (None, None), "{table}");
+            }
+            assert_eq!(assert_physical_names_hold(&path), 7);
+        }
+    }
+
+    /// A healthy file at schema version 12 gains the two columns and nothing
+    /// else: every table keeps its own name and every index its old one.
+    #[test]
+    fn a_healthy_schema_12_file_keeps_every_name_and_every_row() {
+        let (_dir, path) = temp_path();
+        let mut streamed = plain_table("Streamed", 4);
+        streamed.request["StreamSpecification"] =
+            json!({"StreamEnabled": true, "StreamViewType": "NEW_IMAGE"});
+        write_pre_19_file(
+            &path,
+            12,
+            &[indexed_table("Indexed"), streamed, plain_table("Empty", 0)],
+        );
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "UPDATE _tables SET ttl_attribute = 'expires', ttl_enabled = 1, \
+                 tags = '[{\"Key\":\"team\",\"Value\":\"core\"}]' \
+                 WHERE table_name = 'Streamed';
+             INSERT INTO _stream_records (table_name, event_name, keys_json, new_image, \
+                 sequence_number, shard_id, created_at, event_id) VALUES \
+                 ('Streamed', 'INSERT', '{\"pk\":{\"S\":\"k0\"}}', '{\"pk\":{\"S\":\"k0\"}}', \
+                  '000000000000000000001', 'shardId-1', 1700000000, 'e1'), \
+                 ('Streamed', 'INSERT', '{\"pk\":{\"S\":\"k1\"}}', '{\"pk\":{\"S\":\"k1\"}}', \
+                  '000000000000000000002', 'shardId-1', 1700000001, 'e2');",
+        )
+        .unwrap();
+        drop(conn);
+        let schema = schema_without_tables(&path);
+        let rows = contents(&path);
+        let tables = tables_before_13(&path);
+
+        assert_eq!(
+            dry_run(&path),
+            PhysicalNames {
+                rows_checked: 3,
+                rows_kept: 3,
+                ..PhysicalNames::default()
+            }
+        );
+
+        let db = Database::new(&path).unwrap();
+        assert_eq!(
+            get(
+                &db,
+                "Indexed",
+                json!({"pk": {"S": "p1"}, "sk": {"S": "s04"}})
+            )
+            .unwrap()["g"]["S"],
+            "g0"
+        );
+        assert!(get(&db, "Streamed", json!({"pk": {"S": "k3"}})).is_some());
+        let ttl = db
+            .describe_time_to_live(
+                serde_json::from_value(json!({"TableName": "Streamed"})).unwrap(),
+            )
+            .unwrap();
+        assert_eq!(
+            serde_json::to_value(ttl).unwrap()["TimeToLiveDescription"]["AttributeName"],
+            "expires"
+        );
+        drop(db);
+
+        assert_eq!(recorded(&path), current());
+        assert_eq!(schema_without_tables(&path), schema);
+        assert_eq!(contents(&path), rows);
+        assert_eq!(tables_before_13(&path), tables);
+        for table in ["Indexed", "Streamed", "Empty"] {
+            assert_eq!(stored_names(&path, table), (None, None), "{table}");
+        }
+        assert_eq!(assert_physical_names_hold(&path), 6);
+    }
+
+    /// Rows a CreateTable before 1.8.1 left under the names of Dynoxide's own
+    /// tables, or one SQLite keeps for itself, get names of their own and
+    /// empty tables; the tables whose names they took are left as they were.
+    #[test]
+    fn rows_named_after_own_tables_get_tables_of_their_own() {
+        let (_dir, path) = temp_path();
+        let mut real = plain_table("Real", 3);
+        real.request["StreamSpecification"] = json!({"StreamEnabled": true});
+        let ghosts = ["_config", "_stream_records", "sqlite_sequence"];
+        let mut tables = vec![real];
+        tables.extend(ghosts.iter().map(|name| plain_table(name, 0)));
+        write_pre_19_file(&path, 12, &tables);
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "INSERT INTO _stream_records (table_name, event_name, keys_json, sequence_number, \
+                 shard_id, created_at) \
+                 VALUES ('Real', 'INSERT', '{}', '000000000000000000001', 'shardId-1', 1)",
+        )
+        .unwrap();
+        let config_before = table_rows(&conn, "_config");
+        drop(conn);
+        let rows = contents(&path);
+
+        assert_eq!(
+            dry_run(&path),
+            PhysicalNames {
+                rows_checked: 4,
+                rows_kept: 1,
+                rows_given_names: 3,
+                tables_created: 3,
+                ..PhysicalNames::default()
+            }
+        );
+
+        let db = Database::new(&path).unwrap();
+        assert!(get(&db, "Real", json!({"pk": {"S": "k2"}})).is_some());
+        drop(db);
+
+        assert_eq!(recorded(&path), current());
+        let conn = Connection::open(&path).unwrap();
+        let config_after: Vec<_> = table_rows(&conn, "_config");
+        assert_eq!(config_after.len(), config_before.len());
+        assert_eq!(
+            table_rows(&conn, "_stream_records"),
+            rows_of(&rows, "_stream_records")
+        );
+        assert_eq!(
+            table_rows(&conn, "sqlite_sequence"),
+            rows_of(&rows, "sqlite_sequence")
+        );
+        assert_eq!(table_rows(&conn, "Real"), rows_of(&rows, "Real"));
+        drop(conn);
+        assert_eq!(stored_names(&path, "Real"), (None, None));
+        for ghost in ghosts {
+            let physical = encoded_table_name(ghost);
+            assert_eq!(
+                stored_names(&path, ghost),
+                (Some(physical.clone()), Some("{}".into()))
+            );
+            assert_eq!(row_count(&path, &physical), 0, "{ghost}");
+        }
+        assert_eq!(assert_physical_names_hold(&path), 4);
+    }
+
+    fn rows_of(
+        rows: &[(String, Vec<Vec<rusqlite::types::Value>>)],
+        table: &str,
+    ) -> Vec<Vec<rusqlite::types::Value>> {
+        rows.iter()
+            .find(|(name, _)| name == table)
+            .map(|(_, rows)| rows.clone())
+            .unwrap_or_else(|| panic!("no table {table}"))
+    }
+
+    /// A `users` row CreateTable left beside `Users` before 1.8.1, without a
+    /// table of its own: `Users` keeps its name and every item, and `users`
+    /// gets a name of its own, with empty data and index tables.
+    #[test]
+    fn a_half_created_row_beside_its_case_twin_gets_tables_of_its_own() {
+        let (_dir, path) = temp_path();
+        write_pre_19_file(
+            &path,
+            12,
+            &[gsi_table("Users", "byG"), gsi_table("users", "byG")],
+        );
+        // The half-created table's writes went to `Users`, and are its now.
+        let users = contents(&path);
+        assert!(!sqlite_tables(&path).contains("users"));
+
+        assert_eq!(
+            dry_run(&path),
+            PhysicalNames {
+                rows_checked: 2,
+                rows_kept: 1,
+                rows_given_names: 1,
+                tables_created: 2,
+                ..PhysicalNames::default()
+            }
+        );
+        drop(Database::new(&path).unwrap());
+
+        assert_eq!(recorded(&path), current());
+        assert_eq!(stored_names(&path, "Users"), (None, None));
+        let physical = encoded_table_name("users");
+        let index = encoded_index_name("users", IndexKind::Gsi, "byG");
+        assert_eq!(
+            stored_names(&path, "users").0.as_deref(),
+            Some(physical.as_str())
+        );
+        assert_eq!(
+            index_tables(&path, "users"),
+            [("gsi:byG".to_string(), index.clone())].into()
+        );
+        assert_eq!(row_count(&path, &physical), 0);
+        assert_eq!(row_count(&path, &index), 0);
+        let conn = Connection::open(&path).unwrap();
+        for table in ["Users", "Users::gsi::byG"] {
+            assert_eq!(table_rows(&conn, table), rows_of(&users, table), "{table}");
+        }
+        drop(conn);
+        assert_eq!(assert_physical_names_hold(&path), 4);
+    }
+
+    /// An index table that is missing while its base table holds items gets a
+    /// name of its own and is rebuilt from the base table, for each kind.
+    #[test]
+    fn a_missing_index_table_is_rebuilt_under_a_name_of_its_own() {
+        for kind in IndexKind::ALL {
+            let (_dir, path) = temp_path();
+            write_pre_19_file(&path, 12, &[indexed_table("Tbl")]);
+            let index = match kind {
+                IndexKind::Gsi => "byG",
+                IndexKind::Lsi => "byL",
+                IndexKind::Vector => "vix",
+            };
+            let old = pre_19_index_name("Tbl", kind, index);
+            let conn = Connection::open(&path).unwrap();
+            let entries = table_rows(&conn, &old);
+            assert_eq!(entries.len(), 12, "{old}");
+            conn.execute_batch(&format!("DROP TABLE \"{old}\""))
+                .unwrap();
+            drop(conn);
+
+            assert_eq!(
+                dry_run(&path),
+                PhysicalNames {
+                    rows_checked: 1,
+                    rows_kept: 1,
+                    indexes_given_names: 1,
+                    tables_created: 1,
+                    ..PhysicalNames::default()
+                },
+                "{old}"
+            );
+            drop(Database::new(&path).unwrap());
+
+            let new = encoded_index_name("Tbl", kind, index);
+            assert_eq!(stored_names(&path, "Tbl").0, None);
+            assert_eq!(
+                index_tables(&path, "Tbl"),
+                [(format!("{}:{index}", kind.as_str()), new.clone())].into()
+            );
+            assert_eq!(
+                table_rows(&Connection::open(&path).unwrap(), &new),
+                entries,
+                "{new}"
+            );
+            assert!(!sqlite_tables(&path).contains(&old));
+            assert_eq!(assert_physical_names_hold(&path), 4);
+        }
+    }
+
+    /// Two GSIs whose names differ only in case shared one table before
+    /// 1.8.1, their entries mixed. Each gets a table of its own holding only
+    /// its own entries, and the shared table goes.
+    #[test]
+    fn case_only_gsis_that_shared_a_table_each_get_their_own() {
+        let definitions = |second: &str| {
+            json!({
+                "AttributeDefinitions": [
+                    {"AttributeName": "pk", "AttributeType": "S"},
+                    {"AttributeName": "g", "AttributeType": "S"},
+                    {"AttributeName": "h", "AttributeType": "S"}
+                ],
+                "GlobalSecondaryIndexes": [
+                    {
+                        "IndexName": "byG",
+                        "KeySchema": [{"AttributeName": "g", "KeyType": "HASH"}],
+                        "Projection": {"ProjectionType": "ALL"}
+                    },
+                    {
+                        "IndexName": second,
+                        "KeySchema": [{"AttributeName": "h", "KeyType": "HASH"}],
+                        "Projection": {"ProjectionType": "KEYS_ONLY"}
+                    }
+                ]
+            })
+        };
+        let items: Vec<Value> = (0..6)
+            .map(|i| {
+                json!({
+                    "pk": {"S": format!("k{i}")},
+                    "g": {"S": format!("g{}", i % 2)},
+                    "h": {"S": format!("h{}", i % 3)}
+                })
+            })
+            .collect();
+        // What each index holds when the two have tables of their own.
+        let (_apart_dir, apart) = temp_path();
+        write_pre_19_file(
+            &apart,
+            12,
+            &[OldTable::new(
+                request("Tbl", definitions("other")),
+                items.clone(),
+            )],
+        );
+        let conn = Connection::open(&apart).unwrap();
+        let by_g = table_rows(&conn, "Tbl::gsi::byG");
+        let by_h = table_rows(&conn, "Tbl::gsi::other");
+        drop(conn);
+
+        let (_dir, path) = temp_path();
+        write_pre_19_file(
+            &path,
+            12,
+            &[OldTable::new(request("Tbl", definitions("BYG")), items)],
+        );
+        assert_eq!(row_count(&path, "Tbl::gsi::byG"), by_g.len() + by_h.len());
+
+        assert_eq!(
+            dry_run(&path),
+            PhysicalNames {
+                rows_checked: 1,
+                rows_kept: 1,
+                indexes_given_names: 2,
+                tables_created: 2,
+                tables_dropped: 1,
+                ..PhysicalNames::default()
+            }
+        );
+        drop(Database::new(&path).unwrap());
+
+        let conn = Connection::open(&path).unwrap();
+        assert_eq!(
+            table_rows(&conn, &encoded_index_name("Tbl", IndexKind::Gsi, "byG")),
+            by_g
+        );
+        assert_eq!(
+            table_rows(&conn, &encoded_index_name("Tbl", IndexKind::Gsi, "BYG")),
+            by_h
+        );
+        drop(conn);
+        assert!(!sqlite_tables(&path).contains("Tbl::gsi::byG"));
+        assert_eq!(index_tables(&path, "Tbl").len(), 2);
+        assert_eq!(assert_physical_names_hold(&path), 3);
+    }
+
+    /// An SQLite table no `_tables` row owns is left as it was.
+    #[test]
+    fn an_orphan_table_is_left_as_it_was() {
+        let (_dir, path) = temp_path();
+        write_pre_19_file(&path, 12, &[plain_table("Kept", 2)]);
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch(
+                "CREATE TABLE \"orphan\" (x TEXT); INSERT INTO \"orphan\" VALUES ('left');
+                 CREATE TABLE \"Gone::gsi::byG\" (x TEXT); INSERT INTO \"Gone::gsi::byG\" VALUES ('left');",
+            )
+            .unwrap();
+        let schema = schema_without_tables(&path);
+        let rows = contents(&path);
+
+        drop(Database::new(&path).unwrap());
+        assert_eq!(recorded(&path), current());
+        assert_eq!(schema_without_tables(&path), schema);
+        assert_eq!(contents(&path), rows);
+        assert_eq!(assert_physical_names_hold(&path), 1);
+    }
+
+    #[cfg(unix)]
+    fn set_mode(path: &str, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    #[cfg(unix)]
+    fn tidy_read_only(path: &str) {
+        set_mode(path, 0o644);
+        for suffix in ["-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{path}{suffix}"));
+        }
+    }
+
+    /// A healthy file below 13 opened read-only is read as it is.
+    #[cfg(unix)]
+    #[test]
+    fn a_read_only_healthy_file_below_13_opens_as_it_is() {
+        let (_dir, path) = temp_path();
+        write_pre_19_file(
+            &path,
+            12,
+            &[
+                indexed_table("Indexed"),
+                plain_table("Plain", 3),
+                plain_table("Empty", 0),
+            ],
+        );
+        set_mode(&path, 0o444);
+        let before = std::fs::read(&path).unwrap();
+
+        {
+            let db = Database::new(&path).unwrap();
+            assert!(
+                get(
+                    &db,
+                    "Indexed",
+                    json!({"pk": {"S": "p0"}, "sk": {"S": "s00"}})
+                )
+                .is_some()
+            );
+            assert!(get(&db, "Plain", json!({"pk": {"S": "k2"}})).is_some());
+            for (table, count) in [("Indexed", 12), ("Plain", 3), ("Empty", 0)] {
+                let scanned = db
+                    .scan(serde_json::from_value(json!({"TableName": table})).unwrap())
+                    .unwrap();
+                assert_eq!(scanned.count, count, "{table}");
+            }
+            let queried = db
+                .query(
+                    serde_json::from_value(json!({
+                        "TableName": "Indexed",
+                        "IndexName": "byG",
+                        "KeyConditionExpression": "g = :g",
+                        "ExpressionAttributeValues": {":g": {"S": "g1"}}
+                    }))
+                    .unwrap(),
+                )
+                .unwrap();
+            assert_eq!(queried.count, 3);
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert_eq!(recorded(&path).as_deref(), Some("12"));
+        tidy_read_only(&path);
+    }
+
+    /// A damaged file below 13 opened read-only is refused, and left as it is.
+    #[cfg(unix)]
+    #[test]
+    fn a_read_only_damaged_file_below_13_is_refused_as_it_is() {
+        let (_dir, path) = temp_path();
+        write_pre_19_file(
+            &path,
+            12,
+            &[plain_table("Users", 2), plain_table("users", 0)],
+        );
+        set_mode(&path, 0o444);
+        let before = std::fs::read(&path).unwrap();
+
+        let message = match Database::new(&path) {
+            Ok(_) => panic!("a read-only damaged file opened"),
+            Err(e) => e.to_string(),
+        };
+        assert!(
+            message.contains(&schema::read_only_needs_physical_names()),
+            "{message}"
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert_eq!(recorded(&path).as_deref(), Some("12"));
+        tidy_read_only(&path);
+    }
+
+    /// Builds from 1.3.0 to 1.8.x refuse a file recorded past 12, so they
+    /// refuse a file this build has opened; a file recorded past this build's
+    /// version is refused here the same way, and left as it was.
+    #[test]
+    fn a_file_recorded_past_this_build_is_refused_as_it_is() {
+        const { assert!(schema::PHYSICAL_NAMES > schema::HASH_PREFIXES) };
+        let (_dir, path) = temp_path();
+        write_pre_19_file(&path, 12, &[plain_table("Users", 2)]);
+        drop(Database::new(&path).unwrap());
+        assert_eq!(recorded(&path).as_deref(), Some("13"));
+        let newer = SCHEMA_VERSION + 1;
+        Connection::open(&path)
+            .unwrap()
+            .execute(
+                "UPDATE _config SET value = ?1 WHERE key = 'schema_version'",
+                [newer.to_string()],
+            )
+            .unwrap();
+        let before = std::fs::read(&path).unwrap();
+
+        let message = match Database::new(&path) {
+            Ok(_) => panic!("a newer file opened"),
+            Err(e) => e.to_string(),
+        };
+        assert!(
+            message.contains(&schema::newer_than_this_build(newer)),
+            "{message}"
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), before);
     }
 }

@@ -160,6 +160,28 @@ impl StorageBackend for Storage {
         Storage::data_table_exists(self, table_name).map_err(dyno_to_backend)
     }
 
+    async fn sqlite_table_names(&self) -> Result<Vec<String>, BackendError> {
+        Storage::sqlite_table_names(self).map_err(dyno_to_backend)
+    }
+
+    async fn add_physical_name_columns(&self) -> Result<(), BackendError> {
+        Storage::add_physical_name_columns(self).map_err(dyno_to_backend)
+    }
+
+    async fn set_physical_names(
+        &self,
+        table_name: &str,
+        physical_name: Option<&str>,
+        index_tables: Option<&str>,
+    ) -> Result<(), BackendError> {
+        Storage::set_physical_names(self, table_name, physical_name, index_tables)
+            .map_err(dyno_to_backend)
+    }
+
+    async fn reload_metadata_columns(&self) -> Result<(), BackendError> {
+        Storage::reload_metadata_columns(self).map_err(dyno_to_backend)
+    }
+
     async fn table_name_taken(&self, table_name: &str) -> Result<bool, BackendError> {
         Storage::table_name_taken(self, table_name).map_err(dyno_to_backend)
     }

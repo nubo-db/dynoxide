@@ -151,6 +151,27 @@ impl StorageBackend for TestBackend {
         unimplemented!()
     }
 
+    async fn sqlite_table_names(&self) -> Result<Vec<String>, BackendError> {
+        unimplemented!()
+    }
+
+    async fn add_physical_name_columns(&self) -> Result<(), BackendError> {
+        unimplemented!()
+    }
+
+    async fn set_physical_names(
+        &self,
+        _table_name: &str,
+        _physical_name: Option<&str>,
+        _index_tables: Option<&str>,
+    ) -> Result<(), BackendError> {
+        unimplemented!()
+    }
+
+    async fn reload_metadata_columns(&self) -> Result<(), BackendError> {
+        unimplemented!()
+    }
+
     async fn table_name_taken(&self, _table_name: &str) -> Result<bool, BackendError> {
         unimplemented!()
     }

@@ -440,6 +440,29 @@ pub(crate) async fn backfill_gsi<S: StorageBackend>(
     key_schema: &super::helpers::KeySchema,
     gsi_def: &GsiDef,
 ) -> Result<()> {
+    backfill_gsi_into(
+        storage,
+        table_name,
+        key_schema,
+        gsi_def,
+        table_name,
+        &gsi_def.index_name,
+    )
+    .await
+}
+
+/// Backfill the items of `table_name` into the GSI table the GSI builders name
+/// from `into_table` and `into_index`, which need not be the table's and the
+/// index's own names: the open that gives an index a table of its own fills it
+/// this way.
+pub(crate) async fn backfill_gsi_into<S: StorageBackend>(
+    storage: &S,
+    table_name: &str,
+    key_schema: &super::helpers::KeySchema,
+    gsi_def: &GsiDef,
+    into_table: &str,
+    into_index: &str,
+) -> Result<()> {
     const BATCH_SIZE: usize = 1000;
     let mut last_pk: Option<String> = None;
     let mut last_sk: Option<String> = None;
@@ -488,7 +511,7 @@ pub(crate) async fn backfill_gsi<S: StorageBackend>(
         }
 
         storage
-            .insert_gsi_items(table_name, &gsi_def.index_name, &rows)
+            .insert_gsi_items(into_table, into_index, &rows)
             .await?;
 
         let last = &items[items.len() - 1];

@@ -393,6 +393,37 @@ pub trait StorageBackend: private::Sealed {
     /// damaged can list a table that lacks either.
     async fn data_table_exists(&self, table_name: &str) -> Result<bool, BackendError>;
 
+    /// The name of every table SQLite holds, as stored, its own included.
+    #[doc(hidden)]
+    async fn sqlite_table_names(&self) -> Result<Vec<String>, BackendError>;
+
+    /// Add the `physical_name` and `index_tables` columns to `_tables`, leaving
+    /// one that is already there alone. Runs inside the caller's transaction;
+    /// metadata reads go on selecting NULL for both until
+    /// [`reload_metadata_columns`](Self::reload_metadata_columns).
+    #[doc(hidden)]
+    async fn add_physical_name_columns(&self) -> Result<(), BackendError>;
+
+    /// Record the SQLite tables `table_name`'s data and indexes are stored in:
+    /// `physical_name` for its data table (NULL for its own name), and
+    /// `index_tables` as a JSON object from `{kind}:{index}` to an index
+    /// table's name (NULL for none). Needs the columns
+    /// [`add_physical_name_columns`](Self::add_physical_name_columns) adds.
+    #[doc(hidden)]
+    async fn set_physical_names(
+        &self,
+        table_name: &str,
+        physical_name: Option<&str>,
+        index_tables: Option<&str>,
+    ) -> Result<(), BackendError>;
+
+    /// Ask again whether `_tables` has the physical name columns, so metadata
+    /// reads select them once the step adding them has committed, and forget
+    /// any metadata read before. Each backend asks once at open; this is for
+    /// after the step.
+    #[doc(hidden)]
+    async fn reload_metadata_columns(&self) -> Result<(), BackendError>;
+
     /// Whether a new table can't be stored under `table_name`: SQLite holds a
     /// table of that name ignoring case, the name starts `sqlite_`, or a table
     /// is listed under it in another case.

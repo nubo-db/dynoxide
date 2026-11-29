@@ -833,7 +833,6 @@ pub async fn execute<S: StorageBackend>(
     let mut filtered_count = 0;
     let mut cumulative_size = 0;
     let mut last_evaluated_item: Option<Item> = None;
-    let mut truncated_by_size = false;
 
     // A scan of the table itself is charged on its items' billed size, a
     // vector at four bytes per dimension (captured eu-west-2 and us-east-1,
@@ -843,20 +842,23 @@ pub async fn execute<S: StorageBackend>(
     let mut billed_cumulative_size = 0usize;
 
     for (_pk, _sk, item_json) in &rows {
+        // The page ends on the item that took the data read past 1MB, as
+        // DynamoDB's does (captured eu-west-2 and us-west-2, 2026-11-29). The
+        // row behind it stops the walk before it is read, so it counts toward
+        // neither ScannedCount nor the charge.
+        if cumulative_size > MAX_RESPONSE_SIZE {
+            break;
+        }
+
         let item: Item = serde_json::from_str(item_json).map_err(|e| {
             DynoxideError::InternalServerError(format!("Bad item JSON in storage: {e}"))
         })?;
 
         scanned_count += 1;
 
-        // Check 1MB limit BEFORE filtering - DynamoDB counts all evaluated data
-        // towards the 1MB response size limit, not just items that pass the filter.
-        let item_size = crate::types::item_size(&item);
-        if cumulative_size + item_size > MAX_RESPONSE_SIZE && scanned_count > 1 {
-            truncated_by_size = true;
-            break;
-        }
-        cumulative_size += item_size;
+        // Sized BEFORE filtering - DynamoDB counts all evaluated data towards
+        // the 1MB page limit, not just items that pass the filter.
+        cumulative_size += crate::types::item_size(&item);
         if request.index_name.is_none() {
             billed_cumulative_size += crate::types::billed_item_size(&item, &vector_defs);
         }
@@ -895,7 +897,10 @@ pub async fn execute<S: StorageBackend>(
         items.len()
     };
 
-    // Determine LastEvaluatedKey
+    // Determine LastEvaluatedKey. A Scan that passed 1MB hands one back even
+    // when the item that crossed was the last in the table, and the Scan after
+    // it comes back empty (captured eu-west-2 and us-west-2, 2026-11-29).
+    let truncated_by_size = cumulative_size > MAX_RESPONSE_SIZE;
     let has_more = truncated_by_size
         || (request.limit.is_some() && scanned_count >= request.limit.unwrap_or(usize::MAX));
 

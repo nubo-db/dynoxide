@@ -1028,6 +1028,16 @@ pub async fn execute<S: StorageBackend>(
     let mut billed_cumulative_size = 0usize;
 
     for (_pk, _sk, item_json) in &rows {
+        // The page ends on the item that took the data read past 1MB, as
+        // DynamoDB's does (captured eu-west-2 and us-west-2, 2026-11-29). The
+        // row behind it stops the walk before it is read, so it counts toward
+        // neither ScannedCount nor the charge, and a page whose last row is
+        // the one that crossed is not cut at all.
+        if cumulative_size > MAX_RESPONSE_SIZE {
+            truncated_by_size = true;
+            break;
+        }
+
         let index_item: Item = serde_json::from_str(item_json).map_err(|e| {
             DynoxideError::InternalServerError(format!("Bad item JSON in storage: {e}"))
         })?;
@@ -1066,14 +1076,9 @@ pub async fn execute<S: StorageBackend>(
 
         scanned_count += 1;
 
-        // Check 1MB limit BEFORE filtering - DynamoDB counts all evaluated data
-        // towards the 1MB response size limit, not just items that pass the filter.
-        let item_size = crate::types::item_size(&item);
-        if cumulative_size + item_size > MAX_RESPONSE_SIZE && scanned_count > 1 {
-            truncated_by_size = true;
-            break;
-        }
-        cumulative_size += item_size;
+        // Sized BEFORE filtering - DynamoDB counts all evaluated data towards
+        // the 1MB page limit, not just items that pass the filter.
+        cumulative_size += crate::types::item_size(&item);
         if request.index_name.is_none() {
             billed_cumulative_size += crate::types::billed_item_size(&item, &vector_defs);
         }
@@ -1113,8 +1118,12 @@ pub async fn execute<S: StorageBackend>(
     };
 
     // Determine LastEvaluatedKey
-    // We return LEK if: we hit the 1MB limit, or we hit the Limit and, for a
-    // read that looked one row ahead, that row exists. A table with no sort
+    // We return LEK if: the page passed 1MB with a row still behind it, or we
+    // hit the Limit and, for a read that looked one row ahead, that row
+    // exists. When the item that crossed 1MB was the read's last, DynamoDB
+    // handed back a key for some partitions and none for others; eu-west-2
+    // gave none for most, so there is none here (captured eu-west-2 and
+    // us-west-2, 2026-11-29). A table with no sort
     // key never gets one: a partition of such a table holds at most one item,
     // so the read is already complete (captured on DynamoDB in eu-west-2 and
     // us-east-1 on 14 November 2026).

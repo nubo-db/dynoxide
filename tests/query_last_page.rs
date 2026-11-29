@@ -54,7 +54,7 @@ fn setup() -> Database {
                    "pad":{"S":"x".repeat(5_000)}}),
         );
     }
-    // Four rows of about 380 KB: two fit under the 1 MB page budget.
+    // Four rows of about 380 KB: the third takes a page past 1 MB.
     for n in 1..=4 {
         put(
             &db,
@@ -278,11 +278,11 @@ fn open_descending_and_filtered_reads_keep_their_trailing_page() {
 }
 
 /// A page cut by the 1 MB budget keeps its key whatever the `Limit`, since a
-/// row is waiting behind it.
+/// row is waiting behind it. The page ends on the row that crossed 1 MB.
 #[test]
 fn a_page_cut_at_one_megabyte_keeps_its_key() {
     let db = setup();
-    for limit in [None, Some(3)] {
+    for limit in [None, Some(3), Some(4)] {
         let mut request = json!({
             "KeyConditionExpression": "pk = :k",
             "ExpressionAttributeValues": {":k": {"S": "wide"}}
@@ -292,7 +292,7 @@ fn a_page_cut_at_one_megabyte_keeps_its_key() {
         }
         assert_eq!(
             shape(&walk(&db, request)),
-            [(2, true), (2, false)],
+            [(3, true), (1, false)],
             "Limit {limit:?}"
         );
     }

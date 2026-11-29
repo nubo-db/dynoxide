@@ -27,6 +27,7 @@
 //! typed [`BackendError::Unsupported`], tagged with the capability so a caller
 //! can feature-detect on it. See the WASM note in the README.
 
+use std::cell::Cell;
 use std::sync::Arc;
 
 use wasm_bindgen::JsCast;
@@ -89,6 +90,10 @@ pub struct WasmBridgeBackend {
     persistence_mode: String,
     /// Wall clock for the trait's stream/TTL paths; `web-time`-backed on wasm.
     clock: Arc<dyn Clock>,
+    /// Whether `_tables` has the `physical_name` and `index_tables` columns,
+    /// which a database recorded before schema version 13 lacks until the
+    /// open's step adds them. Decides the column list metadata reads select.
+    physical_name_columns: Cell<bool>,
 }
 
 impl WasmBridgeBackend {
@@ -178,7 +183,11 @@ impl WasmBridgeBackend {
             handle,
             persistence_mode,
             clock: SystemClock::arc(),
+            physical_name_columns: Cell::new(false),
         };
+        // A database recorded before schema version 13 has no physical name
+        // columns until its step adds them, so reads select NULL for them.
+        backend.reload_metadata_columns().await?;
         // The version an earlier build recorded, read before this open records
         // its own. None for a database this open is creating, and for one the
         // wasm backend wrote before it began recording a version (v0.10 to
@@ -203,6 +212,18 @@ impl WasmBridgeBackend {
             .await
             .map_err(js_err)?;
         Ok(backend)
+    }
+
+    /// Whether `_tables` has both physical name columns.
+    async fn physical_name_columns_exist(&self) -> Result<bool, BackendError> {
+        let rows = self
+            .query(sql_builders::PHYSICAL_NAME_COLUMNS_EXIST, Vec::new())
+            .await?;
+        if rows.length() == 0 {
+            return Ok(false);
+        }
+        let row: js_sys::Array = rows.get(0).unchecked_into();
+        Ok(col_i64(&row, 0) == 1)
     }
 
     /// The active persistence mode: `"opfs"`, `"memory"`, or `"unknown"`.
@@ -539,6 +560,8 @@ fn row_to_metadata(row: &js_sys::Array) -> TableMetadata {
         on_demand_throughput: col_text(row, 17),
         table_id: col_text(row, 18),
         vector_index_definitions: col_text(row, 19),
+        physical_name: col_text(row, 20),
+        index_tables: col_text(row, 21),
     }
 }
 
@@ -616,7 +639,8 @@ impl StorageBackend for WasmBridgeBackend {
         &self,
         table_name: &str,
     ) -> Result<Option<TableMetadata>, BackendError> {
-        let (sql, params) = sql_builders::get_table_metadata(table_name);
+        let (sql, params) =
+            sql_builders::get_table_metadata(table_name, self.physical_name_columns.get());
         let rows = self.query(&sql, params).await?;
         if rows.length() == 0 {
             return Ok(None);
@@ -754,6 +778,56 @@ impl StorageBackend for WasmBridgeBackend {
         }
         let row: js_sys::Array = rows.get(0).unchecked_into();
         Ok(col_i64(&row, 0) == 1)
+    }
+
+    async fn sqlite_table_names(&self) -> Result<Vec<String>, BackendError> {
+        let rows = self
+            .query(sql_builders::SQLITE_TABLE_NAMES, Vec::new())
+            .await?;
+        let mut names = Vec::with_capacity(rows.length() as usize);
+        for i in 0..rows.length() {
+            let row: js_sys::Array = rows.get(i).unchecked_into();
+            if let Some(name) = col_text(&row, 0) {
+                names.push(name);
+            }
+        }
+        Ok(names)
+    }
+
+    async fn add_physical_name_columns(&self) -> Result<(), BackendError> {
+        // A database this open created already has both columns, from
+        // `INIT_SCHEMA`, so the ALTERs are run only when they are missing
+        // rather than left to fail as duplicates on every new database.
+        if self.physical_name_columns_exist().await? {
+            return Ok(());
+        }
+        for sql in [
+            sql_builders::ADD_PHYSICAL_NAME_COLUMN,
+            sql_builders::ADD_INDEX_TABLES_COLUMN,
+        ] {
+            match self.exec(sql, Vec::new()).await {
+                Err(e) if sql_builders::is_duplicate_column_error(&e.to_string()) => {}
+                result => result?,
+            }
+        }
+        Ok(())
+    }
+
+    async fn set_physical_names(
+        &self,
+        table_name: &str,
+        physical_name: Option<&str>,
+        index_tables: Option<&str>,
+    ) -> Result<(), BackendError> {
+        let (sql, params) =
+            sql_builders::set_physical_names(table_name, physical_name, index_tables);
+        self.exec(&sql, params).await
+    }
+
+    async fn reload_metadata_columns(&self) -> Result<(), BackendError> {
+        let present = self.physical_name_columns_exist().await?;
+        self.physical_name_columns.set(present);
+        Ok(())
     }
 
     async fn table_name_taken(&self, table_name: &str) -> Result<bool, BackendError> {

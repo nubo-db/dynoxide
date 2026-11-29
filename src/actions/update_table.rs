@@ -918,6 +918,7 @@ pub async fn execute<S: StorageBackend>(
                         &key_schema,
                         create,
                         &attr_defs,
+                        (&request.table_name, &create.index_name),
                     )
                     .await?;
 
@@ -1511,16 +1512,22 @@ fn parse_stored_throughput(
 /// Backfill existing items into a newly created vector index, processing in
 /// batches like [`gsi::backfill_gsi`].
 ///
+/// The rows go to the shadow table the vector builders name from `into`, a
+/// table part and an index part: the table's and the index's own names for a
+/// new index, and other names for the open that gives an index a table of its
+/// own.
+///
 /// Items holding values a live write would reject are skipped silently: the
 /// index goes active without them, while re-putting the same item once the
 /// index exists is rejected. That asymmetry is real DynamoDB's behaviour,
 /// captured in eu-west-2 and us-east-1 on 2026-08-12.
-async fn backfill_vector_index<S: StorageBackend>(
+pub(crate) async fn backfill_vector_index<S: StorageBackend>(
     storage: &S,
     table_name: &str,
     key_schema: &helpers::KeySchema,
     vix: &VectorIndex,
     attr_defs: &[AttributeDefinition],
+    (into_table, into_index): (&str, &str),
 ) -> Result<()> {
     const BATCH_SIZE: usize = 1000;
     let mut last_pk: Option<String> = None;
@@ -1562,7 +1569,7 @@ async fn backfill_vector_index<S: StorageBackend>(
         }
 
         storage
-            .insert_vector_items(table_name, &vix.index_name, &rows)
+            .insert_vector_items(into_table, into_index, &rows)
             .await?;
 
         let last = &items[items.len() - 1];

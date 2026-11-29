@@ -8,7 +8,11 @@ use crate::types::AttributeValue;
 #[cfg(any(feature = "native-sqlite", feature = "_has-encryption"))]
 use rusqlite::{Connection, params};
 #[cfg(any(feature = "native-sqlite", feature = "_has-encryption"))]
-use std::{cell::RefCell, collections::HashMap, sync::Arc};
+use std::{
+    cell::{Cell, RefCell},
+    collections::HashMap,
+    sync::Arc,
+};
 
 // The schema version this build writes. It lives in `sql_builders` so the
 // wasm backend records the same version on open.
@@ -276,6 +280,10 @@ pub struct Storage {
     /// In-memory cache of table metadata to avoid repeated SQLite reads.
     /// Safe to use `RefCell` because `Storage` is always behind `Arc<Mutex<>>`.
     metadata_cache: RefCell<HashMap<String, TableMetadata>>,
+    /// Whether `_tables` has the `physical_name` and `index_tables` columns,
+    /// which a database recorded before schema version 13 lacks until the
+    /// open's step adds them. Decides the column list metadata reads select.
+    physical_name_columns: Cell<bool>,
     /// Wall-clock used by stream / TTL paths. Defaults to [`SystemClock`].
     clock: Arc<dyn Clock>,
     /// Countdown to a forced GSI insert failure, for tests that need a write
@@ -330,6 +338,7 @@ impl Storage {
         let mut storage = Self {
             conn,
             metadata_cache: RefCell::new(HashMap::new()),
+            physical_name_columns: Cell::new(false),
             #[cfg(test)]
             gsi_insert_fault: RefCell::new(None),
             #[cfg(test)]
@@ -451,6 +460,7 @@ impl Storage {
         let mut storage = Self {
             conn,
             metadata_cache: RefCell::new(HashMap::new()),
+            physical_name_columns: Cell::new(false),
             #[cfg(test)]
             gsi_insert_fault: RefCell::new(None),
             #[cfg(test)]
@@ -466,12 +476,31 @@ impl Storage {
         Ok(storage)
     }
 
+    /// Open a database file without creating anything or running any
+    /// migration, for tests that look at a file as an open would find it.
+    #[cfg(test)]
+    pub(crate) fn unmigrated(path: &str) -> Result<Self> {
+        let storage = Self {
+            conn: Connection::open(path)?,
+            metadata_cache: RefCell::new(HashMap::new()),
+            physical_name_columns: Cell::new(false),
+            gsi_insert_fault: RefCell::new(None),
+            item_size_fault: RefCell::new(None),
+            schema_change_fault: RefCell::new(None),
+            open_hook: RefCell::new(None),
+            clock: Arc::new(SystemClock),
+        };
+        storage.reload_metadata_columns()?;
+        Ok(storage)
+    }
+
     /// Open an in-memory database (for tests and ephemeral use).
     pub fn memory() -> Result<Self> {
         let conn = Connection::open_in_memory()?;
         let mut storage = Self {
             conn,
             metadata_cache: RefCell::new(HashMap::new()),
+            physical_name_columns: Cell::new(false),
             #[cfg(test)]
             gsi_insert_fault: RefCell::new(None),
             #[cfg(test)]
@@ -671,6 +700,9 @@ impl Storage {
         let new_database = !table_exists(&self.conn, "_tables")?;
         // The metadata tables, shared with the wasm backend.
         self.conn.execute_batch(sql_builders::INIT_SCHEMA)?;
+        // A database recorded before schema version 13 has no physical name
+        // columns until its step adds them, so reads select NULL for them.
+        self.reload_metadata_columns()?;
         // A stream record table made before records carried a user identity
         // gains the column.
         self.add_column("ALTER TABLE _stream_records ADD COLUMN user_identity TEXT")?;
@@ -750,6 +782,54 @@ impl Storage {
     /// `StorageBackend::data_table_exists`).
     pub(crate) fn data_table_exists(&self, table_name: &str) -> Result<bool> {
         table_exists(&self.conn, table_name)
+    }
+
+    /// The name of every table SQLite holds (see
+    /// `StorageBackend::sqlite_table_names`).
+    pub(crate) fn sqlite_table_names(&self) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare(sql_builders::SQLITE_TABLE_NAMES)?;
+        let names = stmt
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(names)
+    }
+
+    /// Add the `physical_name` and `index_tables` columns to `_tables`,
+    /// leaving one that is already there alone (see
+    /// `StorageBackend::add_physical_name_columns`).
+    pub(crate) fn add_physical_name_columns(&self) -> Result<()> {
+        self.add_column(sql_builders::ADD_PHYSICAL_NAME_COLUMN)?;
+        self.add_column(sql_builders::ADD_INDEX_TABLES_COLUMN)
+    }
+
+    /// Record where a table's data and index tables are stored (see
+    /// `StorageBackend::set_physical_names`).
+    pub(crate) fn set_physical_names(
+        &self,
+        table_name: &str,
+        physical_name: Option<&str>,
+        index_tables: Option<&str>,
+    ) -> Result<()> {
+        let (sql, params) =
+            sql_builders::set_physical_names(table_name, physical_name, index_tables);
+        self.conn
+            .execute(&sql, rusqlite::params_from_iter(params.iter()))?;
+        self.metadata_cache.borrow_mut().remove(table_name);
+        Ok(())
+    }
+
+    /// Ask again whether `_tables` has the physical name columns, and forget
+    /// every cached metadata row (see
+    /// `StorageBackend::reload_metadata_columns`).
+    pub(crate) fn reload_metadata_columns(&self) -> Result<()> {
+        let present: bool =
+            self.conn
+                .query_row(sql_builders::PHYSICAL_NAME_COLUMNS_EXIST, [], |row| {
+                    row.get(0)
+                })?;
+        self.physical_name_columns.set(present);
+        self.metadata_cache.borrow_mut().clear();
+        Ok(())
     }
 
     /// Whether a new table can't be stored under `table_name` (see
@@ -927,7 +1007,8 @@ impl Storage {
             return Ok(Some(cached.clone()));
         }
 
-        let (sql, params) = sql_builders::get_table_metadata(table_name);
+        let (sql, params) =
+            sql_builders::get_table_metadata(table_name, self.physical_name_columns.get());
         let mut stmt = self.conn.prepare(&sql)?;
 
         let result = stmt.query_row(rusqlite::params_from_iter(params.iter()), row_to_metadata);
@@ -2006,6 +2087,7 @@ impl Storage {
             // deleted when it is closed.
             conn: Connection::open("")?,
             metadata_cache: RefCell::new(HashMap::new()),
+            physical_name_columns: Cell::new(false),
             // A countdown armed on this database fires in the migration that
             // stands in for it.
             #[cfg(test)]
@@ -2185,7 +2267,7 @@ impl Storage {
     pub fn list_stream_enabled_tables(&self) -> Result<Vec<TableMetadata>> {
         let sql = format!(
             "SELECT {} FROM _tables WHERE stream_enabled = 1 ORDER BY table_name",
-            sql_builders::TABLE_METADATA_COLUMNS
+            sql_builders::table_metadata_columns(self.physical_name_columns.get())
         );
         let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt
@@ -2217,7 +2299,7 @@ impl Storage {
     pub fn list_ttl_enabled_tables(&self) -> Result<Vec<TableMetadata>> {
         let sql = format!(
             "SELECT {} FROM _tables WHERE ttl_enabled = 1 ORDER BY table_name",
-            sql_builders::TABLE_METADATA_COLUMNS
+            sql_builders::table_metadata_columns(self.physical_name_columns.get())
         );
         let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt
@@ -2358,6 +2440,15 @@ pub struct TableMetadata {
     /// Vector index definitions as request-shaped JSON, following the
     /// `gsi_definitions` convention. `None` when the table has none.
     pub vector_index_definitions: Option<String>,
+    /// The SQLite table the table's items are stored in. `None` means the
+    /// table's own name, as every table created before schema version 13 is
+    /// stored.
+    pub physical_name: Option<String>,
+    /// A JSON object from `{kind}:{index}` (`gsi`, `lsi` or `vector`) to the
+    /// SQLite table that index is stored in. `None`, or an index the object
+    /// leaves out, means `{table}::{kind}::{index}`, as every index created
+    /// before schema version 13 is stored.
+    pub index_tables: Option<String>,
 }
 
 /// Map a row from the _tables SELECT to a TableMetadata struct.
@@ -2384,6 +2475,8 @@ fn row_to_metadata(row: &rusqlite::Row) -> rusqlite::Result<TableMetadata> {
         on_demand_throughput: row.get(17)?,
         table_id: row.get(18)?,
         vector_index_definitions: row.get(19)?,
+        physical_name: row.get(20)?,
+        index_tables: row.get(21)?,
     })
 }
 
@@ -3055,6 +3148,7 @@ mod tests {
         Storage {
             conn,
             metadata_cache: RefCell::new(HashMap::new()),
+            physical_name_columns: Cell::new(false),
             gsi_insert_fault: RefCell::new(None),
             item_size_fault: RefCell::new(None),
             schema_change_fault: RefCell::new(None),
@@ -3250,6 +3344,65 @@ mod tests {
         }
     }
 
+    /// Start two copies of this test binary, each opening `path` with
+    /// `Storage::new`, release both together once both are ready, and return
+    /// the stdout of each that failed. `dir` holds the files they signal by.
+    fn two_child_opens_at_once(dir: &std::path::Path, path: &str) -> Vec<String> {
+        let exe = std::env::current_exe().unwrap();
+        let release = dir.join("release");
+        let ready: Vec<_> = (0..2).map(|i| dir.join(format!("ready-{i}"))).collect();
+        // The guard owns each child as soon as it is spawned, so one that
+        // fails to spawn leaves none behind.
+        let mut children = Children(Vec::new());
+        for ready in &ready {
+            children.0.push(
+                std::process::Command::new(&exe)
+                    .args([
+                        "--exact",
+                        "storage::tests::open_on_release_in_a_child_process",
+                    ])
+                    .env(CHILD_OPEN_PATH, path)
+                    .env(CHILD_READY_PATH, ready)
+                    .env(CHILD_RELEASE_PATH, &release)
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::piped())
+                    .spawn()
+                    .unwrap(),
+            );
+        }
+        let give_up = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while !ready.iter().all(|ready| ready.exists()) {
+            // A child that exits before it is ready was filtered out or
+            // failed to start.
+            for child in &mut children.0 {
+                assert!(child.try_wait().unwrap().is_none(), "a child exited early");
+            }
+            assert!(
+                std::time::Instant::now() < give_up,
+                "a child never got ready"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        std::fs::write(&release, "").unwrap();
+        // Wait for both before looking at either.
+        let outputs: Vec<_> = children
+            .0
+            .drain(..)
+            .map(|child| child.wait_with_output())
+            .collect();
+        let mut failed = Vec::new();
+        for output in outputs {
+            let output = output.unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+            // A child whose filter matched nothing would pass too.
+            assert!(stdout.contains("running 1 test"), "{stdout}");
+            if !output.status.success() {
+                failed.push(stdout);
+            }
+        }
+        failed
+    }
+
     #[test]
     fn two_processes_opening_one_file_at_once_both_succeed() {
         // Each run starts two copies of this test binary. Each says when it is
@@ -3258,7 +3411,6 @@ mod tests {
         // Unfixed, 187 of 500 runs failed, and never fewer than 31 in 100, so
         // 50 runs that all pass leave the chance of a missed failure below 1
         // in 10^8.
-        let exe = std::env::current_exe().unwrap();
         let runs = 50;
         let mut failed = Vec::new();
         let mut failed_runs = 0;
@@ -3268,71 +3420,72 @@ mod tests {
             if run % 2 == 1 {
                 version_1_database(&path, &[]);
             }
-            let release = dir.path().join("release");
-            let ready: Vec<_> = (0..2)
-                .map(|i| dir.path().join(format!("ready-{i}")))
-                .collect();
-            // The guard owns each child as soon as it is spawned, so one that
-            // fails to spawn leaves none behind.
-            let mut children = Children(Vec::new());
-            for ready in &ready {
-                children.0.push(
-                    std::process::Command::new(&exe)
-                        .args([
-                            "--exact",
-                            "storage::tests::open_on_release_in_a_child_process",
-                        ])
-                        .env(CHILD_OPEN_PATH, &path)
-                        .env(CHILD_READY_PATH, ready)
-                        .env(CHILD_RELEASE_PATH, &release)
-                        .stdout(std::process::Stdio::piped())
-                        .stderr(std::process::Stdio::piped())
-                        .spawn()
-                        .unwrap(),
-                );
-            }
-            let give_up = std::time::Instant::now() + std::time::Duration::from_secs(30);
-            while !ready.iter().all(|ready| ready.exists()) {
-                // A child that exits before it is ready was filtered out or
-                // failed to start.
-                for child in &mut children.0 {
-                    assert!(child.try_wait().unwrap().is_none(), "a child exited early");
-                }
-                assert!(
-                    std::time::Instant::now() < give_up,
-                    "a child never got ready"
-                );
-                std::thread::sleep(std::time::Duration::from_millis(1));
-            }
-            std::fs::write(&release, "").unwrap();
-            // Wait for both before looking at either.
-            let outputs: Vec<_> = children
-                .0
-                .drain(..)
-                .map(|child| child.wait_with_output())
-                .collect();
-            let mut opened = 0;
-            for output in outputs {
-                let output = output.unwrap();
-                let stdout = String::from_utf8_lossy(&output.stdout);
-                // A child whose filter matched nothing would pass too.
-                assert!(stdout.contains("running 1 test"), "{stdout}");
-                if output.status.success() {
-                    opened += 1;
-                } else {
-                    failed.push(format!("run {run}: {stdout}"));
-                }
-            }
-            if opened < 2 {
+            let failures = two_child_opens_at_once(dir.path(), &path);
+            if !failures.is_empty() {
                 failed_runs += 1;
             }
-            if opened > 0 {
+            if failures.len() < 2 {
                 assert_eq!(recorded(&path), SCHEMA_VERSION.to_string());
             }
+            failed.extend(failures.into_iter().map(|out| format!("run {run}: {out}")));
         }
         assert!(
             failed.is_empty(),
             "{failed_runs} of {runs} runs failed ({} opens), first: {}",
+            failed.len(),
+            failed[0]
+        );
+    }
+
+    /// Two processes open one schema version 12 file at the same moment, in
+    /// the rollback journal mode: one gives its damaged row a table of its own
+    /// and records 13, and the other waits for it and finds the step done.
+    #[test]
+    fn two_processes_opening_one_schema_12_file_at_once_both_reach_13() {
+        use crate::actions::pre_19_files::{
+            OldTable, assert_physical_names_hold, contents, request, stored_names,
+            write_pre_19_file,
+        };
+        let runs = 20;
+        let mut failed = Vec::new();
+        for run in 0..runs {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("db").to_str().unwrap().to_string();
+            let items = (0..20)
+                .map(|i| serde_json::json!({"pk": {"S": format!("k{i}")}}))
+                .collect();
+            write_pre_19_file(
+                &path,
+                12,
+                &[
+                    OldTable::new(request("Users", serde_json::json!({})), items),
+                    OldTable::new(request("users", serde_json::json!({})), Vec::new()),
+                ],
+            );
+            Connection::open(&path)
+                .unwrap()
+                .pragma_update(None, "journal_mode", "DELETE")
+                .unwrap();
+            let users = contents(&path)
+                .into_iter()
+                .find(|(name, _)| name == "Users")
+                .unwrap();
+
+            let failures = two_child_opens_at_once(dir.path(), &path);
+            failed.extend(failures.into_iter().map(|out| format!("run {run}: {out}")));
+            assert_eq!(recorded(&path), SCHEMA_VERSION.to_string(), "run {run}");
+            assert_eq!(stored_names(&path, "Users"), (None, None), "run {run}");
+            assert_eq!(
+                stored_names(&path, "users").0,
+                Some(sql_builders::encoded_table_name("users")),
+                "run {run}"
+            );
+            assert_eq!(assert_physical_names_hold(&path), 2, "run {run}");
+            assert!(contents(&path).contains(&users), "run {run}");
+        }
+        assert!(
+            failed.is_empty(),
+            "{} opens failed, first: {}",
             failed.len(),
             failed[0]
         );
@@ -4005,6 +4158,7 @@ mod tests {
         let mut storage = Storage {
             conn: Connection::open(path)?,
             metadata_cache: RefCell::new(HashMap::new()),
+            physical_name_columns: Cell::new(false),
             gsi_insert_fault: RefCell::new(gsi_insert),
             item_size_fault: RefCell::new(item_size),
             schema_change_fault: RefCell::new(None),
@@ -4025,6 +4179,7 @@ mod tests {
         let mut storage = Storage {
             conn: Connection::open(path)?,
             metadata_cache: RefCell::new(HashMap::new()),
+            physical_name_columns: Cell::new(false),
             gsi_insert_fault: RefCell::new(None),
             item_size_fault: RefCell::new(None),
             schema_change_fault: RefCell::new(schema_change),

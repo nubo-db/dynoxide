@@ -72,6 +72,72 @@ pub fn parse_lsi_key_schema(
     Ok((lsi.pk_attr, lsi.sk_attr))
 }
 
+/// Backfill the items of `table_name` into the LSI table the LSI builders name
+/// from `into_table` and `into_index`, processing in batches like
+/// [`super::gsi::backfill_gsi`]. An LSI is only ever created with its table, so
+/// the one caller is the open that gives an index a table of its own. Each
+/// entry is the one a live write of the item stores.
+pub(crate) async fn backfill_lsi_into<S: StorageBackend>(
+    storage: &S,
+    table_name: &str,
+    key_schema: &super::helpers::KeySchema,
+    lsi_def: &LsiDef,
+    into_table: &str,
+    into_index: &str,
+) -> Result<()> {
+    const BATCH_SIZE: usize = 1000;
+    let mut last_pk: Option<String> = None;
+    let mut last_sk: Option<String> = None;
+    loop {
+        let items = storage
+            .scan_items(
+                table_name,
+                &crate::storage::ScanParams {
+                    limit: Some(BATCH_SIZE),
+                    exclusive_start_pk: last_pk.as_deref(),
+                    exclusive_start_sk: last_sk.as_deref(),
+                    ..Default::default()
+                },
+            )
+            .await?;
+        if items.is_empty() {
+            break;
+        }
+        let mut ops = Vec::new();
+        for (pk, sk, item_json) in &items {
+            let item: Item = serde_json::from_str(item_json)
+                .map_err(|e| DynoxideError::InternalServerError(format!("Bad item JSON: {e}")))?;
+            let Some(entry) = super::index_capacity::entry_for(
+                &item,
+                lsi_def,
+                &key_schema.partition_key,
+                key_schema.sort_key.as_deref(),
+            ) else {
+                continue;
+            };
+            let (lsi_pk, lsi_sk) = entry.key;
+            ops.push(IndexWriteOp::InsertLsi {
+                table_name: into_table.to_string(),
+                index_name: into_index.to_string(),
+                pk: lsi_pk,
+                sk: lsi_sk,
+                base_pk: pk.clone(),
+                base_sk: sk.clone(),
+                item_json: serde_json::to_string(&entry.projected)
+                    .map_err(|e| DynoxideError::InternalServerError(e.to_string()))?,
+            });
+        }
+        storage.apply_index_writes(&ops).await?;
+        let last = &items[items.len() - 1];
+        last_pk = Some(last.0.clone());
+        last_sk = Some(last.1.clone());
+        if items.len() < BATCH_SIZE {
+            break;
+        }
+    }
+    Ok(())
+}
+
 /// Update all LSI tables after an item write (put/update).
 /// Handles both insert and update cases.
 ///

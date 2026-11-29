@@ -261,6 +261,52 @@ fn provisioned_mode_rejected_with_captured_string() {
     );
 }
 
+/// CreateTable refuses a vector index whose projection is INCLUDE with no
+/// NonKeyAttributes, in the words a GSI and an LSI get, and creates no table
+/// (captured on DynamoDB in eu-west-2, 2026-11-29). INCLUDE with a list is
+/// accepted and described back.
+#[test]
+fn include_projection_without_non_key_attributes_is_refused_on_create_table() {
+    let db = make_db();
+    let with_projection = |table: &str, projection: serde_json::Value| {
+        let mut vix = vix_json("vix");
+        vix["Projection"] = projection;
+        parse(base_request(table, json!([vix])))
+    };
+
+    let listed = json!({"ProjectionType": "INCLUDE", "NonKeyAttributes": ["extra"]});
+    db.create_table(with_projection("VecInclListed", listed.clone()))
+        .unwrap();
+    let described = describe(&db, "VecInclListed");
+    assert_eq!(
+        serde_json::to_value(&described.table.vector_indexes.unwrap()[0].projection).unwrap(),
+        listed
+    );
+
+    let err = db
+        .create_table(with_projection(
+            "VecInclBare",
+            json!({"ProjectionType": "INCLUDE"}),
+        ))
+        .unwrap_err()
+        .to_string();
+    assert_eq!(
+        err,
+        "One or more parameter values were invalid: ProjectionType is INCLUDE, but \
+         NonKeyAttributes is not specified"
+    );
+    let err = db
+        .describe_table(DescribeTableRequest {
+            table_name: "VecInclBare".to_string(),
+        })
+        .unwrap_err()
+        .to_string();
+    assert_eq!(
+        err,
+        "Requested resource not found: Table: VecInclBare not found"
+    );
+}
+
 #[test]
 fn dimensions_zero_rejected_at_request_model_layer() {
     let mut vix = vix_json("vix");
@@ -3077,10 +3123,9 @@ async fn a_lowercase_action_key_does_not_bypass_the_wire_guards() {
 }
 
 /// Query and Scan refuse a vector index by type, as PartiQL does, rather than
-/// reporting an index DescribeTable lists as missing. Captured against
-/// eu-west-2 on 2026-08-19. The two messages are not symmetric: Query's ends
-/// with a full stop and Scan's does not, which is AWS's own inconsistency and
-/// not a transcription slip.
+/// reporting an index DescribeTable lists as missing. Both messages end with
+/// a full stop (captured on DynamoDB in eu-west-2, 2026-11-29). Scan's had
+/// none when first captured, in eu-west-2 on 2026-08-19.
 #[tokio::test(flavor = "current_thread")]
 async fn query_and_scan_refuse_a_vector_index_by_type() {
     let storage = Storage::memory().unwrap();
@@ -3111,7 +3156,7 @@ async fn query_and_scan_refuse_a_vector_index_by_type() {
         .expect_err("a vector index is not scannable");
     assert_eq!(
         err.to_string(),
-        "Scan operation not supported on this index type"
+        "Scan operation not supported on this index type."
     );
 }
 

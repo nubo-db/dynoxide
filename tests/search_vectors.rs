@@ -794,15 +794,16 @@ async fn missing_condition_on_a_hash_schema_index_rejects() {
     );
 }
 
+/// A comparison that is not `=` is worded by the element it is made on
+/// (captured in every DynamoDB region that answered, 2026-11-21). Until
+/// November 2026 one message covered both: "Invalid SearchConditionExpression:
+/// Invalid comparator used in SearchConditionExpression".
 #[tokio::test(flavor = "current_thread")]
 async fn non_equality_comparator_rejects_on_hash_and_inline_filter_elements() {
     let storage = Storage::memory().unwrap();
     create_schema_fixture(&storage, "VecComp").await;
 
-    let expected =
-        "Invalid SearchConditionExpression: Invalid comparator used in SearchConditionExpression";
-
-    // On the HASH element.
+    // On the HASH element, ahead of the missing-HASH-condition message.
     let err = search(
         &storage,
         json!({
@@ -814,9 +815,13 @@ async fn non_equality_comparator_rejects_on_hash_and_inline_filter_elements() {
     )
     .await
     .unwrap_err();
-    assert_eq!(err.to_string(), expected);
+    assert_eq!(
+        err.to_string(),
+        "SearchConditionExpression must use = on the HASH attribute, not inside OR or NOT; \
+         HASH attribute: tenant"
+    );
 
-    // On the INLINE_FILTER element.
+    // A range operator on an INLINE_FILTER element declared as a string.
     let err = search(
         &storage,
         json!({
@@ -828,7 +833,48 @@ async fn non_equality_comparator_rejects_on_hash_and_inline_filter_elements() {
     )
     .await
     .unwrap_err();
-    assert_eq!(err.to_string(), expected);
+    assert_eq!(
+        err.to_string(),
+        "SearchConditionExpression allows this operator only on Number (N) attributes; \
+         operator: <, attribute: category, attribute type: S"
+    );
+}
+
+/// Three shapes the two comparator messages were not captured for keep the
+/// message they had: `<>` on an INLINE_FILTER element, a range operator on an
+/// attribute outside the SearchSchema, and a comparison between two
+/// attributes.
+#[tokio::test(flavor = "current_thread")]
+async fn other_disallowed_condition_shapes_keep_the_generic_comparator_message() {
+    let storage = Storage::memory().unwrap();
+    create_schema_fixture(&storage, "VecCompRest").await;
+
+    let both = json!({":t": {"S": "t1"}, ":c": {"S": "c9"}});
+    let tenant_only = json!({":t": {"S": "t1"}});
+    let cases = [
+        ("tenant = :t AND category <> :c", &both),
+        ("tenant = :t AND shade < :c", &both),
+        ("tenant = :t AND category < tenant", &tenant_only),
+    ];
+    for (expression, values) in cases {
+        let err = search(
+            &storage,
+            json!({
+                "TableName": "VecCompRest", "IndexName": "schema",
+                "SearchVector": n_vec(&["1", "0", "0"]), "TopK": 1,
+                "SearchConditionExpression": expression,
+                "ExpressionAttributeValues": values
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "Invalid SearchConditionExpression: Invalid comparator used in \
+             SearchConditionExpression",
+            "{expression}"
+        );
+    }
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -1935,10 +1981,12 @@ async fn consumed_capacity_is_absent_under_none_and_when_unasked() {
     }
 }
 
-/// A one-index table whose entries are large enough to clear the 1KB floor,
-/// so a capacity assertion over it can tell one sizing model from another.
-/// `entries` controls how many the index holds, which is what the search
-/// figure is sized on.
+/// A one-index table whose entries are 531 bytes each by the captured write
+/// measure: 4 * 3 dimensions, plus 9 for the vector attribute's name, plus the
+/// item size of the rest of the entry (6 for pk, 504 for the blob). Two of
+/// them clear the 1KB floor, so a capacity assertion over two or more results
+/// can tell one sizing model from another. `entries` is how many the index
+/// holds.
 async fn create_above_floor_fixture(storage: &Storage, table: &str, entries: usize) {
     create_table(
         storage,
@@ -1969,86 +2017,159 @@ async fn create_above_floor_fixture(storage: &Storage, table: &str, entries: usi
     }
 }
 
+/// The figure a search reports when asked for capacity.
+async fn search_bytes(storage: &Storage, table: &str, index: &str, req: serde_json::Value) -> f64 {
+    let mut req = req;
+    req["TableName"] = json!(table);
+    req["IndexName"] = json!(index);
+    req["ReturnConsumedCapacity"] = json!("TOTAL");
+    let resp = search(storage, req).await.unwrap();
+    serde_json::to_value(&resp).unwrap()["ConsumedCapacity"]["VectorSearchRequestBytes"]
+        .as_f64()
+        .expect("a search asked for capacity reports it")
+}
+
+/// What DynamoDB's figure was seen to do in eu-west-2 on 2026-11-29, over 25
+/// items each holding a 4-dimension and a 128-dimension vector, one index on
+/// each:
+///
+/// - A TopK of 1 on the 4-dimension index reports exactly 1024.0, the floor,
+///   under TOTAL and under INDEXES. The figure is not a sum over the entries
+///   the index holds: 25 of these come to several times the floor.
+/// - On the 128-dimension index a TopK of 25 reports more than a TopK of 1.
+///
+/// DynamoDB also reported more for a ProjectionExpression that returns the
+/// vector attribute than for one that does not, at a TopK of 1. Dynoxide does
+/// not reproduce that, and it is not asserted here.
 #[tokio::test(flavor = "current_thread")]
-async fn search_capacity_sizes_on_the_entries_scanned_not_the_results_returned() {
-    // The search axis has no oracle. Real DynamoDB does not reproduce its own
-    // figure: five identical searches over one unchanged index reported 14214,
-    // 13903, 14214, 14214 and 14518 in eu-west-2 on 2026-08-18. So this pins
-    // Dynoxide's deterministic answer, not an AWS number, and it must sit above
-    // the 1024 floor or it cannot tell one model from another. Every other
-    // search capacity assertion in this file sits on the floor and would pass
-    // against any model at all. The unit is the captured write measure, summed
-    // over the entries scanned and read from the column each write stores.
+async fn search_capacity_sits_on_the_floor_for_one_small_result_and_grows_with_top_k() {
+    let storage = Storage::memory().unwrap();
+    create_table(
+        &storage,
+        json!({
+            "TableName": "VecScale",
+            "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
+            "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}],
+            "BillingMode": "PAY_PER_REQUEST",
+            "VectorIndexes": [
+                {"IndexName": "idx-small", "VectorAttribute": {"AttributeName": "emb_small"},
+                 "Dimensions": 4, "DistanceFunction": "COSINE",
+                 "Projection": {"ProjectionType": "ALL"}},
+                {"IndexName": "idx-big", "VectorAttribute": {"AttributeName": "emb_big"},
+                 "Dimensions": 128, "DistanceFunction": "COSINE",
+                 "Projection": {"ProjectionType": "ALL"}}
+            ]
+        }),
+    )
+    .await;
+    let small = n_vec(&["1.0", "0.0", "0.0", "0.0"]);
+    let big = |second: String| -> serde_json::Value {
+        let mut elements = vec!["0.0".to_string(); 128];
+        elements[0] = "1.0".to_string();
+        elements[1] = second;
+        json!(elements.iter().map(|n| json!({"N": n})).collect::<Vec<_>>())
+    };
+    for i in 0..25 {
+        put_item(
+            &storage,
+            "VecScale",
+            json!({
+                "pk": {"S": format!("v{i}")},
+                "emb_small": {"L": small},
+                "emb_big": {"L": big(format!("{}", f64::from(i) * 0.001))}
+            }),
+        )
+        .await;
+    }
+
+    for rcc in ["TOTAL", "INDEXES"] {
+        let resp = search(
+            &storage,
+            json!({
+                "TableName": "VecScale", "IndexName": "idx-small",
+                "SearchVector": small, "TopK": 1, "ReturnConsumedCapacity": rcc
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp.search_results.len(), 1);
+        assert_eq!(
+            serde_json::to_value(&resp).unwrap()["ConsumedCapacity"],
+            json!({"VectorSearchRequestBytes": 1024.0}),
+            "one small result under {rcc}"
+        );
+    }
+
+    let query_big = big("0.0".to_string());
+    let top_1 = search_bytes(
+        &storage,
+        "VecScale",
+        "idx-big",
+        json!({"SearchVector": query_big, "TopK": 1}),
+    )
+    .await;
+    let top_25 = search_bytes(
+        &storage,
+        "VecScale",
+        "idx-big",
+        json!({"SearchVector": query_big, "TopK": 25}),
+    )
+    .await;
+    assert!(
+        top_25 > top_1,
+        "TopK 25 reported {top_25}, not more than TopK 1's {top_1}"
+    );
+}
+
+/// Above the floor the figure is Dynoxide's own, since DynamoDB's does not
+/// repeat: five identical searches over one unchanged index reported 14214,
+/// 13903, 14214, 14214 and 14518 in eu-west-2 on 2026-08-18. Dynoxide sums the
+/// captured write measure over the entries the search returns, read from the
+/// column each write stores.
+#[tokio::test(flavor = "current_thread")]
+async fn search_capacity_sizes_on_the_entries_returned() {
     let storage = Storage::memory().unwrap();
     create_above_floor_fixture(&storage, "VecAbove", 3).await;
 
-    // TopK does not move the figure: the charge is for the entries scanned, so
-    // asking for one result costs the same as asking for all three.
     let mut seen = Vec::new();
-    for top_k in [1, 3] {
-        let resp = search(
-            &storage,
-            json!({
-                "TableName": "VecAbove", "IndexName": "vix",
-                "SearchVector": n_vec(&["1", "0", "0"]), "TopK": top_k,
-                "ReturnConsumedCapacity": "INDEXES"
-            }),
-        )
-        .await
-        .unwrap();
-        let bytes =
-            serde_json::to_value(&resp).unwrap()["ConsumedCapacity"]["VectorSearchRequestBytes"]
-                .as_f64()
-                .expect("a search asked for capacity reports it");
-        assert!(
-            bytes > 1024.0,
-            "TopK {top_k} reported {bytes}, which is at or below the floor, so \
-             this assertion cannot distinguish two sizing models"
+    for top_k in [1, 2, 3, 10] {
+        seen.push(
+            search_bytes(
+                &storage,
+                "VecAbove",
+                "vix",
+                json!({"SearchVector": n_vec(&["1", "0", "0"]), "TopK": top_k}),
+            )
+            .await,
         );
-        seen.push(bytes);
     }
-    assert_eq!(seen[0], seen[1], "TopK must not move the scanned figure");
-    // 3 entries at 531 bytes each, by the captured formula: 4 * 3 dimensions,
-    // plus 9 for the vector attribute's name, plus the item size of the
-    // rest of the entry (6 for pk, 504 for the blob).
-    assert_eq!(seen[0], 1593.0);
+    // One entry of 531 bytes is under the floor. Two and three are over it,
+    // and a TopK past the three entries held returns, and sizes, three.
+    assert_eq!(seen, [1024.0, 1062.0, 1593.0, 1593.0]);
 }
 
+/// The figure does not move with how many entries the index holds. Two
+/// results are asked for so the figure clears the floor: on the floor the
+/// assertion would hold for any model.
 #[tokio::test(flavor = "current_thread")]
-async fn search_capacity_grows_with_the_number_of_entries_scanned() {
-    // The companion property: the figure is sized on what the search read, so
-    // doubling the entries doubles it. A model sized on the query, the request
-    // or the results would report the same for both.
+async fn search_capacity_does_not_grow_with_the_number_of_entries_held() {
     let storage = Storage::memory().unwrap();
-    create_above_floor_fixture(&storage, "VecGrow3", 3).await;
-    create_above_floor_fixture(&storage, "VecGrow6", 6).await;
+    create_above_floor_fixture(&storage, "VecHeld3", 3).await;
+    create_above_floor_fixture(&storage, "VecHeld6", 6).await;
 
     let mut figures = Vec::new();
-    for table in ["VecGrow3", "VecGrow6"] {
-        let resp = search(
-            &storage,
-            json!({
-                "TableName": table, "IndexName": "vix",
-                "SearchVector": n_vec(&["1", "0", "0"]), "TopK": 1,
-                "ReturnConsumedCapacity": "INDEXES"
-            }),
-        )
-        .await
-        .unwrap();
+    for table in ["VecHeld3", "VecHeld6"] {
         figures.push(
-            serde_json::to_value(&resp).unwrap()["ConsumedCapacity"]["VectorSearchRequestBytes"]
-                .as_f64()
-                .expect("a search asked for capacity reports it"),
+            search_bytes(
+                &storage,
+                table,
+                "vix",
+                json!({"SearchVector": n_vec(&["1", "0", "0"]), "TopK": 2}),
+            )
+            .await,
         );
     }
-
-    assert_eq!(figures[0], 1593.0, "three entries");
-    assert_eq!(figures[1], 3186.0, "six entries");
-    assert_eq!(
-        figures[1],
-        figures[0] * 2.0,
-        "the figure must track the entries scanned"
-    );
+    assert_eq!(figures, [1062.0, 1062.0]);
 }
 
 #[tokio::test(flavor = "current_thread")]

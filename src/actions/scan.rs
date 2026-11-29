@@ -986,9 +986,9 @@ pub async fn execute<S: StorageBackend>(
 
 /// Refuse a read against a vector index by type.
 ///
-/// The wording differs between the two operations, full stop included: AWS
-/// ends Scan's with one where the other has none. Captured eu-west-2,
-/// 2026-08-19.
+/// The message ends with a full stop, as Query's does (captured eu-west-2,
+/// 2026-11-29). When first captured, in eu-west-2 on 2026-08-19, Scan's had
+/// none.
 fn reject_vector_index(
     meta: &crate::storage::TableMetadata,
     index_name: &str,
@@ -998,7 +998,7 @@ fn reject_vector_index(
         .any(|v| v.index_name == index_name)
     {
         return Err(DynoxideError::ValidationException(
-            "Scan operation not supported on this index type".to_string(),
+            "Scan operation not supported on this index type.".to_string(),
         ));
     }
     Ok(())

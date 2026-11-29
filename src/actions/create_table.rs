@@ -652,6 +652,13 @@ fn validate_vector_index_list(
             defs,
             &format!("vectorIndexes.{}.member", i + 1),
         )?;
+        // An INCLUDE projection must list its attributes, as a GSI's and an
+        // LSI's must (captured eu-west-2, 2026-11-29, for a vector index on
+        // CreateTable). The same structure check those two get, made after
+        // the index's other checks: its order against them is uncaptured. A
+        // vector index created through UpdateTable is uncaptured too and is
+        // not checked for this.
+        validate_proj_structure(&vix.projection).map_err(ve)?;
     }
 
     // Duplicate index names within the vector list. Names that differ only in
@@ -1695,7 +1702,7 @@ fn validate_proj_structure(p: &Projection) -> std::result::Result<(), String> {
     // Matched on the projection type regardless of whether NonKeyAttributes is
     // present, so the INCLUDE-without-list case (DynamoDB rejects it) is
     // reachable. ALL and KEYS_ONLY must not carry a list; INCLUDE requires a
-    // non-empty one. Reached by both GSI and LSI validation.
+    // non-empty one. Reached by GSI, LSI and vector index validation.
     match &p.projection_type {
         None => Err(
             "One or more parameter values were invalid: Unknown ProjectionType: null".to_string(),

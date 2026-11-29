@@ -260,6 +260,24 @@ The crate moves to `dynoxide-rs` 5.0.0: see Breaking (Rust API).
   those, only the missing table has been captured, in us-east-1 on 13
   November.
 
+- **CreateTable refuses a vector index whose `INCLUDE` projection lists no
+  attributes.** A vector index with `ProjectionType: INCLUDE` and no
+  `NonKeyAttributes` now fails with `One or more parameter values were
+  invalid: ProjectionType is INCLUDE, but NonKeyAttributes is not specified`,
+  the answer a GSI or an LSI already got, and no table is created. It used to
+  be accepted, and DescribeTable gave the projection back as `INCLUDE` with no
+  attributes. Captured against eu-west-2 on 29 November 2026. Adding a vector
+  index through UpdateTable hasn't been captured and is unchanged.
+- **`VectorSearchRequestBytes` is sized on the entries a search returns.** It
+  used to be the size of every entry the search scanned, so it grew with the
+  number of items in the index and took no account of `TopK`: a `TopK` of 1
+  over 25 small items reported 7462. It's now the size of the entries
+  returned, with the same 1,024-byte floor, so that search reports 1024 and a
+  larger `TopK` reports more, as DynamoDB did in eu-west-2 on 29 November
+  2026. Above the floor the figure is still Dynoxide's own. DynamoDB also
+  reported more when a `ProjectionExpression` returned the vector attribute,
+  and Dynoxide's figure doesn't follow that.
+
 ### Changed
 
 #### Breaking (Rust API)
@@ -340,6 +358,21 @@ The next crate release is `dynoxide-rs` 5.0.0.
     error detected: ` lead it lacked. Only Binary was captured. The other
     values ADD can't add to, a string, a BOOL, a NULL and a map, get the same
     lead from the same code.
+
+- **SearchVectors words a comparator other than `=` as DynamoDB now does.**
+  On the SearchSchema's HASH attribute the answer is `SearchConditionExpression
+  must use = on the HASH attribute, not inside OR or NOT; HASH attribute:
+  <name>`. For a range operator on an INLINE_FILTER attribute that isn't a
+  number it is `SearchConditionExpression allows this operator only on Number
+  (N) attributes; operator: <, attribute: <name>, attribute type: S`. Both
+  used to get `Invalid SearchConditionExpression: Invalid comparator used in
+  SearchConditionExpression`, which was DynamoDB's answer until November 2026.
+  Captured on 21 November 2026 in every region that answered. A range operator
+  on a Number INLINE_FILTER attribute is still refused with the old message.
+- **Scan's refusal of a vector index ends with a full stop.** It's now `Scan
+  operation not supported on this index type.`, as Query's already was and as
+  DynamoDB answered in eu-west-2 on 29 November 2026. It had no full stop when
+  first captured, in August 2026.
 - **An `EXISTS(SELECT ...)` statement works in ExecuteTransaction.** Every one
   was refused with `EXISTS can only be used in ExecuteTransaction write
   requests.` A statement such as `EXISTS(SELECT * FROM "t" WHERE pk = ? AND sk

@@ -304,11 +304,16 @@ works against both.
 
 **4. `VectorSearchRequestBytes` is Dynoxide's own number, not AWS's.**
 
-AWS bills a search on whatever data it happened to read, and it does not
-reproduce its own figure between identical calls: five identical searches over
-one unchanged index reported 14214, 13903, 14214, 14214 and 14518. Dynoxide
-reports a stable figure sized on the entries it scanned, using the same unit AWS
-uses.
+AWS does not reproduce its own figure between identical calls: five identical
+searches over one unchanged index reported 14214, 13903, 14214, 14214 and
+14518. Dynoxide reports a stable figure sized on the entries the search
+returns, using the same unit AWS uses.
+
+Two things about the figure do match what AWS reported in eu-west-2 on 29
+November 2026. A search for one small entry in an index of 25 reports the
+1,024-byte floor, and a larger `TopK` reports more. One thing doesn't: AWS
+reported more when a `ProjectionExpression` returned the vector attribute, and
+Dynoxide's figure takes no account of the projection.
 
 *What to do:* use it to compare one search against another within Dynoxide,
 where it is meaningful. Do not compare it to a figure from AWS, and do not
@@ -393,7 +398,7 @@ above.
 
 `SearchVectors` reports `VectorSearchRequestBytes`, and that figure differs from
 AWS by design, as difference 4 above describes. Dynoxide reports a
-deterministic figure sized on the entries the search scanned, using the same
+deterministic figure sized on the entries the search returned, using the same
 measure a write is captured against. So the unit is the captured one, but the
 quantity is still Dynoxide's own and not a figure to compare against AWS. Each
 entry's size is computed once when it is written and stored with it, so asking

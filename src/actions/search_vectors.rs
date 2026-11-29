@@ -529,32 +529,28 @@ pub struct SearchVectorsResponse {
     pub consumed_capacity: Option<crate::types::VectorSearchCapacity>,
 }
 
-/// The billable size of a search: the index entries it scanned, held to the
+/// The billable size of a search: the index entries it returned, held to the
 /// 1KB floor.
 ///
-/// Captured against eu-west-2 on 2026-08-18, real DynamoDB bills this on the
-/// data the search read rather than on the request. The figure moved with the
-/// table's contents and not with the query, and it does not repeat: five
-/// identical searches over one unchanged 512-dimension index reported 14214,
-/// 13903, 14214, 14214 and 14518. There is no figure to match, so this reports
-/// the same quantity deterministically instead.
+/// What is known of DynamoDB's figure (captured eu-west-2, 2026-11-29):
+/// a TopK of 1 over 25 small entries reports exactly 1024.0, so it is not a
+/// sum over the entries an index holds, and a larger TopK reports more. This
+/// follows both. It was also seen to report more when a ProjectionExpression
+/// returns the vector attribute, which this does not follow: the size here is
+/// the stored entry's whatever the projection.
+///
+/// Above the floor the figure is Dynoxide's own. DynamoDB's does not repeat:
+/// five identical searches over one unchanged 512-dimension index reported
+/// 14214, 13903, 14214, 14214 and 14518 (eu-west-2, 2026-08-18), and a
+/// single 1528-byte entry reported 1653. No formula has been fitted to those,
+/// so a figure above the floor is not evidence in a conformance claim.
 ///
 /// The measure is DynamoDB's own item measure over each entry, the same one the
-/// write axis is captured against, summed over the entries the search scanned.
-/// Each entry's size is computed once at write and stored with the row, so this
-/// reads a column rather than rebuilding what it scanned; an earlier cut sized
-/// on the serialised length instead, to avoid parsing every entry, and this
-/// needs neither compromise.
-///
-/// The quantity still diverges from AWS by construction, because AWS does not
-/// reproduce its own, so it is not evidence in a conformance claim. What has
-/// changed is that the unit is now the captured one rather than a stand-in.
-///
-/// A documented divergence in the same class as the equal-score tie break:
-/// deterministic where AWS is not.
-fn search_scanned_bytes(candidates: &[VectorCandidateRow]) -> f64 {
-    let scanned: i64 = candidates.iter().map(|row| row.entry_bytes).sum();
-    crate::types::vector_request_bytes(scanned.max(0) as usize)
+/// write axis is captured against, summed over the entries returned. Each
+/// entry's size is computed once at write and stored with the row, so this
+/// reads a column rather than rebuilding the entry.
+fn search_returned_bytes(returned_entry_bytes: i64) -> f64 {
+    crate::types::vector_request_bytes(returned_entry_bytes.max(0) as usize)
 }
 
 /// One search hit: the projected item and its score as a JSON double.
@@ -580,16 +576,82 @@ fn invalid_search_vector() -> DynoxideError {
     )
 }
 
-/// The captured rejection for a SearchConditionExpression that is not a pure
-/// AND of `=` comparisons. Captured for non-equality comparators on both HASH
-/// and INLINE_FILTER elements; other disallowed shapes (OR, NOT, BETWEEN, IN,
-/// functions, operand pairings without a path and a value) are uncaptured and
-/// adopt the same rejection.
+/// The rejection for a SearchConditionExpression that is not a pure AND of
+/// `=` comparisons. DynamoDB gave it for a non-equality comparator on a HASH
+/// or an INLINE_FILTER element when first captured (eu-west-2, 2026-08-11) and
+/// has since replaced it for the two cases [`other_comparison_error`] words.
+/// The remaining disallowed shapes (OR, NOT, BETWEEN, IN, functions, operand
+/// pairings without a path and a value, `<>`, and a range operator on a
+/// Number INLINE_FILTER element) are uncaptured and keep this rejection.
 fn invalid_comparator() -> DynoxideError {
     DynoxideError::ValidationException(
         "Invalid SearchConditionExpression: Invalid comparator used in SearchConditionExpression"
             .to_string(),
     )
+}
+
+/// One `attribute <op> :value` conjunct of a SearchConditionExpression whose
+/// operator is not `=`. Which rejection it gets depends on the attribute's
+/// place in the index's SearchSchema, so it is held until the index is known.
+struct OtherComparison {
+    /// Resolved top-level attribute name.
+    attr: String,
+    op: CompOp,
+}
+
+/// The rejection for the comparisons that are not `=`, as DynamoDB words them
+/// (captured in every region that answered, 2026-11-21):
+///
+/// - On the HASH element, whatever the operator: the HASH attribute must use
+///   `=`. It is reported ahead of the missing-HASH-condition message.
+/// - A range operator on an INLINE_FILTER element whose declared type is not
+///   Number: the operator, the attribute and its declared type.
+///
+/// Anything else keeps [`invalid_comparator`]. A comparison on the HASH
+/// element is reported ahead of one on an INLINE_FILTER element wherever the
+/// two sit in the expression; that order is uncaptured.
+fn other_comparison_error(
+    others: &[OtherComparison],
+    vix: &crate::types::VectorIndex,
+    attr_defs: &[crate::types::AttributeDefinition],
+) -> Option<DynoxideError> {
+    let first = others.first()?;
+    let hash = hash_attr(vix);
+    if let Some(hash) = hash
+        && others.iter().any(|other| other.attr == hash)
+    {
+        return Some(DynoxideError::ValidationException(format!(
+            "SearchConditionExpression must use = on the HASH attribute, not inside OR or \
+             NOT; HASH attribute: {hash}"
+        )));
+    }
+    let operator = match first.op {
+        CompOp::Lt => "<",
+        CompOp::Le => "<=",
+        CompOp::Gt => ">",
+        CompOp::Ge => ">=",
+        CompOp::Eq | CompOp::Ne => return Some(invalid_comparator()),
+    };
+    let is_inline_filter = vix.search_schema.as_ref().is_some_and(|schema| {
+        schema.iter().any(|element| {
+            element.attribute_name == first.attr
+                && element.search_schema_element_type == "INLINE_FILTER"
+        })
+    });
+    let declared = attr_defs
+        .iter()
+        .find(|def| def.attribute_name == first.attr)
+        .map(|def| scalar_type_str(&def.attribute_type));
+    match declared {
+        Some(declared) if is_inline_filter && declared != "N" => {
+            Some(DynoxideError::ValidationException(format!(
+                "SearchConditionExpression allows this operator only on Number (N) attributes; \
+                 operator: {operator}, attribute: {attr}, attribute type: {declared}",
+                attr = first.attr
+            )))
+        }
+        _ => Some(invalid_comparator()),
+    }
 }
 
 /// One `attribute = :value` conjunct of a SearchConditionExpression.
@@ -608,27 +670,46 @@ struct EqualityPair {
 /// joined by AND are legal, each pairing a document path with a value
 /// reference. Collects the equality pairs and every referenced top-level
 /// attribute name.
+///
+/// A comparison with another operator between a top-level attribute and a
+/// value, both of which resolve, is collected into `others` for
+/// [`other_comparison_error`] to word once the index is known. Every other
+/// disallowed shape is refused here.
 fn collect_equalities(
     expr: &ConditionExpr,
     tracker: &expressions::TrackedExpressionAttributes,
     pairs: &mut Vec<EqualityPair>,
     attrs: &mut Vec<String>,
+    others: &mut Vec<OtherComparison>,
 ) -> Result<()> {
     match expr {
         ConditionExpr::And(left, right) => {
-            collect_equalities(left, tracker, pairs, attrs)?;
-            collect_equalities(right, tracker, pairs, attrs)?;
+            collect_equalities(left, tracker, pairs, attrs, others)?;
+            collect_equalities(right, tracker, pairs, attrs, others)?;
             Ok(())
         }
         ConditionExpr::Comparison { left, op, right } => {
-            if *op != CompOp::Eq {
-                return Err(invalid_comparator());
-            }
             let (path, value_ref) = match (left, right) {
                 (Operand::Path(p), Operand::ValueRef(v))
                 | (Operand::ValueRef(v), Operand::Path(p)) => (p, v),
                 _ => return Err(invalid_comparator()),
             };
+            if *op != CompOp::Eq {
+                let attr = match path.as_slice() {
+                    [PathElement::Attribute(name)] => tracker.resolve_name(name).ok(),
+                    _ => None,
+                };
+                return match (attr, tracker.resolve_value(value_ref)) {
+                    (Some(attr), Ok(_)) => {
+                        others.push(OtherComparison {
+                            attr,
+                            op: op.clone(),
+                        });
+                        Ok(())
+                    }
+                    _ => Err(invalid_comparator()),
+                };
+            }
             let top = match path.first() {
                 Some(PathElement::Attribute(name)) => tracker.resolve_name(name).map_err(|e| {
                     DynoxideError::ValidationException(format!(
@@ -883,7 +964,9 @@ pub async fn execute<S: StorageBackend>(
     // Expression syntax and the equality-only restriction pass run before the
     // table existence check, mirroring the Query family's captured
     // validate-input-first ordering (uncaptured for this operation). Schema
-    // membership needs the index definition and runs after resolution below.
+    // membership needs the index definition and runs after resolution below,
+    // as does the wording of a comparison between an attribute and a value
+    // whose operator is not `=`.
     let tracker = expressions::TrackedExpressionAttributes::new(
         &request.expression_attribute_names,
         &request.expression_attribute_values,
@@ -891,6 +974,7 @@ pub async fn execute<S: StorageBackend>(
 
     let mut pairs: Vec<EqualityPair> = Vec::new();
     let mut referenced_attrs: Vec<String> = Vec::new();
+    let mut other_comparisons: Vec<OtherComparison> = Vec::new();
     let condition = match request.search_condition_expression.as_deref() {
         Some("") => {
             return Err(DynoxideError::ValidationException(
@@ -900,9 +984,9 @@ pub async fn execute<S: StorageBackend>(
         Some(expr_str) => {
             // The parser applies the shared expression size limit; its errors
             // (and undefined `#name` references) carry the operation's prefix
-            // the way FilterExpression errors do on Query. Only the
-            // non-equality comparator string is captured with the prefix; the
-            // rest of the family adopts it.
+            // the way FilterExpression errors do on Query. The prefix was
+            // captured on the generic comparator string alone (eu-west-2,
+            // 2026-08-11); the rest of the family adopts it.
             let parsed = expressions::condition::parse(expr_str).map_err(|e| {
                 DynoxideError::ValidationException(format!(
                     "Invalid SearchConditionExpression: {e}"
@@ -917,7 +1001,13 @@ pub async fn execute<S: StorageBackend>(
                     "Invalid SearchConditionExpression: {e}"
                 ))
             })?;
-            collect_equalities(&parsed, &tracker, &mut pairs, &mut referenced_attrs)?;
+            collect_equalities(
+                &parsed,
+                &tracker,
+                &mut pairs,
+                &mut referenced_attrs,
+                &mut other_comparisons,
+            )?;
             Some(parsed)
         }
         None => None,
@@ -1015,6 +1105,17 @@ pub async fn execute<S: StorageBackend>(
             query_vec.len(),
             vix.dimensions
         )));
+    }
+
+    // A comparison that is not `=`, worded by the attribute's place in the
+    // SearchSchema. It needs the index, so it is checked here, ahead of the
+    // other SearchSchema checks; its order against the checks above is
+    // uncaptured.
+    if !other_comparisons.is_empty() {
+        let attr_defs = parse_attr_defs(&meta)?;
+        if let Some(e) = other_comparison_error(&other_comparisons, vix, &attr_defs) {
+            return Err(e);
+        }
     }
 
     // Every referenced attribute must belong to the SearchSchema. The message
@@ -1184,6 +1285,7 @@ pub async fn execute<S: StorageBackend>(
         .collect();
 
     let mut search_results = Vec::with_capacity(scored.len());
+    let mut returned_entry_bytes: i64 = 0;
     for (score, row) in scored {
         let key = (row.table_pk.clone(), row.table_sk.clone());
         // A row that went between the scoring pass and this read is dropped
@@ -1195,6 +1297,7 @@ pub async fn execute<S: StorageBackend>(
         let Some(item_json) = items.get(&key) else {
             continue;
         };
+        returned_entry_bytes += row.entry_bytes;
         let item: Item = serde_json::from_str(item_json).map_err(|e| {
             DynoxideError::InternalServerError(format!("Bad item JSON in storage: {e}"))
         })?;
@@ -1216,7 +1319,7 @@ pub async fn execute<S: StorageBackend>(
     let consumed_capacity =
         crate::types::capacity_wanted(request.return_consumed_capacity.as_deref()).then(|| {
             crate::types::VectorSearchCapacity {
-                vector_search_request_bytes: search_scanned_bytes(&candidates),
+                vector_search_request_bytes: search_returned_bytes(returned_entry_bytes),
             }
         });
 

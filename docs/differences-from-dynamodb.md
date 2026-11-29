@@ -68,7 +68,8 @@ has each of these in full.
   differently between requests.
 - **Index creation** goes through the same states as on AWS, but not in
   anything like AWS's time.
-- **`VectorSearchRequestBytes`** is Dynoxide's own figure, not AWS's.
+- **`VectorSearchRequestBytes`** above its 1,024-byte floor is Dynoxide's own
+  figure, not AWS's.
 
 [Four things about vector search that will never match AWS](compatibility-summary.md#four-things-about-vector-search-that-will-never-match-aws)
 has the detail.

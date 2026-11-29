@@ -850,6 +850,32 @@ pub(crate) fn mixed_parameters_refusal(
 pub fn validate_expression_params(
     ctx: &ExpressionParamContext<'_>,
 ) -> std::result::Result<Option<HashMap<String, AttributeValue>>, ClassifiedValidationError> {
+    validate_expression_params_wording(ctx, EmptySetWording::NamesItsKey)
+}
+
+/// [`validate_expression_params`] for UpdateItem, which refuses an empty set
+/// among its values in the set's own words on the current layer, with no
+/// `ExpressionAttributeValues contains invalid value` wrapper and no key
+/// (captured eu-west-2 and us-west-2, 2026-11-29).
+pub fn validate_update_expression_params(
+    ctx: &ExpressionParamContext<'_>,
+) -> std::result::Result<Option<HashMap<String, AttributeValue>>, ClassifiedValidationError> {
+    validate_expression_params_wording(ctx, EmptySetWording::Alone)
+}
+
+/// How an empty set among `ExpressionAttributeValues` is refused.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EmptySetWording {
+    /// `ExpressionAttributeValues contains invalid value: ... for key :v`.
+    NamesItsKey,
+    /// The set's own refusal and nothing else, on the current layer.
+    Alone,
+}
+
+fn validate_expression_params_wording(
+    ctx: &ExpressionParamContext<'_>,
+    empty_set: EmptySetWording,
+) -> std::result::Result<Option<HashMap<String, AttributeValue>>, ClassifiedValidationError> {
     let has_expressions = !ctx.expression_params.is_empty();
     let has_names = ctx.expression_attribute_names.is_some();
     // EAV is present if either parsed or raw is Some
@@ -939,7 +965,7 @@ pub fn validate_expression_params(
                 })?;
             // Validate parsed values (NULL:false, empty sets, duplicates, numbers)
             for (key, value) in &parsed {
-                validate_expression_attribute_value(key, value, ctx.layer)?;
+                validate_expression_attribute_value(key, value, ctx.layer, empty_set)?;
             }
             return Ok(Some(parsed));
         }
@@ -959,7 +985,7 @@ pub fn validate_expression_params(
             reject_non_ascii_placeholder("ExpressionAttributeValues", key)?;
         }
         for (key, value) in values {
-            validate_expression_attribute_value(key, value, ctx.layer)?;
+            validate_expression_attribute_value(key, value, ctx.layer, empty_set)?;
         }
     }
 
@@ -977,8 +1003,21 @@ fn validate_expression_attribute_value(
     key: &str,
     value: &AttributeValue,
     layer: crate::validation::ValueLayer,
+    empty_set: EmptySetWording,
 ) -> std::result::Result<(), ClassifiedValidationError> {
     use crate::validation::ValueLayer;
+    // An empty set, in the envelope: named by its key, or in the set's own
+    // words alone where the operation refuses it that way.
+    let empty_set = |refusal: &str| {
+        let refusal = format!("One or more parameter values were invalid: {refusal}");
+        if empty_set == EmptySetWording::Alone && layer == ValueLayer::Current {
+            ClassifiedValidationError::enveloped(refusal)
+        } else {
+            ClassifiedValidationError::enveloped(crate::serde_errors::named_value_refusal(
+                &refusal, key,
+            ))
+        }
+    };
     // Over-deep expression values are rejected up front, before evaluation, with the
     // nesting message real DynamoDB uses (no "contains invalid value" wrapper).
     // PutItem, UpdateItem and DeleteItem wrap it in the envelope (us-east-1 and
@@ -1008,25 +1047,13 @@ fn validate_expression_attribute_value(
             ));
         }
         AttributeValue::SS(set) if set.is_empty() => {
-            return Err(ClassifiedValidationError::enveloped(format!(
-                "ExpressionAttributeValues contains invalid value: \
-                 One or more parameter values were invalid: \
-                 An string set  may not be empty for key {key}"
-            )));
+            return Err(empty_set("An string set  may not be empty"));
         }
         AttributeValue::NS(set) if set.is_empty() => {
-            return Err(ClassifiedValidationError::enveloped(format!(
-                "ExpressionAttributeValues contains invalid value: \
-                 One or more parameter values were invalid: \
-                 An number set  may not be empty for key {key}"
-            )));
+            return Err(empty_set("An number set  may not be empty"));
         }
         AttributeValue::BS(set) if set.is_empty() => {
-            return Err(ClassifiedValidationError::enveloped(format!(
-                "ExpressionAttributeValues contains invalid value: \
-                 One or more parameter values were invalid: \
-                 Binary sets should not be empty for key {key}"
-            )));
+            return Err(empty_set("Binary sets should not be empty"));
         }
         AttributeValue::SS(_) | AttributeValue::BS(_) => {
             if let Some(message) = crate::validation::duplicate_set_message(value, layer) {

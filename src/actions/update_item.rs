@@ -446,7 +446,7 @@ async fn execute_inner<S: StorageBackend>(
             layer,
         };
         // Enveloped families are tagged for the request-validation envelope.
-        helpers::validate_expression_params(&ctx)
+        helpers::validate_update_expression_params(&ctx)
             .map_err(crate::validation::ClassifiedValidationError::into_tagged)?;
     }
 
@@ -545,8 +545,10 @@ async fn execute_inner<S: StorageBackend>(
                         | AttributeValue::L(_)
                 );
                 if !allowed {
+                    // Inside the request-validation envelope (captured for a
+                    // Binary value in eu-west-2 and us-west-2, 2026-11-29).
                     let tn = val.type_name();
-                    return Err(DynoxideError::ValidationException(format!(
+                    return Err(DynoxideError::EnvelopedValidation(format!(
                         "One or more parameter values were invalid: \
                                  ADD action is not supported for the type {tn}"
                     )));

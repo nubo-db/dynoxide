@@ -840,6 +840,8 @@ pub fn apply(
 enum UpdateFailure {
     Path(String),
     Operand(String),
+    /// An ADD whose sum is a number DynamoDB can't hold.
+    Overflow,
 }
 
 impl UpdateFailure {
@@ -847,6 +849,7 @@ impl UpdateFailure {
     fn into_message(self) -> String {
         match self {
             UpdateFailure::Path(message) | UpdateFailure::Operand(message) => message,
+            UpdateFailure::Overflow => NUMBER_OVERFLOW.to_string(),
         }
     }
 }
@@ -856,7 +859,27 @@ fn operand_or_path_error(failure: UpdateFailure) -> String {
     match failure {
         UpdateFailure::Path(message) => message,
         UpdateFailure::Operand(_) => OPERAND_TYPE.to_string(),
+        UpdateFailure::Overflow => NUMBER_OVERFLOW.to_string(),
     }
+}
+
+/// DynamoDB's refusal of a sum it can't hold.
+const NUMBER_OVERFLOW: &str =
+    "Number overflow. Attempting to store a number with magnitude larger than supported range";
+
+/// The result of a SET `+` or `-`, or of an ADD, as the number to store, or
+/// `None` when it needs more than 38 significant digits. DynamoDB calls that
+/// an overflow, as it does a sum past the number range: 38 nines plus 2, by
+/// SET or by ADD (captured eu-west-2 and us-west-2, 2026-11-29). 38 nines
+/// plus 1 is `1` and 38 zeros, one significant digit, and is stored. A sum
+/// past the range itself is refused in the same words when the finished item
+/// is checked.
+fn sum_as_number(total: &bigdecimal::BigDecimal) -> Option<AttributeValue> {
+    let (unscaled, _) = total.normalized().as_bigint_and_exponent();
+    if unscaled.magnitude().to_string().len() > 38 {
+        return None;
+    }
+    Some(AttributeValue::N(format_number(total)))
 }
 
 /// Whether ADD can apply `add_val` to `existing`: a number to a number, a set
@@ -921,8 +944,7 @@ fn evaluate_set_value(
                     use std::str::FromStr;
                     let da = BigDecimal::from_str(a).map_err(|_| format!("Invalid number: {a}"))?;
                     let db = BigDecimal::from_str(b).map_err(|_| format!("Invalid number: {b}"))?;
-                    let result = &da + &db;
-                    Ok(AttributeValue::N(format_number(&result)))
+                    sum_as_number(&(&da + &db)).ok_or_else(|| NUMBER_OVERFLOW.to_string())
                 }
                 _ => Err(OPERAND_TYPE.to_string()),
             }
@@ -936,8 +958,7 @@ fn evaluate_set_value(
                     use std::str::FromStr;
                     let da = BigDecimal::from_str(a).map_err(|_| format!("Invalid number: {a}"))?;
                     let db = BigDecimal::from_str(b).map_err(|_| format!("Invalid number: {b}"))?;
-                    let result = &da - &db;
-                    Ok(AttributeValue::N(format_number(&result)))
+                    sum_as_number(&(&da - &db)).ok_or_else(|| NUMBER_OVERFLOW.to_string())
                 }
                 _ => Err(OPERAND_TYPE.to_string()),
             }
@@ -1007,9 +1028,8 @@ fn apply_add(
                 .map_err(|_| UpdateFailure::Operand(format!("Invalid number: {existing_n}")))?;
             let da = BigDecimal::from_str(add_n)
                 .map_err(|_| UpdateFailure::Operand(format!("Invalid number: {add_n}")))?;
-            let result = &de + &da;
-            set_path(item, path, AttributeValue::N(format_number(&result)))
-                .map_err(UpdateFailure::Path)
+            let sum = sum_as_number(&(&de + &da)).ok_or(UpdateFailure::Overflow)?;
+            set_path(item, path, sum).map_err(UpdateFailure::Path)
         }
         (None, AttributeValue::N(_)) => {
             // Create with the provided value

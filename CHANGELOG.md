@@ -90,7 +90,6 @@ The crate moves to `dynoxide-rs` 5.0.0: see Breaking (Rust API).
   key`, as DynamoDB answered in eu-west-2 and us-west-2 on 29 November 2026.
   A REMOVE, ADD or DELETE of a key attribute is refused the same way, as
   UpdateItem already refuses it.
-
 - **An UpdateExpression is held to more of DynamoDB's grammar.** Four shapes
   that were accepted and applied are now refused with DynamoDB's
   `ValidationException`, in UpdateItem and in the Update of a transaction:
@@ -173,6 +172,20 @@ The next crate release is `dynoxide-rs` 5.0.0.
 - **A DELETE clause with an operand that isn't a set names its own type
   set.** The refusal ended `typeSet: ALLOWED_FOR_ADD_OPERAND`, and now ends
   `typeSet: ALLOWED_FOR_DELETE_OPERAND` as DynamoDB's does.
+- **Three UpdateItem refusals use DynamoDB's words.** All three were refused
+  before, in other words:
+  - a SET `+` or `-`, or an ADD, whose result needs more than 38 significant
+    digits is `Number overflow. Attempting to store a number with magnitude
+    larger than supported range`, where it was `Attempting to store more than
+    38 significant digits in a Number`. A legacy `AttributeUpdates` ADD and
+    the Update of a transaction share the arithmetic and the message.
+  - an empty set among `ExpressionAttributeValues` is `1 validation error
+    detected: One or more parameter values were invalid: An string set  may
+    not be empty` (or the number set and binary set forms), without the
+    `ExpressionAttributeValues contains invalid value: ... for key :e`
+    wrapper.
+  - a legacy `AttributeUpdates` ADD of a value it can't add to, such as a
+    Binary, has the `1 validation error detected: ` lead it lacked.
 
 ## [1.8.2] - 2026-12-03
 

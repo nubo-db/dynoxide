@@ -2524,8 +2524,9 @@ fn test_update_key_null_false_enveloped() {
 
 #[test]
 fn test_update_eav_empty_set_enveloped() {
-    // Empty sets in ExpressionAttributeValues carry the per-key wrapper inside
-    // the envelope, matching PutItem's EAV behaviour.
+    // An empty set in UpdateItem's ExpressionAttributeValues is refused in the
+    // set's own words inside the envelope, with no per-key wrapper (captured
+    // on DynamoDB in eu-west-2 and us-west-2, 2026-11-29).
     let db = make_db();
     create_table(&db, "Tbl");
 
@@ -2541,8 +2542,8 @@ fn test_update_eav_empty_set_enveloped() {
 
     assert_eq!(
         err.to_string(),
-        "1 validation error detected: ExpressionAttributeValues contains invalid value: \
-         One or more parameter values were invalid: An string set  may not be empty for key :v"
+        "1 validation error detected: \
+         One or more parameter values were invalid: An string set  may not be empty"
     );
 }
 

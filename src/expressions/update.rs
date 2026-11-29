@@ -20,6 +20,16 @@ pub struct UpdateExpr {
     pub delete_actions: Vec<DeleteAction>,
 }
 
+impl UpdateExpr {
+    /// Whether every clause is a REMOVE or a DELETE, so the update takes
+    /// things away and has no value of its own to store.
+    pub fn only_takes_away(&self) -> bool {
+        self.set_actions.is_empty()
+            && self.add_actions.is_empty()
+            && !(self.remove_actions.is_empty() && self.delete_actions.is_empty())
+    }
+}
+
 /// A SET action: `path = value_expr`
 #[derive(Debug)]
 pub struct SetAction {

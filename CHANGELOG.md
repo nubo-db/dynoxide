@@ -127,6 +127,15 @@ The next crate release is `dynoxide-rs` 5.0.0.
 
 ### Fixed
 
+- **UpdateItem no longer creates an item when it has nothing to store.** An
+  update made only of REMOVE and DELETE clauses, or only of legacy
+  `AttributeUpdates` DELETE actions, against a key with no item used to write
+  an item holding just the key, with an index entry and a stream record to
+  match. It now writes nothing and returns no `Attributes`, whatever
+  `ReturnValues` asks for. A REMOVE or DELETE through a nested path such as
+  `REMOVE a.b` is accepted on a missing item too, where it was refused as an
+  invalid document path. SET and ADD still create the item. Captured on
+  DynamoDB in eu-west-2 and us-west-2 on 29 November 2026.
 - **A DELETE clause with an operand that isn't a set names its own type
   set.** The refusal ended `typeSet: ALLOWED_FOR_ADD_OPERAND`, and now ends
   `typeSet: ALLOWED_FOR_DELETE_OPERAND` as DynamoDB's does.

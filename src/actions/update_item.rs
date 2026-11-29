@@ -742,236 +742,270 @@ async fn execute_inner<S: StorageBackend>(
     // no torn index. Unconditional because the atomicity guarantee applies to
     // every single-item write. The block captures everything from get_item
     // through the GSI/LSI fan-out and stream record.
-    let (
-        UpdateWorkResult {
-            old_item,
-            item,
-            item_json,
-            size,
-            old_size,
-        },
-        gsi_units,
-        lsi_units,
-        vector_bytes,
-    ) = helpers::with_write_transaction(storage, async {
-        // Fetch existing item (or create empty one for upsert)
-        let existing_json = storage.get_item(meta.data_table(), &pk, &sk).await?;
-        let existing_item: HashMap<String, AttributeValue> = existing_json
-            .as_ref()
-            .and_then(|j| serde_json::from_str(j).ok())
-            .unwrap_or_default();
+    let (work, gsi_units, lsi_units, vector_bytes) =
+        helpers::with_write_transaction(storage, async {
+            // Fetch existing item (or create empty one for upsert)
+            let existing_json = storage.get_item(meta.data_table(), &pk, &sk).await?;
+            let existing_item: HashMap<String, AttributeValue> = existing_json
+                .as_ref()
+                .and_then(|j| serde_json::from_str(j).ok())
+                .unwrap_or_default();
 
-        // Evaluate ConditionExpression against the original existing item BEFORE
-        // populating key attributes for upsert. Otherwise attribute_exists(PK)
-        // would always pass because the key was pre-populated.
-        if let Some(ref cond_expr) = request.condition_expression {
-            let parsed = crate::expressions::condition::parse(cond_expr)
-                .map_err(DynoxideError::ValidationException)?;
-            let result = crate::expressions::condition::evaluate(&parsed, &existing_item, &tracker)
-                .map_err(DynoxideError::ValidationException)?;
-            if !result {
-                let return_item = if request.return_values_on_condition_check_failure.as_deref()
-                    == Some("ALL_OLD")
-                    && existing_json.is_some()
-                {
-                    Some(existing_item.clone())
-                } else {
-                    None
-                };
-                return Err(DynoxideError::ConditionalCheckFailedException(
-                    "The conditional request failed".to_string(),
-                    return_item,
-                ));
+            // Evaluate ConditionExpression against the original existing item BEFORE
+            // populating key attributes for upsert. Otherwise attribute_exists(PK)
+            // would always pass because the key was pre-populated.
+            if let Some(ref cond_expr) = request.condition_expression {
+                let parsed = crate::expressions::condition::parse(cond_expr)
+                    .map_err(DynoxideError::ValidationException)?;
+                let result =
+                    crate::expressions::condition::evaluate(&parsed, &existing_item, &tracker)
+                        .map_err(DynoxideError::ValidationException)?;
+                if !result {
+                    let return_item = if request.return_values_on_condition_check_failure.as_deref()
+                        == Some("ALL_OLD")
+                        && existing_json.is_some()
+                    {
+                        Some(existing_item.clone())
+                    } else {
+                        None
+                    };
+                    return Err(DynoxideError::ConditionalCheckFailedException(
+                        "The conditional request failed".to_string(),
+                        return_item,
+                    ));
+                }
             }
-        }
 
-        // Build mutable item for the update expression.
-        // If item doesn't exist, populate key attributes for upsert.
-        let mut item = existing_item;
-        if existing_json.is_none() {
-            for (k, v) in &request.key {
-                item.insert(k.clone(), v.clone());
-            }
-        }
-
-        // Save old item for ReturnValues
-        let old_item = item.clone();
-
-        // Apply UpdateExpression
-        if let Some(ref update_expr) = request.update_expression {
-            let parsed = crate::expressions::update::parse(update_expr)
+            let parsed_update = request
+                .update_expression
+                .as_deref()
+                .map(crate::expressions::update::parse)
+                .transpose()
                 .map_err(DynoxideError::ValidationException)?;
 
             // A key attribute cannot be the target of any clause.
-            helpers::refuse_key_attribute_targets(
-                &parsed,
-                &key_schema,
-                &request.expression_attribute_names,
-            )?;
+            if let Some(ref parsed) = parsed_update {
+                helpers::refuse_key_attribute_targets(
+                    parsed,
+                    &key_schema,
+                    &request.expression_attribute_names,
+                )?;
+            }
 
-            crate::expressions::update::apply(&mut item, &parsed, &tracker)
-                .map_err(DynoxideError::ValidationException)?;
-        }
+            // With no item under the key, an update made only of REMOVE and DELETE
+            // clauses (or only of legacy DELETE actions) has nothing to store, and
+            // DynamoDB stores nothing: no item, no index entry, no stream record.
+            // There is no document to check a path against either, so a nested
+            // target is accepted here where an item lacking the parent refuses it.
+            // Captured in eu-west-2 and us-west-2, 2026-11-29.
+            if existing_json.is_none() {
+                let stores_nothing = match (&parsed_update, &request.attribute_updates) {
+                    (Some(parsed), _) => parsed.only_takes_away(),
+                    (None, Some(updates)) => {
+                        if let Some(name) = updates
+                            .keys()
+                            .find(|name| key_schema.is_key_attribute(name))
+                        {
+                            return Err(helpers::key_attribute_update_refusal(name));
+                        }
+                        !updates.is_empty() && updates.values().all(|u| u.action == "DELETE")
+                    }
+                    (None, None) => false,
+                };
+                if stores_nothing {
+                    return Ok((None, HashMap::new(), HashMap::new(), HashMap::new()));
+                }
+            }
 
-        // Apply legacy AttributeUpdates (if no UpdateExpression was provided)
-        if request.update_expression.is_none()
-            && let Some(ref updates) = request.attribute_updates
-        {
-            apply_attribute_updates(&mut item, updates, &key_schema)?;
-        }
+            // Build mutable item for the update expression.
+            // If item doesn't exist, populate key attributes for upsert.
+            let mut item = existing_item;
+            if existing_json.is_none() {
+                for (k, v) in &request.key {
+                    item.insert(k.clone(), v.clone());
+                }
+            }
 
-        // Note: unused expression attribute validation already done in pre-validation
-        // block (Tracker 1). Not repeated here: runtime evaluation may skip branches
-        // (e.g., if_not_exists short-circuits) which would cause false positives.
+            // Save old item for ReturnValues
+            let old_item = item.clone();
 
-        // An UpdateExpression that leaves the item nested too deep (a value
-        // written far down an existing path) gets the short nesting message,
-        // bare. Captured us-east-1 and eu-west-2, 2026-10-09.
-        if request.update_expression.is_some() {
-            crate::validation::validate_updated_item_nesting(&item)?;
-        }
+            // Apply UpdateExpression
+            if let Some(ref parsed) = parsed_update {
+                crate::expressions::update::apply(&mut item, parsed, &tracker)
+                    .map_err(DynoxideError::ValidationException)?;
+            }
 
-        // Validate attribute values after update expression applied. This
-        // checks the post-update item, not the request, so its errors stay
-        // bare: plain `?` converts through the untagged From impl. Do not
-        // route it through into_tagged even though the messages match the
-        // tagged request-time families byte for byte.
-        crate::validation::validate_item_attribute_values(&item)?;
-        crate::validation::normalize_item_sets(&mut item);
+            // Apply legacy AttributeUpdates (if no UpdateExpression was provided)
+            if request.update_expression.is_none()
+                && let Some(ref updates) = request.attribute_updates
+            {
+                apply_attribute_updates(&mut item, updates, &key_schema)?;
+            }
 
-        // Reject an index key set to an invalid value, before the fan-out so the
-        // error surfaces. Checks only what this update changed (see the helper).
-        helpers::validate_updated_index_keys(&old_item, &item, &meta)?;
+            // Note: unused expression attribute validation already done in pre-validation
+            // block (Tracker 1). Not repeated here: runtime evaluation may skip branches
+            // (e.g., if_not_exists short-circuits) which would cause false positives.
 
-        // The finished item is held to the limit as well as the request charge
-        // checked before the transaction. The charge binds while the statement
-        // carries more than it adds to the item; once the stored item holds
-        // enough besides, the item's own size does.
-        if types::item_size(&item) > types::MAX_ITEM_SIZE {
-            return Err(DynoxideError::ValidationException(
-                "Item size to update has exceeded the maximum allowed size".to_string(),
-            ));
-        }
+            // An UpdateExpression that leaves the item nested too deep (a value
+            // written far down an existing path) gets the short nesting message,
+            // bare. Captured us-east-1 and eu-west-2, 2026-10-09.
+            if request.update_expression.is_some() {
+                crate::validation::validate_updated_item_nesting(&item)?;
+            }
 
-        // What the row records and the write is charged: the billed size, with
-        // a vector attribute at 4 bytes per dimension. The limit above sizes it
-        // by its numbers, as DynamoDB does.
-        let vector_defs = super::vector_index::parse_vector_defs(&meta)?;
-        let size = types::billed_item_size(&item, &vector_defs);
+            // Validate attribute values after update expression applied. This
+            // checks the post-update item, not the request, so its errors stay
+            // bare: plain `?` converts through the untagged From impl. Do not
+            // route it through into_tagged even though the messages match the
+            // tagged request-time families byte for byte.
+            crate::validation::validate_item_attribute_values(&item)?;
+            crate::validation::normalize_item_sets(&mut item);
 
-        // Serialize and store
-        let item_json = serde_json::to_string(&item)
-            .map_err(|e| DynoxideError::InternalServerError(e.to_string()))?;
-        let hash_prefix = request
-            .key
-            .get(&key_schema.partition_key)
-            .map(crate::storage::compute_hash_prefix)
-            .unwrap_or_default();
-        storage
-            .put_item_with_hash(meta.data_table(), &pk, &sk, &item_json, size, &hash_prefix)
+            // Reject an index key set to an invalid value, before the fan-out so the
+            // error surfaces. Checks only what this update changed (see the helper).
+            helpers::validate_updated_index_keys(&old_item, &item, &meta)?;
+
+            // The finished item is held to the limit as well as the request charge
+            // checked before the transaction. The charge binds while the statement
+            // carries more than it adds to the item; once the stored item holds
+            // enough besides, the item's own size does.
+            if types::item_size(&item) > types::MAX_ITEM_SIZE {
+                return Err(DynoxideError::ValidationException(
+                    "Item size to update has exceeded the maximum allowed size".to_string(),
+                ));
+            }
+
+            // What the row records and the write is charged: the billed size, with
+            // a vector attribute at 4 bytes per dimension. The limit above sizes it
+            // by its numbers, as DynamoDB does.
+            let vector_defs = super::vector_index::parse_vector_defs(&meta)?;
+            let size = types::billed_item_size(&item, &vector_defs);
+
+            // Serialize and store
+            let item_json = serde_json::to_string(&item)
+                .map_err(|e| DynoxideError::InternalServerError(e.to_string()))?;
+            let hash_prefix = request
+                .key
+                .get(&key_schema.partition_key)
+                .map(crate::storage::compute_hash_prefix)
+                .unwrap_or_default();
+            storage
+                .put_item_with_hash(meta.data_table(), &pk, &sk, &item_json, size, &hash_prefix)
+                .await?;
+
+            // `old_item` is cloned after the key attributes are injected for the
+            // upsert case, so on a create-through-update it is a `{pk, sk}` image
+            // rather than an absent one. The index delta has to see genuine absence,
+            // so gate on whether a row was actually read back.
+            let prior_image = existing_json.is_some().then_some(&old_item);
+            let old_size = prior_image.map(|old| types::billed_item_size(old, &vector_defs));
+
+            let target = super::gsi::IndexWrite {
+                meta: &meta,
+                pk: &pk,
+                sk: &sk,
+                pk_attr: &key_schema.partition_key,
+                sk_attr: key_schema.sort_key.as_deref(),
+                old_item: prior_image,
+                capacity_mode: request.return_consumed_capacity.as_deref(),
+            };
+
+            // Maintain GSI tables (inside the transaction)
+            let gsi_units =
+                super::gsi::maintain_gsis_after_write(storage, &meta, &target, &item).await?;
+
+            // Maintain LSI tables (inside the transaction)
+            let lsi_units =
+                super::lsi::maintain_lsis_after_write(storage, &meta, &target, &item).await?;
+
+            // Maintain vector index shadow tables (inside the transaction). A
+            // REMOVE of the vector attribute derives no row, so this de-indexes
+            // the item; restoring the attribute re-indexes it.
+            let vector_bytes = super::vector_index::maintain_vector_indexes_after_write(
+                storage, &meta, &target, &item,
+            )
             .await?;
 
-        // `old_item` is cloned after the key attributes are injected for the
-        // upsert case, so on a create-through-update it is a `{pk, sk}` image
-        // rather than an absent one. The index delta has to see genuine absence,
-        // so gate on whether a row was actually read back.
-        let prior_image = existing_json.is_some().then_some(&old_item);
-        let old_size = prior_image.map(|old| types::billed_item_size(old, &vector_defs));
+            // Record stream event (inside the transaction)
+            crate::streams::record_stream_event(storage, &meta, prior_image, Some(&item)).await?;
 
-        let target = super::gsi::IndexWrite {
-            meta: &meta,
-            pk: &pk,
-            sk: &sk,
-            pk_attr: &key_schema.partition_key,
-            sk_attr: key_schema.sort_key.as_deref(),
-            old_item: prior_image,
-            capacity_mode: request.return_consumed_capacity.as_deref(),
-        };
-
-        // Maintain GSI tables (inside the transaction)
-        let gsi_units =
-            super::gsi::maintain_gsis_after_write(storage, &meta, &target, &item).await?;
-
-        // Maintain LSI tables (inside the transaction)
-        let lsi_units =
-            super::lsi::maintain_lsis_after_write(storage, &meta, &target, &item).await?;
-
-        // Maintain vector index shadow tables (inside the transaction). A
-        // REMOVE of the vector attribute derives no row, so this de-indexes
-        // the item; restoring the attribute re-indexes it.
-        let vector_bytes = super::vector_index::maintain_vector_indexes_after_write(
-            storage, &meta, &target, &item,
-        )
+            Ok((
+                Some(UpdateWorkResult {
+                    old_item,
+                    item,
+                    item_json,
+                    size,
+                    old_size,
+                }),
+                gsi_units,
+                lsi_units,
+                vector_bytes,
+            ))
+        })
         .await?;
 
-        // Record stream event (inside the transaction)
-        crate::streams::record_stream_event(storage, &meta, prior_image, Some(&item)).await?;
-
-        Ok((
-            UpdateWorkResult {
-                old_item,
-                item,
-                item_json,
-                size,
-                old_size,
-            },
-            gsi_units,
-            lsi_units,
-            vector_bytes,
-        ))
-    })
-    .await?;
-
-    // Handle ReturnValues
+    // Handle ReturnValues. An update that stored nothing has no image to
+    // return, old or new.
     let return_values = request.return_values.as_deref().unwrap_or("NONE");
-    let attributes = match return_values.to_uppercase().as_str() {
-        // An update that creates its item has no old image, even though
-        // `old_item` already holds the key attributes it was seeded with.
-        "ALL_OLD" => old_size.is_some().then_some(old_item),
-        "ALL_NEW" => Some(item),
-        "UPDATED_OLD" => {
-            if let Some(ref update_expr) = request.update_expression {
-                // Expression-based: extract only the attributes targeted by the expression.
-                let parsed = crate::expressions::update::parse(update_expr)
-                    .map_err(DynoxideError::ValidationException)?;
-                omit_if_empty(extract_updated_attrs(
-                    &old_item,
-                    &parsed,
-                    &request.expression_attribute_names,
-                ))
-            } else {
-                // Legacy AttributeUpdates: extract the named attributes from the old item.
-                legacy_attr_names
-                    .as_ref()
-                    .map(|names| extract_named_attrs(&old_item, names))
-                    .and_then(omit_if_empty)
+    let written_sizes = work.as_ref().map(|work| (work.old_size, work.size));
+    let attributes = match work {
+        None => None,
+        Some(UpdateWorkResult {
+            old_item,
+            item,
+            item_json,
+            old_size,
+            ..
+        }) => match return_values.to_uppercase().as_str() {
+            // An update that creates its item has no old image, even though
+            // `old_item` already holds the key attributes it was seeded with.
+            "ALL_OLD" => old_size.is_some().then_some(old_item),
+            "ALL_NEW" => Some(item),
+            "UPDATED_OLD" => {
+                if let Some(ref update_expr) = request.update_expression {
+                    // Expression-based: extract only the attributes targeted by the expression.
+                    let parsed = crate::expressions::update::parse(update_expr)
+                        .map_err(DynoxideError::ValidationException)?;
+                    omit_if_empty(extract_updated_attrs(
+                        &old_item,
+                        &parsed,
+                        &request.expression_attribute_names,
+                    ))
+                } else {
+                    // Legacy AttributeUpdates: extract the named attributes from the old item.
+                    legacy_attr_names
+                        .as_ref()
+                        .map(|names| extract_named_attrs(&old_item, names))
+                        .and_then(omit_if_empty)
+                }
             }
-        }
-        "UPDATED_NEW" => {
-            if let Some(ref update_expr) = request.update_expression {
-                // Expression-based: extract only the attributes targeted by the expression.
-                let parsed = crate::expressions::update::parse(update_expr)
-                    .map_err(DynoxideError::ValidationException)?;
-                let new_item: HashMap<String, AttributeValue> = serde_json::from_str(&item_json)
-                    .map_err(|e| DynoxideError::InternalServerError(e.to_string()))?;
-                omit_if_empty(extract_updated_attrs(
-                    &new_item,
-                    &parsed,
-                    &request.expression_attribute_names,
-                ))
-            } else {
-                // Legacy AttributeUpdates: extract the named attributes from the new item.
-                legacy_attr_names
-                    .as_ref()
-                    .map(|names| {
-                        let new_item: HashMap<String, AttributeValue> =
-                            serde_json::from_str(&item_json).unwrap_or_default();
-                        extract_named_attrs(&new_item, names)
-                    })
-                    .and_then(omit_if_empty)
+            "UPDATED_NEW" => {
+                if let Some(ref update_expr) = request.update_expression {
+                    // Expression-based: extract only the attributes targeted by the expression.
+                    let parsed = crate::expressions::update::parse(update_expr)
+                        .map_err(DynoxideError::ValidationException)?;
+                    let new_item: HashMap<String, AttributeValue> =
+                        serde_json::from_str(&item_json)
+                            .map_err(|e| DynoxideError::InternalServerError(e.to_string()))?;
+                    omit_if_empty(extract_updated_attrs(
+                        &new_item,
+                        &parsed,
+                        &request.expression_attribute_names,
+                    ))
+                } else {
+                    // Legacy AttributeUpdates: extract the named attributes from the new item.
+                    legacy_attr_names
+                        .as_ref()
+                        .map(|names| {
+                            let new_item: HashMap<String, AttributeValue> =
+                                serde_json::from_str(&item_json).unwrap_or_default();
+                            extract_named_attrs(&new_item, names)
+                        })
+                        .and_then(omit_if_empty)
+                }
             }
-        }
-        _ => None, // "NONE" or default
+            _ => None, // "NONE" or default
+        },
     };
 
     // Build item collection metrics (only for tables with LSIs)
@@ -990,7 +1024,12 @@ async fn execute_inner<S: StorageBackend>(
 
     let consumed_capacity = types::consumed_capacity_with_vector_indexes(
         &request.table_name,
-        types::table_write_capacity_units(old_size, Some(size)),
+        // An update that stored nothing is charged the one-unit minimum, as a
+        // DeleteItem that finds no item is.
+        match written_sizes {
+            Some((old_size, size)) => types::table_write_capacity_units(old_size, Some(size)),
+            None => types::table_write_capacity_units(None, None),
+        },
         &gsi_units,
         &lsi_units,
         &vector_bytes,

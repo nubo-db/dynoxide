@@ -366,6 +366,9 @@ async fn execute_inner<S: StorageBackend>(
     let meta = helpers::require_table_for_item_op(storage, &request.table_name).await?;
     let key_schema = helpers::parse_key_schema(&meta)?;
 
+    // A condition present from here on with none in the request was written
+    // from `Expected`, and is read without an expression's limits.
+    let generated_condition = request.condition_expression.is_none();
     // Convert legacy Expected parameter to ConditionExpression if no expression is set
     if let Some(ref expected) = expected
         && !expected.is_empty()
@@ -416,7 +419,8 @@ async fn execute_inner<S: StorageBackend>(
     // Pre-register all expression references statically so check_unused sees
     // every :value and #name, even those in short-circuited AND/OR branches.
     if let Some(ref cond_expr) = request.condition_expression
-        && let Ok(parsed) = crate::expressions::condition::parse(cond_expr)
+        && let Ok(parsed) =
+            crate::expressions::condition::parse_text(cond_expr, generated_condition)
     {
         tracker.track_condition_expr(&parsed);
     }
@@ -437,8 +441,9 @@ async fn execute_inner<S: StorageBackend>(
                     .unwrap_or_default();
 
                 if let Some(ref cond_expr) = request.condition_expression {
-                    let parsed = crate::expressions::condition::parse(cond_expr)
-                        .map_err(DynoxideError::ValidationException)?;
+                    let parsed =
+                        crate::expressions::condition::parse_text(cond_expr, generated_condition)
+                            .map_err(DynoxideError::ValidationException)?;
                     let result =
                         crate::expressions::condition::evaluate(&parsed, &existing_item, &tracker)
                             .map_err(DynoxideError::ValidationException)?;

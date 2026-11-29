@@ -543,6 +543,7 @@ async fn execute_by_name<S: StorageBackend>(
             filter: request.filter_expression.as_deref(),
             key_condition: request.key_condition_expression.as_deref(),
             projection: request.projection_expression.as_deref(),
+            ..Default::default()
         },
     )?;
 
@@ -618,6 +619,9 @@ async fn execute_by_name<S: StorageBackend>(
         expr_names.extend(converted.attribute_names);
     }
 
+    // A filter present from here on with none in the request was written
+    // from `QueryFilter`, and is read without an expression's limits.
+    let generated_filter = request.filter_expression.is_none();
     // Convert legacy QueryFilter to FilterExpression if no expression is set
     let query_filter: Option<HashMap<String, helpers::FilterCondition>> =
         match request.query_filter.as_ref() {
@@ -998,7 +1002,7 @@ async fn execute_by_name<S: StorageBackend>(
     let filter_expr = request
         .filter_expression
         .as_ref()
-        .map(|expr| expressions::condition::parse(expr))
+        .map(|expr| expressions::condition::parse_text(expr, generated_filter))
         .transpose()
         .map_err(DynoxideError::ValidationException)?;
 

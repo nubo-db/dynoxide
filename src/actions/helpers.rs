@@ -1666,7 +1666,7 @@ pub fn convert_expected_to_condition(
     }
 
     Ok(ConvertedCondition {
-        expression: parts.join(joiner),
+        expression: join_legacy_conditions(&parts, joiner),
         attribute_values: values,
         attribute_names: names,
     })
@@ -1896,6 +1896,9 @@ pub struct ConvertedCondition {
 #[derive(Default, Clone, Copy)]
 pub(crate) struct ReadExpressions<'a> {
     pub filter: Option<&'a str>,
+    /// The filter is text written from a legacy `ScanFilter`, not the
+    /// caller's expression.
+    pub generated_filter: bool,
     pub key_condition: Option<&'a str>,
     pub projection: Option<&'a str>,
 }
@@ -1927,7 +1930,7 @@ pub(crate) fn validate_read_expressions(
     if let Some(Ok(filter)) = expressions
         .filter
         .filter(|fe| !fe.is_empty())
-        .map(condition::parse)
+        .map(|fe| condition::parse_text(fe, expressions.generated_filter))
     {
         tracker.track_condition_expr(&filter);
         if let Some(err) = undefined_value("FilterExpression") {
@@ -2132,10 +2135,29 @@ pub fn convert_filter_conditions(
     }
 
     Ok(ConvertedCondition {
-        expression: parts.join(joiner),
+        expression: join_legacy_conditions(&parts, joiner),
         attribute_values: values,
         attribute_names: names,
     })
+}
+
+/// The conditions of a legacy filter joined into one expression.
+///
+/// A plain `a AND b AND c ...` is read as a chain as deep as it is long, and
+/// a legacy filter may name thousands of attributes, so past a few conditions
+/// the two halves are grouped: the expression is then only as deep as the
+/// logarithm of its length, whatever the request holds.
+fn join_legacy_conditions(parts: &[String], joiner: &str) -> String {
+    const PLAIN: usize = 16;
+    if parts.len() <= PLAIN {
+        return parts.join(joiner);
+    }
+    let (left, right) = parts.split_at(parts.len() / 2);
+    format!(
+        "({}){joiner}({})",
+        join_legacy_conditions(left, joiner),
+        join_legacy_conditions(right, joiner)
+    )
 }
 
 /// Name each value of a legacy condition as an expression value,

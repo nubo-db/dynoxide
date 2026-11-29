@@ -468,6 +468,11 @@ async fn execute_by_name<S: StorageBackend>(
     };
     crate::value_nesting::check_scan_start_key(exclusive_start_key.as_ref())?;
 
+    // A filter present from here on with none in the request was written
+    // from `ScanFilter`. It is not the caller's expression, so nothing below
+    // holds it to an expression's limits or words a fault as a
+    // FilterExpression's.
+    let generated_filter = request.filter_expression.is_none();
     // Convert legacy ScanFilter to FilterExpression if no expression is set
     let scan_filter: Option<HashMap<String, helpers::FilterCondition>> =
         match request.scan_filter.as_ref() {
@@ -511,7 +516,7 @@ async fn execute_by_name<S: StorageBackend>(
                     "Invalid FilterExpression: The expression can not be empty;".to_string(),
                 ));
             }
-        } else {
+        } else if !generated_filter {
             // A Scan is the one FilterExpression whose size message still
             // carries the figure in us-east-1, so it is checked here first.
             expressions::check_expression_size_with_figure(filter_expr_str).map_err(|e| {
@@ -599,6 +604,7 @@ async fn execute_by_name<S: StorageBackend>(
         &request.expression_attribute_values,
         helpers::ReadExpressions {
             filter: request.filter_expression.as_deref(),
+            generated_filter,
             projection: request.projection_expression.as_deref(),
             ..Default::default()
         },
@@ -775,7 +781,7 @@ async fn execute_by_name<S: StorageBackend>(
     let filter_expr = request
         .filter_expression
         .as_ref()
-        .map(|expr| expressions::condition::parse(expr))
+        .map(|expr| expressions::condition::parse_text(expr, generated_filter))
         .transpose()
         .map_err(DynoxideError::ValidationException)?;
 

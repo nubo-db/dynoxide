@@ -357,6 +357,9 @@ async fn execute_inner<S: StorageBackend>(
         })?;
     }
 
+    // A condition present from here on with none in the request was written
+    // from `Expected`, and is read without an expression's limits.
+    let generated_condition = request.condition_expression.is_none();
     // Validate the legacy Expected parameter BEFORE checking table existence,
     // then convert it to a ConditionExpression. Both steps read the same map,
     // so it is deserialised once rather than once per step.
@@ -408,7 +411,8 @@ async fn execute_inner<S: StorageBackend>(
     // Pre-register all expression references statically so check_unused sees
     // every :value and #name, even those in short-circuited AND/OR branches.
     if let Some(ref cond_expr) = request.condition_expression
-        && let Ok(parsed) = crate::expressions::condition::parse(cond_expr)
+        && let Ok(parsed) =
+            crate::expressions::condition::parse_text(cond_expr, generated_condition)
     {
         tracker.track_condition_expr(&parsed);
     }
@@ -427,8 +431,9 @@ async fn execute_inner<S: StorageBackend>(
                     .and_then(|j| serde_json::from_str(j).ok())
                     .unwrap_or_default();
 
-                let parsed = crate::expressions::condition::parse(cond_expr)
-                    .map_err(DynoxideError::ValidationException)?;
+                let parsed =
+                    crate::expressions::condition::parse_text(cond_expr, generated_condition)
+                        .map_err(DynoxideError::ValidationException)?;
                 let result =
                     crate::expressions::condition::evaluate(&parsed, &existing_item, &tracker)
                         .map_err(DynoxideError::ValidationException)?;

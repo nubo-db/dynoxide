@@ -85,6 +85,22 @@ pub fn parse(expr: &str) -> Result<ConditionExpr, String> {
     parse_tokens(expr, tokens)
 }
 
+/// Parse a condition that is either the caller's own expression
+/// (`generated` false, read by [`parse`]) or text Dynoxide wrote from a legacy
+/// condition: `ScanFilter`, `QueryFilter` or `Expected`.
+///
+/// The limits on an expression belong to what a caller writes. A legacy
+/// condition is not an expression in DynamoDB, which runs a `ScanFilter` IN
+/// with 27,500 values (captured on DynamoDB in eu-west-2, 2026-11-29), so the
+/// text standing in for one is read without them.
+pub(crate) fn parse_text(expr: &str, generated: bool) -> Result<ConditionExpr, String> {
+    if !generated {
+        return parse(expr);
+    }
+    let tokens = tokenize(expr).map_err(|e| tokenizer_syntax_error(expr, &e))?;
+    parse_tokens(expr, tokens)
+}
+
 /// The grammar error DynamoDB would report for `expr`, if it has one: a
 /// `Syntax error; token: ..., near: ...` or an unknown function name. Size,
 /// redundant parentheses, reserved words and everything that needs the

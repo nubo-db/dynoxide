@@ -842,11 +842,12 @@ pub async fn execute<S: StorageBackend>(
     let mut billed_cumulative_size = 0usize;
 
     for (_pk, _sk, item_json) in &rows {
-        // The page ends on the item that took the data read past 1MB, as
-        // DynamoDB's does (captured eu-west-2 and us-west-2, 2026-11-29). The
-        // row behind it stops the walk before it is read, so it counts toward
+        // The page ends on the item that took the data read to 1MB, as
+        // DynamoDB's does (captured eu-west-2 and us-west-2, 2026-11-29; the
+        // exact byte was captured on Query and is extended to Scan). The row
+        // behind it stops the walk before it is read, so it counts toward
         // neither ScannedCount nor the charge.
-        if cumulative_size > MAX_RESPONSE_SIZE {
+        if cumulative_size >= MAX_RESPONSE_SIZE {
             break;
         }
 
@@ -897,10 +898,10 @@ pub async fn execute<S: StorageBackend>(
         items.len()
     };
 
-    // Determine LastEvaluatedKey. A Scan that passed 1MB hands one back even
-    // when the item that crossed was the last in the table, and the Scan after
-    // it comes back empty (captured eu-west-2 and us-west-2, 2026-11-29).
-    let truncated_by_size = cumulative_size > MAX_RESPONSE_SIZE;
+    // Determine LastEvaluatedKey. A Scan that reached 1MB hands one back even
+    // when the item that took it there was the last in the table, and the Scan
+    // after it comes back empty (captured eu-west-2 and us-west-2, 2026-11-29).
+    let truncated_by_size = cumulative_size >= MAX_RESPONSE_SIZE;
     let has_more = truncated_by_size
         || (request.limit.is_some() && scanned_count >= request.limit.unwrap_or(usize::MAX));
 

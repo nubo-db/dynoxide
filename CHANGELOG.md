@@ -61,22 +61,26 @@ The crate moves to `dynoxide-rs` 5.0.0: see Breaking (Rust API).
   opened writable once. [installation.md](docs/installation.md#upgrading-to-190)
   has the upgrade steps.
 
-- **A Query or Scan page cut by the 1 MB limit ends on the item that took it
-  past 1 MB.** The page used to stop one item short while `ScannedCount` still
+- **A Query or Scan page cut by the 1 MB limit ends on the item that takes it
+  to 1 MB.** The page used to stop one item short while `ScannedCount` still
   counted that item, so an unfiltered page reported a `ScannedCount` one above
   its `Count` and the counts summed over every page came to more than the
-  items read. The item is now the last on the page, as on DynamoDB: it is
-  returned, counted once, charged for in `ConsumedCapacity`, and its key is
-  the `LastEvaluatedKey`. Twenty-five items of 51,217 bytes give a first page
-  of 21 where they gave 20. A filter, a projection and `Select: COUNT` leave
-  the cut where it is, and index reads page the same way. A Scan whose last
-  item is the one that crossed returns a `LastEvaluatedKey` and the next Scan
-  comes back empty, as DynamoDB's does. A Query in that position returns none:
-  DynamoDB gives both answers there, and
+  items read. The item that brings the data read to 1,048,576 bytes or more is
+  now the last on the page, as on DynamoDB: it is returned, counted once,
+  charged for in `ConsumedCapacity`, and its key is the `LastEvaluatedKey`.
+  Twenty-five items of 51,217 bytes give a first page of 21 where they gave
+  20. A filter, a projection and `Select: COUNT` leave the cut where it is,
+  and a global secondary index projecting every attribute pages as its table
+  does. A Scan whose last item is the one that reached 1 MB returns a
+  `LastEvaluatedKey` and the next Scan comes back empty, as DynamoDB's does. A
+  Query in that position returns none: DynamoDB gives both answers there, and
   [the compatibility summary](docs/compatibility-summary.md#where-aws-answers-the-same-request-differently)
-  has the captures. A Query of a local secondary index with
+  has the captures. Captured in eu-west-2 and us-west-2 on 2026-11-29. Three
+  things follow the same rule without a capture of their own: the exact byte
+  on a Scan, a page cut on a local secondary index, and the capacity charged
+  for a Scan page cut by size. A Query of a local secondary index with
   `Select: ALL_ATTRIBUTES` also stops charging for the row behind the page.
-  Captured in eu-west-2 and us-west-2 on 2026-11-29. (#347)
+  (#347)
 
 ### Changed
 

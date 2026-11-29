@@ -1028,12 +1028,13 @@ pub async fn execute<S: StorageBackend>(
     let mut billed_cumulative_size = 0usize;
 
     for (_pk, _sk, item_json) in &rows {
-        // The page ends on the item that took the data read past 1MB, as
-        // DynamoDB's does (captured eu-west-2 and us-west-2, 2026-11-29). The
-        // row behind it stops the walk before it is read, so it counts toward
+        // The page ends on the item that took the data read to 1MB, as
+        // DynamoDB's does: a run of exactly 1,048,576 bytes ended the page
+        // there (captured eu-west-2 and us-west-2, 2026-11-29). The row
+        // behind it stops the walk before it is read, so it counts toward
         // neither ScannedCount nor the charge, and a page whose last row is
-        // the one that crossed is not cut at all.
-        if cumulative_size > MAX_RESPONSE_SIZE {
+        // the one that reached 1MB is not cut at all.
+        if cumulative_size >= MAX_RESPONSE_SIZE {
             truncated_by_size = true;
             break;
         }
@@ -1118,9 +1119,9 @@ pub async fn execute<S: StorageBackend>(
     };
 
     // Determine LastEvaluatedKey
-    // We return LEK if: the page passed 1MB with a row still behind it, or we
+    // We return LEK if: the page reached 1MB with a row still behind it, or we
     // hit the Limit and, for a read that looked one row ahead, that row
-    // exists. When the item that crossed 1MB was the read's last, DynamoDB
+    // exists. When the item that reached 1MB was the read's last, DynamoDB
     // handed back a key for some partitions and none for others; eu-west-2
     // gave none for most, so there is none here (captured eu-west-2 and
     // us-west-2, 2026-11-29). A table with no sort

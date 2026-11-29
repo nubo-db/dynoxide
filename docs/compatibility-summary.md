@@ -578,9 +578,9 @@ and us-east-1 on 2026-11-06, 2026-11-13 and 2026-11-14):
   had: no `NextToken` when the page ends on the last of a set of sort keys or
   on a range's closed bound, and an empty page after it otherwise.
 
-A page that ends because the data read passed 1 MB ends on the item that took
-it past, and carries a `LastEvaluatedKey` when an item is waiting behind it.
-When the item that crossed 1 MB is the last one there is (captured in eu-west-2
+A page that ends because the data read reached 1 MB ends on the item that took
+it there, and carries a `LastEvaluatedKey` when an item is waiting behind it.
+When the item that reached 1 MB is the last one there is (captured in eu-west-2
 and us-west-2 on 2026-11-29):
 
 - A Scan returns a `LastEvaluatedKey` anyway, on AWS and on Dynoxide, and the
@@ -590,10 +590,14 @@ and us-west-2 on 2026-11-29):
   partitions of four and us-west-2 gave one for three of four. Dynoxide returns
   none.
 
-AWS doesn't cut at a fixed byte either: the same items under two partition keys
-of one table were cut up to about 10 KB short of 1,048,576 bytes. Dynoxide ends
-the page once the items read pass 1,048,576 bytes, so a page can run up to
-about 10 KB further than AWS's before it ends.
+AWS doesn't cut at a fixed byte either. Measured in item size, a Query page
+ended when the items read reached 1,048,576 bytes at the latest, and often
+sooner: the same items under two partition keys of one table were cut about
+7 KB apart, and a partition of 250 items was cut about 10 KB short. Dynoxide
+always ends the page when the items read reach 1,048,576 bytes. Its running
+total can go up to about 10 KB further than AWS's before the cut, so a Dynoxide
+page can hold one whole item more than AWS's, or several when the items are
+small, and it is charged for them.
 
 *What to do:* page until `LastEvaluatedKey` is absent, and treat an empty page
 as the end.

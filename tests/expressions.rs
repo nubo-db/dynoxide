@@ -1163,11 +1163,12 @@ fn test_update_updated_new_remove_omits_attributes() {
     );
 }
 
-/// #36 regression guard: a SET targeting a list index must not mislocate the
-/// element or drop its siblings under UPDATED_NEW. `insert_at_path` rebuilds a
-/// list from index 0, so indexed targets fall back to the whole list attribute.
+/// A SET targeting a list index returns only the element it set under
+/// UPDATED_NEW, as a one-element list, and leaves the untouched siblings out
+/// (captured on DynamoDB in eu-west-2 and us-west-2, 2026-11-29). The item
+/// itself keeps every element in place.
 #[test]
-fn test_update_updated_new_list_index_keeps_siblings() {
+fn test_update_updated_new_list_index_returns_only_the_set_element() {
     let db = make_db();
     create_table(&db, "Tbl");
 
@@ -1200,16 +1201,10 @@ fn test_update_updated_new_list_index_keeps_siblings() {
     let attrs = resp.attributes.unwrap();
     match &attrs["list"] {
         AttributeValue::L(items) => {
-            // The full updated list comes back, element at index 2 replaced, the
-            // preceding elements preserved in place. Never a length-1 list.
             assert_eq!(
                 items,
-                &vec![
-                    AttributeValue::S("a".into()),
-                    AttributeValue::S("b".into()),
-                    AttributeValue::S("z".into()),
-                ],
-                "indexed SET must not collapse the list to its changed element"
+                &vec![AttributeValue::S("z".into())],
+                "an indexed SET returns the element it set and nothing else"
             );
         }
         other => panic!("expected list to be a list, got {other:?}"),

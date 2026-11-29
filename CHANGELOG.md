@@ -136,6 +136,15 @@ The next crate release is `dynoxide-rs` 5.0.0.
   `REMOVE a.b` is accepted on a missing item too, where it was refused as an
   invalid document path. SET and ADD still create the item. Captured on
   DynamoDB in eu-west-2 and us-west-2 on 29 November 2026.
+- **`ReturnValues` UPDATED_OLD and UPDATED_NEW return only the list elements
+  an update touched.** `SET l[1] = :v` used to return the whole of `l`. It now
+  returns a one-element list, and the elements of several clauses come back
+  packed together in index order, with only the addressed children of a map
+  inside a list element. Each target is read at the index the expression
+  wrote, so a SET past the end of the list, which appends, returns nothing,
+  and a REMOVE returns under UPDATED_NEW the element that moved into the
+  index it named. Captured on DynamoDB in eu-west-2 and us-west-2 on
+  29 November 2026.
 - **A DELETE clause with an operand that isn't a set names its own type
   set.** The refusal ended `typeSet: ALLOWED_FOR_ADD_OPERAND`, and now ends
   `typeSet: ALLOWED_FOR_DELETE_OPERAND` as DynamoDB's does.

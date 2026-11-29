@@ -1098,58 +1098,41 @@ fn apply_attribute_updates(
     Ok(())
 }
 
-/// Extract only the attributes that were affected by the update expression,
-/// at full path granularity.
+/// The values at the update's target paths in `item`, for `ReturnValues`
+/// UPDATED_OLD (the item as it was) and UPDATED_NEW (the item as it is now).
 ///
-/// For a nested target like `SET parent.child = :v` this returns only the
-/// changed fragment (`{parent: {M: {child}}}`), not the whole `parent` map,
-/// matching how AWS scopes `UPDATED_NEW` / `UPDATED_OLD`. A path that no longer
-/// resolves in `item` (a removed attribute under `UPDATED_NEW`) contributes
-/// nothing, so a REMOVE-only update yields an empty map.
+/// Each target path is read as the expression wrote it, and only what it
+/// names is rebuilt: `SET parent.child = :v` returns `{parent: {M: {child}}}`
+/// and `SET l[1] = :v` a one-element list, with the elements of several
+/// clauses packed together in index order. A path that does not resolve in
+/// `item` contributes nothing: an attribute a REMOVE took away under
+/// UPDATED_NEW, or the index a SET past the end named, since the value was
+/// appended at the first free one. Captured in eu-west-2 and us-west-2,
+/// 2026-11-29.
 fn extract_updated_attrs(
     item: &HashMap<String, AttributeValue>,
     expr: &crate::expressions::update::UpdateExpr,
     attr_names: &Option<HashMap<String, String>>,
 ) -> HashMap<String, AttributeValue> {
-    use crate::expressions::{PathElement, resolve_path, resolve_path_elements};
+    use crate::expressions::{PathElement, resolve_path_elements};
 
     let no_values: Option<HashMap<String, AttributeValue>> = None;
     let tracker =
         crate::expressions::TrackedExpressionAttributes::without_tracking(attr_names, &no_values);
 
-    // Collect every target path across all clauses, in clause order.
+    // Every target path across all clauses.
     let mut paths: Vec<&[PathElement]> = Vec::new();
     paths.extend(expr.set_actions.iter().map(|a| a.path.as_slice()));
     paths.extend(expr.remove_actions.iter().map(|p| p.as_slice()));
     paths.extend(expr.add_actions.iter().map(|a| a.path.as_slice()));
     paths.extend(expr.delete_actions.iter().map(|a| a.path.as_slice()));
 
+    let resolved = paths
+        .into_iter()
+        .filter_map(|path| resolve_path_elements(path, &tracker).ok())
+        .collect();
     let mut result = HashMap::new();
-    for path in paths {
-        let Ok(resolved) = resolve_path_elements(path, &tracker) else {
-            continue;
-        };
-
-        // `insert_at_path` rebuilds a list from index 0, so it can't represent a
-        // target that dives through a list index (`list[2]`) as a pruned
-        // fragment without mislocating the element and dropping its siblings.
-        // For those, fall back to returning the whole top-level attribute, the
-        // coarse-but-correct shape. Pure attribute paths get the granular
-        // fragment AWS scopes `UPDATED_NEW` / `UPDATED_OLD` to.
-        if resolved.iter().any(|e| matches!(e, PathElement::Index(_))) {
-            if let Some(PathElement::Attribute(top)) = resolved.first()
-                && let Some(val) = item.get(top)
-            {
-                result.insert(top.clone(), val.clone());
-            }
-            continue;
-        }
-
-        if let Some(val) = resolve_path(item, &resolved) {
-            crate::expressions::projection::insert_at_path(&mut result, &resolved, val);
-        }
-    }
-
+    crate::expressions::projection::collect_paths(item, resolved, &mut result);
     result
 }
 

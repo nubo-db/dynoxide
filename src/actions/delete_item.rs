@@ -326,7 +326,11 @@ async fn execute_inner<S: StorageBackend>(
             &parsed,
             &request.expression_attribute_values,
         )
-        .map_err(|e| DynoxideError::ValidationException(crate::validation::envelope_message(&e)))?;
+        .map_err(|e| {
+            DynoxideError::ValidationException(crate::validation::envelope_message(&format!(
+                "Invalid ConditionExpression: {e}"
+            )))
+        })?;
         crate::expressions::condition::validate_operand_semantics(
             &parsed,
             &request.expression_attribute_names,

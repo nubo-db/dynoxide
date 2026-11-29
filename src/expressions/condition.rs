@@ -853,13 +853,6 @@ fn track_cond_path_refs(
     Ok(())
 }
 
-/// Statically validate a condition expression against ExpressionAttributeValues.
-///
-/// Checks BETWEEN operands for:
-/// - Same data type (lower and upper bound must have the same type)
-/// - Correct ordering (lower bound must not be greater than upper bound)
-///
-/// This validation happens before table lookup, matching DynamoDB behaviour.
 /// Semantic validation that needs resolved names and/or values: rejects
 /// `contains(x, x)` (operands must be distinct) and `begins_with(_, :v)` where
 /// the value operand is not a string or binary. Returns the raw reason; callers
@@ -922,6 +915,17 @@ fn render_operand_name(op: &Operand, names: &Option<HashMap<String, String>>) ->
         .join(".")
 }
 
+/// Statically validate a condition expression against ExpressionAttributeValues.
+///
+/// Checks BETWEEN operands for:
+/// - Same data type (lower and upper bound must have the same type)
+/// - Correct ordering (lower bound must not be greater than upper bound)
+///
+/// This validation happens before table lookup, matching DynamoDB behaviour.
+/// Returns the raw reason; callers add the `Invalid <X>Expression:` prefix, so
+/// a FilterExpression on Query or Scan names itself rather than a
+/// ConditionExpression (captured on DynamoDB in eu-west-2,
+/// 2026-11-29).
 pub fn validate_static(
     expr: &ConditionExpr,
     values: &Option<HashMap<String, AttributeValue>>,
@@ -938,7 +942,7 @@ pub fn validate_static(
                     // Check same data type
                     if std::mem::discriminant(lo_v) != std::mem::discriminant(hi_v) {
                         return Err(format!(
-                            "Invalid ConditionExpression: The BETWEEN operator requires same data type for lower and upper bounds; \
+                            "The BETWEEN operator requires same data type for lower and upper bounds; \
                                  lower bound operand: AttributeValue: {{{}}}, upper bound operand: AttributeValue: {{{}}}",
                             format_av_for_error(lo_v),
                             format_av_for_error(hi_v),
@@ -947,7 +951,7 @@ pub fn validate_static(
                     // Check ordering
                     if compare_values(lo_v, &CompOp::Gt, hi_v) {
                         return Err(format!(
-                            "Invalid ConditionExpression: The BETWEEN operator requires upper bound to be greater than or equal to lower bound; \
+                            "The BETWEEN operator requires upper bound to be greater than or equal to lower bound; \
                                  lower bound operand: AttributeValue: {{{}}}, upper bound operand: AttributeValue: {{{}}}",
                             format_av_for_error(lo_v),
                             format_av_for_error(hi_v),

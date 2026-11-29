@@ -535,15 +535,20 @@ async fn execute_by_name<S: StorageBackend>(
                     "Invalid FilterExpression: {e}"
                 )));
             }
-            if let Err(e) = expressions::condition::validate_operand_semantics(
+            expressions::condition::validate_static(
                 &parsed_fe,
-                &request.expression_attribute_names,
                 &request.expression_attribute_values,
-            ) {
-                return Err(DynoxideError::ValidationException(format!(
-                    "Invalid FilterExpression: {e}"
-                )));
-            }
+            )
+            .and_then(|()| {
+                expressions::condition::validate_operand_semantics(
+                    &parsed_fe,
+                    &request.expression_attribute_names,
+                    &request.expression_attribute_values,
+                )
+            })
+            .map_err(|e| {
+                DynoxideError::ValidationException(format!("Invalid FilterExpression: {e}"))
+            })?;
         }
     }
     if let Some(ref proj_expr_str) = request.projection_expression

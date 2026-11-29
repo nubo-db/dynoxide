@@ -416,6 +416,16 @@ The next crate release is `dynoxide-rs` 5.0.0.
   13 November 2026 and eu-west-2 still gave on 29 November. The
   `transact_get_items` MCP tool follows.
 
+- **BatchGetItem names no table when the 100-key cap is passed across
+  several tables.** A request for more than 100 keys in all, with no table
+  over 100 by itself, is now refused with `Too many items requested for the
+  BatchGetItem call`, as DynamoDB answered in eu-west-2 on 29 November 2026
+  for 60 keys on one table and 41 on another. It used to get the
+  single-table message, `Value at 'RequestItems.<table>.member.Keys' failed to
+  satisfy constraint: Member must have length less than or equal to 100`,
+  naming the table with the most keys. A table holding more than 100 keys by
+  itself still gets that message.
+
 ## [1.8.2] - 2026-12-03
 
 The crate moves to `dynoxide-rs` 4.2.0. `ServerOptions::with_allowed_origins`

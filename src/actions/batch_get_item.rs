@@ -255,8 +255,8 @@ pub async fn execute<S: StorageBackend>(
     // sentence. It has since moved BatchGetItem onto the standard validation
     // envelope, and as of the 2026-09-02 sweep 32 of the 33 regions observed
     // answer this message; only me-central-1 still returns the old sentence.
-    // BatchWriteItem has not followed, so the sibling operation deliberately
-    // keeps its bespoke sentence rather than matching this one.
+    // BatchWriteItem's answer to the same fault is its own, decided in
+    // `batch_write_item::check_request`.
     if request.request_items.is_empty() {
         return Err(DynoxideError::ValidationException(
             "1 validation error detected: Value at 'RequestItems' failed to satisfy constraint: Member must have length greater than or equal to 1".to_string(),
@@ -286,13 +286,16 @@ pub async fn execute<S: StorageBackend>(
         return Err(DynoxideError::ValidationException(message));
     }
 
-    // Validate total key count.
-    // AWS surfaces this as the standard "1 validation error detected" envelope
-    // with the field path pinned to one of the request's tables. The conformance
-    // suite exercises a single-table case; for multi-table requests we pick the
-    // table with the largest Keys array (and, on ties, fall through to whichever
-    // HashMap iteration yields first) so the field path lines up with the table
-    // that pushed the total over.
+    // The key count. A table holding more than 100 keys by itself is named in
+    // the standard envelope, the path pinned to that table's `Keys`. Where
+    // several tables are over, the one with the most keys is named (and, on
+    // ties, whichever HashMap iteration yields first); that case is
+    // uncaptured.
+    //
+    // The cap is also a total across the request's tables. More than 100 keys
+    // in all, with no table over 100 by itself, is refused bare and names no
+    // table (captured eu-west-2, 2026-11-29, for 60 keys on one table and 41
+    // on another).
     //
     // A table name that breaks its constraints is reported first, whatever the
     // total: the map-key error wins over the key count (captured eu-west-2 and
@@ -303,15 +306,18 @@ pub async fn execute<S: StorageBackend>(
         .keys()
         .all(|name| crate::validation::member_table_name_is_valid(name));
     if total_keys > 100 && all_names_valid {
-        let table_name = request
+        let over_by_itself = request
             .request_items
             .iter()
+            .filter(|(_, ka)| ka.keys.len() > 100)
             .max_by_key(|(_, ka)| ka.keys.len())
-            .map(|(name, _)| name.as_str())
-            .unwrap_or("");
-        return Err(DynoxideError::ValidationException(format!(
-            "1 validation error detected: Value at 'RequestItems.{table_name}.member.Keys' failed to satisfy constraint: Member must have length less than or equal to 100"
-        )));
+            .map(|(name, _)| name.as_str());
+        return Err(DynoxideError::ValidationException(match over_by_itself {
+            Some(table_name) => format!(
+                "1 validation error detected: Value at 'RequestItems.{table_name}.member.Keys' failed to satisfy constraint: Member must have length less than or equal to 100"
+            ),
+            None => "Too many items requested for the BatchGetItem call".to_string(),
+        }));
     }
 
     // A table name that breaks its constraints is a constraint on the

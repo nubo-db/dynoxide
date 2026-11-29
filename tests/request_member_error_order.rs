@@ -2,9 +2,10 @@
 //! them in when more than one thing is wrong.
 //!
 //! Every expectation was captured against DynamoDB in eu-west-2 and us-east-1
-//! on 9 and 10 October 2026, and the two regions agree on each one. DynamoDB
-//! joins request-member errors into one `N validation errors detected:`
-//! message and checks some members ahead of others.
+//! on 9 and 10 October 2026, and the two regions agree on each one, apart from
+//! BatchGetItem's key total across tables, whose test gives its own capture.
+//! DynamoDB joins request-member errors into one `N validation errors
+//! detected:` message and checks some members ahead of others.
 
 #![cfg(feature = "http-server")]
 
@@ -216,6 +217,55 @@ async fn batch_get_item_still_reports_over_100_keys_in_one_valid_entry() {
         message,
         "1 validation error detected: Value at 'RequestItems.Env.member.Keys' failed to satisfy constraint: Member must have length less than or equal to 100"
     );
+}
+
+/// Over 100 keys in all with no table over 100 by itself: the refusal is bare
+/// and names no table (captured on DynamoDB in eu-west-2, 2026-11-29, for 60
+/// keys on one table and 41 on another). The same request with 100 keys in all
+/// is served.
+#[tokio::test]
+async fn batch_get_item_over_100_keys_across_tables_names_no_table() {
+    let url = start().await;
+    let (status, created) = send(
+        &url,
+        "CreateTable",
+        json!({
+            "TableName": "Other",
+            "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
+            "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}],
+            "BillingMode": "PAY_PER_REQUEST"
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(status, 200, "{created}");
+
+    let message = refusal(
+        &url,
+        "BatchGetItem",
+        json!({"RequestItems": {
+            "Env": {"Keys": keys(60)},
+            "Other": {"Keys": keys(41)}
+        }}),
+    )
+    .await;
+    assert_eq!(
+        message,
+        "Too many items requested for the BatchGetItem call"
+    );
+
+    let (status, served) = send(
+        &url,
+        "BatchGetItem",
+        json!({"RequestItems": {
+            "Env": {"Keys": keys(60)},
+            "Other": {"Keys": keys(40)}
+        }})
+        .to_string(),
+    )
+    .await;
+    assert_eq!(status, 200, "{served}");
+    assert_eq!(served["UnprocessedKeys"], json!({}), "{served}");
 }
 
 // ---------------------------------------------------------------------------

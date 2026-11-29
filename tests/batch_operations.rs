@@ -185,6 +185,62 @@ fn test_batch_get_exceeds_100_keys() {
     assert!(msg.contains("RequestItems.Tbl.member.Keys"), "Got: {msg}");
 }
 
+/// The 100-key cap is a total across the request's tables. When no table
+/// holds more than 100 keys by itself the refusal names no table (captured on
+/// DynamoDB in eu-west-2, 2026-11-29, for 60 keys on one table and 41 on
+/// another), and the same request with 100 keys in all is served.
+#[test]
+fn batch_get_over_100_keys_across_tables_names_no_table() {
+    let db = setup_db();
+    for name in ["CapA", "CapB"] {
+        let req: CreateTableRequest = serde_json::from_value(serde_json::json!({
+            "TableName": name,
+            "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
+            "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}],
+            "BillingMode": "PAY_PER_REQUEST"
+        }))
+        .unwrap();
+        db.create_table(req).unwrap();
+    }
+    put(
+        &db,
+        "CapA",
+        serde_json::json!({"pk": {"S": "a0"}, "val": {"S": "canary-a"}}),
+    );
+    put(
+        &db,
+        "CapB",
+        serde_json::json!({"pk": {"S": "b0"}, "val": {"S": "canary-b"}}),
+    );
+    let keys = |prefix: &str, n: usize| -> Vec<serde_json::Value> {
+        (0..n)
+            .map(|i| serde_json::json!({"pk": {"S": format!("{prefix}{i}")}}))
+            .collect()
+    };
+    let request = |b_keys: usize| -> BatchGetItemRequest {
+        serde_json::from_value(serde_json::json!({
+            "RequestItems": {
+                "CapA": {"Keys": keys("a", 60)},
+                "CapB": {"Keys": keys("b", b_keys)}
+            }
+        }))
+        .unwrap()
+    };
+
+    match db.batch_get_item(request(41)).unwrap_err() {
+        DynoxideError::ValidationException(message) => assert_eq!(
+            message,
+            "Too many items requested for the BatchGetItem call"
+        ),
+        other => panic!("expected a ValidationException, got {other:?}"),
+    }
+
+    let resp = db.batch_get_item(request(40)).unwrap();
+    assert!(resp.unprocessed_keys.is_empty());
+    assert_eq!(resp.responses["CapA"].len(), 1);
+    assert_eq!(resp.responses["CapB"].len(), 1);
+}
+
 #[test]
 fn test_batch_get_empty_request_items_uses_validation_envelope() {
     let db = setup_db();

@@ -2,8 +2,11 @@
 //!
 //! Supports SET, REMOVE, ADD, DELETE clauses.
 
-use crate::expressions::condition::parse_raw_path;
-use crate::expressions::tokenizer::{Token, TokenStream, tokenize, tokenizer_syntax_error};
+use crate::expressions::condition::parse_raw_path_with;
+use crate::expressions::tokenizer::{
+    Token, TokenSpan, TokenStream, check_redundant_parens, syntax_error_at, tokenize,
+    tokenizer_syntax_error,
+};
 use crate::expressions::{
     MISSING_ATTRIBUTE, OPERAND_TYPE, PathElement, TrackedExpressionAttributes, check_update_parent,
     format_path_for_error, remove_path, resolve_path, resolve_path_elements, set_path,
@@ -18,9 +21,37 @@ pub struct UpdateExpr {
     pub remove_actions: Vec<Vec<PathElement>>,
     pub add_actions: Vec<AddAction>,
     pub delete_actions: Vec<DeleteAction>,
+    /// The clauses in the order the expression wrote them.
+    pub clauses: Vec<Clause>,
+}
+
+/// One of the four clauses of an UpdateExpression.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Clause {
+    Set,
+    Remove,
+    Add,
+    Delete,
 }
 
 impl UpdateExpr {
+    /// Every target path, in the order the expression wrote them: clause by
+    /// clause, and within a clause action by action.
+    pub fn target_paths(&self) -> Vec<&Vec<PathElement>> {
+        let mut paths = Vec::new();
+        for clause in &self.clauses {
+            match clause {
+                Clause::Set => paths.extend(self.set_actions.iter().map(|action| &action.path)),
+                Clause::Remove => paths.extend(&self.remove_actions),
+                Clause::Add => paths.extend(self.add_actions.iter().map(|action| &action.path)),
+                Clause::Delete => {
+                    paths.extend(self.delete_actions.iter().map(|action| &action.path))
+                }
+            }
+        }
+        paths
+    }
+
     /// Whether every clause is a REMOVE or a DELETE, so the update takes
     /// things away and has no value of its own to store.
     pub fn only_takes_away(&self) -> bool {
@@ -211,87 +242,105 @@ fn operand_charge(
 
 /// Parse an UpdateExpression string.
 pub fn parse(expr: &str) -> Result<UpdateExpr, String> {
+    let invalid = |message: String| format!("Invalid UpdateExpression: {message}");
     // Prefix the size error like every other UpdateExpression error; real
     // DynamoDB returns "Invalid UpdateExpression: Expression size has exceeded
     // the maximum allowed size". Confirmed against real DynamoDB (eu-west-2).
-    super::check_expression_size(expr).map_err(|e| format!("Invalid UpdateExpression: {e}"))?;
-    let tokens = tokenize(expr).map_err(|err| {
-        // A character the tokenizer can't read (e.g. a stray `!`) is reported
-        // in the same shape as a parser-level syntax error.
-        format!(
-            "Invalid UpdateExpression: {}",
-            tokenizer_syntax_error(expr, &err)
-        )
-    })?;
+    super::check_expression_size(expr).map_err(invalid)?;
+    let tokens = match tokenize(expr) {
+        Ok(tokens) => tokens,
+        Err(err) => {
+            // A character the tokenizer can't read (a stray `!`, or a number
+            // outside brackets) is reported in the same shape as a grammar
+            // fault. A grammar fault at an earlier token comes first, as the
+            // expression is read in order: `l[-1]` is refused at the `-` and
+            // `l[1.5]` at the `.`, ahead of the number after each (captured
+            // eu-west-2 and us-west-2, 2026-11-29).
+            let read = tokenize(&expr[..err.position]).unwrap_or_default();
+            let mut spans: Vec<TokenSpan> = read.iter().map(|(_, span)| *span).collect();
+            let read_len = spans.len();
+            let mut stream = TokenStream::new(read);
+            if let Err(Fault::Syntax) = parse_clauses(&mut stream)
+                && stream.pos() < read_len
+            {
+                spans.push(TokenSpan::new(err.position, err.bad_len));
+                return Err(invalid(syntax_error_at(expr, &spans, stream.pos())));
+            }
+            return Err(invalid(tokenizer_syntax_error(expr, &err)));
+        }
+    };
+    // `SET n = ((:v))`: parentheses around nothing but another pair, refused
+    // as in a condition (captured eu-west-2 and us-west-2, 2026-11-29).
+    check_redundant_parens(&tokens).map_err(invalid)?;
     let mut stream = TokenStream::new(tokens);
+    let parsed = match parse_clauses(&mut stream) {
+        Ok(parsed) => parsed,
+        Err(Fault::Syntax) => return Err(invalid(stream.syntax_error(expr))),
+        Err(Fault::Message(message)) => return Err(message),
+    };
+    refuse_nested_list_append(&parsed)?;
+    Ok(parsed)
+}
+
+/// Why the clauses of an UpdateExpression don't parse.
+enum Fault {
+    /// A grammar fault at the token the stream is stopped at, or at its end.
+    Syntax,
+    /// A refusal in words of its own, `Invalid UpdateExpression: ` included.
+    Message(String),
+}
+
+/// A clause parser's error. A grammar failure ("Expected ...") leaves the
+/// stream on the offending token and becomes DynamoDB's `token: ..., near:
+/// ...` form; anything else keeps its own wording.
+fn clause_fault(err: String) -> Fault {
+    if err.starts_with("Expected ") {
+        Fault::Syntax
+    } else {
+        Fault::Message(wrap_syntax_error(err))
+    }
+}
+
+/// The clauses of an UpdateExpression, each of SET, REMOVE, ADD and DELETE at
+/// most once and in any order.
+fn parse_clauses(stream: &mut TokenStream) -> Result<UpdateExpr, Fault> {
     // Whitespace alone has no clause, and is refused at its end rather than
     // read as an update that changes nothing (captured eu-west-2 and
     // us-east-1, 2026-10-10). The caller refuses an empty string before this.
     if stream.at_end() {
-        return Err(format!(
-            "Invalid UpdateExpression: {}",
-            stream.syntax_error(expr)
-        ));
+        return Err(Fault::Syntax);
     }
 
     let mut set_actions = Vec::new();
     let mut remove_actions = Vec::new();
     let mut add_actions = Vec::new();
     let mut delete_actions = Vec::new();
+    let mut clauses: Vec<Clause> = Vec::new();
 
-    let mut seen_set = false;
-    let mut seen_remove = false;
-    let mut seen_add = false;
-    let mut seen_delete = false;
-
-    while !stream.at_end() {
-        match stream.peek() {
-            Some(Token::Set) => {
-                if seen_set {
-                    return Err("Invalid UpdateExpression: The \"SET\" section can only be used once in an update expression;".to_string());
-                }
-                seen_set = true;
-                stream.next();
-                parse_set_clause(&mut stream, &mut set_actions)
-                    .map_err(|e| clause_error(expr, &stream, e))?;
-            }
-            Some(Token::Remove) => {
-                if seen_remove {
-                    return Err("Invalid UpdateExpression: The \"REMOVE\" section can only be used once in an update expression;".to_string());
-                }
-                seen_remove = true;
-                stream.next();
-                parse_remove_clause(&mut stream, &mut remove_actions)
-                    .map_err(|e| clause_error(expr, &stream, e))?;
-            }
-            Some(Token::Add) => {
-                if seen_add {
-                    return Err("Invalid UpdateExpression: The \"ADD\" section can only be used once in an update expression;".to_string());
-                }
-                seen_add = true;
-                stream.next();
-                parse_add_clause(&mut stream, &mut add_actions)
-                    .map_err(|e| clause_error(expr, &stream, e))?;
-            }
-            Some(Token::Delete) => {
-                if seen_delete {
-                    return Err("Invalid UpdateExpression: The \"DELETE\" section can only be used once in an update expression;".to_string());
-                }
-                seen_delete = true;
-                stream.next();
-                parse_delete_clause(&mut stream, &mut delete_actions)
-                    .map_err(|e| clause_error(expr, &stream, e))?;
-            }
-            Some(_) => {
-                // A token where SET, REMOVE, ADD or DELETE was required, at the
-                // start or after a complete clause.
-                return Err(format!(
-                    "Invalid UpdateExpression: {}",
-                    stream.syntax_error(expr)
-                ));
-            }
-            None => break,
+    while let Some(token) = stream.peek() {
+        let (clause, keyword) = match token {
+            Token::Set => (Clause::Set, "SET"),
+            Token::Remove => (Clause::Remove, "REMOVE"),
+            Token::Add => (Clause::Add, "ADD"),
+            Token::Delete => (Clause::Delete, "DELETE"),
+            // A token where SET, REMOVE, ADD or DELETE was required, at the
+            // start or after a complete clause.
+            _ => return Err(Fault::Syntax),
+        };
+        if clauses.contains(&clause) {
+            return Err(Fault::Message(format!(
+                "Invalid UpdateExpression: The \"{keyword}\" section can only be used once in an update expression;"
+            )));
         }
+        clauses.push(clause);
+        stream.next();
+        match clause {
+            Clause::Set => parse_set_clause(stream, &mut set_actions),
+            Clause::Remove => parse_remove_clause(stream, &mut remove_actions),
+            Clause::Add => parse_add_clause(stream, &mut add_actions),
+            Clause::Delete => parse_delete_clause(stream, &mut delete_actions),
+        }
+        .map_err(clause_fault)?;
     }
 
     Ok(UpdateExpr {
@@ -299,18 +348,62 @@ pub fn parse(expr: &str) -> Result<UpdateExpr, String> {
         remove_actions,
         add_actions,
         delete_actions,
+        clauses,
     })
 }
 
-/// A clause parser's error as DynamoDB reports it. A grammar failure ("Expected
-/// ...") leaves the stream on the offending token and becomes the
-/// `token: ..., near: ...` form; anything else keeps its own wording.
-fn clause_error(expr: &str, stream: &TokenStream, err: String) -> String {
-    if err.starts_with("Expected ") {
-        format!("Invalid UpdateExpression: {}", stream.syntax_error(expr))
-    } else {
-        wrap_syntax_error(err)
+/// A document path in an UpdateExpression. A list index is held to
+/// 2,147,483,647, the largest DynamoDB reads; one more is refused by name
+/// before the item is looked at (captured eu-west-2 and us-west-2,
+/// 2026-11-29, for a SET target, a REMOVE target and a path a SET reads).
+fn parse_raw_path(stream: &mut TokenStream) -> Result<Vec<PathElement>, String> {
+    parse_raw_path_with(stream, |number| match number.parse::<usize>() {
+        Ok(index) if index <= i32::MAX as usize => Ok(index),
+        // Every character is a decimal numeral, so a number that doesn't
+        // parse is one too large to hold.
+        _ => Err(format!(
+            "Invalid UpdateExpression: List index is not within the allowable range; \
+             index: [{number}]"
+        )),
+    })
+}
+
+/// Refuse `list_append(list_append(a, b), c)`: a `list_append` cannot be the
+/// first operand of another (captured eu-west-2 and us-west-2, 2026-11-29).
+/// `list_append(if_not_exists(a, b), c)` is fine.
+fn refuse_nested_list_append(expr: &UpdateExpr) -> Result<(), String> {
+    fn value_nests(value: &SetValue) -> bool {
+        match value {
+            SetValue::Operand(operand) => operand_nests(operand),
+            SetValue::Plus(left, right) | SetValue::Minus(left, right) => {
+                operand_nests(left) || operand_nests(right)
+            }
+        }
     }
+    fn operand_nests(operand: &SetOperand) -> bool {
+        match operand {
+            SetOperand::Path(_) | SetOperand::ValueRef(_) => false,
+            SetOperand::IfNotExists(_, default) => operand_nests(default),
+            SetOperand::ListAppend(first, second) => {
+                matches!(**first, SetOperand::ListAppend(..))
+                    || operand_nests(first)
+                    || operand_nests(second)
+            }
+            SetOperand::Group(inner) => value_nests(inner),
+        }
+    }
+    if expr
+        .set_actions
+        .iter()
+        .any(|action| value_nests(&action.value))
+    {
+        return Err(
+            "Invalid UpdateExpression: The function is not allowed to be used this way in an \
+             expression; function: list_append"
+                .to_string(),
+        );
+    }
+    Ok(())
 }
 
 /// Wrap a sub-parser error with the standard syntax error prefix,
@@ -369,12 +462,8 @@ pub fn check_target_overlaps(
     tracker: &TrackedExpressionAttributes,
 ) -> Result<(), String> {
     let paths: Vec<Vec<PathElement>> = expr
-        .set_actions
-        .iter()
-        .map(|action| &action.path)
-        .chain(&expr.remove_actions)
-        .chain(expr.add_actions.iter().map(|action| &action.path))
-        .chain(expr.delete_actions.iter().map(|action| &action.path))
+        .target_paths()
+        .into_iter()
         .map(|path| resolve_tracked_path(path, tracker))
         .collect();
     check_path_overlaps(&paths).map_err(|message| format!("Invalid UpdateExpression: {message}"))
@@ -1070,6 +1159,16 @@ fn parse_set_action(stream: &mut TokenStream) -> Result<SetAction, String> {
 
 fn parse_set_value(stream: &mut TokenStream) -> Result<SetValue, String> {
     let left = parse_set_operand(stream)?;
+
+    // A sum in parentheses is a whole value: nothing more can be added to it
+    // or taken from it. `(a + :x) - :y` stops at the `-`, which the caller
+    // reports as the syntax error DynamoDB gives (captured eu-west-2 and
+    // us-west-2, 2026-11-29).
+    if let SetOperand::Group(inner) = &left
+        && matches!(**inner, SetValue::Plus(..) | SetValue::Minus(..))
+    {
+        return Ok(SetValue::Operand(left));
+    }
 
     match stream.peek() {
         Some(Token::Plus) => {

@@ -510,6 +510,19 @@ fn parse_operand(stream: &mut TokenStream) -> Result<Operand, String> {
 /// A token that doesn't fit is left unconsumed, so a caller building a
 /// `token: ..., near: ...` error finds the stream on it.
 pub fn parse_raw_path(stream: &mut TokenStream) -> Result<Vec<PathElement>, String> {
+    parse_raw_path_with(stream, |number| {
+        number
+            .parse()
+            .map_err(|_| format!("Invalid index: {number}"))
+    })
+}
+
+/// [`parse_raw_path`] with the caller's reading of the number in a list index,
+/// for an expression that holds an index to a range of its own.
+pub fn parse_raw_path_with(
+    stream: &mut TokenStream,
+    index: impl Fn(&str) -> Result<usize, String>,
+) -> Result<Vec<PathElement>, String> {
     let first = path_name(stream, "Expected attribute name")?;
     let mut path = vec![first];
 
@@ -522,9 +535,7 @@ pub fn parse_raw_path(stream: &mut TokenStream) -> Result<Vec<PathElement>, Stri
             Some(Token::LBracket) => {
                 stream.next();
                 let idx = match stream.peek() {
-                    Some(Token::Number(n)) => {
-                        n.parse().map_err(|_| format!("Invalid index: {n}"))?
-                    }
+                    Some(Token::Number(n)) => index(n)?,
                     Some(t) => return Err(format!("Expected number in brackets, got {t}")),
                     None => return Err("Expected number in brackets".to_string()),
                 };

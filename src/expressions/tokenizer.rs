@@ -226,10 +226,16 @@ pub fn tokenize(input: &str) -> Result<Vec<(Token, TokenSpan)>, TokenizeError> {
             '[' => {
                 i += 1;
                 tokens.push((Token::LBracket, TokenSpan::new(start, 1)));
-                // Try to read a number inside brackets. A number starting with
-                // 0 is the 0 alone, as DynamoDB reads it, so `l[00]` leaves a
-                // second digit the tokenizer then refuses (`token: "0", near:
+                // Try to read a number inside brackets. Whitespace may sit
+                // between the bracket and the number: `l[ 1 ]` is `l[1]`
+                // (captured for an UpdateExpression in eu-west-2 and
+                // us-west-2, 2026-11-29). A number starting with 0 is the 0
+                // alone, as DynamoDB reads it, so `l[00]` leaves a second
+                // digit the tokenizer then refuses (`token: "0", near:
                 // "00]"`, eu-west-2, 2026-10-09).
+                while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                    i += 1;
+                }
                 let num_start = i;
                 if i < bytes.len() && bytes[i] == b'0' {
                     i += 1;
@@ -489,6 +495,17 @@ mod tests {
             .into_iter()
             .map(|(t, _)| t)
             .collect()
+    }
+
+    #[test]
+    fn whitespace_between_a_bracket_and_its_index_is_skipped() {
+        let spaced = just_tokens("l[ 1 ] . a [\t0]");
+        assert_eq!(spaced, just_tokens("l[1].a[0]"));
+        assert_eq!(spaced[2], Token::Number("1".into()));
+        // A leading zero is still the zero alone, with the next numeral left
+        // over as a character that can't be read.
+        let err = tokenize("l[ 01]").unwrap_err();
+        assert_eq!(err.position, 4);
     }
 
     #[test]

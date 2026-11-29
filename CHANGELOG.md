@@ -91,6 +91,19 @@ The crate moves to `dynoxide-rs` 5.0.0: see Breaking (Rust API).
   A REMOVE, ADD or DELETE of a key attribute is refused the same way, as
   UpdateItem already refuses it.
 
+- **An UpdateExpression is held to more of DynamoDB's grammar.** Four shapes
+  that were accepted and applied are now refused with DynamoDB's
+  `ValidationException`, in UpdateItem and in the Update of a transaction:
+  - parentheses around nothing but another pair, `SET n = ((:v))`: `The
+    expression has redundant parentheses;`
+  - a `list_append` as the first operand of another,
+    `list_append(list_append(#l, :a), :b)`: `The function is not allowed to be
+    used this way in an expression; function: list_append`
+  - a second operator after a sum in parentheses, `SET n = (n + :x) - :y`:
+    a syntax error at the `-`
+  - a list index above 2,147,483,647, which used to append: `List index is
+    not within the allowable range; index: [2147483648]`
+
 ### Changed
 
 #### Breaking (Rust API)
@@ -127,6 +140,18 @@ The next crate release is `dynoxide-rs` 5.0.0.
 
 ### Fixed
 
+- **A list index in an UpdateExpression may have whitespace inside its
+  brackets.** `SET l[ 1 ] = :v` was a syntax error and is now read as
+  `l[1]`. The shared tokenizer reads a ConditionExpression, a
+  FilterExpression, a KeyConditionExpression and a ProjectionExpression the
+  same way.
+- **A malformed list index is refused at the token DynamoDB names.**
+  `SET l[-1] = :v` is a syntax error at the `-` (`token: "-", near: "[-1"`)
+  and `SET l[1.5] = :v` at the `.`, where both were reported at the digit
+  after.
+- **Overlapping paths in different clauses are named in the order they were
+  written.** `REMOVE a SET a.b = :v` reported `path one: [a, b], path two:
+  [a]`, and now names `[a]` first.
 - **UpdateItem no longer creates an item when it has nothing to store.** An
   update made only of REMOVE and DELETE clauses, or only of legacy
   `AttributeUpdates` DELETE actions, against a key with no item used to write

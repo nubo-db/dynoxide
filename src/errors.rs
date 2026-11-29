@@ -165,6 +165,9 @@ impl From<crate::storage_backend::BackendError> for DynoxideError {
         use crate::storage_backend::BackendError;
         match err {
             BackendError::Validation(msg) => DynoxideError::ValidationException(msg),
+            BackendError::MissingTable(_) => {
+                DynoxideError::ResourceNotFoundException("Requested resource not found".to_string())
+            }
             BackendError::Unsupported { capability } => {
                 DynoxideError::UnsupportedCapability(capability.to_string())
             }

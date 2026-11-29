@@ -22,7 +22,9 @@ use crate::storage::{
     CreateTableMetadata, DatabaseInfo, QueryParams, ScanParams, Storage, StreamRecord,
     TableMetadata, TableStats,
 };
-use crate::storage_backend::{BackendError, BaseItemRow, Clock, GsiItemRow, StorageBackend, error};
+use crate::storage_backend::{
+    BackendError, BaseItemRow, Clock, DataTable, GsiItemRow, IndexTable, StorageBackend, error,
+};
 use crate::types::Tag;
 
 /// Convert a [`DynoxideError`] into a [`BackendError`].
@@ -42,13 +44,35 @@ fn dyno_to_backend(err: DynoxideError) -> BackendError {
     }
 }
 
+impl Storage {
+    /// [`dyno_to_backend`], forgetting every cached metadata row when a data
+    /// or index table isn't there. The table was resolved from a cached row
+    /// that another process has since made stale, by deleting the table or
+    /// deleting and creating it again, so the next request reads the row
+    /// afresh.
+    fn backend_error(&self, err: DynoxideError) -> BackendError {
+        self.sqlite_error(match err {
+            DynoxideError::SqliteError(e) => error::from_rusqlite(e),
+            other => return dyno_to_backend(other),
+        })
+    }
+
+    /// [`Self::backend_error`] for an error already converted.
+    fn sqlite_error(&self, err: BackendError) -> BackendError {
+        if matches!(err, BackendError::MissingTable(_)) {
+            self.forget_metadata();
+        }
+        err
+    }
+}
+
 impl StorageBackend for Storage {
     fn clock(&self) -> &dyn Clock {
         Storage::clock(self)
     }
 
     async fn insert_table_metadata(&self, m: &CreateTableMetadata<'_>) -> Result<(), BackendError> {
-        Storage::insert_table_metadata(self, m).map_err(dyno_to_backend)
+        Storage::insert_table_metadata(self, m).map_err(|e| self.backend_error(e))
     }
 
     async fn get_table_metadata(
@@ -60,11 +84,11 @@ impl StorageBackend for Storage {
         // answers most of them from its own cache; the wasm one crosses a bridge
         // for every single call and caches nothing.
         crate::bench_counters::record(&crate::bench_counters::METADATA_READS);
-        Storage::get_table_metadata(self, table_name).map_err(dyno_to_backend)
+        Storage::get_table_metadata(self, table_name).map_err(|e| self.backend_error(e))
     }
 
     async fn delete_table_metadata(&self, table_name: &str) -> Result<bool, BackendError> {
-        Storage::delete_table_metadata(self, table_name).map_err(dyno_to_backend)
+        Storage::delete_table_metadata(self, table_name).map_err(|e| self.backend_error(e))
     }
 
     async fn update_table_metadata(
@@ -74,7 +98,7 @@ impl StorageBackend for Storage {
         gsi_definitions: Option<&str>,
     ) -> Result<(), BackendError> {
         Storage::update_table_metadata(self, table_name, attribute_definitions, gsi_definitions)
-            .map_err(dyno_to_backend)
+            .map_err(|e| self.backend_error(e))
     }
 
     async fn update_vector_index_definitions(
@@ -83,7 +107,7 @@ impl StorageBackend for Storage {
         vector_index_definitions: Option<&str>,
     ) -> Result<(), BackendError> {
         Storage::update_vector_index_definitions(self, table_name, vector_index_definitions)
-            .map_err(dyno_to_backend)
+            .map_err(|e| self.backend_error(e))
     }
 
     async fn update_provisioned_throughput(
@@ -92,11 +116,11 @@ impl StorageBackend for Storage {
         provisioned_throughput: &str,
     ) -> Result<(), BackendError> {
         Storage::update_provisioned_throughput(self, table_name, provisioned_throughput)
-            .map_err(dyno_to_backend)
+            .map_err(|e| self.backend_error(e))
     }
 
     async fn clear_provisioned_throughput(&self, table_name: &str) -> Result<(), BackendError> {
-        Storage::clear_provisioned_throughput(self, table_name).map_err(dyno_to_backend)
+        Storage::clear_provisioned_throughput(self, table_name).map_err(|e| self.backend_error(e))
     }
 
     async fn update_billing_mode(
@@ -104,7 +128,8 @@ impl StorageBackend for Storage {
         table_name: &str,
         billing_mode: &str,
     ) -> Result<(), BackendError> {
-        Storage::update_billing_mode(self, table_name, billing_mode).map_err(dyno_to_backend)
+        Storage::update_billing_mode(self, table_name, billing_mode)
+            .map_err(|e| self.backend_error(e))
     }
 
     async fn update_table_class(
@@ -112,7 +137,8 @@ impl StorageBackend for Storage {
         table_name: &str,
         table_class: &str,
     ) -> Result<(), BackendError> {
-        Storage::update_table_class(self, table_name, table_class).map_err(dyno_to_backend)
+        Storage::update_table_class(self, table_name, table_class)
+            .map_err(|e| self.backend_error(e))
     }
 
     async fn update_on_demand_throughput(
@@ -121,19 +147,19 @@ impl StorageBackend for Storage {
         on_demand_throughput: &str,
     ) -> Result<(), BackendError> {
         Storage::update_on_demand_throughput(self, table_name, on_demand_throughput)
-            .map_err(dyno_to_backend)
+            .map_err(|e| self.backend_error(e))
     }
 
     async fn clear_on_demand_throughput(&self, table_name: &str) -> Result<(), BackendError> {
-        Storage::clear_on_demand_throughput(self, table_name).map_err(dyno_to_backend)
+        Storage::clear_on_demand_throughput(self, table_name).map_err(|e| self.backend_error(e))
     }
 
     async fn get_tags(&self, table_name: &str) -> Result<Vec<Tag>, BackendError> {
-        Storage::get_tags(self, table_name).map_err(dyno_to_backend)
+        Storage::get_tags(self, table_name).map_err(|e| self.backend_error(e))
     }
 
     async fn set_tags(&self, table_name: &str, new_tags: &[Tag]) -> Result<(), BackendError> {
-        Storage::set_tags(self, table_name, new_tags).map_err(dyno_to_backend)
+        Storage::set_tags(self, table_name, new_tags).map_err(|e| self.backend_error(e))
     }
 
     async fn update_deletion_protection(
@@ -141,31 +167,32 @@ impl StorageBackend for Storage {
         table_name: &str,
         enabled: bool,
     ) -> Result<(), BackendError> {
-        Storage::update_deletion_protection(self, table_name, enabled).map_err(dyno_to_backend)
+        Storage::update_deletion_protection(self, table_name, enabled)
+            .map_err(|e| self.backend_error(e))
     }
 
     async fn remove_tags(&self, table_name: &str, keys: &[String]) -> Result<(), BackendError> {
-        Storage::remove_tags(self, table_name, keys).map_err(dyno_to_backend)
+        Storage::remove_tags(self, table_name, keys).map_err(|e| self.backend_error(e))
     }
 
     async fn list_table_names(&self) -> Result<Vec<String>, BackendError> {
-        Storage::list_table_names(self).map_err(dyno_to_backend)
+        Storage::list_table_names(self).map_err(|e| self.backend_error(e))
     }
 
     async fn table_exists(&self, table_name: &str) -> Result<bool, BackendError> {
-        Storage::table_exists(self, table_name).map_err(dyno_to_backend)
+        Storage::table_exists(self, table_name).map_err(|e| self.backend_error(e))
     }
 
-    async fn data_table_exists(&self, table_name: &str) -> Result<bool, BackendError> {
-        Storage::data_table_exists(self, table_name).map_err(dyno_to_backend)
+    async fn data_table_exists(&self, table: DataTable<'_>) -> Result<bool, BackendError> {
+        Storage::data_table_exists(self, table).map_err(|e| self.backend_error(e))
     }
 
     async fn sqlite_table_names(&self) -> Result<Vec<String>, BackendError> {
-        Storage::sqlite_table_names(self).map_err(dyno_to_backend)
+        Storage::sqlite_table_names(self).map_err(|e| self.backend_error(e))
     }
 
     async fn add_physical_name_columns(&self) -> Result<(), BackendError> {
-        Storage::add_physical_name_columns(self).map_err(dyno_to_backend)
+        Storage::add_physical_name_columns(self).map_err(|e| self.backend_error(e))
     }
 
     async fn set_physical_names(
@@ -175,108 +202,82 @@ impl StorageBackend for Storage {
         index_tables: Option<&str>,
     ) -> Result<(), BackendError> {
         Storage::set_physical_names(self, table_name, physical_name, index_tables)
-            .map_err(dyno_to_backend)
+            .map_err(|e| self.backend_error(e))
     }
 
     async fn reload_metadata_columns(&self) -> Result<(), BackendError> {
-        Storage::reload_metadata_columns(self).map_err(dyno_to_backend)
+        Storage::reload_metadata_columns(self).map_err(|e| self.backend_error(e))
     }
 
-    async fn table_name_taken(&self, table_name: &str) -> Result<bool, BackendError> {
-        Storage::table_name_taken(self, table_name).map_err(dyno_to_backend)
+    async fn create_data_table(&self, table: DataTable<'_>) -> Result<(), BackendError> {
+        Storage::create_data_table(self, table).map_err(|e| self.backend_error(e))
     }
 
-    async fn create_data_table(&self, table_name: &str) -> Result<(), BackendError> {
-        Storage::create_data_table(self, table_name).map_err(dyno_to_backend)
+    async fn drop_data_table(&self, table: DataTable<'_>) -> Result<(), BackendError> {
+        Storage::drop_data_table(self, table).map_err(|e| self.backend_error(e))
     }
 
-    async fn drop_data_table(&self, table_name: &str) -> Result<(), BackendError> {
-        Storage::drop_data_table(self, table_name).map_err(dyno_to_backend)
+    async fn create_gsi_table(&self, index: &IndexTable<'_>) -> Result<(), BackendError> {
+        Storage::create_gsi_table(self, index).map_err(|e| self.backend_error(e))
     }
 
-    async fn create_gsi_table(
-        &self,
-        table_name: &str,
-        index_name: &str,
-    ) -> Result<(), BackendError> {
-        Storage::create_gsi_table(self, table_name, index_name).map_err(dyno_to_backend)
+    async fn drop_gsi_table(&self, index: &IndexTable<'_>) -> Result<(), BackendError> {
+        Storage::drop_gsi_table(self, index).map_err(|e| self.backend_error(e))
     }
 
-    async fn drop_gsi_table(&self, table_name: &str, index_name: &str) -> Result<(), BackendError> {
-        Storage::drop_gsi_table(self, table_name, index_name).map_err(dyno_to_backend)
+    async fn create_lsi_table(&self, index: &IndexTable<'_>) -> Result<(), BackendError> {
+        Storage::create_lsi_table(self, index).map_err(|e| self.backend_error(e))
     }
 
-    async fn create_lsi_table(
-        &self,
-        table_name: &str,
-        index_name: &str,
-    ) -> Result<(), BackendError> {
-        Storage::create_lsi_table(self, table_name, index_name).map_err(dyno_to_backend)
+    async fn drop_lsi_table(&self, index: &IndexTable<'_>) -> Result<(), BackendError> {
+        Storage::drop_lsi_table(self, index).map_err(|e| self.backend_error(e))
     }
 
-    async fn drop_lsi_table(&self, table_name: &str, index_name: &str) -> Result<(), BackendError> {
-        Storage::drop_lsi_table(self, table_name, index_name).map_err(dyno_to_backend)
+    async fn create_vector_table(&self, index: &IndexTable<'_>) -> Result<(), BackendError> {
+        Storage::create_vector_table(self, index).map_err(|e| self.backend_error(e))
     }
 
-    async fn create_vector_table(
-        &self,
-        table_name: &str,
-        index_name: &str,
-    ) -> Result<(), BackendError> {
-        Storage::create_vector_table(self, table_name, index_name).map_err(dyno_to_backend)
-    }
-
-    async fn drop_vector_table(
-        &self,
-        table_name: &str,
-        index_name: &str,
-    ) -> Result<(), BackendError> {
-        Storage::drop_vector_table(self, table_name, index_name).map_err(dyno_to_backend)
+    async fn drop_vector_table(&self, index: &IndexTable<'_>) -> Result<(), BackendError> {
+        Storage::drop_vector_table(self, index).map_err(|e| self.backend_error(e))
     }
 
     async fn insert_vector_items(
         &self,
-        table_name: &str,
-        index_name: &str,
+        index: &IndexTable<'_>,
         rows: &[crate::storage_backend::VectorItemRow],
     ) -> Result<(), BackendError> {
-        Storage::insert_vector_items(self, table_name, index_name, rows).map_err(dyno_to_backend)
+        Storage::insert_vector_items(self, index, rows).map_err(|e| self.backend_error(e))
     }
 
     async fn delete_vector_item(
         &self,
-        table_name: &str,
-        index_name: &str,
+        index: &IndexTable<'_>,
         table_pk: &str,
         table_sk: &str,
     ) -> Result<(), BackendError> {
-        Storage::delete_vector_item(self, table_name, index_name, table_pk, table_sk)
-            .map_err(dyno_to_backend)
+        Storage::delete_vector_item(self, index, table_pk, table_sk)
+            .map_err(|e| self.backend_error(e))
     }
 
     async fn query_vector_candidates(
         &self,
-        table_name: &str,
-        index_name: &str,
+        index: &IndexTable<'_>,
         hash_value: Option<&str>,
     ) -> Result<Vec<crate::storage_backend::VectorCandidateRow>, BackendError> {
-        Storage::query_vector_candidates(self, table_name, index_name, hash_value)
-            .map_err(dyno_to_backend)
+        Storage::query_vector_candidates(self, index, hash_value).map_err(|e| self.backend_error(e))
     }
 
     async fn vector_items_for_keys(
         &self,
-        table_name: &str,
-        index_name: &str,
+        index: &IndexTable<'_>,
         keys: &[(String, String)],
     ) -> Result<Vec<(String, String, String)>, BackendError> {
-        Storage::vector_items_for_keys(self, table_name, index_name, keys).map_err(dyno_to_backend)
+        Storage::vector_items_for_keys(self, index, keys).map_err(|e| self.backend_error(e))
     }
 
     async fn insert_gsi_item(
         &self,
-        table_name: &str,
-        index_name: &str,
+        index: &IndexTable<'_>,
         gsi_pk: &str,
         gsi_sk: &str,
         table_pk: &str,
@@ -284,256 +285,246 @@ impl StorageBackend for Storage {
         item_json: &str,
     ) -> Result<(), BackendError> {
         #[cfg(test)]
-        self.check_gsi_insert_fault().map_err(dyno_to_backend)?;
-        Storage::insert_gsi_item(
-            self, table_name, index_name, gsi_pk, gsi_sk, table_pk, table_sk, item_json,
-        )
-        .map_err(dyno_to_backend)
+        self.check_gsi_insert_fault()
+            .map_err(|e| self.backend_error(e))?;
+        Storage::insert_gsi_item(self, index, gsi_pk, gsi_sk, table_pk, table_sk, item_json)
+            .map_err(|e| self.backend_error(e))
     }
 
     async fn insert_gsi_items(
         &self,
-        table_name: &str,
-        index_name: &str,
+        index: &IndexTable<'_>,
         rows: &[GsiItemRow],
     ) -> Result<(), BackendError> {
         #[cfg(test)]
-        self.check_gsi_insert_fault().map_err(dyno_to_backend)?;
-        Storage::insert_gsi_items(self, table_name, index_name, rows).map_err(dyno_to_backend)
+        self.check_gsi_insert_fault()
+            .map_err(|e| self.backend_error(e))?;
+        Storage::insert_gsi_items(self, index, rows).map_err(|e| self.backend_error(e))
     }
 
     async fn delete_gsi_item(
         &self,
-        table_name: &str,
-        index_name: &str,
+        index: &IndexTable<'_>,
         table_pk: &str,
         table_sk: &str,
     ) -> Result<(), BackendError> {
-        Storage::delete_gsi_item(self, table_name, index_name, table_pk, table_sk)
-            .map_err(dyno_to_backend)
+        Storage::delete_gsi_item(self, index, table_pk, table_sk).map_err(|e| self.backend_error(e))
     }
 
     async fn query_gsi_items(
         &self,
-        table_name: &str,
-        index_name: &str,
+        index: &IndexTable<'_>,
         gsi_pk: &str,
         params: &QueryParams<'_>,
     ) -> Result<Vec<(String, String, String)>, BackendError> {
-        Storage::query_gsi_items(self, table_name, index_name, gsi_pk, params)
-            .map_err(dyno_to_backend)
+        Storage::query_gsi_items(self, index, gsi_pk, params).map_err(|e| self.backend_error(e))
     }
 
     async fn scan_gsi_items(
         &self,
-        table_name: &str,
-        index_name: &str,
+        index: &IndexTable<'_>,
         params: &ScanParams<'_>,
     ) -> Result<Vec<(String, String, String)>, BackendError> {
-        Storage::scan_gsi_items(self, table_name, index_name, params).map_err(dyno_to_backend)
+        Storage::scan_gsi_items(self, index, params).map_err(|e| self.backend_error(e))
     }
 
     async fn insert_lsi_item(
         &self,
-        table_name: &str,
-        index_name: &str,
+        index: &IndexTable<'_>,
         pk: &str,
         sk: &str,
         base_pk: &str,
         base_sk: &str,
         item_json: &str,
     ) -> Result<(), BackendError> {
-        Storage::insert_lsi_item(
-            self, table_name, index_name, pk, sk, base_pk, base_sk, item_json,
-        )
-        .map_err(dyno_to_backend)
+        Storage::insert_lsi_item(self, index, pk, sk, base_pk, base_sk, item_json)
+            .map_err(|e| self.backend_error(e))
     }
 
     async fn delete_lsi_item(
         &self,
-        table_name: &str,
-        index_name: &str,
+        index: &IndexTable<'_>,
         base_pk: &str,
         base_sk: &str,
     ) -> Result<(), BackendError> {
-        Storage::delete_lsi_item(self, table_name, index_name, base_pk, base_sk)
-            .map_err(dyno_to_backend)
+        Storage::delete_lsi_item(self, index, base_pk, base_sk).map_err(|e| self.backend_error(e))
     }
 
     async fn query_lsi_items(
         &self,
-        table_name: &str,
-        index_name: &str,
+        index: &IndexTable<'_>,
         pk: &str,
         params: &QueryParams<'_>,
     ) -> Result<Vec<(String, String, String)>, BackendError> {
-        Storage::query_lsi_items(self, table_name, index_name, pk, params).map_err(dyno_to_backend)
+        Storage::query_lsi_items(self, index, pk, params).map_err(|e| self.backend_error(e))
     }
 
     async fn scan_lsi_items(
         &self,
-        table_name: &str,
-        index_name: &str,
+        index: &IndexTable<'_>,
         params: &ScanParams<'_>,
     ) -> Result<Vec<(String, String, String)>, BackendError> {
-        Storage::scan_lsi_items(self, table_name, index_name, params).map_err(dyno_to_backend)
+        Storage::scan_lsi_items(self, index, params).map_err(|e| self.backend_error(e))
     }
 
     async fn begin_transaction(&self) -> Result<(), BackendError> {
-        Storage::begin_transaction(self).map_err(dyno_to_backend)
+        Storage::begin_transaction(self).map_err(|e| self.backend_error(e))
     }
 
     async fn commit(&self) -> Result<(), BackendError> {
-        Storage::commit(self).map_err(dyno_to_backend)
+        Storage::commit(self).map_err(|e| self.backend_error(e))
     }
 
     async fn rollback(&self) -> Result<(), BackendError> {
-        Storage::rollback(self).map_err(dyno_to_backend)
+        Storage::rollback(self).map_err(|e| self.backend_error(e))
     }
 
     async fn recorded_schema_version(&self) -> Result<Option<u32>, BackendError> {
-        Storage::recorded_schema_version(self).map_err(dyno_to_backend)
+        Storage::recorded_schema_version(self).map_err(|e| self.backend_error(e))
     }
 
     async fn record_schema_version(&self, version: u32) -> Result<(), BackendError> {
-        Storage::record_schema_version(self, version).map_err(dyno_to_backend)
+        Storage::record_schema_version(self, version).map_err(|e| self.backend_error(e))
     }
 
     async fn enable_bulk_loading(&self) -> Result<(), BackendError> {
-        Storage::enable_bulk_loading(self).map_err(dyno_to_backend)
+        Storage::enable_bulk_loading(self).map_err(|e| self.backend_error(e))
     }
 
     async fn disable_bulk_loading(&self) -> Result<(), BackendError> {
-        Storage::disable_bulk_loading(self).map_err(dyno_to_backend)
+        Storage::disable_bulk_loading(self).map_err(|e| self.backend_error(e))
     }
 
     async fn put_item(
         &self,
-        table_name: &str,
+        table: DataTable<'_>,
         pk: &str,
         sk: &str,
         item_json: &str,
         item_size: usize,
     ) -> Result<Option<String>, BackendError> {
-        Storage::put_item(self, table_name, pk, sk, item_json, item_size).map_err(dyno_to_backend)
+        Storage::put_item(self, table, pk, sk, item_json, item_size)
+            .map_err(|e| self.backend_error(e))
     }
 
     async fn put_item_with_hash(
         &self,
-        table_name: &str,
+        table: DataTable<'_>,
         pk: &str,
         sk: &str,
         item_json: &str,
         item_size: usize,
         hash_prefix: &str,
     ) -> Result<Option<String>, BackendError> {
-        Storage::put_item_with_hash(self, table_name, pk, sk, item_json, item_size, hash_prefix)
-            .map_err(dyno_to_backend)
+        Storage::put_item_with_hash(self, table, pk, sk, item_json, item_size, hash_prefix)
+            .map_err(|e| self.backend_error(e))
     }
 
     async fn put_base_items(
         &self,
-        table_name: &str,
+        table: DataTable<'_>,
         rows: &[BaseItemRow],
     ) -> Result<(), BackendError> {
-        Storage::put_base_items(self, table_name, rows).map_err(dyno_to_backend)
+        Storage::put_base_items(self, table, rows).map_err(|e| self.backend_error(e))
     }
 
     async fn get_item(
         &self,
-        table_name: &str,
+        table: DataTable<'_>,
         pk: &str,
         sk: &str,
     ) -> Result<Option<String>, BackendError> {
-        Storage::get_item(self, table_name, pk, sk).map_err(dyno_to_backend)
+        Storage::get_item(self, table, pk, sk).map_err(|e| self.backend_error(e))
     }
 
-    async fn get_partition_size(&self, table_name: &str, pk: &str) -> Result<i64, BackendError> {
-        Storage::get_partition_size(self, table_name, pk).map_err(dyno_to_backend)
+    async fn get_partition_size(
+        &self,
+        table: DataTable<'_>,
+        pk: &str,
+    ) -> Result<i64, BackendError> {
+        Storage::get_partition_size(self, table, pk).map_err(|e| self.backend_error(e))
     }
 
     async fn get_lsi_partition_size(
         &self,
-        table_name: &str,
-        index_name: &str,
+        index: &IndexTable<'_>,
         pk: &str,
     ) -> Result<i64, BackendError> {
-        Storage::get_lsi_partition_size(self, table_name, index_name, pk).map_err(dyno_to_backend)
+        Storage::get_lsi_partition_size(self, index, pk).map_err(|e| self.backend_error(e))
     }
 
     async fn delete_item(
         &self,
-        table_name: &str,
+        table: DataTable<'_>,
         pk: &str,
         sk: &str,
     ) -> Result<Option<String>, BackendError> {
-        Storage::delete_item(self, table_name, pk, sk).map_err(dyno_to_backend)
+        Storage::delete_item(self, table, pk, sk).map_err(|e| self.backend_error(e))
     }
 
     async fn query_items(
         &self,
-        table_name: &str,
+        table: DataTable<'_>,
         pk: &str,
         params: &QueryParams<'_>,
     ) -> Result<Vec<(String, String, String)>, BackendError> {
-        Storage::query_items(self, table_name, pk, params).map_err(dyno_to_backend)
+        Storage::query_items(self, table, pk, params).map_err(|e| self.backend_error(e))
     }
 
     async fn scan_items(
         &self,
-        table_name: &str,
+        table: DataTable<'_>,
         params: &ScanParams<'_>,
     ) -> Result<Vec<(String, String, String)>, BackendError> {
-        Storage::scan_items(self, table_name, params).map_err(dyno_to_backend)
+        Storage::scan_items(self, table, params).map_err(|e| self.backend_error(e))
     }
 
-    async fn count_items(&self, table_name: &str) -> Result<i64, BackendError> {
-        Storage::count_items(self, table_name).map_err(dyno_to_backend)
+    async fn count_items(&self, table: DataTable<'_>) -> Result<i64, BackendError> {
+        Storage::count_items(self, table).map_err(|e| self.backend_error(e))
     }
 
-    async fn item_count_and_size(&self, table_name: &str) -> Result<(i64, i64), BackendError> {
-        Storage::item_count_and_size(self, table_name).map_err(dyno_to_backend)
+    async fn item_count_and_size(&self, table: DataTable<'_>) -> Result<(i64, i64), BackendError> {
+        Storage::item_count_and_size(self, table).map_err(|e| self.backend_error(e))
     }
 
     async fn gsi_item_count_and_size(
         &self,
-        table_name: &str,
-        index_name: &str,
+        table: DataTable<'_>,
+        index: &IndexTable<'_>,
         whole_items: bool,
     ) -> Result<(i64, i64), BackendError> {
-        Storage::gsi_item_count_and_size(self, table_name, index_name, whole_items)
-            .map_err(dyno_to_backend)
+        Storage::gsi_item_count_and_size(self, table, index, whole_items)
+            .map_err(|e| self.backend_error(e))
     }
 
     async fn lsi_item_count_and_size(
         &self,
-        table_name: &str,
-        index_name: &str,
+        table: DataTable<'_>,
+        index: &IndexTable<'_>,
         whole_items: bool,
     ) -> Result<(i64, i64), BackendError> {
-        Storage::lsi_item_count_and_size(self, table_name, index_name, whole_items)
-            .map_err(dyno_to_backend)
+        Storage::lsi_item_count_and_size(self, table, index, whole_items)
+            .map_err(|e| self.backend_error(e))
     }
 
     async fn vector_item_count_and_size(
         &self,
-        table_name: &str,
-        index_name: &str,
+        index: &IndexTable<'_>,
     ) -> Result<(i64, i64), BackendError> {
-        Storage::vector_item_count_and_size(self, table_name, index_name).map_err(dyno_to_backend)
+        Storage::vector_item_count_and_size(self, index).map_err(|e| self.backend_error(e))
     }
 
     async fn set_item_sizes(
         &self,
-        table_name: &str,
+        table: DataTable<'_>,
         sizes: &[(String, String, usize)],
     ) -> Result<(), BackendError> {
-        Storage::set_item_sizes(self, table_name, sizes).map_err(dyno_to_backend)
+        Storage::set_item_sizes(self, table, sizes).map_err(|e| self.backend_error(e))
     }
 
     async fn fill_hash_prefixes(
         &self,
-        table_name: &str,
+        table: DataTable<'_>,
         fill: &[(String, String, String)],
         after: Option<i64>,
         limit: usize,
@@ -542,48 +533,48 @@ impl StorageBackend for Storage {
         if !fill.is_empty() {
             let mut stmt = self
                 .conn()
-                .prepare_cached(&sql_builders::fill_hash_prefix(table_name))
-                .map_err(error::from_rusqlite)?;
+                .prepare_cached(&sql_builders::fill_hash_prefix(table))
+                .map_err(|e| self.sqlite_error(error::from_rusqlite(e)))?;
             for (pk, sk, prefix) in fill {
                 stmt.execute(rusqlite::params![prefix, pk, sk])
-                    .map_err(error::from_rusqlite)?;
+                    .map_err(|e| self.sqlite_error(error::from_rusqlite(e)))?;
             }
         }
         if limit == 0 {
             return Ok(Vec::new());
         }
-        let sql = sql_builders::keys_without_hash_prefix(table_name, after.is_some(), limit);
+        let sql = sql_builders::keys_without_hash_prefix(table, after.is_some(), limit);
         let mut stmt = self
             .conn()
             .prepare_cached(&sql)
-            .map_err(error::from_rusqlite)?;
+            .map_err(|e| self.sqlite_error(error::from_rusqlite(e)))?;
         let rows = stmt
             .query_map(rusqlite::params_from_iter(after), |r| {
                 Ok((r.get(0)?, r.get(1)?, r.get(2)?))
             })
-            .map_err(error::from_rusqlite)?;
+            .map_err(|e| self.sqlite_error(error::from_rusqlite(e)))?;
         rows.collect::<rusqlite::Result<_>>()
-            .map_err(error::from_rusqlite)
+            .map_err(|e| self.sqlite_error(error::from_rusqlite(e)))
     }
 
     async fn db_size_bytes(&self) -> Result<u64, BackendError> {
-        Storage::db_size_bytes(self).map_err(dyno_to_backend)
+        Storage::db_size_bytes(self).map_err(|e| self.backend_error(e))
     }
 
     async fn table_count(&self) -> Result<usize, BackendError> {
-        Storage::table_count(self).map_err(dyno_to_backend)
+        Storage::table_count(self).map_err(|e| self.backend_error(e))
     }
 
     async fn table_stats(&self) -> Result<Vec<TableStats>, BackendError> {
-        Storage::table_stats(self).map_err(dyno_to_backend)
+        Storage::table_stats(self).map_err(|e| self.backend_error(e))
     }
 
     async fn database_info(&self) -> Result<DatabaseInfo, BackendError> {
-        Storage::database_info(self).map_err(dyno_to_backend)
+        Storage::database_info(self).map_err(|e| self.backend_error(e))
     }
 
     async fn vacuum(&self) -> Result<(), BackendError> {
-        Storage::vacuum(self).map_err(dyno_to_backend)
+        Storage::vacuum(self).map_err(|e| self.backend_error(e))
     }
 
     async fn enable_stream(
@@ -592,11 +583,12 @@ impl StorageBackend for Storage {
         view_type: &str,
         label: &str,
     ) -> Result<(), BackendError> {
-        Storage::enable_stream(self, table_name, view_type, label).map_err(dyno_to_backend)
+        Storage::enable_stream(self, table_name, view_type, label)
+            .map_err(|e| self.backend_error(e))
     }
 
     async fn disable_stream(&self, table_name: &str) -> Result<(), BackendError> {
-        Storage::disable_stream(self, table_name).map_err(dyno_to_backend)
+        Storage::disable_stream(self, table_name).map_err(|e| self.backend_error(e))
     }
 
     async fn insert_stream_record(
@@ -621,7 +613,7 @@ impl StorageBackend for Storage {
             shard_id,
             created_at,
         )
-        .map_err(dyno_to_backend)
+        .map_err(|e| self.backend_error(e))
     }
 
     async fn insert_stream_record_with_identity(
@@ -648,11 +640,11 @@ impl StorageBackend for Storage {
             created_at,
             user_identity,
         )
-        .map_err(dyno_to_backend)
+        .map_err(|e| self.backend_error(e))
     }
 
     async fn next_stream_sequence_number(&self, table_name: &str) -> Result<i64, BackendError> {
-        Storage::next_stream_sequence_number(self, table_name).map_err(dyno_to_backend)
+        Storage::next_stream_sequence_number(self, table_name).map_err(|e| self.backend_error(e))
     }
 
     async fn get_stream_records(
@@ -663,7 +655,7 @@ impl StorageBackend for Storage {
         limit: usize,
     ) -> Result<Vec<StreamRecord>, BackendError> {
         Storage::get_stream_records(self, table_name, shard_id, after_sequence, limit)
-            .map_err(dyno_to_backend)
+            .map_err(|e| self.backend_error(e))
     }
 
     async fn get_stream_records_with_event_ids(
@@ -674,11 +666,11 @@ impl StorageBackend for Storage {
         limit: usize,
     ) -> Result<Vec<(StreamRecord, Option<String>)>, BackendError> {
         Storage::stream_records_with_event_ids(self, table_name, shard_id, after_sequence, limit)
-            .map_err(dyno_to_backend)
+            .map_err(|e| self.backend_error(e))
     }
 
     async fn list_stream_enabled_tables(&self) -> Result<Vec<TableMetadata>, BackendError> {
-        Storage::list_stream_enabled_tables(self).map_err(dyno_to_backend)
+        Storage::list_stream_enabled_tables(self).map_err(|e| self.backend_error(e))
     }
 
     async fn update_ttl_config(
@@ -688,11 +680,11 @@ impl StorageBackend for Storage {
         enabled: bool,
     ) -> Result<(), BackendError> {
         Storage::update_ttl_config(self, table_name, attribute_name, enabled)
-            .map_err(dyno_to_backend)
+            .map_err(|e| self.backend_error(e))
     }
 
     async fn list_ttl_enabled_tables(&self) -> Result<Vec<TableMetadata>, BackendError> {
-        Storage::list_ttl_enabled_tables(self).map_err(dyno_to_backend)
+        Storage::list_ttl_enabled_tables(self).map_err(|e| self.backend_error(e))
     }
 
     async fn get_shard_sequence_range(
@@ -700,24 +692,25 @@ impl StorageBackend for Storage {
         table_name: &str,
         shard_id: &str,
     ) -> Result<(Option<String>, Option<String>), BackendError> {
-        Storage::get_shard_sequence_range(self, table_name, shard_id).map_err(dyno_to_backend)
+        Storage::get_shard_sequence_range(self, table_name, shard_id)
+            .map_err(|e| self.backend_error(e))
     }
 
     async fn touch_cached_at(
         &self,
-        table_name: &str,
+        table: DataTable<'_>,
         pk: &str,
         sk: &str,
         timestamp: f64,
     ) -> Result<(), BackendError> {
-        Storage::touch_cached_at(self, table_name, pk, sk, timestamp).map_err(dyno_to_backend)
+        Storage::touch_cached_at(self, table, pk, sk, timestamp).map_err(|e| self.backend_error(e))
     }
 
     async fn get_lru_items(
         &self,
-        table_name: &str,
+        table: DataTable<'_>,
         limit: usize,
     ) -> Result<Vec<(String, String, i64)>, BackendError> {
-        Storage::get_lru_items(self, table_name, limit).map_err(dyno_to_backend)
+        Storage::get_lru_items(self, table, limit).map_err(|e| self.backend_error(e))
     }
 }

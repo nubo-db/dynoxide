@@ -1,6 +1,6 @@
 use crate::actions::{TableDescription, build_table_description};
 use crate::errors::{DynoxideError, Result};
-use crate::storage_backend::{BackendError, StorageBackend};
+use crate::storage_backend::{BackendError, IndexKind, StorageBackend, sql_builders};
 use crate::streams;
 use crate::types::{
     AttributeDefinition, GlobalSecondaryIndex, KeySchemaElement, KeyType, LocalSecondaryIndex,
@@ -262,16 +262,11 @@ pub async fn execute<S: StorageBackend>(
     // behind: no listed table without its data table, no stray index table.
     let created = super::helpers::with_write_transaction(storage, async {
         // Asked again under the write lock, so another process sharing the
-        // file can't take the name between the check and the writes. SQLite
-        // compares table names ignoring case and keeps some for itself, and
-        // each table is stored under its own name, so `users` beside `Users`,
-        // a case of one of Dynoxide's own tables, or a `sqlite_` name can't
-        // be stored either: refuse those as a table that already exists,
-        // though DynamoDB itself would accept them.
-        if storage.table_exists(&request.table_name).await?
-            || storage.table_name_taken(&request.table_name).await?
-            || crate::storage_backend::sql_builders::is_reserved_table_name(&request.table_name)
-        {
+        // file can't take the name between the check and the writes. Only a
+        // table of exactly this name is in the way: the table and each of its
+        // indexes are stored under encoded names that SQLite can't confuse
+        // with another table's.
+        if storage.table_exists(&request.table_name).await? {
             return Err(table_already_exists(&request.table_name));
         }
         storage
@@ -292,29 +287,61 @@ pub async fn execute<S: StorageBackend>(
             })
             .await?;
 
-        storage.create_data_table(&request.table_name).await?;
+        let indexes: Vec<(IndexKind, &str)> = request
+            .global_secondary_indexes
+            .iter()
+            .flatten()
+            .map(|gsi| (IndexKind::Gsi, gsi.index_name.as_str()))
+            .chain(
+                request
+                    .local_secondary_indexes
+                    .iter()
+                    .flatten()
+                    .map(|lsi| (IndexKind::Lsi, lsi.index_name.as_str())),
+            )
+            .chain(
+                request
+                    .vector_indexes
+                    .iter()
+                    .flatten()
+                    .map(|vix| (IndexKind::Vector, vix.index_name.as_str())),
+            )
+            .collect();
+        let physical_name = sql_builders::encoded_table_name(&request.table_name);
+        let index_tables = if indexes.is_empty() {
+            None
+        } else {
+            let tables: std::collections::BTreeMap<String, String> = indexes
+                .iter()
+                .map(|&(kind, index)| {
+                    (
+                        sql_builders::index_tables_key(kind, index),
+                        sql_builders::encoded_index_name(&request.table_name, kind, index),
+                    )
+                })
+                .collect();
+            Some(
+                serde_json::to_string(&tables)
+                    .map_err(|e| DynoxideError::InternalServerError(e.to_string()))?,
+            )
+        };
+        storage
+            .set_physical_names(
+                &request.table_name,
+                Some(&physical_name),
+                index_tables.as_deref(),
+            )
+            .await?;
 
-        if let Some(ref gsis) = request.global_secondary_indexes {
-            for gsi in gsis {
-                storage
-                    .create_gsi_table(&request.table_name, &gsi.index_name)
-                    .await?;
-            }
-        }
-
-        if let Some(ref lsis) = request.local_secondary_indexes {
-            for lsi in lsis {
-                storage
-                    .create_lsi_table(&request.table_name, &lsi.index_name)
-                    .await?;
-            }
-        }
-
-        if let Some(ref vixs) = request.vector_indexes {
-            for vix in vixs {
-                storage
-                    .create_vector_table(&request.table_name, &vix.index_name)
-                    .await?;
+        // Every table is named from the row as stored.
+        let meta = super::helpers::require_table(storage, &request.table_name).await?;
+        storage.create_data_table(meta.data_table()).await?;
+        for (kind, index) in indexes {
+            let table = meta.index_table(kind, index)?;
+            match kind {
+                IndexKind::Gsi => storage.create_gsi_table(&table).await?,
+                IndexKind::Lsi => storage.create_lsi_table(&table).await?,
+                IndexKind::Vector => storage.create_vector_table(&table).await?,
             }
         }
 
@@ -628,9 +655,9 @@ fn validate_vector_index_list(
     }
 
     // Duplicate index names within the vector list,
-    // ignoring case: each index is stored in an SQLite table named after it,
-    // and SQLite compares table names ignoring case, so `byG` and `BYG` would
-    // share one. DynamoDB itself treats them as different indexes.
+    // ignoring case. Each index has an SQLite table of its own, so `byG` and
+    // `BYG` could both be stored, but whether DynamoDB accepts both is not yet
+    // captured, so they are refused as before.
     let mut seen = std::collections::HashSet::new();
     for vix in vixs {
         if !seen.insert(vix.index_name.to_ascii_lowercase()) {
@@ -1584,9 +1611,9 @@ fn validate_gsi_list(
     }
 
     // Duplicate index names,
-    // ignoring case: each index is stored in an SQLite table named after it,
-    // and SQLite compares table names ignoring case, so `byG` and `BYG` would
-    // share one. DynamoDB itself treats them as different indexes.
+    // ignoring case. Each index has an SQLite table of its own, so `byG` and
+    // `BYG` could both be stored, but whether DynamoDB accepts both is not yet
+    // captured, so they are refused as before.
     let mut seen = std::collections::HashSet::new();
     for gsi in gsis {
         if !seen.insert(gsi.index_name.to_ascii_lowercase()) {

@@ -168,7 +168,7 @@ impl Sweep {
 
             let remaining = match self.remaining {
                 Some(remaining) => remaining,
-                None => usize::try_from(storage.count_items(&meta.table_name).await?).unwrap_or(0),
+                None => usize::try_from(storage.count_items(meta.data_table()).await?).unwrap_or(0),
             };
             let limit = self.page_size.min(remaining);
             if limit == 0 {
@@ -183,7 +183,7 @@ impl Sweep {
 
             let rows = storage
                 .scan_items(
-                    &meta.table_name,
+                    meta.data_table(),
                     &ScanParams {
                         limit: Some(limit),
                         exclusive_start_pk: self.after.as_ref().map(|(pk, _)| pk.as_str()),
@@ -238,9 +238,9 @@ async fn delete_expired_item<S: StorageBackend>(
     item: &Item,
 ) -> Result<()> {
     crate::actions::helpers::with_write_transaction(storage, async {
-        storage.delete_item(&meta.table_name, pk, sk).await?;
+        storage.delete_item(meta.data_table(), pk, sk).await?;
         let target = gsi::IndexWrite {
-            table_name: &meta.table_name,
+            meta,
             pk,
             sk,
             pk_attr: &defs.key_schema.partition_key,

@@ -755,7 +755,7 @@ async fn execute_inner<S: StorageBackend>(
         vector_bytes,
     ) = helpers::with_write_transaction(storage, async {
         // Fetch existing item (or create empty one for upsert)
-        let existing_json = storage.get_item(&request.table_name, &pk, &sk).await?;
+        let existing_json = storage.get_item(meta.data_table(), &pk, &sk).await?;
         let existing_item: HashMap<String, AttributeValue> = existing_json
             .as_ref()
             .and_then(|j| serde_json::from_str(j).ok())
@@ -898,14 +898,7 @@ async fn execute_inner<S: StorageBackend>(
             .map(crate::storage::compute_hash_prefix)
             .unwrap_or_default();
         storage
-            .put_item_with_hash(
-                &request.table_name,
-                &pk,
-                &sk,
-                &item_json,
-                size,
-                &hash_prefix,
-            )
+            .put_item_with_hash(meta.data_table(), &pk, &sk, &item_json, size, &hash_prefix)
             .await?;
 
         // `old_item` is cloned after the key attributes are injected for the
@@ -916,7 +909,7 @@ async fn execute_inner<S: StorageBackend>(
         let old_size = prior_image.map(|old| types::billed_item_size(old, &vector_defs));
 
         let target = super::gsi::IndexWrite {
-            table_name: &request.table_name,
+            meta: &meta,
             pk: &pk,
             sk: &sk,
             pk_attr: &key_schema.partition_key,
@@ -1016,7 +1009,6 @@ async fn execute_inner<S: StorageBackend>(
     let item_collection_metrics = helpers::build_item_collection_metrics(
         storage,
         &meta,
-        &request.table_name,
         &pk,
         &key_schema.partition_key,
         pk_value
@@ -1277,7 +1269,14 @@ mod tests {
         pollster::block_on(put_item::execute(&storage, put)).unwrap();
 
         // Break the second GSI's fan-out by dropping its physical table.
-        storage.drop_gsi_table("Orders", "PriorityIndex").unwrap();
+        let meta = storage.get_table_metadata("Orders").unwrap().unwrap();
+        storage
+            .drop_gsi_table(
+                &meta
+                    .index_table(crate::storage_backend::IndexKind::Gsi, "PriorityIndex")
+                    .unwrap(),
+            )
+            .unwrap();
 
         let update = serde_json::from_value(serde_json::json!({
             "TableName": "Orders",
@@ -1296,7 +1295,7 @@ mod tests {
         // pre-update value.
         let rows = pollster::block_on(<Storage as StorageBackend>::scan_items(
             &storage,
-            "Orders",
+            meta.data_table(),
             &Default::default(),
         ))
         .unwrap();

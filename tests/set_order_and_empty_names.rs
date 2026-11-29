@@ -544,7 +544,10 @@ async fn a_row_stored_unsorted_reads_back_sorted() {
                           "ns": {"NS": ["3", "1", "2"]}, "bs": {"BS": ["Ag==", "AQ=="]}});
         let text = item.to_string();
         // Keys are stored as their type tag and value.
-        storage.put_item("Tbl", "S:old", "", &text, 40).unwrap();
+        let meta = storage.get_table_metadata("Tbl").unwrap().unwrap();
+        storage
+            .put_item(meta.data_table(), "S:old", "", &text, 40)
+            .unwrap();
     }
     let url = start(Database::new(&path).unwrap()).await;
     let got = ok(

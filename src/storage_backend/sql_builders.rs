@@ -10,8 +10,8 @@
 //! drift apart.
 //!
 //! Builders interpolate table names directly (SQLite cannot bind an
-//! identifier) via [`escape_table_name`] and bind values positionally with
-//! `?N` placeholders.
+//! identifier), taking each as the [`DataTable`] or [`IndexTable`] a table's
+//! metadata names, and bind values positionally with `?N` placeholders.
 //!
 //! Internal API. This module is `pub` only so both backends can share it; it is
 //! `#[doc(hidden)]` and carries no stability guarantee - treat it as a private
@@ -19,6 +19,8 @@
 
 use crate::storage::{CreateTableMetadata, HASH_BUCKETS, QueryParams, ScanParams, ceiling_div};
 use std::borrow::Cow;
+
+pub use super::names::{DataTable, IndexKind, IndexTable};
 
 /// One bound SQL parameter, covering the SQLite value universe and nothing
 /// more.
@@ -80,12 +82,6 @@ impl rusqlite::ToSql for SqlParam<'_> {
             SqlParam::Null => ToSqlOutput::Owned(Value::Null),
         })
     }
-}
-
-/// Escape embedded double quotes so a table name is safe to interpolate as a
-/// SQLite quoted identifier.
-pub fn escape_table_name(name: &str) -> String {
-    name.replace('"', "\"\"")
 }
 
 /// The standard SELECT column list for `_tables` queries.
@@ -153,29 +149,6 @@ pub const SQLITE_TABLE_NAMES: &str = "SELECT name FROM sqlite_master WHERE type 
 // encoded name can't equal a name from before schema version 13 or one of
 // Dynoxide's own tables.
 
-/// The kinds of index a table can have, each kept in SQLite tables of its own.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub enum IndexKind {
-    Gsi,
-    Lsi,
-    Vector,
-}
-
-impl IndexKind {
-    /// Every kind, in the order a table's indexes are visited.
-    pub const ALL: [IndexKind; 3] = [IndexKind::Gsi, IndexKind::Lsi, IndexKind::Vector];
-
-    /// The kind as it appears in an index table's name and an `index_tables`
-    /// key.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            IndexKind::Gsi => "gsi",
-            IndexKind::Lsi => "lsi",
-            IndexKind::Vector => "vector",
-        }
-    }
-}
-
 /// Append the lowercase hex of `s`'s UTF-8 bytes.
 fn push_hex(out: &mut String, s: &str) {
     const DIGITS: &[u8; 16] = b"0123456789abcdef";
@@ -183,13 +156,6 @@ fn push_hex(out: &mut String, s: &str) {
         out.push(DIGITS[usize::from(byte >> 4)] as char);
         out.push(DIGITS[usize::from(byte & 0xf)] as char);
     }
-}
-
-/// The lowercase hex of `s`'s UTF-8 bytes.
-pub fn hex_name(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() * 2);
-    push_hex(&mut out, s);
-    out
 }
 
 /// The encoded name of `table`'s data table: `t::{hex(table)}`.
@@ -203,22 +169,13 @@ pub fn encoded_table_name(table: &str) -> String {
 /// The encoded name of an index table:
 /// `t::{hex(table)}::{kind}::{hex(index)}`.
 pub fn encoded_index_name(table: &str, kind: IndexKind, index: &str) -> String {
-    let (table_part, index_part) = encoded_index_parts(table, index);
-    format!("{table_part}::{}::{index_part}", kind.as_str())
-}
-
-/// The two parts the GSI, LSI and vector builders join as
-/// `{table}::{kind}::{index}`. Given these in place of a DynamoDB table and
-/// index name, a builder names the encoded index table
-/// [`encoded_index_name`] gives, and its SQLite index after it.
-pub fn encoded_index_parts(table: &str, index: &str) -> (String, String) {
-    (encoded_table_name(table), hex_name(index))
-}
-
-/// The name an index table was stored under before schema version 13:
-/// `{table}::{kind}::{index}`.
-pub fn pre_19_index_name(table: &str, kind: IndexKind, index: &str) -> String {
-    format!("{table}::{}::{index}", kind.as_str())
+    let mut out = encoded_table_name(table);
+    out.reserve(4 + kind.as_str().len() + index.len() * 2);
+    out.push_str("::");
+    out.push_str(kind.as_str());
+    out.push_str("::");
+    push_hex(&mut out, index);
+    out
 }
 
 /// The key an index's table name is stored under in `index_tables`:
@@ -290,24 +247,20 @@ pub const GET_SCHEMA_VERSION: &str = "SELECT value FROM _config WHERE key = 'sch
 pub const TABLE_EXISTS: &str =
     "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)";
 
-/// Whether a new table can't be stored under `?1`, as `0` or `1`: SQLite
-/// holds a table of that name ignoring case, which is how SQLite compares
-/// table names; the name starts `sqlite_`, which SQLite keeps for itself
-/// (ignoring case too); or `_tables` lists a table under that name in another
-/// case, which a file an earlier release damaged can, and whose reads and
-/// writes would reach the new table.
-pub const TABLE_NAME_TAKEN: &str = "SELECT EXISTS (SELECT 1 FROM sqlite_master \
-     WHERE type = 'table' AND name = ?1 COLLATE NOCASE) \
-     OR ?1 LIKE 'sqlite\\_%' ESCAPE '\\' \
-     OR EXISTS (SELECT 1 FROM _tables WHERE table_name = ?1 COLLATE NOCASE)";
-
-/// The tables Dynoxide keeps for itself. A DynamoDB table can't be stored
-/// under one of these names in any case, since SQLite compares table names
-/// ignoring case.
+/// The tables Dynoxide keeps for itself. A table created before schema
+/// version 13 could never be stored under one of these names in any case,
+/// since SQLite compares table names ignoring case.
 pub const OWN_TABLES: [&str; 3] = ["_tables", "_config", "_stream_records"];
 
+/// Whether `name` is exactly one of Dynoxide's own tables.
+pub fn is_own_table(name: &str) -> bool {
+    OWN_TABLES.contains(&name)
+}
+
 /// Whether `name` is one of Dynoxide's own tables or a name SQLite keeps for
-/// itself, ignoring case. No DynamoDB table is ever stored under one.
+/// itself, ignoring case. The open that records physical names gives a row
+/// named like this an encoded name, since the SQLite table of its own name
+/// can't be its own.
 pub fn is_reserved_table_name(name: &str) -> bool {
     OWN_TABLES.iter().any(|own| own.eq_ignore_ascii_case(name))
         || name
@@ -425,7 +378,7 @@ pub fn insert_table_metadata<'a>(m: &CreateTableMetadata<'a>) -> (String, Vec<Sq
 
 /// Select all metadata columns for one table, with NULL for the physical
 /// names when `_tables` has no columns for them yet (see
-/// [`table_metadata_columns`]).
+/// `table_metadata_columns`).
 pub fn get_table_metadata(table_name: &str, physical_names: bool) -> (String, Vec<SqlParam<'_>>) {
     (
         format!(
@@ -601,7 +554,7 @@ pub fn update_deletion_protection(table_name: &str, enabled: bool) -> (String, V
 // --- Data tables ---------------------------------------------------------
 
 /// Create the per-table data table.
-pub fn create_data_table(table_name: &str) -> (String, Vec<SqlParam<'static>>) {
+pub fn create_data_table(table: DataTable<'_>) -> (String, Vec<SqlParam<'static>>) {
     let sql = format!(
         "CREATE TABLE \"{}\" (
                 pk TEXT NOT NULL,
@@ -612,15 +565,15 @@ pub fn create_data_table(table_name: &str) -> (String, Vec<SqlParam<'static>>) {
                 hash_prefix TEXT NOT NULL DEFAULT '',
                 PRIMARY KEY (pk, sk)
             )",
-        escape_table_name(table_name)
+        table.escaped()
     );
     (sql, Vec::new())
 }
 
 /// Drop the per-table data table if it exists.
-pub fn drop_data_table(table_name: &str) -> (String, Vec<SqlParam<'static>>) {
+pub fn drop_data_table(table: DataTable<'_>) -> (String, Vec<SqlParam<'static>>) {
     (
-        format!("DROP TABLE IF EXISTS \"{}\"", escape_table_name(table_name)),
+        format!("DROP TABLE IF EXISTS \"{}\"", table.escaped()),
         Vec::new(),
     )
 }
@@ -629,14 +582,14 @@ pub fn drop_data_table(table_name: &str) -> (String, Vec<SqlParam<'static>>) {
 
 /// Insert-or-replace one item, preserving any existing `cached_at`.
 pub fn put_item_with_hash<'a>(
-    table_name: &str,
+    table: DataTable<'_>,
     pk: &'a str,
     sk: &'a str,
     item_json: &'a str,
     item_size: usize,
     hash_prefix: &'a str,
 ) -> (String, Vec<SqlParam<'a>>) {
-    let escaped = escape_table_name(table_name);
+    let escaped = table.escaped();
     let sql = format!(
         "INSERT OR REPLACE INTO \"{escaped}\" (pk, sk, item_json, item_size, cached_at, hash_prefix) \
          VALUES (?1, ?2, ?3, ?4, \
@@ -653,53 +606,57 @@ pub fn put_item_with_hash<'a>(
 }
 
 /// Select one item's JSON by primary key.
-pub fn get_item<'a>(table_name: &str, pk: &'a str, sk: &'a str) -> (String, Vec<SqlParam<'a>>) {
+pub fn get_item<'a>(table: DataTable<'_>, pk: &'a str, sk: &'a str) -> (String, Vec<SqlParam<'a>>) {
     (
         format!(
             "SELECT item_json FROM \"{}\" WHERE pk = ?1 AND sk = ?2",
-            escape_table_name(table_name)
+            table.escaped()
         ),
         vec![SqlParam::text(pk), SqlParam::text(sk)],
     )
 }
 
 /// Delete one item by primary key.
-pub fn delete_item<'a>(table_name: &str, pk: &'a str, sk: &'a str) -> (String, Vec<SqlParam<'a>>) {
+pub fn delete_item<'a>(
+    table: DataTable<'_>,
+    pk: &'a str,
+    sk: &'a str,
+) -> (String, Vec<SqlParam<'a>>) {
     (
         format!(
             "DELETE FROM \"{}\" WHERE pk = ?1 AND sk = ?2",
-            escape_table_name(table_name)
+            table.escaped()
         ),
         vec![SqlParam::text(pk), SqlParam::text(sk)],
     )
 }
 
 /// Sum `item_size` across one partition key.
-pub fn get_partition_size<'a>(table_name: &str, pk: &'a str) -> (String, Vec<SqlParam<'a>>) {
+pub fn get_partition_size<'a>(table: DataTable<'_>, pk: &'a str) -> (String, Vec<SqlParam<'a>>) {
     (
         format!(
             "SELECT COALESCE(SUM(item_size), 0) FROM \"{}\" WHERE pk = ?1",
-            escape_table_name(table_name)
+            table.escaped()
         ),
         vec![SqlParam::text(pk)],
     )
 }
 
 /// Count all items in a data table.
-pub fn count_items(table_name: &str) -> (String, Vec<SqlParam<'static>>) {
+pub fn count_items(table: DataTable<'_>) -> (String, Vec<SqlParam<'static>>) {
     (
-        format!("SELECT COUNT(*) FROM \"{}\"", escape_table_name(table_name)),
+        format!("SELECT COUNT(*) FROM \"{}\"", table.escaped()),
         Vec::new(),
     )
 }
 
 /// Count all items in a data table and total their stored `item_size`, in one
 /// pass. Returns two integer columns: the count, then the byte total.
-pub fn item_count_and_size(table_name: &str) -> (String, Vec<SqlParam<'static>>) {
+pub fn item_count_and_size(table: DataTable<'_>) -> (String, Vec<SqlParam<'static>>) {
     (
         format!(
             "SELECT COUNT(*), COALESCE(SUM(item_size), 0) FROM \"{}\"",
-            escape_table_name(table_name)
+            table.escaped()
         ),
         Vec::new(),
     )
@@ -709,7 +666,7 @@ pub fn item_count_and_size(table_name: &str) -> (String, Vec<SqlParam<'static>>)
 /// is. Used when what an item is billed at changes without the item changing,
 /// such as a vector index being created on or deleted from its table.
 pub fn set_item_size<'a>(
-    table_name: &str,
+    table: DataTable<'_>,
     pk: &'a str,
     sk: &'a str,
     item_size: usize,
@@ -717,7 +674,7 @@ pub fn set_item_size<'a>(
     (
         format!(
             "UPDATE \"{}\" SET item_size = ?3 WHERE pk = ?1 AND sk = ?2",
-            escape_table_name(table_name)
+            table.escaped()
         ),
         vec![
             SqlParam::text(pk),
@@ -730,10 +687,10 @@ pub fn set_item_size<'a>(
 /// Set one stored item's `hash_prefix` where it is empty, leaving the row
 /// otherwise as it is, and leaving a row that already has a prefix alone.
 /// Binds the prefix as `?1`, then the item's `pk` and `sk`.
-pub(crate) fn fill_hash_prefix(table_name: &str) -> String {
+pub(crate) fn fill_hash_prefix(table: DataTable<'_>) -> String {
     format!(
         "UPDATE \"{}\" SET hash_prefix = ?1 WHERE pk = ?2 AND sk = ?3 AND hash_prefix = ''",
-        escape_table_name(table_name)
+        table.escaped()
     )
 }
 
@@ -743,10 +700,10 @@ pub(crate) fn fill_hash_prefix(table_name: &str) -> String {
 /// Rowid order is the table's own, so each page is one range read of it. Key
 /// order would walk the key index and look every row up in the table, which
 /// costs many times more on a large table with nothing to fill.
-pub(crate) fn keys_without_hash_prefix(table_name: &str, after: bool, limit: usize) -> String {
+pub(crate) fn keys_without_hash_prefix(table: DataTable<'_>, after: bool, limit: usize) -> String {
     format!(
         "SELECT rowid, pk, sk FROM \"{}\" WHERE hash_prefix = ''{} ORDER BY rowid LIMIT {limit}",
-        escape_table_name(table_name),
+        table.escaped(),
         if after { " AND rowid > ?1" } else { "" }
     )
 }
@@ -754,10 +711,9 @@ pub(crate) fn keys_without_hash_prefix(table_name: &str, after: bool, limit: usi
 // --- Secondary index tables (GSI/LSI) -----------------------------------
 
 /// Create a GSI table plus its base-key index (a two-statement batch).
-pub fn create_gsi_table(table_name: &str, index_name: &str) -> (String, Vec<SqlParam<'static>>) {
-    let gsi = format!("{table_name}::gsi::{index_name}");
-    let escaped = escape_table_name(&gsi);
-    let idx = escape_table_name(&format!("{gsi}::base_key"));
+pub fn create_gsi_table(index: &IndexTable<'_>) -> (String, Vec<SqlParam<'static>>) {
+    let escaped = index.escaped();
+    let idx = format!("{}::base_key", index.escaped());
     let sql = format!(
         "CREATE TABLE \"{escaped}\" (
                 gsi_pk TEXT NOT NULL,
@@ -773,20 +729,18 @@ pub fn create_gsi_table(table_name: &str, index_name: &str) -> (String, Vec<SqlP
 }
 
 /// Drop a GSI table if it exists.
-pub fn drop_gsi_table(table_name: &str, index_name: &str) -> (String, Vec<SqlParam<'static>>) {
-    let gsi = format!("{table_name}::gsi::{index_name}");
+pub fn drop_gsi_table(index: &IndexTable<'_>) -> (String, Vec<SqlParam<'static>>) {
     (
-        format!("DROP TABLE IF EXISTS \"{}\"", escape_table_name(&gsi)),
+        format!("DROP TABLE IF EXISTS \"{}\"", index.escaped()),
         Vec::new(),
     )
 }
 
 /// Insert-or-replace statement for a GSI row, shared by single and bulk insert.
-pub fn gsi_insert_sql(table_name: &str, index_name: &str) -> String {
-    let gsi = format!("{table_name}::gsi::{index_name}");
+pub fn gsi_insert_sql(index: &IndexTable<'_>) -> String {
     format!(
         "INSERT OR REPLACE INTO \"{}\" (gsi_pk, gsi_sk, table_pk, table_sk, item_json) VALUES (?1, ?2, ?3, ?4, ?5)",
-        escape_table_name(&gsi)
+        index.escaped()
     )
 }
 
@@ -809,26 +763,23 @@ pub fn gsi_insert_params<'a>(
 
 /// Delete a GSI row by base-table primary key.
 pub fn delete_gsi_item<'a>(
-    table_name: &str,
-    index_name: &str,
+    index: &IndexTable<'_>,
     table_pk: &'a str,
     table_sk: &'a str,
 ) -> (String, Vec<SqlParam<'a>>) {
-    let gsi = format!("{table_name}::gsi::{index_name}");
     (
         format!(
             "DELETE FROM \"{}\" WHERE table_pk = ?1 AND table_sk = ?2",
-            escape_table_name(&gsi)
+            index.escaped()
         ),
         vec![SqlParam::text(table_pk), SqlParam::text(table_sk)],
     )
 }
 
 /// Create an LSI table plus its base-key index (a two-statement batch).
-pub fn create_lsi_table(table_name: &str, index_name: &str) -> (String, Vec<SqlParam<'static>>) {
-    let lsi = format!("{table_name}::lsi::{index_name}");
-    let escaped = escape_table_name(&lsi);
-    let idx = escape_table_name(&format!("{lsi}::base_key"));
+pub fn create_lsi_table(index: &IndexTable<'_>) -> (String, Vec<SqlParam<'static>>) {
+    let escaped = index.escaped();
+    let idx = format!("{}::base_key", index.escaped());
     let sql = format!(
         "CREATE TABLE \"{escaped}\" (
                 pk TEXT NOT NULL,
@@ -844,20 +795,18 @@ pub fn create_lsi_table(table_name: &str, index_name: &str) -> (String, Vec<SqlP
 }
 
 /// Drop an LSI table if it exists.
-pub fn drop_lsi_table(table_name: &str, index_name: &str) -> (String, Vec<SqlParam<'static>>) {
-    let lsi = format!("{table_name}::lsi::{index_name}");
+pub fn drop_lsi_table(index: &IndexTable<'_>) -> (String, Vec<SqlParam<'static>>) {
     (
-        format!("DROP TABLE IF EXISTS \"{}\"", escape_table_name(&lsi)),
+        format!("DROP TABLE IF EXISTS \"{}\"", index.escaped()),
         Vec::new(),
     )
 }
 
 /// Insert-or-replace statement for an LSI row.
-pub fn lsi_insert_sql(table_name: &str, index_name: &str) -> String {
-    let lsi = format!("{table_name}::lsi::{index_name}");
+pub fn lsi_insert_sql(index: &IndexTable<'_>) -> String {
     format!(
         "INSERT OR REPLACE INTO \"{}\" (pk, sk, base_pk, base_sk, item_json) VALUES (?1, ?2, ?3, ?4, ?5)",
-        escape_table_name(&lsi)
+        index.escaped()
     )
 }
 
@@ -880,16 +829,14 @@ pub fn lsi_insert_params<'a>(
 
 /// Delete an LSI row by base-table primary key.
 pub fn delete_lsi_item<'a>(
-    table_name: &str,
-    index_name: &str,
+    index: &IndexTable<'_>,
     base_pk: &'a str,
     base_sk: &'a str,
 ) -> (String, Vec<SqlParam<'a>>) {
-    let lsi = format!("{table_name}::lsi::{index_name}");
     (
         format!(
             "DELETE FROM \"{}\" WHERE base_pk = ?1 AND base_sk = ?2",
-            escape_table_name(&lsi)
+            index.escaped()
         ),
         vec![SqlParam::text(base_pk), SqlParam::text(base_sk)],
     )
@@ -906,10 +853,9 @@ pub fn delete_lsi_item<'a>(
 /// schema declares none), `vector_json` the f32-truncated vector copy,
 /// `filter_json` the INLINE_FILTER attribute values, and `item_json` the
 /// projected item copy.
-pub fn create_vector_table(table_name: &str, index_name: &str) -> (String, Vec<SqlParam<'static>>) {
-    let vix = format!("{table_name}::vector::{index_name}");
-    let escaped = escape_table_name(&vix);
-    let idx = escape_table_name(&format!("{vix}::hash_value"));
+pub fn create_vector_table(index: &IndexTable<'_>) -> (String, Vec<SqlParam<'static>>) {
+    let escaped = index.escaped();
+    let idx = format!("{}::hash_value", index.escaped());
     let sql = format!(
         "DROP TABLE IF EXISTS \"{escaped}\";
             CREATE TABLE \"{escaped}\" (
@@ -929,11 +875,10 @@ pub fn create_vector_table(table_name: &str, index_name: &str) -> (String, Vec<S
 
 /// Insert-or-replace statement for a vector shadow-table row, shared by
 /// single and bulk insert.
-pub fn vector_insert_sql(table_name: &str, index_name: &str) -> String {
-    let vix = format!("{table_name}::vector::{index_name}");
+pub fn vector_insert_sql(index: &IndexTable<'_>) -> String {
     format!(
         "INSERT OR REPLACE INTO \"{}\" (table_pk, table_sk, hash_value, vector_json, filter_json, item_json, entry_bytes) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-        escape_table_name(&vix)
+        index.escaped()
     )
 }
 
@@ -967,12 +912,10 @@ pub fn vector_insert_params<'a>(
 /// score it and drop it. The keys here are the post-`TopK` survivors, so this
 /// reads at most `TopK` rows however many were scanned.
 pub fn vector_items_for_keys<'a>(
-    table_name: &str,
-    index_name: &str,
+    index: &IndexTable<'_>,
     keys: &'a [(String, String)],
 ) -> (String, Vec<SqlParam<'a>>) {
-    let vix = format!("{table_name}::vector::{index_name}");
-    let escaped = escape_table_name(&vix);
+    let escaped = index.escaped();
     let placeholders: Vec<String> = (0..keys.len())
         .map(|i| format!("(?{}, ?{})", i * 2 + 1, i * 2 + 2))
         .collect();
@@ -992,16 +935,14 @@ pub fn vector_items_for_keys<'a>(
 /// Delete a vector shadow-table row by base-table primary key, mirroring
 /// [`delete_gsi_item`].
 pub fn delete_vector_item<'a>(
-    table_name: &str,
-    index_name: &str,
+    index: &IndexTable<'_>,
     table_pk: &'a str,
     table_sk: &'a str,
 ) -> (String, Vec<SqlParam<'a>>) {
-    let vix = format!("{table_name}::vector::{index_name}");
     (
         format!(
             "DELETE FROM \"{}\" WHERE table_pk = ?1 AND table_sk = ?2",
-            escape_table_name(&vix)
+            index.escaped()
         ),
         vec![SqlParam::text(table_pk), SqlParam::text(table_sk)],
     )
@@ -1014,12 +955,10 @@ pub fn delete_vector_item<'a>(
 /// primary key so equal scores downstream tie-break deterministically
 /// regardless of insertion order.
 pub fn query_vector_candidates<'a>(
-    table_name: &str,
-    index_name: &str,
+    index: &IndexTable<'_>,
     hash_value: Option<&'a str>,
 ) -> (String, Vec<SqlParam<'a>>) {
-    let vix = format!("{table_name}::vector::{index_name}");
-    let escaped = escape_table_name(&vix);
+    let escaped = index.escaped();
     match hash_value {
         Some(hv) => (
             format!(
@@ -1039,10 +978,9 @@ pub fn query_vector_candidates<'a>(
 }
 
 /// Drop a vector index shadow table if it exists.
-pub fn drop_vector_table(table_name: &str, index_name: &str) -> (String, Vec<SqlParam<'static>>) {
-    let vix = format!("{table_name}::vector::{index_name}");
+pub fn drop_vector_table(index: &IndexTable<'_>) -> (String, Vec<SqlParam<'static>>) {
     (
-        format!("DROP TABLE IF EXISTS \"{}\"", escape_table_name(&vix)),
+        format!("DROP TABLE IF EXISTS \"{}\"", index.escaped()),
         Vec::new(),
     )
 }
@@ -1052,27 +990,19 @@ pub fn drop_vector_table(table_name: &str, index_name: &str) -> (String, Vec<Sql
 /// already stores, so this joins to the base table rather than reading every
 /// entry's JSON. Returns two integer columns: the count, then the byte total.
 pub fn gsi_count_and_size_from_base(
-    table_name: &str,
-    index_name: &str,
+    table: DataTable<'_>,
+    index: &IndexTable<'_>,
 ) -> (String, Vec<SqlParam<'static>>) {
-    index_count_and_size_from_base(
-        table_name,
-        &format!("{table_name}::gsi::{index_name}"),
-        "table_pk",
-        "table_sk",
-    )
+    index_count_and_size_from_base(table, index, "table_pk", "table_sk")
 }
 
 /// Count a vector index's entries and total the billable size each write
 /// stored with its entry: the index's `ItemCount` and `IndexSizeBytes`.
-pub fn vector_count_and_size(
-    table_name: &str,
-    index_name: &str,
-) -> (String, Vec<SqlParam<'static>>) {
+pub fn vector_count_and_size(index: &IndexTable<'_>) -> (String, Vec<SqlParam<'static>>) {
     (
         format!(
             "SELECT COUNT(*), COALESCE(SUM(entry_bytes), 0) FROM \"{}\"",
-            escape_table_name(&format!("{table_name}::vector::{index_name}"))
+            index.escaped()
         ),
         Vec::new(),
     )
@@ -1080,20 +1010,15 @@ pub fn vector_count_and_size(
 
 /// [`gsi_count_and_size_from_base`] for an LSI that projects ALL.
 pub fn lsi_count_and_size_from_base(
-    table_name: &str,
-    index_name: &str,
+    table: DataTable<'_>,
+    index: &IndexTable<'_>,
 ) -> (String, Vec<SqlParam<'static>>) {
-    index_count_and_size_from_base(
-        table_name,
-        &format!("{table_name}::lsi::{index_name}"),
-        "base_pk",
-        "base_sk",
-    )
+    index_count_and_size_from_base(table, index, "base_pk", "base_sk")
 }
 
 fn index_count_and_size_from_base(
-    table_name: &str,
-    index_table: &str,
+    table: DataTable<'_>,
+    index: &IndexTable<'_>,
     base_pk_col: &str,
     base_sk_col: &str,
 ) -> (String, Vec<SqlParam<'static>>) {
@@ -1101,8 +1026,8 @@ fn index_count_and_size_from_base(
         format!(
             "SELECT COUNT(*), COALESCE(SUM(b.item_size), 0) FROM \"{}\" i \
              JOIN \"{}\" b ON b.pk = i.{base_pk_col} AND b.sk = i.{base_sk_col}",
-            escape_table_name(index_table),
-            escape_table_name(table_name)
+            index.escaped(),
+            table.escaped()
         ),
         Vec::new(),
     )
@@ -1110,44 +1035,30 @@ fn index_count_and_size_from_base(
 
 /// The projected item JSON of every entry in a GSI, for sizing an index whose
 /// entries are not whole items.
-pub fn gsi_entries_item_json(
-    table_name: &str,
-    index_name: &str,
-) -> (String, Vec<SqlParam<'static>>) {
+pub fn gsi_entries_item_json(index: &IndexTable<'_>) -> (String, Vec<SqlParam<'static>>) {
     (
-        format!(
-            "SELECT item_json FROM \"{}\"",
-            escape_table_name(&format!("{table_name}::gsi::{index_name}"))
-        ),
+        format!("SELECT item_json FROM \"{}\"", index.escaped()),
         Vec::new(),
     )
 }
 
 /// [`gsi_entries_item_json`] for an LSI.
-pub fn lsi_entries_item_json(
-    table_name: &str,
-    index_name: &str,
-) -> (String, Vec<SqlParam<'static>>) {
+pub fn lsi_entries_item_json(index: &IndexTable<'_>) -> (String, Vec<SqlParam<'static>>) {
     (
-        format!(
-            "SELECT item_json FROM \"{}\"",
-            escape_table_name(&format!("{table_name}::lsi::{index_name}"))
-        ),
+        format!("SELECT item_json FROM \"{}\"", index.escaped()),
         Vec::new(),
     )
 }
 
 /// Sum the JSON length of LSI rows for one partition key.
 pub fn get_lsi_partition_size<'a>(
-    table_name: &str,
-    index_name: &str,
+    index: &IndexTable<'_>,
     pk: &'a str,
 ) -> (String, Vec<SqlParam<'a>>) {
-    let lsi = format!("{table_name}::lsi::{index_name}");
     (
         format!(
             "SELECT COALESCE(SUM(length(item_json)), 0) FROM \"{}\" WHERE pk = ?1",
-            escape_table_name(&lsi)
+            index.escaped()
         ),
         vec![SqlParam::text(pk)],
     )
@@ -1158,13 +1069,13 @@ pub fn get_lsi_partition_size<'a>(
 /// Query base-table items by partition key, with optional sort-key condition,
 /// cursor, ordering, and limit. Returns `(pk, sk, item_json)` rows.
 pub fn query_items<'a>(
-    table_name: &str,
+    table: DataTable<'_>,
     pk: &'a str,
     params: &QueryParams<'a>,
 ) -> (String, Vec<SqlParam<'a>>) {
     let mut sql = format!(
         "SELECT pk, sk, item_json FROM \"{}\" WHERE pk = ?1",
-        escape_table_name(table_name)
+        table.escaped()
     );
     let mut param_idx = 2;
     let mut out = vec![SqlParam::text(pk)];
@@ -1204,15 +1115,13 @@ pub fn query_items<'a>(
 /// `gsi_sk`, and pagination uses a composite `(gsi_sk, table_pk, table_sk)`
 /// cursor so hash-only GSIs paginate correctly.
 pub fn query_gsi_items<'a>(
-    table_name: &str,
-    index_name: &str,
+    index: &IndexTable<'_>,
     gsi_pk: &'a str,
     params: &QueryParams<'a>,
 ) -> (String, Vec<SqlParam<'a>>) {
-    let gsi = format!("{table_name}::gsi::{index_name}");
     let mut sql = format!(
         "SELECT gsi_pk, gsi_sk, item_json FROM \"{}\" WHERE gsi_pk = ?1",
-        escape_table_name(&gsi)
+        index.escaped()
     );
     let mut param_idx = 2;
     let mut out = vec![SqlParam::text(gsi_pk)];
@@ -1272,15 +1181,13 @@ pub fn query_gsi_items<'a>(
 /// Query an LSI by base partition key, with a composite
 /// `(sk, base_pk, base_sk)` pagination cursor.
 pub fn query_lsi_items<'a>(
-    table_name: &str,
-    index_name: &str,
+    index: &IndexTable<'_>,
     pk: &'a str,
     params: &QueryParams<'a>,
 ) -> (String, Vec<SqlParam<'a>>) {
-    let lsi = format!("{table_name}::lsi::{index_name}");
     let mut sql = format!(
         "SELECT pk, sk, item_json FROM \"{}\" WHERE pk = ?1",
-        escape_table_name(&lsi)
+        index.escaped()
     );
     let mut param_idx = 2;
     let mut out = vec![SqlParam::text(pk)];
@@ -1336,8 +1243,11 @@ pub fn query_lsi_items<'a>(
 /// Scan base-table items. Parallel scans (segment + total) filter and order by
 /// the stored `hash_prefix` column for dynalite-compatible behaviour; plain
 /// scans order by `(pk, sk)`.
-pub fn scan_items<'a>(table_name: &str, params: &ScanParams<'a>) -> (String, Vec<SqlParam<'a>>) {
-    let escaped = escape_table_name(table_name);
+pub fn scan_items<'a>(
+    table: DataTable<'_>,
+    params: &ScanParams<'a>,
+) -> (String, Vec<SqlParam<'a>>) {
+    let escaped = table.escaped();
     let mut sql = format!("SELECT pk, sk, item_json FROM \"{escaped}\"");
     let mut out: Vec<SqlParam<'a>> = Vec::new();
     let mut where_clauses: Vec<String> = Vec::new();
@@ -1424,14 +1334,12 @@ pub fn scan_items<'a>(table_name: &str, params: &ScanParams<'a>) -> (String, Vec
 /// Scan a GSI. Parallel scans hash the base-table key in SQL via
 /// `fnv1a_hash(table_pk)` (GSI tables carry no stored hash_prefix).
 pub fn scan_gsi_items<'a>(
-    table_name: &str,
-    index_name: &str,
+    index: &IndexTable<'_>,
     params: &ScanParams<'a>,
 ) -> (String, Vec<SqlParam<'a>>) {
-    let gsi = format!("{table_name}::gsi::{index_name}");
     let mut sql = format!(
         "SELECT gsi_pk, gsi_sk, item_json FROM \"{}\"",
-        escape_table_name(&gsi)
+        index.escaped()
     );
     let mut out: Vec<SqlParam<'a>> = Vec::new();
     let mut where_clauses: Vec<String> = Vec::new();
@@ -1494,15 +1402,10 @@ pub fn scan_gsi_items<'a>(
 /// Scan an LSI. Parallel scans hash the base-table key in SQL via
 /// `fnv1a_hash(base_pk)`.
 pub fn scan_lsi_items<'a>(
-    table_name: &str,
-    index_name: &str,
+    index: &IndexTable<'_>,
     params: &ScanParams<'a>,
 ) -> (String, Vec<SqlParam<'a>>) {
-    let lsi = format!("{table_name}::lsi::{index_name}");
-    let mut sql = format!(
-        "SELECT pk, sk, item_json FROM \"{}\"",
-        escape_table_name(&lsi)
-    );
+    let mut sql = format!("SELECT pk, sk, item_json FROM \"{}\"", index.escaped());
     let mut out: Vec<SqlParam<'a>> = Vec::new();
     let mut where_clauses: Vec<String> = Vec::new();
     let mut param_idx = 1;
@@ -1633,25 +1536,37 @@ mod tests {
         );
     }
 
-    /// The GSI, LSI and vector builders, given the encoded parts, name the
-    /// encoded index table and an SQLite index after it.
+    /// The GSI, LSI and vector builders, given an index stored under its
+    /// encoded name, name that table and an SQLite index after it.
     #[test]
-    fn the_index_builders_given_encoded_parts_name_the_encoded_table() {
-        let (table, index) = encoded_index_parts("Users", "byG");
+    fn the_index_builders_name_the_stored_table() {
+        let encoded = |kind| {
+            let json = format!(
+                r#"{{"{}":"{}"}}"#,
+                index_tables_key(kind, "byG"),
+                encoded_index_name("Users", kind, "byG")
+            );
+            super::super::names::index_table(
+                "Users",
+                Some("t::5573657273"),
+                Some(&json),
+                kind,
+                "byG",
+            )
+            .unwrap()
+            .into_owned()
+        };
+        let (gsi, lsi, vector) = (
+            encoded(IndexKind::Gsi),
+            encoded(IndexKind::Lsi),
+            encoded(IndexKind::Vector),
+        );
         for (kind, sql, suffix) in [
-            (
-                IndexKind::Gsi,
-                create_gsi_table(&table, &index).0,
-                "base_key",
-            ),
-            (
-                IndexKind::Lsi,
-                create_lsi_table(&table, &index).0,
-                "base_key",
-            ),
+            (IndexKind::Gsi, create_gsi_table(&gsi).0, "base_key"),
+            (IndexKind::Lsi, create_lsi_table(&lsi).0, "base_key"),
             (
                 IndexKind::Vector,
-                create_vector_table(&table, &index).0,
+                create_vector_table(&vector).0,
                 "hash_value",
             ),
         ] {
@@ -1662,9 +1577,9 @@ mod tests {
                 "{sql}"
             );
         }
-        assert!(gsi_insert_sql(&table, &index).contains("\"t::5573657273::gsi::627947\""));
-        assert!(lsi_insert_sql(&table, &index).contains("\"t::5573657273::lsi::627947\""));
-        assert!(vector_insert_sql(&table, &index).contains("\"t::5573657273::vector::627947\""));
+        assert!(gsi_insert_sql(&gsi).contains("\"t::5573657273::gsi::627947\""));
+        assert!(lsi_insert_sql(&lsi).contains("\"t::5573657273::lsi::627947\""));
+        assert!(vector_insert_sql(&vector).contains("\"t::5573657273::vector::627947\""));
     }
 
     #[test]
@@ -1695,14 +1610,14 @@ mod tests {
     }
 
     #[test]
-    fn escape_table_name_doubles_quotes() {
-        assert_eq!(escape_table_name("plain"), "plain");
-        assert_eq!(escape_table_name(r#"a"b"#), r#"a""b"#);
+    fn escape_doubles_quotes() {
+        assert_eq!(super::super::names::escape("plain"), "plain");
+        assert_eq!(super::super::names::escape(r#"a"b"#), r#"a""b"#);
     }
 
     #[test]
     fn get_item_builds_keyed_select() {
-        let (sql, params) = get_item("Orders", "pk1", "sk1");
+        let (sql, params) = get_item(DataTable::named("Orders"), "pk1", "sk1");
         assert_eq!(
             sql,
             "SELECT item_json FROM \"Orders\" WHERE pk = ?1 AND sk = ?2"
@@ -1712,7 +1627,7 @@ mod tests {
 
     #[test]
     fn put_item_with_hash_binds_five_params_in_order() {
-        let (sql, params) = put_item_with_hash("T", "p", "s", "{}", 42, "ab");
+        let (sql, params) = put_item_with_hash(DataTable::named("T"), "p", "s", "{}", 42, "ab");
         assert!(sql.contains("INSERT OR REPLACE INTO \"T\""));
         assert!(sql.contains("(SELECT cached_at FROM \"T\" WHERE pk = ?1 AND sk = ?2)"));
         assert_eq!(
@@ -1804,7 +1719,7 @@ mod tests {
             exclusive_start_sk: Some("c"),
             ..Default::default()
         };
-        let (sql, out) = query_items("T", "u1", &params);
+        let (sql, out) = query_items(DataTable::named("T"), "u1", &params);
         assert_eq!(
             sql,
             "SELECT pk, sk, item_json FROM \"T\" WHERE pk = ?1 AND sk BETWEEN ?2 AND ?3 AND sk > ?4 ORDER BY sk ASC LIMIT 5"
@@ -1827,7 +1742,7 @@ mod tests {
             exclusive_start_sk: Some("c"),
             ..Default::default()
         };
-        let (sql, out) = query_items("T", "u1", &params);
+        let (sql, out) = query_items(DataTable::named("T"), "u1", &params);
         assert_eq!(
             sql,
             "SELECT pk, sk, item_json FROM \"T\" WHERE pk = ?1 AND sk < ?2 ORDER BY sk DESC"
@@ -1846,7 +1761,11 @@ mod tests {
             exclusive_start_base_sk: Some("bs"),
             ..Default::default()
         };
-        let (sql, out) = query_gsi_items("Orders", "byStatus", "OPEN", &params);
+        let (sql, out) = query_gsi_items(
+            &IndexTable::named("Orders", IndexKind::Gsi, "byStatus"),
+            "OPEN",
+            &params,
+        );
         assert_eq!(
             sql,
             "SELECT gsi_pk, gsi_sk, item_json FROM \"Orders::gsi::byStatus\" WHERE gsi_pk = ?1 AND gsi_sk > ?2 AND (gsi_sk, table_pk, table_sk) > (?3, ?4, ?5) ORDER BY gsi_sk ASC, table_pk ASC, table_sk ASC"
@@ -1873,7 +1792,11 @@ mod tests {
             exclusive_start_base_sk: Some("bs"),
             ..Default::default()
         };
-        let (sql, out) = query_lsi_items("T", "lsi1", "p1", &params);
+        let (sql, out) = query_lsi_items(
+            &IndexTable::named("T", IndexKind::Lsi, "lsi1"),
+            "p1",
+            &params,
+        );
         assert_eq!(
             sql,
             "SELECT pk, sk, item_json FROM \"T::lsi::lsi1\" WHERE pk = ?1 AND (sk, base_pk, base_sk) > (?2, ?3, ?4) ORDER BY sk ASC, base_pk ASC, base_sk ASC LIMIT 3"
@@ -1897,7 +1820,7 @@ mod tests {
             total_segments: Some(total),
             ..Default::default()
         };
-        let (sql, out) = scan_items("T", &params);
+        let (sql, out) = scan_items(DataTable::named("T"), &params);
         assert_eq!(
             sql,
             "SELECT pk, sk, item_json FROM \"T\" WHERE substr(hash_prefix, 1, 3) >= ?1 AND substr(hash_prefix, 1, 3) <= ?2 ORDER BY hash_prefix ASC, pk ASC, sk ASC"
@@ -1922,7 +1845,7 @@ mod tests {
             total_segments: Some(2),
             ..Default::default()
         };
-        let (sql, out) = scan_items("T", &params);
+        let (sql, out) = scan_items(DataTable::named("T"), &params);
         assert_eq!(
             sql,
             "SELECT pk, sk, item_json FROM \"T\" WHERE (hash_prefix, pk, sk) > (?3, ?1, ?2) AND substr(hash_prefix, 1, 3) >= ?4 AND substr(hash_prefix, 1, 3) <= ?5 ORDER BY hash_prefix ASC, pk ASC, sk ASC"
@@ -1956,7 +1879,7 @@ mod tests {
                 total_segments: Some(total),
                 ..Default::default()
             };
-            let (sql, out) = scan_items("T", &params);
+            let (sql, out) = scan_items(DataTable::named("T"), &params);
             assert!(
                 sql.contains(" 0 ") || sql.contains("WHERE 0") || sql.contains("AND 0"),
                 "{sql}"
@@ -1976,7 +1899,7 @@ mod tests {
             total_segments: Some(total),
             ..Default::default()
         };
-        let (sql, out) = scan_items("T", &params);
+        let (sql, out) = scan_items(DataTable::named("T"), &params);
         assert_eq!(
             sql,
             "SELECT pk, sk, item_json FROM \"T\" WHERE (hash_prefix, pk, sk) > ((SELECT hash_prefix FROM \"T\" WHERE pk = ?1 AND sk = ?2 LIMIT 1), ?1, ?2) AND substr(hash_prefix, 1, 3) >= ?3 AND substr(hash_prefix, 1, 3) <= ?4 ORDER BY hash_prefix ASC, pk ASC, sk ASC"
@@ -2005,7 +1928,7 @@ mod tests {
             total_segments: Some(5),
             ..Default::default()
         };
-        let (sql, out) = scan_gsi_items("O", "byX", &params);
+        let (sql, out) = scan_gsi_items(&IndexTable::named("O", IndexKind::Gsi, "byX"), &params);
         assert_eq!(
             sql,
             "SELECT gsi_pk, gsi_sk, item_json FROM \"O::gsi::byX\" WHERE (gsi_pk, gsi_sk, table_pk, table_sk) > (?1, ?2, ?3, ?4) AND (fnv1a_hash(table_pk) % ?5) = ?6 ORDER BY gsi_pk ASC, gsi_sk ASC, table_pk ASC, table_sk ASC"
@@ -2034,7 +1957,7 @@ mod tests {
             total_segments: Some(3),
             ..Default::default()
         };
-        let (sql, out) = scan_lsi_items("T", "lsi1", &params);
+        let (sql, out) = scan_lsi_items(&IndexTable::named("T", IndexKind::Lsi, "lsi1"), &params);
         assert_eq!(
             sql,
             "SELECT pk, sk, item_json FROM \"T::lsi::lsi1\" WHERE (pk, sk, base_pk, base_sk) > (?1, ?2, ?3, ?4) AND (fnv1a_hash(base_pk) % ?5) = ?6 ORDER BY pk ASC, sk ASC, base_pk ASC, base_sk ASC"
@@ -2134,7 +2057,8 @@ mod tests {
     // Vector shadow-table DDL, pinned byte-for-byte like the GSI/LSI builders.
     #[test]
     fn create_vector_table_is_pinned() {
-        let (sql, params) = create_vector_table("Docs", "vix");
+        let (sql, params) =
+            create_vector_table(&IndexTable::named("Docs", IndexKind::Vector, "vix"));
         assert_eq!(
             sql,
             "DROP TABLE IF EXISTS \"Docs::vector::vix\";
@@ -2155,7 +2079,7 @@ mod tests {
 
     #[test]
     fn drop_vector_table_is_pinned() {
-        let (sql, params) = drop_vector_table("Docs", "vix");
+        let (sql, params) = drop_vector_table(&IndexTable::named("Docs", IndexKind::Vector, "vix"));
         assert_eq!(sql, "DROP TABLE IF EXISTS \"Docs::vector::vix\"");
         assert!(params.is_empty());
     }
@@ -2166,7 +2090,8 @@ mod tests {
         // leading drop is a no-op on a fresh database), and the drop builder
         // must tolerate an absent table.
         let conn = rusqlite::Connection::open_in_memory().unwrap();
-        let (create_sql, _) = create_vector_table("Docs", "vix");
+        let (create_sql, _) =
+            create_vector_table(&IndexTable::named("Docs", IndexKind::Vector, "vix"));
         conn.execute_batch(&create_sql).unwrap();
         conn.execute(
             "INSERT INTO \"Docs::vector::vix\" (table_pk, table_sk, hash_value, vector_json, filter_json, item_json) \
@@ -2174,7 +2099,7 @@ mod tests {
             [],
         )
         .unwrap();
-        let (drop_sql, _) = drop_vector_table("Docs", "vix");
+        let (drop_sql, _) = drop_vector_table(&IndexTable::named("Docs", IndexKind::Vector, "vix"));
         conn.execute_batch(&drop_sql).unwrap();
         // Dropping again is a no-op, matching the GSI/LSI drop builders.
         conn.execute_batch(&drop_sql).unwrap();
@@ -2183,7 +2108,7 @@ mod tests {
     #[test]
     fn vector_insert_builders_are_pinned() {
         assert_eq!(
-            vector_insert_sql("Docs", "vix"),
+            vector_insert_sql(&IndexTable::named("Docs", IndexKind::Vector, "vix")),
             "INSERT OR REPLACE INTO \"Docs::vector::vix\" (table_pk, table_sk, hash_value, \
              vector_json, filter_json, item_json, entry_bytes) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)"
         );
@@ -2212,7 +2137,7 @@ mod tests {
     #[test]
     fn query_vector_candidates_is_pinned() {
         assert_eq!(
-            query_vector_candidates("Docs", "vix", None),
+            query_vector_candidates(&IndexTable::named("Docs", IndexKind::Vector, "vix"), None),
             (
                 "SELECT table_pk, table_sk, vector_json, filter_json, entry_bytes FROM \
                  \"Docs::vector::vix\" ORDER BY table_pk ASC, table_sk ASC"
@@ -2221,7 +2146,10 @@ mod tests {
             )
         );
         assert_eq!(
-            query_vector_candidates("Docs", "vix", Some("S:t1")),
+            query_vector_candidates(
+                &IndexTable::named("Docs", IndexKind::Vector, "vix"),
+                Some("S:t1")
+            ),
             (
                 "SELECT table_pk, table_sk, vector_json, filter_json, entry_bytes FROM \
                  \"Docs::vector::vix\" WHERE hash_value = ?1 ORDER BY table_pk ASC, \
@@ -2239,10 +2167,10 @@ mod tests {
     #[test]
     fn the_hash_prefix_pages_read_the_table_in_rowid_order() {
         let conn = rusqlite::Connection::open_in_memory().unwrap();
-        let (create_sql, _) = create_data_table("T");
+        let (create_sql, _) = create_data_table(DataTable::named("T"));
         conn.execute_batch(&create_sql).unwrap();
         for after in [false, true] {
-            let sql = keys_without_hash_prefix("T", after, 1000);
+            let sql = keys_without_hash_prefix(DataTable::named("T"), after, 1000);
             let params: Vec<i64> = if after { vec![5] } else { Vec::new() };
             let plan: Vec<String> = conn
                 .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
@@ -2275,10 +2203,14 @@ mod tests {
         // index rather than scanning the shadow table, or HASH-scoped
         // searches degrade to full scans as tables grow.
         let conn = rusqlite::Connection::open_in_memory().unwrap();
-        let (create_sql, _) = create_vector_table("Docs", "vix");
+        let (create_sql, _) =
+            create_vector_table(&IndexTable::named("Docs", IndexKind::Vector, "vix"));
         conn.execute_batch(&create_sql).unwrap();
 
-        let (sql, _) = query_vector_candidates("Docs", "vix", Some("S:t1"));
+        let (sql, _) = query_vector_candidates(
+            &IndexTable::named("Docs", IndexKind::Vector, "vix"),
+            Some("S:t1"),
+        );
         let plan: Vec<String> = conn
             .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
             .unwrap()
@@ -2296,7 +2228,11 @@ mod tests {
     #[test]
     fn delete_vector_item_is_pinned() {
         assert_eq!(
-            delete_vector_item("Docs", "vix", "p", "s"),
+            delete_vector_item(
+                &IndexTable::named("Docs", IndexKind::Vector, "vix"),
+                "p",
+                "s"
+            ),
             (
                 "DELETE FROM \"Docs::vector::vix\" WHERE table_pk = ?1 AND table_sk = ?2"
                     .to_string(),

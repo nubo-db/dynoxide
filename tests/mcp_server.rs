@@ -8721,3 +8721,71 @@ fn the_shard_id_describe_stream_returns_reads_the_stream_through_mcp() {
     drop(child.stdin.take());
     let _ = child.wait();
 }
+
+#[test]
+fn the_tools_reach_the_right_table_of_a_case_only_pair() {
+    let mut child = spawn_mcp();
+    init_mcp(&mut child);
+
+    for (id, table) in [(1, "Users"), (2, "users")] {
+        let resp = call_tool(
+            &mut child,
+            id,
+            "create_table",
+            json!({
+                "table_name": table,
+                "key_schema": [{"attribute_name": "pk", "key_type": "HASH"}],
+                "attribute_definitions": [{"attribute_name": "pk", "attribute_type": "S"}]
+            }),
+        );
+        assert!(!is_tool_error(&resp), "{table}: {resp}");
+    }
+    let resp = call_tool(
+        &mut child,
+        3,
+        "put_item",
+        json!({"table_name": "Users", "item": {"pk": {"S": "k"}, "v": {"S": "upper"}}}),
+    );
+    assert!(!is_tool_error(&resp), "{resp}");
+    let resp = call_tool(
+        &mut child,
+        4,
+        "bulk_put_items",
+        json!({
+            "table_name": "users",
+            "items": [
+                {"pk": {"S": "k"}, "v": {"S": "lower"}},
+                {"pk": {"S": "k2"}, "v": {"S": "lower 2"}}
+            ]
+        }),
+    );
+    assert!(!is_tool_error(&resp), "{resp}");
+
+    for (id, table, v) in [(5, "Users", "upper"), (6, "users", "lower")] {
+        let resp = call_tool(
+            &mut child,
+            id,
+            "get_item",
+            json!({"table_name": table, "key": {"pk": {"S": "k"}}}),
+        );
+        assert_eq!(tool_content(&resp)["Item"]["v"]["S"], v, "{table}");
+    }
+    for (id, table, count) in [(7, "Users", 1), (8, "users", 2)] {
+        let resp = call_tool(&mut child, id, "scan", json!({"table_name": table}));
+        assert_eq!(tool_content(&resp)["Count"], count, "{table}");
+    }
+    let resp = call_tool(&mut child, 9, "get_database_info", json!({}));
+    let counts: Vec<(Value, Value)> = tool_content(&resp)["tables"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| (t["table_name"].clone(), t["item_count"].clone()))
+        .collect();
+    assert_eq!(
+        counts,
+        [(json!("Users"), json!(1)), (json!("users"), json!(2))]
+    );
+
+    drop(child.stdin.take());
+    let _ = child.wait();
+}

@@ -3,7 +3,7 @@ use crate::actions::vector_lifecycle::VectorIndexLifecycle;
 use crate::actions::{TableDescription, build_table_description};
 use crate::actions::{gsi, helpers};
 use crate::errors::{DynoxideError, Result};
-use crate::storage_backend::StorageBackend;
+use crate::storage_backend::{DataTable, IndexKind, IndexTable, StorageBackend};
 use crate::streams;
 use crate::types::{
     AttributeDefinition, GlobalSecondaryIndex, Item, KeySchemaElement, Projection, VectorIndex,
@@ -540,9 +540,9 @@ pub async fn execute<S: StorageBackend>(
     if let Some(ref updates) = request.global_secondary_index_updates {
         for update in updates {
             if let Some(ref create) = update.create {
-                // Ignoring case: each index is stored in an SQLite table
-                // named after it, and SQLite compares table names ignoring
-                // case, so `byG` beside `BYG` would share one.
+                // Ignoring case: whether DynamoDB accepts `BYG` beside `byG`
+                // is not yet captured, so it is refused as before, though
+                // each index has an SQLite table of its own.
                 if current_gsis
                     .iter()
                     .any(|g| g.index_name.eq_ignore_ascii_case(&create.index_name))
@@ -871,6 +871,10 @@ pub async fn execute<S: StorageBackend>(
 
     // All validation passed; perform mutations inside a single transaction.
     helpers::with_write_transaction(storage, async {
+        // The SQLite tables the table's indexes are stored in, read again under
+        // the write lock and edited as indexes are added and dropped, then
+        // recorded with the rest of the row.
+        let mut names = IndexNames::read(storage, &request.table_name).await?;
         if let Some(ref updates) = request.global_secondary_index_updates {
             for update in updates {
                 if let Some(ref create) = update.create {
@@ -881,20 +885,26 @@ pub async fn execute<S: StorageBackend>(
                         provisioned_throughput: None,
                     };
 
-                    storage
-                        .create_gsi_table(&request.table_name, &create.index_name)
-                        .await?;
+                    names.add(IndexKind::Gsi, &create.index_name)?;
+                    let into = names.meta.index_table(IndexKind::Gsi, &create.index_name)?;
+                    storage.create_gsi_table(&into).await?;
 
                     let gsi_p = gsi::gsi_to_def(&gsi_def)?;
-                    gsi::backfill_gsi(storage, &request.table_name, &key_schema, &gsi_p).await?;
+                    gsi::backfill_gsi_into(
+                        storage,
+                        names.meta.data_table(),
+                        &key_schema,
+                        &gsi_p,
+                        &into,
+                    )
+                    .await?;
 
                     current_gsis.push(gsi_def);
                 }
 
                 if let Some(ref delete) = update.delete {
-                    storage
-                        .drop_gsi_table(&request.table_name, &delete.index_name)
-                        .await?;
+                    let dropped = names.remove(IndexKind::Gsi, &delete.index_name)?;
+                    storage.drop_gsi_table(&dropped).await?;
                     current_gsis.retain(|g| g.index_name != delete.index_name);
                 }
             }
@@ -903,9 +913,11 @@ pub async fn execute<S: StorageBackend>(
         if let Some(ref updates) = request.vector_index_updates {
             for update in updates {
                 if let Some(ref create) = update.create {
-                    storage
-                        .create_vector_table(&request.table_name, &create.index_name)
-                        .await?;
+                    names.add(IndexKind::Vector, &create.index_name)?;
+                    let into = names
+                        .meta
+                        .index_table(IndexKind::Vector, &create.index_name)?;
+                    storage.create_vector_table(&into).await?;
 
                     // Backfill runs synchronously inside this transaction and
                     // covers the items that exist as of this call; index
@@ -914,11 +926,11 @@ pub async fn execute<S: StorageBackend>(
                     // captured lifecycle walk.
                     backfill_vector_index(
                         storage,
-                        &request.table_name,
+                        names.meta.data_table(),
                         &key_schema,
                         create,
                         &attr_defs,
-                        (&request.table_name, &create.index_name),
+                        &into,
                     )
                     .await?;
 
@@ -926,9 +938,8 @@ pub async fn execute<S: StorageBackend>(
                 }
 
                 if let Some(ref delete) = update.delete {
-                    storage
-                        .drop_vector_table(&request.table_name, &delete.index_name)
-                        .await?;
+                    let dropped = names.remove(IndexKind::Vector, &delete.index_name)?;
+                    storage.drop_vector_table(&dropped).await?;
                     current_vixs.retain(|v| v.index_name != delete.index_name);
                 }
             }
@@ -938,7 +949,7 @@ pub async fn execute<S: StorageBackend>(
             // follow the index set as it now stands.
             super::vector_index::recompute_billed_sizes(
                 storage,
-                &request.table_name,
+                names.meta.data_table(),
                 &current_vixs,
             )
             .await?;
@@ -972,6 +983,7 @@ pub async fn execute<S: StorageBackend>(
         storage
             .update_table_metadata(&request.table_name, &attr_defs_json, gsi_json.as_deref())
             .await?;
+        names.record(storage).await?;
 
         // Persist vector index definitions only when this request changed
         // them, following the gsi_definitions convention (NULL when none
@@ -1112,10 +1124,10 @@ pub async fn execute<S: StorageBackend>(
     let updated_meta = helpers::require_table(storage, &request.table_name).await?;
     let vector_phases = lifecycle.phases_armed_on(storage, &request.table_name);
     let (item_count, table_size_bytes) =
-        crate::actions::describe_table::item_count_and_size(storage, &request.table_name).await;
+        crate::actions::describe_table::item_count_and_size(storage, &updated_meta).await;
     let mut desc =
         build_table_description(&updated_meta, item_count, table_size_bytes, &vector_phases);
-    crate::actions::describe_table::fill_index_figures(storage, &mut desc).await;
+    crate::actions::describe_table::fill_index_figures(storage, &updated_meta, &mut desc).await;
 
     // The UpdateTable response echoes the merged ceilings with any -1 kept
     // verbatim; only DescribeTable afterwards shows the post-removal state.
@@ -1417,9 +1429,9 @@ fn validate_update_request(request: &UpdateTableRequest) -> Result<()> {
             }
         }
 
-        // Check repeated index names, ignoring case: each index is stored in
-        // an SQLite table named after it, and SQLite compares table names
-        // ignoring case, so creating `byG` and `BYG` together would make one.
+        // Check repeated index names, ignoring case: whether DynamoDB accepts
+        // `byG` and `BYG` created together is not yet captured, so they are
+        // refused as before, though each index has an SQLite table of its own.
         let mut seen_names = std::collections::HashSet::new();
         for update in updates {
             let name = if let Some(ref u) = update.update {
@@ -1509,13 +1521,88 @@ fn parse_stored_throughput(
         .and_then(|pt_json| serde_json::from_str(pt_json).ok())
 }
 
+/// A table's `physical_name` and `index_tables`, as one UpdateTable edits them.
+struct IndexNames {
+    /// The table's row, its `index_tables` kept up to date with `tables`, so
+    /// that every index table is named from it.
+    meta: crate::storage::TableMetadata,
+    tables: std::collections::BTreeMap<String, String>,
+    changed: bool,
+}
+
+impl IndexNames {
+    async fn read<S: StorageBackend>(storage: &S, table_name: &str) -> Result<Self> {
+        let meta = helpers::require_table(storage, table_name).await?;
+        let tables = match meta.index_tables.as_deref() {
+            Some(json) => serde_json::from_str(json).map_err(|e| {
+                DynoxideError::InternalServerError(format!("Bad index_tables JSON: {e}"))
+            })?,
+            None => Default::default(),
+        };
+        Ok(Self {
+            meta,
+            tables,
+            changed: false,
+        })
+    }
+
+    /// Give a new index an encoded name of its own. A table stored under its
+    /// own name gets one too: the name builds before 1.9.0 would give the
+    /// index could be another index's, since SQLite compares names ignoring
+    /// case.
+    fn add(&mut self, kind: IndexKind, index: &str) -> Result<()> {
+        let name = &self.meta.table_name;
+        self.tables.insert(
+            crate::storage_backend::sql_builders::index_tables_key(kind, index),
+            crate::storage_backend::sql_builders::encoded_index_name(name, kind, index),
+        );
+        self.sync()
+    }
+
+    /// Forget a dropped index's name, returning the table it was stored in.
+    fn remove(&mut self, kind: IndexKind, index: &str) -> Result<IndexTable<'static>> {
+        let table = self.meta.index_table(kind, index)?.into_owned();
+        self.tables
+            .remove(&crate::storage_backend::sql_builders::index_tables_key(
+                kind, index,
+            ));
+        self.sync()?;
+        Ok(table)
+    }
+
+    fn sync(&mut self) -> Result<()> {
+        self.changed = true;
+        self.meta.index_tables = if self.tables.is_empty() {
+            None
+        } else {
+            Some(
+                serde_json::to_string(&self.tables)
+                    .map_err(|e| DynoxideError::InternalServerError(e.to_string()))?,
+            )
+        };
+        Ok(())
+    }
+
+    /// Record the names in `_tables`, when an index was added or dropped.
+    async fn record<S: StorageBackend>(&self, storage: &S) -> Result<()> {
+        if self.changed {
+            storage
+                .set_physical_names(
+                    &self.meta.table_name,
+                    self.meta.physical_name.as_deref(),
+                    self.meta.index_tables.as_deref(),
+                )
+                .await?;
+        }
+        Ok(())
+    }
+}
+
 /// Backfill existing items into a newly created vector index, processing in
-/// batches like [`gsi::backfill_gsi`].
+/// batches like [`gsi::backfill_gsi_into`].
 ///
-/// The rows go to the shadow table the vector builders name from `into`, a
-/// table part and an index part: the table's and the index's own names for a
-/// new index, and other names for the open that gives an index a table of its
-/// own.
+/// The rows are read from the data table `from` and go to the vector table
+/// `into`.
 ///
 /// Items holding values a live write would reject are skipped silently: the
 /// index goes active without them, while re-putting the same item once the
@@ -1523,11 +1610,11 @@ fn parse_stored_throughput(
 /// captured in eu-west-2 and us-east-1 on 2026-08-12.
 pub(crate) async fn backfill_vector_index<S: StorageBackend>(
     storage: &S,
-    table_name: &str,
+    from: DataTable<'_>,
     key_schema: &helpers::KeySchema,
     vix: &VectorIndex,
     attr_defs: &[AttributeDefinition],
-    (into_table, into_index): (&str, &str),
+    into: &IndexTable<'_>,
 ) -> Result<()> {
     const BATCH_SIZE: usize = 1000;
     let mut last_pk: Option<String> = None;
@@ -1536,7 +1623,7 @@ pub(crate) async fn backfill_vector_index<S: StorageBackend>(
     loop {
         let items = storage
             .scan_items(
-                table_name,
+                from,
                 &crate::storage::ScanParams {
                     limit: Some(BATCH_SIZE),
                     exclusive_start_pk: last_pk.as_deref(),
@@ -1568,9 +1655,7 @@ pub(crate) async fn backfill_vector_index<S: StorageBackend>(
             }
         }
 
-        storage
-            .insert_vector_items(into_table, into_index, &rows)
-            .await?;
+        storage.insert_vector_items(into, &rows).await?;
 
         let last = &items[items.len() - 1];
         last_pk = Some(last.0.clone());

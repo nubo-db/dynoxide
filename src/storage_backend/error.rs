@@ -64,6 +64,15 @@ pub enum BackendError {
     #[error("{0}")]
     OpfsUnavailable(String),
 
+    /// The SQLite table a data or index method was given isn't there: the
+    /// DynamoDB table it was resolved from has been deleted, or deleted and
+    /// created again, since its metadata was read, as another process sharing
+    /// the file can do. Carries the SQLite table's name. Surfaces as
+    /// `ResourceNotFoundException` through `From<BackendError> for
+    /// DynoxideError`.
+    #[error("backend: no such table: {0}")]
+    MissingTable(String),
+
     /// Any other backend failure. Carries the original error's `Display` output.
     #[error("backend: {0}")]
     Other(String),
@@ -93,7 +102,17 @@ pub fn from_rusqlite(err: rusqlite::Error) -> BackendError {
                 BackendError::Constraint(msg.clone().unwrap_or_default())
             }
             ErrorCode::SystemIoFailure => BackendError::Io(msg.clone().unwrap_or_default()),
-            _ => BackendError::Other(err.to_string()),
+            _ => match msg
+                .as_deref()
+                .and_then(|m| m.strip_prefix("no such table: "))
+            {
+                // Dynoxide's own tables are always there in an open file, so
+                // a missing one is a fault rather than a deleted table.
+                Some(name) if !crate::storage_backend::sql_builders::is_own_table(name) => {
+                    BackendError::MissingTable(name.to_string())
+                }
+                _ => BackendError::Other(err.to_string()),
+            },
         },
         _ => BackendError::Other(err.to_string()),
     }

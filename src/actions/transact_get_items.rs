@@ -324,12 +324,14 @@ pub async fn execute<S: StorageBackend>(
         Vec::with_capacity(request.transact_items.len());
     let mut vector_defs: Vec<Vec<crate::types::VectorIndex>> =
         Vec::with_capacity(request.transact_items.len());
+    let mut metas: Vec<crate::storage::TableMetadata> =
+        Vec::with_capacity(request.transact_items.len());
     let mut has_failure = false;
 
     for transact_item in &request.transact_items {
         let get = &transact_item.get;
         match validate_action(storage, get).await {
-            Ok((schema, defs)) => {
+            Ok((schema, defs, meta)) => {
                 reasons.push(CancellationReason {
                     code: "None".to_string(),
                     message: None,
@@ -337,6 +339,7 @@ pub async fn execute<S: StorageBackend>(
                 });
                 validated_schemas.push(Some(schema));
                 vector_defs.push(defs);
+                metas.push(meta);
             }
             // Group KeyEmptyValueValidation with ValidationException so an
             // empty-value key stays a per-action ValidationError cancellation
@@ -393,11 +396,12 @@ pub async fn execute<S: StorageBackend>(
     let mut responses = Vec::with_capacity(request.transact_items.len());
     let mut read_sizes = Vec::with_capacity(request.transact_items.len());
 
-    for ((transact_item, schema), defs) in request
+    for (((transact_item, schema), defs), meta) in request
         .transact_items
         .iter()
         .zip(validated_schemas.iter())
         .zip(vector_defs.iter())
+        .zip(metas.iter())
     {
         let get = &transact_item.get;
         let key_schema = schema.as_ref().expect("validated above");
@@ -405,7 +409,7 @@ pub async fn execute<S: StorageBackend>(
         // TODO: validation must precede this call -- if reaching this line, caller has already validated keys.
         let (pk, sk) = helpers::extract_key_strings(&get.key, key_schema)?;
 
-        let item_json = storage.get_item(&get.table_name, &pk, &sk).await?;
+        let item_json = storage.get_item(meta.data_table(), &pk, &sk).await?;
 
         let item: Option<Item> = item_json.and_then(|j| serde_json::from_str(&j).ok());
 
@@ -507,16 +511,20 @@ pub async fn execute<S: StorageBackend>(
 /// through the cancellation channel as ValidationError) for a single
 /// TransactGet action: table-name shape, table existence, parsed key schema,
 /// and key shape against that schema. Returns the resolved KeySchema so the
-/// caller can avoid re-parsing it before extract_key_strings, and the table's
-/// vector indexes, which the read is billed by.
+/// caller can avoid re-parsing it before extract_key_strings, the table's
+/// vector indexes, which the read is billed by, and the table's metadata.
 async fn validate_action<S: StorageBackend>(
     storage: &S,
     get: &TransactGet,
-) -> Result<(helpers::KeySchema, Vec<crate::types::VectorIndex>)> {
+) -> Result<(
+    helpers::KeySchema,
+    Vec<crate::types::VectorIndex>,
+    crate::storage::TableMetadata,
+)> {
     crate::validation::validate_table_name(&get.table_name)?;
     let meta = helpers::require_table_for_item_op(storage, &get.table_name).await?;
     let key_schema = helpers::parse_key_schema(&meta)?;
     helpers::validate_key_only(&get.key, &key_schema)?;
     let vector_defs = crate::actions::vector_index::parse_vector_defs(&meta)?;
-    Ok((key_schema, vector_defs))
+    Ok((key_schema, vector_defs, meta))
 }

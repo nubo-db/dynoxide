@@ -925,7 +925,7 @@ async fn execute_put<S: StorageBackend>(
 
     // Evaluate condition if present
     if let Some(ref cond_expr) = put.condition_expression {
-        let existing_json = storage.get_item(&put.table_name, &pk, &sk).await?;
+        let existing_json = storage.get_item(meta.data_table(), &pk, &sk).await?;
         let existing_item: Item = existing_json
             .as_ref()
             .and_then(|j| serde_json::from_str(j).ok())
@@ -955,13 +955,13 @@ async fn execute_put<S: StorageBackend>(
         .map(crate::storage::compute_hash_prefix)
         .unwrap_or_default();
     let old_json = storage
-        .put_item_with_hash(&put.table_name, &pk, &sk, &item_json, size, &hash_prefix)
+        .put_item_with_hash(meta.data_table(), &pk, &sk, &item_json, size, &hash_prefix)
         .await?;
 
     let old_item: Option<Item> = old_json.and_then(|j| serde_json::from_str(&j).ok());
 
     let target = super::gsi::IndexWrite {
-        table_name: &put.table_name,
+        meta: &meta,
         pk: &pk,
         sk: &sk,
         pk_attr: &key_schema.partition_key,
@@ -1006,7 +1006,7 @@ async fn execute_update<S: StorageBackend>(
     // TODO: validation must precede this call -- if reaching this line, caller has already validated keys.
     let (pk, sk) = helpers::extract_key_strings(&update.key, &key_schema)?;
 
-    let existing_json = storage.get_item(&update.table_name, &pk, &sk).await?;
+    let existing_json = storage.get_item(meta.data_table(), &pk, &sk).await?;
     let existing_item: Item = existing_json
         .as_ref()
         .and_then(|j| serde_json::from_str(j).ok())
@@ -1096,13 +1096,13 @@ async fn execute_update<S: StorageBackend>(
         .map(crate::storage::compute_hash_prefix)
         .unwrap_or_default();
     storage
-        .put_item_with_hash(&update.table_name, &pk, &sk, &item_json, size, &hash_prefix)
+        .put_item_with_hash(meta.data_table(), &pk, &sk, &item_json, size, &hash_prefix)
         .await?;
 
     let old_item: Option<Item> = old_for_stream.and_then(|j| serde_json::from_str(&j).ok());
 
     let target = super::gsi::IndexWrite {
-        table_name: &update.table_name,
+        meta: &meta,
         pk: &pk,
         sk: &sk,
         pk_attr: &key_schema.partition_key,
@@ -1165,7 +1165,7 @@ async fn execute_delete<S: StorageBackend>(
 
     // Evaluate condition if present
     if let Some(ref cond_expr) = delete.condition_expression {
-        let existing_json = storage.get_item(&delete.table_name, &pk, &sk).await?;
+        let existing_json = storage.get_item(meta.data_table(), &pk, &sk).await?;
         let existing_item: Item = existing_json
             .as_ref()
             .and_then(|j| serde_json::from_str(j).ok())
@@ -1188,11 +1188,11 @@ async fn execute_delete<S: StorageBackend>(
         tracker.check_unused()?;
     }
 
-    let old_json = storage.delete_item(&delete.table_name, &pk, &sk).await?;
+    let old_json = storage.delete_item(meta.data_table(), &pk, &sk).await?;
     let old_item: Option<Item> = old_json.and_then(|j| serde_json::from_str(&j).ok());
 
     let target = super::gsi::IndexWrite {
-        table_name: &delete.table_name,
+        meta: &meta,
         pk: &pk,
         sk: &sk,
         pk_attr: &key_schema.partition_key,
@@ -1236,7 +1236,7 @@ async fn execute_condition_check<S: StorageBackend>(
     // TODO: validation must precede this call -- if reaching this line, caller has already validated keys.
     let (pk, sk) = helpers::extract_key_strings(&check.key, &key_schema)?;
 
-    let existing_json = storage.get_item(&check.table_name, &pk, &sk).await?;
+    let existing_json = storage.get_item(meta.data_table(), &pk, &sk).await?;
     let existing_item: Item = existing_json
         .as_ref()
         .and_then(|j| serde_json::from_str(j).ok())

@@ -4,7 +4,7 @@
 
 use crate::errors::{DynoxideError, Result};
 use crate::storage::TableMetadata;
-use crate::storage_backend::{IndexWriteOp, StorageBackend};
+use crate::storage_backend::{DataTable, IndexKind, IndexTable, IndexWriteOp, StorageBackend};
 use crate::types::{AttributeValue, GlobalSecondaryIndex, Item, KeyType, ProjectionType};
 use std::collections::HashMap;
 
@@ -23,7 +23,9 @@ use std::collections::HashMap;
 /// charge into a change charge. Built once per site, the three fan-outs cannot
 /// disagree.
 pub struct IndexWrite<'a> {
-    pub table_name: &'a str,
+    /// The table's metadata row, which names the SQLite table each of its
+    /// indexes is stored in.
+    pub meta: &'a TableMetadata,
     /// The base table partition key, as the string index rows are addressed by.
     pub pk: &'a str,
     /// The base table sort key, empty for a table without one.
@@ -255,10 +257,13 @@ pub async fn maintain_gsis_after_write_with_defs<S: StorageBackend>(
     let mut ops: Vec<IndexWriteOp> = Vec::new();
 
     for gsi in gsi_defs {
+        let index = target
+            .meta
+            .index_table(IndexKind::Gsi, &gsi.index_name)?
+            .into_owned();
         // First, remove any existing GSI entry for this base table key
         ops.push(IndexWriteOp::DeleteGsi {
-            table_name: target.table_name.to_string(),
-            index_name: gsi.index_name.clone(),
+            index: index.clone(),
             table_pk: target.pk.to_string(),
             table_sk: target.sk.to_string(),
         });
@@ -273,8 +278,7 @@ pub async fn maintain_gsis_after_write_with_defs<S: StorageBackend>(
                 .map_err(|e| DynoxideError::InternalServerError(e.to_string()))?;
 
             ops.push(IndexWriteOp::InsertGsi {
-                table_name: target.table_name.to_string(),
-                index_name: gsi.index_name.clone(),
+                index,
                 gsi_pk,
                 gsi_sk,
                 table_pk: target.pk.to_string(),
@@ -337,8 +341,10 @@ pub async fn maintain_gsis_after_delete_with_defs<S: StorageBackend>(
 
     for gsi in gsi_defs {
         ops.push(IndexWriteOp::DeleteGsi {
-            table_name: target.table_name.to_string(),
-            index_name: gsi.index_name.clone(),
+            index: target
+                .meta
+                .index_table(IndexKind::Gsi, &gsi.index_name)?
+                .into_owned(),
             table_pk: target.pk.to_string(),
             table_sk: target.sk.to_string(),
         });
@@ -393,9 +399,13 @@ pub(crate) async fn rebuild_multi_attribute_gsis<S: StorageBackend>(storage: &S)
         let Some(meta) = storage.get_table_metadata(&table_name).await? else {
             continue;
         };
+        // Only a file below schema version 10 runs this, and such a file
+        // stores every table and index under the name builds before 1.9.0
+        // gave it.
+        let data = DataTable::pre_19(&table_name);
         // A listed table an interrupted CreateTable or DeleteTable left
         // without its data table has no items to rebuild from.
-        if !storage.data_table_exists(&table_name).await? {
+        if !storage.data_table_exists(data).await? {
             continue;
         }
         let key_schema = super::helpers::parse_key_schema(&meta)?;
@@ -403,11 +413,10 @@ pub(crate) async fn rebuild_multi_attribute_gsis<S: StorageBackend>(storage: &S)
             if def.hash_attrs.len() <= 1 && def.range_attrs.len() <= 1 {
                 continue;
             }
-            storage.drop_gsi_table(&table_name, &def.index_name).await?;
-            storage
-                .create_gsi_table(&table_name, &def.index_name)
-                .await?;
-            backfill_gsi(storage, &table_name, &key_schema, &def).await?;
+            let index = IndexTable::pre_19(&table_name, IndexKind::Gsi, &def.index_name);
+            storage.drop_gsi_table(&index).await?;
+            storage.create_gsi_table(&index).await?;
+            backfill_gsi_into(storage, data, &key_schema, &def, &index).await?;
             rebuilt += 1;
         }
     }
@@ -433,35 +442,14 @@ pub fn parse_gsi_key_schema(
     Ok((gsi.pk_attr, gsi.sk_attr))
 }
 
-/// Backfill existing items into a newly created GSI, processing in batches.
-pub(crate) async fn backfill_gsi<S: StorageBackend>(
-    storage: &S,
-    table_name: &str,
-    key_schema: &super::helpers::KeySchema,
-    gsi_def: &GsiDef,
-) -> Result<()> {
-    backfill_gsi_into(
-        storage,
-        table_name,
-        key_schema,
-        gsi_def,
-        table_name,
-        &gsi_def.index_name,
-    )
-    .await
-}
-
-/// Backfill the items of `table_name` into the GSI table the GSI builders name
-/// from `into_table` and `into_index`, which need not be the table's and the
-/// index's own names: the open that gives an index a table of its own fills it
-/// this way.
+/// Backfill the items of the data table `from` into the GSI table `into`,
+/// processing in batches.
 pub(crate) async fn backfill_gsi_into<S: StorageBackend>(
     storage: &S,
-    table_name: &str,
+    from: DataTable<'_>,
     key_schema: &super::helpers::KeySchema,
     gsi_def: &GsiDef,
-    into_table: &str,
-    into_index: &str,
+    into: &IndexTable<'_>,
 ) -> Result<()> {
     const BATCH_SIZE: usize = 1000;
     let mut last_pk: Option<String> = None;
@@ -470,7 +458,7 @@ pub(crate) async fn backfill_gsi_into<S: StorageBackend>(
     loop {
         let items = storage
             .scan_items(
-                table_name,
+                from,
                 &crate::storage::ScanParams {
                     limit: Some(BATCH_SIZE),
                     exclusive_start_pk: last_pk.as_deref(),
@@ -510,9 +498,7 @@ pub(crate) async fn backfill_gsi_into<S: StorageBackend>(
             }
         }
 
-        storage
-            .insert_gsi_items(into_table, into_index, &rows)
-            .await?;
+        storage.insert_gsi_items(into, &rows).await?;
 
         let last = &items[items.len() - 1];
         last_pk = Some(last.0.clone());

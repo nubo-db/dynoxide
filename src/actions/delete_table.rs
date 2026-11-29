@@ -1,8 +1,7 @@
 use crate::actions::vector_lifecycle::VectorIndexLifecycle;
 use crate::actions::{TableDescription, build_table_description};
 use crate::errors::{DynoxideError, Result};
-use crate::storage_backend::StorageBackend;
-use crate::types::{GlobalSecondaryIndex, LocalSecondaryIndex};
+use crate::storage_backend::{IndexKind, StorageBackend};
 use serde::{Deserialize, Serialize};
 
 /// Internal deserialization struct for detecting missing TableName.
@@ -111,65 +110,39 @@ pub async fn execute<S: StorageBackend>(
     // half-finished delete would leak an entry per attempt.
     lifecycle.forget_table(&request.table_name);
 
-    // Drop only tables this table owns. SQLite resolves a table name ignoring
-    // case, so a table an earlier release left half-created (listed, but its
-    // CREATE TABLE refused because `Users` or one of Dynoxide's own tables
-    // already had the name) would otherwise drop that other table. A table
-    // owns a SQLite table only when one exists under exactly the name it
-    // would use, and never one under a reserved name. Each is asked on its
-    // own: a table whose data table an earlier release dropped can still own
-    // its index tables, and they must go so the table can be created again.
-    let reserved =
-        crate::storage_backend::sql_builders::is_reserved_table_name(&request.table_name);
-    let owns = |sqlite_name: String| async move {
-        Ok::<bool, DynoxideError>(!reserved && storage.data_table_exists(&sqlite_name).await?)
-    };
-
-    if let Some(ref gsi_json) = meta.gsi_definitions
-        && let Ok(gsis) = serde_json::from_str::<Vec<GlobalSecondaryIndex>>(gsi_json)
-    {
-        for gsi in &gsis {
-            if owns(format!("{}::gsi::{}", request.table_name, gsi.index_name)).await? {
-                storage
-                    .drop_gsi_table(&request.table_name, &gsi.index_name)
-                    .await?;
+    // Drop every table the row records, then the row, in one transaction so a
+    // failure part way leaves the table as it was. The row is read again under
+    // the write lock, so the names dropped are the ones it holds now. Each
+    // drop allows for a table that isn't there, as one an interrupted create
+    // in an earlier release can have left without its tables. An index whose
+    // definition can't be read, or whose stored name is missing, is skipped
+    // rather than dropped under the name an earlier release gave it, which may
+    // belong to another table; skipping it keeps a damaged row deletable.
+    super::helpers::with_write_transaction(storage, async {
+        let current = super::helpers::require_table(storage, &request.table_name).await?;
+        let gsis = super::gsi::parse_gsi_defs(&current).unwrap_or_default();
+        for gsi in gsis {
+            if let Ok(index) = current.index_table(IndexKind::Gsi, &gsi.index_name) {
+                storage.drop_gsi_table(&index).await?;
             }
         }
-    }
-
-    if let Some(ref lsi_json) = meta.lsi_definitions
-        && let Ok(lsis) = serde_json::from_str::<Vec<LocalSecondaryIndex>>(lsi_json)
-    {
-        for lsi in &lsis {
-            if owns(format!("{}::lsi::{}", request.table_name, lsi.index_name)).await? {
-                storage
-                    .drop_lsi_table(&request.table_name, &lsi.index_name)
-                    .await?;
+        let lsis = super::lsi::parse_lsi_defs(&current).unwrap_or_default();
+        for lsi in lsis {
+            if let Ok(index) = current.index_table(IndexKind::Lsi, &lsi.index_name) {
+                storage.drop_lsi_table(&index).await?;
             }
         }
-    }
-
-    // Vector index shadow tables, from the definitions the guard above
-    // already parsed.
-    for vix in &vector_indexes {
-        if owns(format!(
-            "{}::vector::{}",
-            request.table_name, vix.index_name
-        ))
-        .await?
-        {
-            storage
-                .drop_vector_table(&request.table_name, &vix.index_name)
-                .await?;
+        let vixs = super::vector_index::parse_vector_defs(&current).unwrap_or_default();
+        for vix in vixs {
+            if let Ok(index) = current.index_table(IndexKind::Vector, &vix.index_name) {
+                storage.drop_vector_table(&index).await?;
+            }
         }
-    }
-
-    if owns(request.table_name.clone()).await? {
-        storage.drop_data_table(&request.table_name).await?;
-    }
-
-    // Delete metadata
-    storage.delete_table_metadata(&request.table_name).await?;
+        storage.drop_data_table(current.data_table()).await?;
+        storage.delete_table_metadata(&request.table_name).await?;
+        Ok(())
+    })
+    .await?;
 
     // Build response with DELETING status. The guard above ruled out a creating
     // index, so every phase in the set reports ACTIVE.

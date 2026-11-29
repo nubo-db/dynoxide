@@ -14,7 +14,7 @@ use crate::partiql::parser::{
     WhereCondition, WrittenClause,
 };
 use crate::partiql::{PathSegment, names_attribute, split_path_segments};
-use crate::storage_backend::StorageBackend;
+use crate::storage_backend::{DataTable, IndexKind, IndexTable, StorageBackend};
 use crate::types::{AttributeValue, Item, ScalarAttributeType};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -1346,7 +1346,7 @@ fn plan_order(
 #[allow(clippy::too_many_arguments)]
 async fn read_in_order<S: StorageBackend>(
     storage: &S,
-    table_name: &str,
+    table: DataTable<'_>,
     index: Option<&ResolvedIndex>,
     sort_keys: &SortKeyPlan,
     cursor: Option<&Cursor>,
@@ -1381,17 +1381,9 @@ async fn read_in_order<S: StorageBackend>(
             exclusive_start_base_sk: resume.and_then(|c| c.base_sk.as_deref()),
         };
         let page = match index {
-            Some(idx) if idx.is_lsi => {
-                storage
-                    .query_lsi_items(table_name, idx.name(), pk_str, &params)
-                    .await?
-            }
-            Some(idx) => {
-                storage
-                    .query_gsi_items(table_name, idx.name(), pk_str, &params)
-                    .await?
-            }
-            None => storage.query_items(table_name, pk_str, &params).await?,
+            Some(idx) if idx.is_lsi => storage.query_lsi_items(&idx.table, pk_str, &params).await?,
+            Some(idx) => storage.query_gsi_items(&idx.table, pk_str, &params).await?,
+            None => storage.query_items(table, pk_str, &params).await?,
         };
         rows.extend(page);
     }
@@ -2304,7 +2296,7 @@ async fn execute_select<S: StorageBackend>(
 
     let window = evaluate_window(
         storage,
-        table_name,
+        meta.data_table(),
         index.as_ref(),
         where_clause,
         parameters,
@@ -2405,7 +2397,7 @@ struct Window {
 #[allow(clippy::too_many_arguments)]
 async fn evaluate_window<S: StorageBackend>(
     storage: &S,
-    table_name: &str,
+    table: DataTable<'_>,
     index: Option<&ResolvedIndex>,
     where_clause: Option<&WhereClause>,
     parameters: &[AttributeValue],
@@ -2487,10 +2479,7 @@ async fn evaluate_window<S: StorageBackend>(
     let read_limit = limit.map(|lim| if peek { lim.saturating_add(1) } else { lim });
 
     let mut rows: Vec<(String, String, String)> = if let Some(plan) = order {
-        read_in_order(
-            storage, table_name, index, &sort_keys, cursor, read_limit, plan,
-        )
-        .await?
+        read_in_order(storage, table, index, &sort_keys, cursor, read_limit, plan).await?
     } else if let Some(None) = pk_key {
         Vec::new()
     } else if let Some(Some(pk_str)) = pk_key {
@@ -2510,15 +2499,15 @@ async fn evaluate_window<S: StorageBackend>(
         match index {
             Some(idx) if idx.is_lsi => {
                 storage
-                    .query_lsi_items(table_name, idx.name(), &pk_str, &params)
+                    .query_lsi_items(&idx.table, &pk_str, &params)
                     .await?
             }
             Some(idx) => {
                 storage
-                    .query_gsi_items(table_name, idx.name(), &pk_str, &params)
+                    .query_gsi_items(&idx.table, &pk_str, &params)
                     .await?
             }
-            None => storage.query_items(table_name, &pk_str, &params).await?,
+            None => storage.query_items(table, &pk_str, &params).await?,
         }
     } else {
         let params = crate::storage::ScanParams {
@@ -2530,17 +2519,9 @@ async fn evaluate_window<S: StorageBackend>(
             ..Default::default()
         };
         match index {
-            Some(idx) if idx.is_lsi => {
-                storage
-                    .scan_lsi_items(table_name, idx.name(), &params)
-                    .await?
-            }
-            Some(idx) => {
-                storage
-                    .scan_gsi_items(table_name, idx.name(), &params)
-                    .await?
-            }
-            None => storage.scan_items(table_name, &params).await?,
+            Some(idx) if idx.is_lsi => storage.scan_lsi_items(&idx.table, &params).await?,
+            Some(idx) => storage.scan_gsi_items(&idx.table, &params).await?,
+            None => storage.scan_items(table, &params).await?,
         }
     };
 
@@ -2656,7 +2637,7 @@ async fn evaluate_window<S: StorageBackend>(
         // report 3.5 for the 9KB case, which is what the same rows cost read
         // straight from the table; the reach-back rounds per row instead.
         let full = if reach_back {
-            fetch_base_item(storage, table_name, table_key_schema, &item).await?
+            fetch_base_item(storage, table, table_key_schema, &item).await?
         } else {
             None
         };
@@ -2704,7 +2685,7 @@ async fn evaluate_window<S: StorageBackend>(
 /// storage fault and is reported, the same way the index row itself is.
 async fn fetch_base_item<S: StorageBackend>(
     storage: &S,
-    table_name: &str,
+    table: DataTable<'_>,
     table_key_schema: &crate::actions::helpers::KeySchema,
     index_row: &Item,
 ) -> Result<Option<Item>> {
@@ -2719,7 +2700,7 @@ async fn fetch_base_item<S: StorageBackend>(
             .unwrap_or_default(),
         None => String::new(),
     };
-    match storage.get_item(table_name, &pk, &sk).await? {
+    match storage.get_item(table, &pk, &sk).await? {
         Some(json) => Ok(Some(serde_json::from_str::<Item>(&json).map_err(|e| {
             DynoxideError::InternalServerError(format!("Bad item JSON in storage: {e}"))
         })?)),
@@ -2786,6 +2767,8 @@ struct ResolvedIndex {
     /// field by field, so the projection rule stays in one place.
     def: crate::actions::gsi::IndexDef,
     is_lsi: bool,
+    /// The SQLite table the index's entries are stored in.
+    table: IndexTable<'static>,
 }
 
 impl ResolvedIndex {
@@ -2919,18 +2902,22 @@ fn resolve_index(meta: &crate::storage::TableMetadata, index_name: &str) -> Resu
         .into_iter()
         .find(|l| l.index_name == index_name)
     {
+        let table = meta.index_table(IndexKind::Lsi, index_name)?.into_owned();
         return Ok(ResolvedIndex {
             def: lsi,
             is_lsi: true,
+            table,
         });
     }
     if let Some(gsi) = crate::actions::gsi::parse_gsi_defs(meta)?
         .into_iter()
         .find(|g| g.index_name == index_name)
     {
+        let table = meta.index_table(IndexKind::Gsi, index_name)?.into_owned();
         return Ok(ResolvedIndex {
             def: gsi,
             is_lsi: false,
+            table,
         });
     }
     // A vector index exists but no PartiQL read can address it, and DynamoDB
@@ -3842,7 +3829,7 @@ async fn execute_insert<S: StorageBackend>(
     let (pk, sk) = crate::actions::helpers::extract_key_strings(&item, key_schema)?;
 
     // PartiQL INSERT must reject duplicates (unlike PutItem which overwrites)
-    let existing = storage.get_item(table_name, &pk, &sk).await?;
+    let existing = storage.get_item(meta.data_table(), &pk, &sk).await?;
     if existing.is_some() {
         if if_not_exists {
             // Silently succeed, writing nothing and touching no index. The
@@ -3885,13 +3872,20 @@ async fn execute_insert<S: StorageBackend>(
         .map(crate::storage::compute_hash_prefix)
         .unwrap_or_default();
     let old_json = storage
-        .put_item_with_hash(table_name, &pk, &sk, &item_json, item_size, &hash_prefix)
+        .put_item_with_hash(
+            meta.data_table(),
+            &pk,
+            &sk,
+            &item_json,
+            item_size,
+            &hash_prefix,
+        )
         .await?;
 
     let old_item: Option<Item> = old_json.as_ref().and_then(|j| serde_json::from_str(j).ok());
 
     let target = crate::actions::gsi::IndexWrite {
-        table_name,
+        meta,
         pk: &pk,
         sk: &sk,
         pk_attr: &key_schema.partition_key,
@@ -3992,7 +3986,9 @@ async fn execute_update<S: StorageBackend>(
     reject_overlapping_paths(set_clauses, remove_paths)?;
 
     // Get existing item
-    let existing_json = storage.get_item(table_name, &pk_str, &sk_str).await?;
+    let existing_json = storage
+        .get_item(meta.data_table(), &pk_str, &sk_str)
+        .await?;
     let mut item: Item = existing_json
         .as_ref()
         .and_then(|j| serde_json::from_str(j).ok())
@@ -4116,7 +4112,7 @@ async fn execute_update<S: StorageBackend>(
         .unwrap_or_default();
     storage
         .put_item_with_hash(
-            table_name,
+            meta.data_table(),
             &pk_str,
             &sk_str,
             &item_json,
@@ -4130,7 +4126,7 @@ async fn execute_update<S: StorageBackend>(
     let old_ref = existing_json.is_some().then_some(&old_item);
 
     let target = crate::actions::gsi::IndexWrite {
-        table_name,
+        meta,
         pk: &pk_str,
         sk: &sk_str,
         pk_attr: &key_schema.partition_key,
@@ -4329,7 +4325,10 @@ async fn execute_delete<S: StorageBackend>(
     // no-op (the condition is never evaluated). Re-running the full WHERE via
     // matches_where covers both the key equality (always true for the fetched
     // item) and any extra predicates.
-    if let Some(json) = storage.get_item(table_name, &pk_str, &sk_str).await? {
+    if let Some(json) = storage
+        .get_item(meta.data_table(), &pk_str, &sk_str)
+        .await?
+    {
         let existing: Item = serde_json::from_str(&json)
             .map_err(|e| DynoxideError::InternalServerError(format!("Bad item JSON: {e}")))?;
         if !matches_where(&existing, where_clause, parameters) {
@@ -4340,11 +4339,13 @@ async fn execute_delete<S: StorageBackend>(
         }
     }
 
-    let old_json = storage.delete_item(table_name, &pk_str, &sk_str).await?;
+    let old_json = storage
+        .delete_item(meta.data_table(), &pk_str, &sk_str)
+        .await?;
     let old_item: Option<Item> = old_json.as_ref().and_then(|j| serde_json::from_str(j).ok());
 
     let target = crate::actions::gsi::IndexWrite {
-        table_name,
+        meta,
         pk: &pk_str,
         sk: &sk_str,
         pk_attr: &key_schema.partition_key,

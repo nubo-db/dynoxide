@@ -8,9 +8,9 @@ use std::collections::{BTreeMap, HashSet};
 use super::helpers::with_write_transaction;
 use crate::errors::{DynoxideError, Result};
 use crate::storage::TableMetadata;
-use crate::storage_backend::StorageBackend;
 use crate::storage_backend::schema::{self, OpenMigrations};
 use crate::storage_backend::sql_builders::{self, IndexKind};
+use crate::storage_backend::{DataTable, IndexTable, StorageBackend};
 
 /// Bring a database an earlier build wrote up to date, as `plan` says: rebuild
 /// its multi-attribute GSIs, recompute the stored sizes of its vector tables,
@@ -111,7 +111,10 @@ async fn fill_hash_prefixes<S: StorageBackend>(storage: &S, write: bool) -> Resu
     for table_name in storage.list_table_names().await? {
         // A listed table without its data table, as an interrupted CreateTable
         // or DeleteTable can leave, has no items to fill in.
-        if !storage.data_table_exists(&table_name).await? {
+        // Only a file below schema version 6 runs this step, and such a file
+        // stores every table under its own name.
+        let data = DataTable::pre_19(&table_name);
+        if !storage.data_table_exists(data).await? {
             continue;
         }
         // Each call writes the prefixes worked out from the last page, then
@@ -125,7 +128,7 @@ async fn fill_hash_prefixes<S: StorageBackend>(storage: &S, write: bool) -> Resu
         let mut after: Option<i64> = None;
         loop {
             let keys = storage
-                .fill_hash_prefixes(&table_name, &fill, after, BATCH_SIZE)
+                .fill_hash_prefixes(data, &fill, after, BATCH_SIZE)
                 .await?;
             fill = keys
                 .iter()
@@ -145,9 +148,7 @@ async fn fill_hash_prefixes<S: StorageBackend>(storage: &S, write: bool) -> Resu
             }
         }
         if !fill.is_empty() {
-            storage
-                .fill_hash_prefixes(&table_name, &fill, None, 0)
-                .await?;
+            storage.fill_hash_prefixes(data, &fill, None, 0).await?;
         }
     }
     Ok(filled)
@@ -270,7 +271,7 @@ fn plan_row(meta: TableMetadata, tables: &HashSet<String>) -> Result<RowChange> 
         let shares = indexes.iter().any(|(other_kind, other)| {
             other_kind == kind && other != index && other.eq_ignore_ascii_case(index)
         });
-        let exact = tables.contains(&sql_builders::pre_19_index_name(name, *kind, index));
+        let exact = tables.contains(IndexTable::pre_19(name, *kind, index).name());
         if exact && !shares {
             continue;
         }
@@ -329,24 +330,37 @@ pub(crate) async fn record_physical_names<S: StorageBackend>(
 /// its name from its base table, drop the tables its indexes shared, and
 /// record the names in `_tables`.
 async fn apply_row_change<S: StorageBackend>(storage: &S, change: &RowChange) -> Result<()> {
-    let meta = &change.meta;
-    let name = meta.table_name.as_str();
-    if let Some(physical) = &change.physical_name {
-        storage.create_data_table(physical).await?;
+    let old = &change.meta;
+    let name = old.table_name.as_str();
+    let mut index_tables = BTreeMap::new();
+    for (kind, index) in &change.mapped {
+        index_tables.insert(
+            sql_builders::index_tables_key(*kind, index),
+            sql_builders::encoded_index_name(name, *kind, index),
+        );
+    }
+    let index_tables = serde_json::to_string(&index_tables)
+        .map_err(|e| DynoxideError::InternalServerError(e.to_string()))?;
+    // The row as it reads once the names are recorded, which every table
+    // below is named from.
+    let mut meta = old.clone();
+    meta.physical_name = change.physical_name.clone();
+    meta.index_tables = Some(index_tables);
+    let meta = &meta;
+    if change.physical_name.is_some() {
+        storage.create_data_table(meta.data_table()).await?;
     }
     // Filled only for a row that keeps its name: a row given a data table of
     // its own has no items yet.
     let fill = change.physical_name.is_none();
+    let from = meta.data_table();
     let key_schema = super::helpers::parse_key_schema(meta)?;
     let gsis = super::gsi::parse_gsi_defs(meta)?;
     let lsis = super::lsi::parse_lsi_defs(meta)?;
     let vectors = super::vector_index::parse_vector_defs(meta)?;
     let attr_defs = super::vector_index::parse_attr_defs(meta)?;
-    let mut index_tables = BTreeMap::new();
     for (kind, index) in &change.mapped {
-        // The builders join these as `{table}::{kind}::{index}`, the encoded
-        // index table's name.
-        let (into_table, into_index) = sql_builders::encoded_index_parts(name, index);
+        let into = meta.index_table(*kind, index)?;
         let missing = || {
             DynoxideError::InternalServerError(format!(
                 "table {name} has no {} index {index}",
@@ -355,45 +369,27 @@ async fn apply_row_change<S: StorageBackend>(storage: &S, change: &RowChange) ->
         };
         match kind {
             IndexKind::Gsi => {
-                storage.create_gsi_table(&into_table, &into_index).await?;
+                storage.create_gsi_table(&into).await?;
                 if fill {
                     let def = gsis
                         .iter()
                         .find(|d| &d.index_name == index)
                         .ok_or_else(missing)?;
-                    super::gsi::backfill_gsi_into(
-                        storage,
-                        name,
-                        &key_schema,
-                        def,
-                        &into_table,
-                        &into_index,
-                    )
-                    .await?;
+                    super::gsi::backfill_gsi_into(storage, from, &key_schema, def, &into).await?;
                 }
             }
             IndexKind::Lsi => {
-                storage.create_lsi_table(&into_table, &into_index).await?;
+                storage.create_lsi_table(&into).await?;
                 if fill {
                     let def = lsis
                         .iter()
                         .find(|d| &d.index_name == index)
                         .ok_or_else(missing)?;
-                    super::lsi::backfill_lsi_into(
-                        storage,
-                        name,
-                        &key_schema,
-                        def,
-                        &into_table,
-                        &into_index,
-                    )
-                    .await?;
+                    super::lsi::backfill_lsi_into(storage, from, &key_schema, def, &into).await?;
                 }
             }
             IndexKind::Vector => {
-                storage
-                    .create_vector_table(&into_table, &into_index)
-                    .await?;
+                storage.create_vector_table(&into).await?;
                 if fill {
                     let def = vectors
                         .iter()
@@ -401,34 +397,33 @@ async fn apply_row_change<S: StorageBackend>(storage: &S, change: &RowChange) ->
                         .ok_or_else(missing)?;
                     super::update_table::backfill_vector_index(
                         storage,
-                        name,
+                        from,
                         &key_schema,
                         def,
                         &attr_defs,
-                        (&into_table, &into_index),
+                        &into,
                     )
                     .await?;
                 }
             }
         }
-        index_tables.insert(
-            sql_builders::index_tables_key(*kind, index),
-            sql_builders::encoded_index_name(name, *kind, index),
-        );
     }
-    // Each table here holds exactly the name of one of this row's indexes, so
-    // the drop can't reach another table's.
+    // Each table here is stored under the name builds before 1.9.0 gave one of
+    // this row's indexes, exactly, so the drop can't reach another table's.
     for (kind, index) in &change.shared {
+        let shared = IndexTable::pre_19(name, *kind, index);
         match kind {
-            IndexKind::Gsi => storage.drop_gsi_table(name, index).await?,
-            IndexKind::Lsi => storage.drop_lsi_table(name, index).await?,
-            IndexKind::Vector => storage.drop_vector_table(name, index).await?,
+            IndexKind::Gsi => storage.drop_gsi_table(&shared).await?,
+            IndexKind::Lsi => storage.drop_lsi_table(&shared).await?,
+            IndexKind::Vector => storage.drop_vector_table(&shared).await?,
         }
     }
-    let index_tables = serde_json::to_string(&index_tables)
-        .map_err(|e| DynoxideError::InternalServerError(e.to_string()))?;
     storage
-        .set_physical_names(name, change.physical_name.as_deref(), Some(&index_tables))
+        .set_physical_names(
+            name,
+            meta.physical_name.as_deref(),
+            meta.index_tables.as_deref(),
+        )
         .await?;
     Ok(())
 }
@@ -497,7 +492,8 @@ mod tests {
     }
 
     /// Create the fixture tables at `path` with this build, so every row holds
-    /// the prefix a fresh write of its key stores.
+    /// the prefix a fresh write of its key stores, then move them to the names
+    /// an older build stored them under.
     fn write_fixture(path: &str) {
         let db = Database::new(path).unwrap();
         for (table, kind) in [("Str", "S"), ("Num", "N"), ("Bin", "B")] {
@@ -606,6 +602,8 @@ mod tests {
             db.put_item(request(json!({"TableName": table, "Item": item})))
                 .unwrap();
         }
+        drop(db);
+        crate::actions::pre_19_files::store_under_old_names(&Connection::open(path).unwrap());
     }
 
     fn base64_encode(bytes: &[u8]) -> String {
@@ -900,6 +898,7 @@ mod tests {
                 .unwrap();
             }
         }
+        crate::actions::pre_19_files::store_under_old_names(&Connection::open(&path).unwrap());
         let fresh = rows(&path);
         let conn = Connection::open(&path).unwrap();
         conn.execute("UPDATE \"Str\" SET hash_prefix = ''", [])
@@ -1170,6 +1169,7 @@ mod tests {
             }
         }
         let conn = Connection::open(&path).unwrap();
+        crate::actions::pre_19_files::store_under_old_names(&conn);
         conn.execute("UPDATE \"Str\" SET hash_prefix = ''", [])
             .unwrap();
         // The first 1000 rows in rowid order, exactly one page, get keys that
@@ -1213,6 +1213,7 @@ mod tests {
 mod physical_name_tests {
     use super::PhysicalNames;
     use crate::Database;
+    use crate::actions::pre_19_files::pre_19_index_name;
     use crate::actions::pre_19_files::{
         OldTable, assert_physical_names_hold, contents, index_tables, recorded, request,
         schema_without_tables, sqlite_tables, stored_names, table_rows, tables_before_13,
@@ -1221,7 +1222,7 @@ mod physical_name_tests {
     use crate::storage::Storage;
     use crate::storage_backend::schema;
     use crate::storage_backend::sql_builders::{
-        IndexKind, SCHEMA_VERSION, encoded_index_name, encoded_table_name, pre_19_index_name,
+        IndexKind, SCHEMA_VERSION, encoded_index_name, encoded_table_name,
     };
     use rusqlite::Connection;
     use serde_json::{Value, json};

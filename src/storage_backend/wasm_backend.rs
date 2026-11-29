@@ -39,8 +39,8 @@ use crate::storage::{
 };
 use crate::storage_backend::sql_builders::{self, SqlParam};
 use crate::storage_backend::{
-    BackendError, BaseItemRow, Clock, GsiItemRow, IndexWriteOp, StorageBackend, SystemClock,
-    VectorCandidateRow, VectorItemRow,
+    BackendError, BaseItemRow, Clock, DataTable, GsiItemRow, IndexTable, IndexWriteOp,
+    StorageBackend, SystemClock, VectorCandidateRow, VectorItemRow,
 };
 use crate::types::Tag;
 
@@ -324,16 +324,16 @@ impl WasmBridgeBackend {
     /// Shared put path: capture the prior value, then insert-or-replace.
     async fn put(
         &self,
-        table_name: &str,
+        table: DataTable<'_>,
         pk: &str,
         sk: &str,
         item_json: &str,
         item_size: usize,
         hash_prefix: &str,
     ) -> Result<Option<String>, BackendError> {
-        let old_item = self.get_item(table_name, pk, sk).await?;
+        let old_item = self.get_item(table, pk, sk).await?;
         let (sql, params) =
-            sql_builders::put_item_with_hash(table_name, pk, sk, item_json, item_size, hash_prefix);
+            sql_builders::put_item_with_hash(table, pk, sk, item_json, item_size, hash_prefix);
         self.exec(&sql, params).await?;
         Ok(old_item)
     }
@@ -397,53 +397,44 @@ fn params_rows_to_js(rows: &[Vec<SqlParam<'_>>]) -> js_sys::Array {
 fn index_write_op_sql(op: &IndexWriteOp) -> (String, Vec<SqlParam<'_>>) {
     match op {
         IndexWriteOp::DeleteGsi {
-            table_name,
-            index_name,
+            index,
             table_pk,
             table_sk,
-        } => sql_builders::delete_gsi_item(table_name, index_name, table_pk, table_sk),
+        } => sql_builders::delete_gsi_item(index, table_pk, table_sk),
         IndexWriteOp::InsertGsi {
-            table_name,
-            index_name,
+            index,
             gsi_pk,
             gsi_sk,
             table_pk,
             table_sk,
             item_json,
         } => (
-            sql_builders::gsi_insert_sql(table_name, index_name),
+            sql_builders::gsi_insert_sql(index),
             sql_builders::gsi_insert_params(gsi_pk, gsi_sk, table_pk, table_sk, item_json),
         ),
         IndexWriteOp::DeleteLsi {
-            table_name,
-            index_name,
+            index,
             base_pk,
             base_sk,
-        } => sql_builders::delete_lsi_item(table_name, index_name, base_pk, base_sk),
+        } => sql_builders::delete_lsi_item(index, base_pk, base_sk),
         IndexWriteOp::InsertLsi {
-            table_name,
-            index_name,
+            index,
             pk,
             sk,
             base_pk,
             base_sk,
             item_json,
         } => (
-            sql_builders::lsi_insert_sql(table_name, index_name),
+            sql_builders::lsi_insert_sql(index),
             sql_builders::lsi_insert_params(pk, sk, base_pk, base_sk, item_json),
         ),
         IndexWriteOp::DeleteVector {
-            table_name,
-            index_name,
+            index,
             table_pk,
             table_sk,
-        } => sql_builders::delete_vector_item(table_name, index_name, table_pk, table_sk),
-        IndexWriteOp::InsertVector {
-            table_name,
-            index_name,
-            row,
-        } => (
-            sql_builders::vector_insert_sql(table_name, index_name),
+        } => sql_builders::delete_vector_item(index, table_pk, table_sk),
+        IndexWriteOp::InsertVector { index, row } => (
+            sql_builders::vector_insert_sql(index),
             sql_builders::vector_insert_params(
                 &row.table_pk,
                 &row.table_sk,
@@ -769,9 +760,12 @@ impl StorageBackend for WasmBridgeBackend {
         Ok(col_i64(&row, 0) > 0)
     }
 
-    async fn data_table_exists(&self, table_name: &str) -> Result<bool, BackendError> {
+    async fn data_table_exists(&self, table: DataTable<'_>) -> Result<bool, BackendError> {
         let rows = self
-            .query(sql_builders::TABLE_EXISTS, vec![SqlParam::text(table_name)])
+            .query(
+                sql_builders::TABLE_EXISTS,
+                vec![SqlParam::text(table.name())],
+            )
             .await?;
         if rows.length() == 0 {
             return Ok(false);
@@ -830,82 +824,51 @@ impl StorageBackend for WasmBridgeBackend {
         Ok(())
     }
 
-    async fn table_name_taken(&self, table_name: &str) -> Result<bool, BackendError> {
-        let rows = self
-            .query(
-                sql_builders::TABLE_NAME_TAKEN,
-                vec![SqlParam::text(table_name)],
-            )
-            .await?;
-        if rows.length() == 0 {
-            return Ok(false);
-        }
-        let row: js_sys::Array = rows.get(0).unchecked_into();
-        Ok(col_i64(&row, 0) == 1)
-    }
-
     // --- Data tables -----------------------------------------------------
 
-    async fn create_data_table(&self, table_name: &str) -> Result<(), BackendError> {
-        let (sql, params) = sql_builders::create_data_table(table_name);
+    async fn create_data_table(&self, table: DataTable<'_>) -> Result<(), BackendError> {
+        let (sql, params) = sql_builders::create_data_table(table);
         self.exec(&sql, params).await
     }
 
-    async fn drop_data_table(&self, table_name: &str) -> Result<(), BackendError> {
-        let (sql, params) = sql_builders::drop_data_table(table_name);
+    async fn drop_data_table(&self, table: DataTable<'_>) -> Result<(), BackendError> {
+        let (sql, params) = sql_builders::drop_data_table(table);
         self.exec(&sql, params).await
     }
 
-    async fn create_gsi_table(
-        &self,
-        table_name: &str,
-        index_name: &str,
-    ) -> Result<(), BackendError> {
-        let (sql, params) = sql_builders::create_gsi_table(table_name, index_name);
+    async fn create_gsi_table(&self, index: &IndexTable<'_>) -> Result<(), BackendError> {
+        let (sql, params) = sql_builders::create_gsi_table(index);
         self.exec(&sql, params).await
     }
 
-    async fn drop_gsi_table(&self, table_name: &str, index_name: &str) -> Result<(), BackendError> {
-        let (sql, params) = sql_builders::drop_gsi_table(table_name, index_name);
+    async fn drop_gsi_table(&self, index: &IndexTable<'_>) -> Result<(), BackendError> {
+        let (sql, params) = sql_builders::drop_gsi_table(index);
         self.exec(&sql, params).await
     }
 
-    async fn create_lsi_table(
-        &self,
-        table_name: &str,
-        index_name: &str,
-    ) -> Result<(), BackendError> {
-        let (sql, params) = sql_builders::create_lsi_table(table_name, index_name);
+    async fn create_lsi_table(&self, index: &IndexTable<'_>) -> Result<(), BackendError> {
+        let (sql, params) = sql_builders::create_lsi_table(index);
         self.exec(&sql, params).await
     }
 
-    async fn drop_lsi_table(&self, table_name: &str, index_name: &str) -> Result<(), BackendError> {
-        let (sql, params) = sql_builders::drop_lsi_table(table_name, index_name);
+    async fn drop_lsi_table(&self, index: &IndexTable<'_>) -> Result<(), BackendError> {
+        let (sql, params) = sql_builders::drop_lsi_table(index);
         self.exec(&sql, params).await
     }
 
-    async fn create_vector_table(
-        &self,
-        table_name: &str,
-        index_name: &str,
-    ) -> Result<(), BackendError> {
-        let (sql, params) = sql_builders::create_vector_table(table_name, index_name);
+    async fn create_vector_table(&self, index: &IndexTable<'_>) -> Result<(), BackendError> {
+        let (sql, params) = sql_builders::create_vector_table(index);
         self.exec(&sql, params).await
     }
 
-    async fn drop_vector_table(
-        &self,
-        table_name: &str,
-        index_name: &str,
-    ) -> Result<(), BackendError> {
-        let (sql, params) = sql_builders::drop_vector_table(table_name, index_name);
+    async fn drop_vector_table(&self, index: &IndexTable<'_>) -> Result<(), BackendError> {
+        let (sql, params) = sql_builders::drop_vector_table(index);
         self.exec(&sql, params).await
     }
 
     async fn insert_vector_items(
         &self,
-        table_name: &str,
-        index_name: &str,
+        index: &IndexTable<'_>,
         rows: &[VectorItemRow],
     ) -> Result<(), BackendError> {
         // Mirrors insert_gsi_items: build the SQL once, assemble every row's
@@ -914,7 +877,7 @@ impl StorageBackend for WasmBridgeBackend {
         if rows.is_empty() {
             return Ok(());
         }
-        let sql = sql_builders::vector_insert_sql(table_name, index_name);
+        let sql = sql_builders::vector_insert_sql(index);
         let param_rows = rows
             .iter()
             .map(|row| {
@@ -934,23 +897,20 @@ impl StorageBackend for WasmBridgeBackend {
 
     async fn delete_vector_item(
         &self,
-        table_name: &str,
-        index_name: &str,
+        index: &IndexTable<'_>,
         table_pk: &str,
         table_sk: &str,
     ) -> Result<(), BackendError> {
-        let (sql, params) =
-            sql_builders::delete_vector_item(table_name, index_name, table_pk, table_sk);
+        let (sql, params) = sql_builders::delete_vector_item(index, table_pk, table_sk);
         self.exec(&sql, params).await
     }
 
     async fn query_vector_candidates(
         &self,
-        table_name: &str,
-        index_name: &str,
+        index: &IndexTable<'_>,
         hash_value: Option<&str>,
     ) -> Result<Vec<VectorCandidateRow>, BackendError> {
-        let (sql, p) = sql_builders::query_vector_candidates(table_name, index_name, hash_value);
+        let (sql, p) = sql_builders::query_vector_candidates(index, hash_value);
         let rows = self.query(&sql, p).await?;
         let mut out = Vec::with_capacity(rows.length() as usize);
         for i in 0..rows.length() {
@@ -968,14 +928,13 @@ impl StorageBackend for WasmBridgeBackend {
 
     async fn vector_items_for_keys(
         &self,
-        table_name: &str,
-        index_name: &str,
+        index: &IndexTable<'_>,
         keys: &[(String, String)],
     ) -> Result<Vec<(String, String, String)>, BackendError> {
         if keys.is_empty() {
             return Ok(Vec::new());
         }
-        let (sql, p) = sql_builders::vector_items_for_keys(table_name, index_name, keys);
+        let (sql, p) = sql_builders::vector_items_for_keys(index, keys);
         let rows = self.query(&sql, p).await?;
         let mut out = Vec::with_capacity(rows.length() as usize);
         for i in 0..rows.length() {
@@ -993,23 +952,21 @@ impl StorageBackend for WasmBridgeBackend {
 
     async fn insert_gsi_item(
         &self,
-        table_name: &str,
-        index_name: &str,
+        index: &IndexTable<'_>,
         gsi_pk: &str,
         gsi_sk: &str,
         table_pk: &str,
         table_sk: &str,
         item_json: &str,
     ) -> Result<(), BackendError> {
-        let sql = sql_builders::gsi_insert_sql(table_name, index_name);
+        let sql = sql_builders::gsi_insert_sql(index);
         let params = sql_builders::gsi_insert_params(gsi_pk, gsi_sk, table_pk, table_sk, item_json);
         self.exec(&sql, params).await
     }
 
     async fn insert_gsi_items(
         &self,
-        table_name: &str,
-        index_name: &str,
+        index: &IndexTable<'_>,
         rows: &[GsiItemRow],
     ) -> Result<(), BackendError> {
         // Empty backfill window: cross zero times, exactly as the per-row loop
@@ -1021,7 +978,7 @@ impl StorageBackend for WasmBridgeBackend {
         // single bridge crossing instead of one per row. Atomicity is unchanged:
         // the caller's open transaction (UpdateTable's backfill runs inside one)
         // still commits or rolls back the whole batch.
-        let sql = sql_builders::gsi_insert_sql(table_name, index_name);
+        let sql = sql_builders::gsi_insert_sql(index);
         let param_rows = rows
             .iter()
             .map(|row| {
@@ -1039,35 +996,31 @@ impl StorageBackend for WasmBridgeBackend {
 
     async fn delete_gsi_item(
         &self,
-        table_name: &str,
-        index_name: &str,
+        index: &IndexTable<'_>,
         table_pk: &str,
         table_sk: &str,
     ) -> Result<(), BackendError> {
-        let (sql, params) =
-            sql_builders::delete_gsi_item(table_name, index_name, table_pk, table_sk);
+        let (sql, params) = sql_builders::delete_gsi_item(index, table_pk, table_sk);
         self.exec(&sql, params).await
     }
 
     async fn query_gsi_items(
         &self,
-        table_name: &str,
-        index_name: &str,
+        index: &IndexTable<'_>,
         gsi_pk: &str,
         params: &QueryParams<'_>,
     ) -> Result<Vec<(String, String, String)>, BackendError> {
-        let (sql, p) = sql_builders::query_gsi_items(table_name, index_name, gsi_pk, params);
+        let (sql, p) = sql_builders::query_gsi_items(index, gsi_pk, params);
         let rows = self.query(&sql, p).await?;
         Ok(rows_to_triples(&rows))
     }
 
     async fn scan_gsi_items(
         &self,
-        table_name: &str,
-        index_name: &str,
+        index: &IndexTable<'_>,
         params: &ScanParams<'_>,
     ) -> Result<Vec<(String, String, String)>, BackendError> {
-        let (sql, p) = sql_builders::scan_gsi_items(table_name, index_name, params);
+        let (sql, p) = sql_builders::scan_gsi_items(index, params);
         let rows = self.query(&sql, p).await?;
         Ok(rows_to_triples(&rows))
     }
@@ -1076,49 +1029,45 @@ impl StorageBackend for WasmBridgeBackend {
 
     async fn insert_lsi_item(
         &self,
-        table_name: &str,
-        index_name: &str,
+        index: &IndexTable<'_>,
         pk: &str,
         sk: &str,
         base_pk: &str,
         base_sk: &str,
         item_json: &str,
     ) -> Result<(), BackendError> {
-        let sql = sql_builders::lsi_insert_sql(table_name, index_name);
+        let sql = sql_builders::lsi_insert_sql(index);
         let params = sql_builders::lsi_insert_params(pk, sk, base_pk, base_sk, item_json);
         self.exec(&sql, params).await
     }
 
     async fn delete_lsi_item(
         &self,
-        table_name: &str,
-        index_name: &str,
+        index: &IndexTable<'_>,
         base_pk: &str,
         base_sk: &str,
     ) -> Result<(), BackendError> {
-        let (sql, params) = sql_builders::delete_lsi_item(table_name, index_name, base_pk, base_sk);
+        let (sql, params) = sql_builders::delete_lsi_item(index, base_pk, base_sk);
         self.exec(&sql, params).await
     }
 
     async fn query_lsi_items(
         &self,
-        table_name: &str,
-        index_name: &str,
+        index: &IndexTable<'_>,
         pk: &str,
         params: &QueryParams<'_>,
     ) -> Result<Vec<(String, String, String)>, BackendError> {
-        let (sql, p) = sql_builders::query_lsi_items(table_name, index_name, pk, params);
+        let (sql, p) = sql_builders::query_lsi_items(index, pk, params);
         let rows = self.query(&sql, p).await?;
         Ok(rows_to_triples(&rows))
     }
 
     async fn scan_lsi_items(
         &self,
-        table_name: &str,
-        index_name: &str,
+        index: &IndexTable<'_>,
         params: &ScanParams<'_>,
     ) -> Result<Vec<(String, String, String)>, BackendError> {
-        let (sql, p) = sql_builders::scan_lsi_items(table_name, index_name, params);
+        let (sql, p) = sql_builders::scan_lsi_items(index, params);
         let rows = self.query(&sql, p).await?;
         Ok(rows_to_triples(&rows))
     }
@@ -1187,31 +1136,31 @@ impl StorageBackend for WasmBridgeBackend {
 
     async fn put_item(
         &self,
-        table_name: &str,
+        table: DataTable<'_>,
         pk: &str,
         sk: &str,
         item_json: &str,
         item_size: usize,
     ) -> Result<Option<String>, BackendError> {
-        self.put(table_name, pk, sk, item_json, item_size, "").await
+        self.put(table, pk, sk, item_json, item_size, "").await
     }
 
     async fn put_item_with_hash(
         &self,
-        table_name: &str,
+        table: DataTable<'_>,
         pk: &str,
         sk: &str,
         item_json: &str,
         item_size: usize,
         hash_prefix: &str,
     ) -> Result<Option<String>, BackendError> {
-        self.put(table_name, pk, sk, item_json, item_size, hash_prefix)
+        self.put(table, pk, sk, item_json, item_size, hash_prefix)
             .await
     }
 
     async fn put_base_items(
         &self,
-        _table_name: &str,
+        _table: DataTable<'_>,
         _rows: &[BaseItemRow],
     ) -> Result<(), BackendError> {
         Err(unsupported("put_base_items"))
@@ -1219,11 +1168,11 @@ impl StorageBackend for WasmBridgeBackend {
 
     async fn get_item(
         &self,
-        table_name: &str,
+        table: DataTable<'_>,
         pk: &str,
         sk: &str,
     ) -> Result<Option<String>, BackendError> {
-        let (sql, params) = sql_builders::get_item(table_name, pk, sk);
+        let (sql, params) = sql_builders::get_item(table, pk, sk);
         let rows = self.query(&sql, params).await?;
         if rows.length() == 0 {
             return Ok(None);
@@ -1232,8 +1181,12 @@ impl StorageBackend for WasmBridgeBackend {
         Ok(col_text(&row, 0))
     }
 
-    async fn get_partition_size(&self, table_name: &str, pk: &str) -> Result<i64, BackendError> {
-        let (sql, params) = sql_builders::get_partition_size(table_name, pk);
+    async fn get_partition_size(
+        &self,
+        table: DataTable<'_>,
+        pk: &str,
+    ) -> Result<i64, BackendError> {
+        let (sql, params) = sql_builders::get_partition_size(table, pk);
         let rows = self.query(&sql, params).await?;
         if rows.length() == 0 {
             return Ok(0);
@@ -1244,11 +1197,10 @@ impl StorageBackend for WasmBridgeBackend {
 
     async fn get_lsi_partition_size(
         &self,
-        table_name: &str,
-        index_name: &str,
+        index: &IndexTable<'_>,
         pk: &str,
     ) -> Result<i64, BackendError> {
-        let (sql, params) = sql_builders::get_lsi_partition_size(table_name, index_name, pk);
+        let (sql, params) = sql_builders::get_lsi_partition_size(index, pk);
         let rows = self.query(&sql, params).await?;
         if rows.length() == 0 {
             return Ok(0);
@@ -1259,39 +1211,39 @@ impl StorageBackend for WasmBridgeBackend {
 
     async fn delete_item(
         &self,
-        table_name: &str,
+        table: DataTable<'_>,
         pk: &str,
         sk: &str,
     ) -> Result<Option<String>, BackendError> {
-        let old_item = self.get_item(table_name, pk, sk).await?;
-        let (sql, params) = sql_builders::delete_item(table_name, pk, sk);
+        let old_item = self.get_item(table, pk, sk).await?;
+        let (sql, params) = sql_builders::delete_item(table, pk, sk);
         self.exec(&sql, params).await?;
         Ok(old_item)
     }
 
     async fn query_items(
         &self,
-        table_name: &str,
+        table: DataTable<'_>,
         pk: &str,
         params: &QueryParams<'_>,
     ) -> Result<Vec<(String, String, String)>, BackendError> {
-        let (sql, p) = sql_builders::query_items(table_name, pk, params);
+        let (sql, p) = sql_builders::query_items(table, pk, params);
         let rows = self.query(&sql, p).await?;
         Ok(rows_to_triples(&rows))
     }
 
     async fn scan_items(
         &self,
-        table_name: &str,
+        table: DataTable<'_>,
         params: &ScanParams<'_>,
     ) -> Result<Vec<(String, String, String)>, BackendError> {
-        let (sql, p) = sql_builders::scan_items(table_name, params);
+        let (sql, p) = sql_builders::scan_items(table, params);
         let rows = self.query(&sql, p).await?;
         Ok(rows_to_triples(&rows))
     }
 
-    async fn count_items(&self, table_name: &str) -> Result<i64, BackendError> {
-        let (sql, params) = sql_builders::count_items(table_name);
+    async fn count_items(&self, table: DataTable<'_>) -> Result<i64, BackendError> {
+        let (sql, params) = sql_builders::count_items(table);
         let rows = self.query(&sql, params).await?;
         if rows.length() == 0 {
             return Ok(0);
@@ -1300,57 +1252,56 @@ impl StorageBackend for WasmBridgeBackend {
         Ok(col_i64(&row, 0))
     }
 
-    async fn item_count_and_size(&self, table_name: &str) -> Result<(i64, i64), BackendError> {
-        let (sql, params) = sql_builders::item_count_and_size(table_name);
+    async fn item_count_and_size(&self, table: DataTable<'_>) -> Result<(i64, i64), BackendError> {
+        let (sql, params) = sql_builders::item_count_and_size(table);
         self.count_and_size(&sql, params).await
     }
 
     async fn gsi_item_count_and_size(
         &self,
-        table_name: &str,
-        index_name: &str,
+        table: DataTable<'_>,
+        index: &IndexTable<'_>,
         whole_items: bool,
     ) -> Result<(i64, i64), BackendError> {
         if whole_items {
-            let (sql, params) = sql_builders::gsi_count_and_size_from_base(table_name, index_name);
+            let (sql, params) = sql_builders::gsi_count_and_size_from_base(table, index);
             self.count_and_size(&sql, params).await
         } else {
-            let (sql, params) = sql_builders::gsi_entries_item_json(table_name, index_name);
+            let (sql, params) = sql_builders::gsi_entries_item_json(index);
             self.count_and_size_entries(&sql, params).await
         }
     }
 
     async fn lsi_item_count_and_size(
         &self,
-        table_name: &str,
-        index_name: &str,
+        table: DataTable<'_>,
+        index: &IndexTable<'_>,
         whole_items: bool,
     ) -> Result<(i64, i64), BackendError> {
         if whole_items {
-            let (sql, params) = sql_builders::lsi_count_and_size_from_base(table_name, index_name);
+            let (sql, params) = sql_builders::lsi_count_and_size_from_base(table, index);
             self.count_and_size(&sql, params).await
         } else {
-            let (sql, params) = sql_builders::lsi_entries_item_json(table_name, index_name);
+            let (sql, params) = sql_builders::lsi_entries_item_json(index);
             self.count_and_size_entries(&sql, params).await
         }
     }
 
     async fn vector_item_count_and_size(
         &self,
-        table_name: &str,
-        index_name: &str,
+        index: &IndexTable<'_>,
     ) -> Result<(i64, i64), BackendError> {
-        let (sql, params) = sql_builders::vector_count_and_size(table_name, index_name);
+        let (sql, params) = sql_builders::vector_count_and_size(index);
         self.count_and_size(&sql, params).await
     }
 
     async fn set_item_sizes(
         &self,
-        table_name: &str,
+        table: DataTable<'_>,
         sizes: &[(String, String, usize)],
     ) -> Result<(), BackendError> {
         for (pk, sk, size) in sizes {
-            let (sql, params) = sql_builders::set_item_size(table_name, pk, sk, *size);
+            let (sql, params) = sql_builders::set_item_size(table, pk, sk, *size);
             self.exec(&sql, params).await?;
         }
         Ok(())
@@ -1358,7 +1309,7 @@ impl StorageBackend for WasmBridgeBackend {
 
     async fn fill_hash_prefixes(
         &self,
-        table_name: &str,
+        table: DataTable<'_>,
         fill: &[(String, String, String)],
         after: Option<i64>,
         limit: usize,
@@ -1374,13 +1325,13 @@ impl StorageBackend for WasmBridgeBackend {
                     ]
                 })
                 .collect();
-            self.exec_batch(&sql_builders::fill_hash_prefix(table_name), rows)
+            self.exec_batch(&sql_builders::fill_hash_prefix(table), rows)
                 .await?;
         }
         if limit == 0 {
             return Ok(Vec::new());
         }
-        let sql = sql_builders::keys_without_hash_prefix(table_name, after.is_some(), limit);
+        let sql = sql_builders::keys_without_hash_prefix(table, after.is_some(), limit);
         let params = after
             .map(|rowid| vec![SqlParam::Integer(rowid)])
             .unwrap_or_default();
@@ -1518,7 +1469,7 @@ impl StorageBackend for WasmBridgeBackend {
 
     async fn touch_cached_at(
         &self,
-        _table_name: &str,
+        _table: DataTable<'_>,
         _pk: &str,
         _sk: &str,
         _timestamp: f64,
@@ -1528,7 +1479,7 @@ impl StorageBackend for WasmBridgeBackend {
 
     async fn get_lru_items(
         &self,
-        _table_name: &str,
+        _table: DataTable<'_>,
         _limit: usize,
     ) -> Result<Vec<(String, String, i64)>, BackendError> {
         Err(unsupported("get_lru_items"))

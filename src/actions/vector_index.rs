@@ -13,7 +13,7 @@
 use crate::actions::gsi::IndexWrite;
 use crate::errors::{DynoxideError, Result};
 use crate::storage::TableMetadata;
-use crate::storage_backend::{IndexWriteOp, StorageBackend, VectorItemRow};
+use crate::storage_backend::{DataTable, IndexKind, IndexWriteOp, StorageBackend, VectorItemRow};
 use crate::types::{
     AttributeDefinition, AttributeValue, Item, ScalarAttributeType, VectorIndex, VectorValueError,
 };
@@ -31,7 +31,7 @@ pub fn parse_vector_defs(meta: &TableMetadata) -> Result<Vec<VectorIndex>> {
     }
 }
 
-/// Rewrite the stored `item_size` of every item in `table_name` to its billed
+/// Rewrite the stored `item_size` of every item in the data table `table` to its billed
 /// size under `vector_indexes`, returning how many rows were rewritten.
 ///
 /// What an item is billed at depends on the table's vector indexes as well as
@@ -40,7 +40,7 @@ pub fn parse_vector_defs(meta: &TableMetadata) -> Result<Vec<VectorIndex>> {
 /// when a database written before vector attributes were billed is opened.
 pub(crate) async fn recompute_billed_sizes<S: StorageBackend>(
     storage: &S,
-    table_name: &str,
+    table: DataTable<'_>,
     vector_indexes: &[VectorIndex],
 ) -> Result<usize> {
     const BATCH_SIZE: usize = 1000;
@@ -51,7 +51,7 @@ pub(crate) async fn recompute_billed_sizes<S: StorageBackend>(
     loop {
         let items = storage
             .scan_items(
-                table_name,
+                table,
                 &crate::storage::ScanParams {
                     limit: Some(BATCH_SIZE),
                     exclusive_start_pk: last_pk.as_deref(),
@@ -71,7 +71,7 @@ pub(crate) async fn recompute_billed_sizes<S: StorageBackend>(
             let size = crate::types::billed_item_size(&item, vector_indexes);
             sizes.push((pk.clone(), sk.clone(), size));
         }
-        storage.set_item_sizes(table_name, &sizes).await?;
+        storage.set_item_sizes(table, &sizes).await?;
         rewritten += sizes.len();
 
         let last = &items[items.len() - 1];
@@ -97,12 +97,15 @@ pub(crate) async fn recompute_vector_table_sizes<S: StorageBackend>(storage: &S)
             continue;
         };
         let vector_indexes = parse_vector_defs(&meta)?;
+        // Only a file below schema version 11 runs this, and such a file
+        // stores every table under its own name.
+        let data = DataTable::pre_19(&table_name);
         // A listed table without its data table, as an interrupted CreateTable
         // or DeleteTable can leave, has no items to recount.
-        if vector_indexes.is_empty() || !storage.data_table_exists(&table_name).await? {
+        if vector_indexes.is_empty() || !storage.data_table_exists(data).await? {
             continue;
         }
-        recompute_billed_sizes(storage, &table_name, &vector_indexes).await?;
+        recompute_billed_sizes(storage, data, &vector_indexes).await?;
         tables += 1;
     }
     Ok(tables)
@@ -673,10 +676,13 @@ pub async fn maintain_vector_indexes_after_write_with_defs<S: StorageBackend>(
     let mut ops: Vec<IndexWriteOp> = Vec::new();
 
     for vix in vixs {
+        let index = target
+            .meta
+            .index_table(IndexKind::Vector, &vix.index_name)?
+            .into_owned();
         if !skip_deletes {
             ops.push(IndexWriteOp::DeleteVector {
-                table_name: target.table_name.to_string(),
-                index_name: vix.index_name.clone(),
+                index: index.clone(),
                 table_pk: target.pk.to_string(),
                 table_sk: target.sk.to_string(),
             });
@@ -714,8 +720,7 @@ pub async fn maintain_vector_indexes_after_write_with_defs<S: StorageBackend>(
 
         if let Some(derived) = derived {
             ops.push(IndexWriteOp::InsertVector {
-                table_name: target.table_name.to_string(),
-                index_name: vix.index_name.clone(),
+                index,
                 row: Box::new(derived.row),
             });
         }
@@ -761,8 +766,10 @@ pub async fn maintain_vector_indexes_after_delete_with_defs<S: StorageBackend>(
 
     for vix in vixs {
         ops.push(IndexWriteOp::DeleteVector {
-            table_name: target.table_name.to_string(),
-            index_name: vix.index_name.clone(),
+            index: target
+                .meta
+                .index_table(IndexKind::Vector, &vix.index_name)?
+                .into_owned(),
             table_pk: target.pk.to_string(),
             table_sk: target.sk.to_string(),
         });

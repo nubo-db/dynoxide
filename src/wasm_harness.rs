@@ -13,7 +13,7 @@ use wasm_bindgen::prelude::*;
 use crate::WasmDatabase;
 use crate::actions;
 use crate::storage::{CreateTableMetadata, QueryParams, ScanParams};
-use crate::storage_backend::{StorageBackend, WasmBridgeBackend};
+use crate::storage_backend::{DataTable, IndexKind, IndexTable, StorageBackend, WasmBridgeBackend};
 use crate::types::{
     AttributeDefinition, AttributeValue, KeySchemaElement, KeyType, ScalarAttributeType,
 };
@@ -114,8 +114,12 @@ async fn run_index() -> std::result::Result<String, String> {
         .map_err(|e| e.to_string())?;
 
     // OPFS persists across runs, so drop anything left by a prior run.
-    let _ = be.drop_gsi_table("IdxT", "gsi1").await;
-    let _ = be.drop_data_table("IdxT").await;
+    if let Ok(Some(old)) = be.get_table_metadata("IdxT").await {
+        if let Ok(gsi) = old.index_table(IndexKind::Gsi, "gsi1") {
+            let _ = be.drop_gsi_table(&gsi).await;
+        }
+        let _ = be.drop_data_table(old.data_table()).await;
+    }
     let _ = be.delete_table_metadata("IdxT").await;
 
     be.insert_table_metadata(&CreateTableMetadata {
@@ -127,43 +131,41 @@ async fn run_index() -> std::result::Result<String, String> {
     })
     .await
     .map_err(|e| e.to_string())?;
-    be.create_data_table("IdxT")
+    let meta = be
+        .get_table_metadata("IdxT")
+        .await
+        .map_err(|e| e.to_string())?
+        .ok_or("IdxT was not recorded")?;
+    let data = meta.data_table();
+    let gsi = meta
+        .index_table(IndexKind::Gsi, "gsi1")
+        .map_err(|e| e.to_string())?;
+    be.create_data_table(data)
         .await
         .map_err(|e| e.to_string())?;
 
     let keys = [("a", "1"), ("b", "1"), ("c", "1"), ("d", "1")];
     for (pk, sk) in keys {
-        be.put_item("IdxT", pk, sk, &format!("{{\"pk\":\"{pk}\"}}"), 10)
+        be.put_item(data, pk, sk, &format!("{{\"pk\":\"{pk}\"}}"), 10)
             .await
             .map_err(|e| e.to_string())?;
     }
 
     let base_scan = be
-        .scan_items("IdxT", &ScanParams::default())
+        .scan_items(data, &ScanParams::default())
         .await
         .map_err(|e| e.to_string())?;
 
-    be.create_gsi_table("IdxT", "gsi1")
-        .await
-        .map_err(|e| e.to_string())?;
+    be.create_gsi_table(&gsi).await.map_err(|e| e.to_string())?;
     for (pk, sk) in keys {
-        be.insert_gsi_item(
-            "IdxT",
-            "gsi1",
-            "G",
-            sk,
-            pk,
-            sk,
-            &format!("{{\"pk\":\"{pk}\"}}"),
-        )
-        .await
-        .map_err(|e| e.to_string())?;
+        be.insert_gsi_item(&gsi, "G", sk, pk, sk, &format!("{{\"pk\":\"{pk}\"}}"))
+            .await
+            .map_err(|e| e.to_string())?;
     }
 
     let gsi_query = be
         .query_gsi_items(
-            "IdxT",
-            "gsi1",
+            &gsi,
             "G",
             &QueryParams {
                 forward: true,
@@ -176,8 +178,7 @@ async fn run_index() -> std::result::Result<String, String> {
     // Two-segment parallel scan exercises fnv1a_hash; the union covers all rows.
     let seg0 = be
         .scan_gsi_items(
-            "IdxT",
-            "gsi1",
+            &gsi,
             &ScanParams {
                 segment: Some(0),
                 total_segments: Some(2),
@@ -188,8 +189,7 @@ async fn run_index() -> std::result::Result<String, String> {
         .map_err(|e| e.to_string())?;
     let seg1 = be
         .scan_gsi_items(
-            "IdxT",
-            "gsi1",
+            &gsi,
             &ScanParams {
                 segment: Some(1),
                 total_segments: Some(2),
@@ -268,10 +268,14 @@ async fn run_legacy_gsi() -> std::result::Result<String, String> {
     let be = WasmBridgeBackend::open(DB)
         .await
         .map_err(|e| e.to_string())?;
+    // A file at schema version 9 stores each table and index under the name
+    // builds before 1.9.0 gave it.
+    let data = DataTable::pre_19(TABLE);
+    let gsi = IndexTable::pre_19(TABLE, IndexKind::Gsi, INDEX);
 
     // OPFS persists across runs, so drop anything left by a prior run.
-    let _ = be.drop_gsi_table(TABLE, INDEX).await;
-    let _ = be.drop_data_table(TABLE).await;
+    let _ = be.drop_gsi_table(&gsi).await;
+    let _ = be.drop_data_table(data).await;
     let _ = be.delete_table_metadata(TABLE).await;
 
     let gsi_definitions = serde_json::json!([{
@@ -294,12 +298,10 @@ async fn run_legacy_gsi() -> std::result::Result<String, String> {
     })
     .await
     .map_err(|e| e.to_string())?;
-    be.create_data_table(TABLE)
+    be.create_data_table(data)
         .await
         .map_err(|e| e.to_string())?;
-    be.create_gsi_table(TABLE, INDEX)
-        .await
-        .map_err(|e| e.to_string())?;
+    be.create_gsi_table(&gsi).await.map_err(|e| e.to_string())?;
 
     let mut rows = Vec::new();
     for (pk, b) in [("1", Some("2")), ("2", Some("1")), ("3", None)] {
@@ -308,7 +310,7 @@ async fn run_legacy_gsi() -> std::result::Result<String, String> {
             item["b"] = serde_json::json!({"S": b});
         }
         let item_json = item.to_string();
-        be.put_item(TABLE, &format!("S:{pk}"), "", &item_json, item_json.len())
+        be.put_item(data, &format!("S:{pk}"), "", &item_json, item_json.len())
             .await
             .map_err(|e| e.to_string())?;
         // Keyed the old way: the first HASH and first RANGE attribute only.
@@ -320,7 +322,7 @@ async fn run_legacy_gsi() -> std::result::Result<String, String> {
             item_json,
         });
     }
-    be.insert_gsi_items(TABLE, INDEX, &rows)
+    be.insert_gsi_items(&gsi, &rows)
         .await
         .map_err(|e| e.to_string())?;
     be.record_schema_version(9)

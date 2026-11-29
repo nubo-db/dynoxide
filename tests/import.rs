@@ -581,22 +581,21 @@ fields = ["email"]
     }
 
     #[test]
-    fn test_scaffold_reports_a_table_it_cannot_create() {
+    fn test_scaffold_creates_tables_whose_names_differ_only_in_case() {
         let tmp = tempfile::tempdir().unwrap();
         let schema_file = tmp.path().join("schema.json");
-        // SQLite compares table names ignoring case, so `users` can't be
-        // stored beside `Users`: scaffolding must say so, not skip it.
         create_schema_file(
             &schema_file,
             &[simple_table_schema("Users"), simple_table_schema("users")],
         );
 
         let db = dynoxide::Database::memory().unwrap();
-        let error = import::scaffold_from_schema(&db, &schema_file).unwrap_err();
-        assert!(
-            error.to_string().contains("Table already exists: users"),
-            "{error}"
-        );
+        let n = import::scaffold_from_schema(&db, &schema_file).unwrap();
+        assert_eq!(n, 2);
+        let tables = db
+            .list_tables(dynoxide::actions::list_tables::ListTablesRequest::default())
+            .unwrap();
+        assert_eq!(tables.table_names, ["Users", "users"]);
     }
 
     #[test]

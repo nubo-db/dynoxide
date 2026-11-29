@@ -1,7 +1,7 @@
 use crate::actions::helpers;
 use crate::errors::{DynoxideError, Result};
 use crate::expressions;
-use crate::storage_backend::StorageBackend;
+use crate::storage_backend::{IndexKind, StorageBackend};
 use crate::types::{AttributeValue, Item};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -936,16 +936,24 @@ pub async fn execute<S: StorageBackend>(
     let mut rows = if let Some(ref index_name) = request.index_name {
         if is_lsi {
             storage
-                .query_lsi_items(&request.table_name, index_name, &pk_str, &query_params)
+                .query_lsi_items(
+                    &meta.index_table(IndexKind::Lsi, index_name)?,
+                    &pk_str,
+                    &query_params,
+                )
                 .await?
         } else {
             storage
-                .query_gsi_items(&request.table_name, index_name, &pk_str, &query_params)
+                .query_gsi_items(
+                    &meta.index_table(IndexKind::Gsi, index_name)?,
+                    &pk_str,
+                    &query_params,
+                )
                 .await?
         }
     } else {
         storage
-            .query_items(&request.table_name, &pk_str, &query_params)
+            .query_items(meta.data_table(), &pk_str, &query_params)
             .await?
     };
     // The row read ahead is taken off before the page is walked, so it counts
@@ -1040,7 +1048,7 @@ pub async fn execute<S: StorageBackend>(
                 .and_then(|v| v.to_key_string())
                 .unwrap_or_default();
             if let Some(full_json) = storage
-                .get_item(&request.table_name, &base_pk, &base_sk)
+                .get_item(meta.data_table(), &base_pk, &base_sk)
                 .await?
             {
                 let full_item: Item = serde_json::from_str(&full_json).map_err(|e| {

@@ -523,9 +523,14 @@ pub async fn execute<S: StorageBackend>(
                         if let Some(ref name) = table
                             && !refused_before_reading
                         {
-                            let units =
-                                attempted_units(storage, &stmt, params, prepared.target.as_ref())
-                                    .await;
+                            let units = attempted_units(
+                                storage,
+                                &stmt,
+                                params,
+                                prepared.target.as_ref(),
+                                &tables,
+                            )
+                            .await;
                             failures.push((name.clone(), units));
                         }
                         // DynamoDB echoes the table on a member whose statement
@@ -707,10 +712,12 @@ async fn attempted_units<S: StorageBackend>(
     stmt: &partiql::parser::Statement,
     parameters: &[AttributeValue],
     target: Option<&(String, String, String)>,
+    tables: &HashMap<String, ResolvedTable>,
 ) -> f64 {
-    let stored_size = match target {
-        Some((table, pk, sk)) => storage
-            .get_item(table, pk, sk)
+    // A target is only ever set from a table the preparation pass resolved.
+    let stored_size = match target.and_then(|(table, pk, sk)| Some((tables.get(table)?, pk, sk))) {
+        Some((resolved, pk, sk)) => storage
+            .get_item(resolved.meta.data_table(), pk, sk)
             .await
             .ok()
             .flatten()

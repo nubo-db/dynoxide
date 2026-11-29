@@ -5,7 +5,7 @@
 use super::gsi::IndexWrite;
 use crate::errors::{DynoxideError, Result};
 use crate::storage::TableMetadata;
-use crate::storage_backend::{IndexWriteOp, StorageBackend};
+use crate::storage_backend::{DataTable, IndexKind, IndexTable, IndexWriteOp, StorageBackend};
 use crate::types::{Item, KeyType, LocalSecondaryIndex};
 use std::collections::HashMap;
 
@@ -72,18 +72,17 @@ pub fn parse_lsi_key_schema(
     Ok((lsi.pk_attr, lsi.sk_attr))
 }
 
-/// Backfill the items of `table_name` into the LSI table the LSI builders name
-/// from `into_table` and `into_index`, processing in batches like
-/// [`super::gsi::backfill_gsi`]. An LSI is only ever created with its table, so
-/// the one caller is the open that gives an index a table of its own. Each
-/// entry is the one a live write of the item stores.
+/// Backfill the items of the data table `from` into the LSI table `into`,
+/// processing in batches like [`super::gsi::backfill_gsi_into`]. An LSI is
+/// only ever created with its table, so the one caller is the open that gives
+/// an index a table of its own. Each entry is the one a live write of the item
+/// stores.
 pub(crate) async fn backfill_lsi_into<S: StorageBackend>(
     storage: &S,
-    table_name: &str,
+    from: DataTable<'_>,
     key_schema: &super::helpers::KeySchema,
     lsi_def: &LsiDef,
-    into_table: &str,
-    into_index: &str,
+    into: &IndexTable<'_>,
 ) -> Result<()> {
     const BATCH_SIZE: usize = 1000;
     let mut last_pk: Option<String> = None;
@@ -91,7 +90,7 @@ pub(crate) async fn backfill_lsi_into<S: StorageBackend>(
     loop {
         let items = storage
             .scan_items(
-                table_name,
+                from,
                 &crate::storage::ScanParams {
                     limit: Some(BATCH_SIZE),
                     exclusive_start_pk: last_pk.as_deref(),
@@ -117,8 +116,7 @@ pub(crate) async fn backfill_lsi_into<S: StorageBackend>(
             };
             let (lsi_pk, lsi_sk) = entry.key;
             ops.push(IndexWriteOp::InsertLsi {
-                table_name: into_table.to_string(),
-                index_name: into_index.to_string(),
+                index: into.clone().into_owned(),
                 pk: lsi_pk,
                 sk: lsi_sk,
                 base_pk: pk.clone(),
@@ -168,10 +166,13 @@ pub async fn maintain_lsis_after_write_with_defs<S: StorageBackend>(
     let mut ops: Vec<IndexWriteOp> = Vec::new();
 
     for lsi in lsi_defs {
+        let index = target
+            .meta
+            .index_table(IndexKind::Lsi, &lsi.index_name)?
+            .into_owned();
         // First, remove any existing LSI entry for this base table key
         ops.push(IndexWriteOp::DeleteLsi {
-            table_name: target.table_name.to_string(),
-            index_name: lsi.index_name.clone(),
+            index: index.clone(),
             base_pk: target.pk.to_string(),
             base_sk: target.sk.to_string(),
         });
@@ -187,8 +188,7 @@ pub async fn maintain_lsis_after_write_with_defs<S: StorageBackend>(
                 .map_err(|e| DynoxideError::InternalServerError(e.to_string()))?;
 
             ops.push(IndexWriteOp::InsertLsi {
-                table_name: target.table_name.to_string(),
-                index_name: lsi.index_name.clone(),
+                index,
                 pk: lsi_pk,
                 sk: lsi_sk,
                 base_pk: target.pk.to_string(),
@@ -241,8 +241,10 @@ pub async fn maintain_lsis_after_delete_with_defs<S: StorageBackend>(
 
     for lsi in lsi_defs {
         ops.push(IndexWriteOp::DeleteLsi {
-            table_name: target.table_name.to_string(),
-            index_name: lsi.index_name.clone(),
+            index: target
+                .meta
+                .index_table(IndexKind::Lsi, &lsi.index_name)?
+                .into_owned(),
             base_pk: target.pk.to_string(),
             base_sk: target.sk.to_string(),
         });

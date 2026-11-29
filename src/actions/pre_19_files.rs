@@ -14,7 +14,8 @@ use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 use serde_json::Value;
 
 use crate::actions::create_table::CreateTableRequest;
-use crate::storage_backend::sql_builders::{self, IndexKind};
+use crate::storage_backend::names::{DataTable, IndexKind, IndexTable, escape};
+use crate::storage_backend::sql_builders;
 use crate::types::{AttributeValue, Item, KeyType};
 
 /// The metadata tables as schema version 12 left them: `_tables` without the
@@ -155,21 +156,25 @@ fn write_table(conn: &Connection, table: &OldTable) {
     )
     .unwrap();
 
-    create_unless_taken(conn, name, &sql_builders::create_data_table(name).0);
+    let data = DataTable::pre_19(name);
+    let gsi_table = |index: &str| IndexTable::pre_19(name, IndexKind::Gsi, index);
+    let lsi_table = |index: &str| IndexTable::pre_19(name, IndexKind::Lsi, index);
+    let vector_table = |index: &str| IndexTable::pre_19(name, IndexKind::Vector, index);
+    create_unless_taken(conn, name, &sql_builders::create_data_table(data).0);
     for gsi in &gsis {
-        let index_table = sql_builders::pre_19_index_name(name, IndexKind::Gsi, &gsi.index_name);
-        let sql = sql_builders::create_gsi_table(name, &gsi.index_name).0;
-        create_unless_taken(conn, &index_table, &sql);
+        let index_table = gsi_table(&gsi.index_name);
+        let sql = sql_builders::create_gsi_table(&index_table).0;
+        create_unless_taken(conn, index_table.name(), &sql);
     }
     for lsi in &lsis {
-        let index_table = sql_builders::pre_19_index_name(name, IndexKind::Lsi, &lsi.index_name);
-        let sql = sql_builders::create_lsi_table(name, &lsi.index_name).0;
-        create_unless_taken(conn, &index_table, &sql);
+        let index_table = lsi_table(&lsi.index_name);
+        let sql = sql_builders::create_lsi_table(&index_table).0;
+        create_unless_taken(conn, index_table.name(), &sql);
     }
     for vix in &vixs {
-        let index_table = sql_builders::pre_19_index_name(name, IndexKind::Vector, &vix.index_name);
-        let sql = sql_builders::create_vector_table(name, &vix.index_name).0;
-        create_unless_taken(conn, &index_table, &sql);
+        let index_table = vector_table(&vix.index_name);
+        let sql = sql_builders::create_vector_table(&index_table).0;
+        create_unless_taken(conn, index_table.name(), &sql);
     }
 
     let key_attr = |key_type: KeyType| {
@@ -201,7 +206,7 @@ fn write_table(conn: &Connection, table: &OldTable) {
         let size = crate::types::billed_item_size(&item, &vixs);
         let prefix = crate::storage::compute_hash_prefix(pk_value);
         let (sql, values) =
-            sql_builders::put_item_with_hash(name, &pk, &sk, &item_json, size, &prefix);
+            sql_builders::put_item_with_hash(data, &pk, &sk, &item_json, size, &prefix);
         conn.execute(&sql, params_from_iter(values.iter())).unwrap();
         for def in &gsi_defs {
             let Some((gsi_pk, gsi_sk)) = def.index_key_strings(&item) else {
@@ -211,7 +216,7 @@ fn write_table(conn: &Connection, table: &OldTable) {
                 crate::actions::gsi::build_index_item(&item, def, &pk_attr, sk_attr.as_deref());
             let projected = serde_json::to_string(&projected).unwrap();
             conn.execute(
-                &sql_builders::gsi_insert_sql(name, &def.index_name),
+                &sql_builders::gsi_insert_sql(&gsi_table(&def.index_name)),
                 params_from_iter(
                     sql_builders::gsi_insert_params(&gsi_pk, &gsi_sk, &pk, &sk, &projected).iter(),
                 ),
@@ -226,7 +231,7 @@ fn write_table(conn: &Connection, table: &OldTable) {
             };
             let projected = serde_json::to_string(&entry.projected).unwrap();
             conn.execute(
-                &sql_builders::lsi_insert_sql(name, &def.index_name),
+                &sql_builders::lsi_insert_sql(&lsi_table(&def.index_name)),
                 params_from_iter(
                     sql_builders::lsi_insert_params(
                         &entry.key.0,
@@ -254,7 +259,7 @@ fn write_table(conn: &Connection, table: &OldTable) {
                 continue;
             };
             conn.execute(
-                &sql_builders::vector_insert_sql(name, &vix.index_name),
+                &sql_builders::vector_insert_sql(&vector_table(&vix.index_name)),
                 params_from_iter(
                     sql_builders::vector_insert_params(
                         &row.table_pk,
@@ -356,7 +361,7 @@ pub(crate) fn physical_names(path: &str) -> Vec<(String, String, String)> {
                             physical.is_none(),
                             "{table}: a table with a physical name has no entry for {key}"
                         );
-                        sql_builders::pre_19_index_name(&table, kind, index)
+                        pre_19_index_name(&table, kind, index)
                     }
                 };
                 names.push((table.clone(), key, name));
@@ -440,13 +445,16 @@ pub(crate) fn contents(path: &str) -> Vec<(String, Vec<Vec<rusqlite::types::Valu
         .collect()
 }
 
+/// The name a build before schema version 13 gave `table`'s `kind` index
+/// `index`.
+pub(crate) fn pre_19_index_name(table: &str, kind: IndexKind, index: &str) -> String {
+    IndexTable::pre_19(table, kind, index).name().to_string()
+}
+
 /// Every row of the SQLite table `name`, sorted.
 pub(crate) fn table_rows(conn: &Connection, name: &str) -> Vec<Vec<rusqlite::types::Value>> {
     let mut stmt = conn
-        .prepare(&format!(
-            "SELECT * FROM \"{}\"",
-            sql_builders::escape_table_name(name)
-        ))
+        .prepare(&format!("SELECT * FROM \"{}\"", escape(name)))
         .unwrap();
     let width = stmt.column_count();
     let mut rows: Vec<Vec<rusqlite::types::Value>> = stmt
@@ -555,4 +563,44 @@ pub(crate) fn recorded(path: &str) -> Option<String> {
         )
         .optional()
         .unwrap()
+}
+
+/// Move every table and index a build from 1.9.0 on stored under an encoded
+/// name to the name a build before schema version 13 gave it, and clear the
+/// names `_tables` records, so a file this build wrote reads as an older one.
+/// The columns stay; the open that adds them leaves ones already there alone.
+pub(crate) fn store_under_old_names(conn: &Connection) {
+    let rows: Vec<(String, Option<String>, Option<String>)> = conn
+        .prepare("SELECT table_name, physical_name, index_tables FROM _tables")
+        .unwrap()
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    for (table, physical, mapped) in rows {
+        let rename = |from: &str, to: &str| {
+            conn.execute_batch(&format!(
+                "ALTER TABLE \"{}\" RENAME TO \"{}\"",
+                escape(from),
+                escape(to)
+            ))
+            .unwrap();
+        };
+        if let Some(physical) = physical {
+            rename(&physical, &table);
+        }
+        let mapped: HashMap<String, String> = mapped
+            .map(|json| serde_json::from_str(&json).unwrap())
+            .unwrap_or_default();
+        for (key, stored) in mapped {
+            let (kind, index) = key.split_once(':').unwrap();
+            let kind = IndexKind::ALL
+                .into_iter()
+                .find(|k| k.as_str() == kind)
+                .unwrap();
+            rename(&stored, &pre_19_index_name(&table, kind, index));
+        }
+    }
+    conn.execute_batch("UPDATE _tables SET physical_name = NULL, index_tables = NULL")
+        .unwrap();
 }

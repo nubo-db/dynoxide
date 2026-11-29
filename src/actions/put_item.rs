@@ -424,7 +424,7 @@ async fn execute_inner<S: StorageBackend>(
         helpers::with_write_transaction(storage, async {
             // Evaluate ConditionExpression against existing item (if any)
             let old_json = if request.condition_expression.is_some() {
-                let existing_json = storage.get_item(&request.table_name, &pk, &sk).await?;
+                let existing_json = storage.get_item(meta.data_table(), &pk, &sk).await?;
                 let existing_item: HashMap<String, AttributeValue> = existing_json
                     .as_ref()
                     .and_then(|j| serde_json::from_str(j).ok())
@@ -475,26 +475,12 @@ async fn execute_inner<S: StorageBackend>(
             // If we already fetched old_json for condition check, use put_item but ignore its return
             let old_json = if old_json.is_some() {
                 storage
-                    .put_item_with_hash(
-                        &request.table_name,
-                        &pk,
-                        &sk,
-                        &item_json,
-                        size,
-                        &hash_prefix,
-                    )
+                    .put_item_with_hash(meta.data_table(), &pk, &sk, &item_json, size, &hash_prefix)
                     .await?;
                 old_json
             } else {
                 storage
-                    .put_item_with_hash(
-                        &request.table_name,
-                        &pk,
-                        &sk,
-                        &item_json,
-                        size,
-                        &hash_prefix,
-                    )
+                    .put_item_with_hash(meta.data_table(), &pk, &sk, &item_json, size, &hash_prefix)
                     .await?
             };
 
@@ -504,7 +490,7 @@ async fn execute_inner<S: StorageBackend>(
                 old_json.as_ref().and_then(|j| serde_json::from_str(j).ok());
 
             let target = super::gsi::IndexWrite {
-                table_name: &request.table_name,
+                meta: &meta,
                 pk: &pk,
                 sk: &sk,
                 pk_attr: &key_schema.partition_key,
@@ -559,7 +545,6 @@ async fn execute_inner<S: StorageBackend>(
     let item_collection_metrics = helpers::build_item_collection_metrics(
         storage,
         &meta,
-        &request.table_name,
         &pk,
         &key_schema.partition_key,
         pk_value
@@ -699,7 +684,14 @@ mod tests {
         // its metadata stays. The fan-out maintains StatusIndex first (which
         // succeeds inside the transaction), then hits the now-missing
         // PriorityIndex table and errors.
-        storage.drop_gsi_table("Orders", "PriorityIndex").unwrap();
+        let meta = storage.get_table_metadata("Orders").unwrap().unwrap();
+        storage
+            .drop_gsi_table(
+                &meta
+                    .index_table(crate::storage_backend::IndexKind::Gsi, "PriorityIndex")
+                    .unwrap(),
+            )
+            .unwrap();
 
         let put = serde_json::from_value(serde_json::json!({
             "TableName": "Orders",
@@ -718,17 +710,20 @@ mod tests {
         );
 
         // The base write must roll back entirely.
-        let count =
-            pollster::block_on(<Storage as StorageBackend>::count_items(&storage, "Orders"))
-                .unwrap();
+        let count = pollster::block_on(<Storage as StorageBackend>::count_items(
+            &storage,
+            meta.data_table(),
+        ))
+        .unwrap();
         assert_eq!(count, 0, "base write must roll back when fan-out fails");
 
         // The first GSI's entry, written before the failure, must roll back too
         // (no torn index).
         let g1 = pollster::block_on(<Storage as StorageBackend>::query_gsi_items(
             &storage,
-            "Orders",
-            "StatusIndex",
+            &meta
+                .index_table(crate::storage_backend::IndexKind::Gsi, "StatusIndex")
+                .unwrap(),
             "SHIPPED",
             &Default::default(),
         ))

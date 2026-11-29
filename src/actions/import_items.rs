@@ -3,7 +3,7 @@ use crate::actions::helpers;
 use crate::actions::lsi;
 use crate::errors::{DynoxideError, Result};
 use crate::storage_backend::BaseItemRow;
-use crate::storage_backend::StorageBackend;
+use crate::storage_backend::{IndexKind, StorageBackend};
 use crate::types::billed_item_size;
 use crate::{ImportOptions, ImportResult};
 use web_time::SystemTime;
@@ -60,6 +60,15 @@ async fn execute_inner<S: StorageBackend>(
     let lsi_defs = lsi::parse_lsi_defs(&meta)?;
     let vector_defs = super::vector_index::parse_vector_defs(&meta)?;
     let attr_defs = super::vector_index::parse_attr_defs(&meta)?;
+    let data = meta.data_table();
+    let gsi_tables = gsi_defs
+        .iter()
+        .map(|def| meta.index_table(IndexKind::Gsi, &def.index_name))
+        .collect::<Result<Vec<_>>>()?;
+    let lsi_tables = lsi_defs
+        .iter()
+        .map(|def| meta.index_table(IndexKind::Lsi, &def.index_name))
+        .collect::<Result<Vec<_>>>()?;
 
     let now = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
@@ -152,13 +161,11 @@ async fn execute_inner<S: StorageBackend>(
                 !skip_gsi_deletes || last_occurrence.get(&(pk.clone(), sk.clone())) == Some(&idx);
 
             // 8. Maintain GSI tables (sparse: skip items missing the GSI pk or sk)
-            for gsi_def in gsi_defs.iter().filter(|_| index_fan_out) {
+            for (gsi_def, gsi_table) in gsi_defs.iter().zip(&gsi_tables).filter(|_| index_fan_out) {
                 // Delete any existing GSI entry for this base table key
                 // (skipped on fresh import: no stale entries to clean up)
                 if !skip_gsi_deletes {
-                    storage
-                        .delete_gsi_item(table_name, &gsi_def.index_name, &pk, &sk)
-                        .await?;
+                    storage.delete_gsi_item(gsi_table, &pk, &sk).await?;
                 }
 
                 // Insert only when the item belongs in this index (sparse).
@@ -183,26 +190,16 @@ async fn execute_inner<S: StorageBackend>(
                         };
 
                     storage
-                        .insert_gsi_item(
-                            table_name,
-                            &gsi_def.index_name,
-                            &gsi_pk,
-                            &gsi_sk,
-                            &pk,
-                            &sk,
-                            &projected_json,
-                        )
+                        .insert_gsi_item(gsi_table, &gsi_pk, &gsi_sk, &pk, &sk, &projected_json)
                         .await?;
                 }
             }
 
             // 8b. Maintain LSI tables (sparse: skip items without a scalar LSI sk)
-            for lsi_def in lsi_defs.iter().filter(|_| index_fan_out) {
+            for (lsi_def, lsi_table) in lsi_defs.iter().zip(&lsi_tables).filter(|_| index_fan_out) {
                 // Delete any existing LSI entry for this base table key
                 if !skip_gsi_deletes {
-                    storage
-                        .delete_lsi_item(table_name, &lsi_def.index_name, &pk, &sk)
-                        .await?;
+                    storage.delete_lsi_item(lsi_table, &pk, &sk).await?;
                 }
 
                 // Insert only when the item belongs in this index (sparse).
@@ -226,15 +223,7 @@ async fn execute_inner<S: StorageBackend>(
                         };
 
                     storage
-                        .insert_lsi_item(
-                            table_name,
-                            &lsi_def.index_name,
-                            &lsi_pk,
-                            &lsi_sk,
-                            &pk,
-                            &sk,
-                            &projected_json,
-                        )
+                        .insert_lsi_item(lsi_table, &lsi_pk, &lsi_sk, &pk, &sk, &projected_json)
                         .await?;
                 }
             }
@@ -246,7 +235,7 @@ async fn execute_inner<S: StorageBackend>(
             // vector value imports its base item with no shadow row.
             if index_fan_out {
                 let target = super::gsi::IndexWrite {
-                    table_name,
+                    meta: &meta,
                     pk: &pk,
                     sk: &sk,
                     pk_attr: &key_schema.partition_key,
@@ -275,7 +264,7 @@ async fn execute_inner<S: StorageBackend>(
                     Some(earlier) => Some(earlier.clone()),
                     None if skip_gsi_deletes => None,
                     None => storage
-                        .get_item(table_name, &pk, &sk)
+                        .get_item(data, &pk, &sk)
                         .await?
                         .map(|json| {
                             serde_json::from_str::<crate::types::Item>(&json).map_err(|e| {
@@ -338,12 +327,12 @@ async fn execute_inner<S: StorageBackend>(
                 hash_prefix,
             });
             if base_rows.len() >= FLUSH_BATCH {
-                storage.put_base_items(table_name, &base_rows).await?;
+                storage.put_base_items(data, &base_rows).await?;
                 base_rows.clear();
             }
         }
         if !base_rows.is_empty() {
-            storage.put_base_items(table_name, &base_rows).await?;
+            storage.put_base_items(data, &base_rows).await?;
         }
         Ok(())
     })
@@ -383,7 +372,14 @@ mod tests {
         pollster::block_on(create_table::execute(&storage, create)).unwrap();
 
         // Break the GSI fan-out by dropping its physical table.
-        storage.drop_gsi_table("Orders", "StatusIndex").unwrap();
+        let meta = storage.get_table_metadata("Orders").unwrap().unwrap();
+        storage
+            .drop_gsi_table(
+                &meta
+                    .index_table(crate::storage_backend::IndexKind::Gsi, "StatusIndex")
+                    .unwrap(),
+            )
+            .unwrap();
 
         let items: Vec<crate::types::Item> = vec![
             serde_json::from_value(
@@ -403,9 +399,11 @@ mod tests {
         );
 
         // The whole import rolled back: no base rows landed.
-        let count =
-            pollster::block_on(<Storage as StorageBackend>::count_items(&storage, "Orders"))
-                .unwrap();
+        let count = pollster::block_on(<Storage as StorageBackend>::count_items(
+            &storage,
+            meta.data_table(),
+        ))
+        .unwrap();
         assert_eq!(
             count, 0,
             "import must roll back entirely when fan-out fails"

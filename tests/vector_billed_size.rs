@@ -16,6 +16,7 @@ use dynoxide::actions::{
     transact_get_items, transact_write_items, update_item, update_table,
 };
 use dynoxide::storage::Storage;
+use dynoxide::storage_backend::IndexKind;
 use dynoxide::types::{ConsumedCapacity, Item, item_size};
 use serde_json::{Value, json};
 
@@ -378,12 +379,16 @@ async fn opening_an_older_database_recomputes_vector_table_sizes() {
         }
         // Put the rows back as an earlier version stored them: the number-rule
         // size, and the schema version from before this change.
+        let cap = storage.get_table_metadata("Cap").unwrap().unwrap();
         for item in captured_items() {
             let parsed: Item = serde_json::from_value(item.clone()).unwrap();
             storage
                 .conn()
                 .execute(
-                    "UPDATE \"Cap\" SET item_size = ?1 WHERE pk = ?2",
+                    &format!(
+                        "UPDATE \"{}\" SET item_size = ?1 WHERE pk = ?2",
+                        cap.data_table().name()
+                    ),
                     rusqlite::params![
                         item_size(&parsed) as i64,
                         format!("S:{}", item["pk"]["S"].as_str().unwrap())
@@ -391,14 +396,28 @@ async fn opening_an_older_database_recomputes_vector_table_sizes() {
                 )
                 .unwrap();
         }
+        assert_eq!(describe(&storage, "Cap").await.table_size_bytes, Some(1075));
+        // An earlier version stored each table and index under its own name,
+        // and recorded no names in `_tables`.
+        let plain = storage.get_table_metadata("Plain").unwrap().unwrap();
+        let cap_vix = cap.index_table(IndexKind::Vector, "vAll").unwrap();
+        for (from, to) in [
+            (cap.data_table().name(), "Cap"),
+            (cap_vix.name(), "Cap::vector::vAll"),
+            (plain.data_table().name(), "Plain"),
+        ] {
+            storage
+                .conn()
+                .execute_batch(&format!("ALTER TABLE \"{from}\" RENAME TO \"{to}\""))
+                .unwrap();
+        }
         storage
             .conn()
-            .execute(
-                "UPDATE _config SET value = '10' WHERE key = 'schema_version'",
-                [],
+            .execute_batch(
+                "UPDATE _tables SET physical_name = NULL, index_tables = NULL;
+                 UPDATE _config SET value = '10' WHERE key = 'schema_version';",
             )
             .unwrap();
-        assert_eq!(describe(&storage, "Cap").await.table_size_bytes, Some(1075));
     }
 
     let storage = Storage::new(path).unwrap();

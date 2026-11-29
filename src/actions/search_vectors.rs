@@ -29,7 +29,7 @@ use crate::errors::{DynoxideError, Result};
 use crate::expressions;
 use crate::expressions::PathElement;
 use crate::expressions::condition::{CompOp, ConditionExpr, Operand};
-use crate::storage_backend::{StorageBackend, VectorCandidateRow};
+use crate::storage_backend::{IndexKind, StorageBackend, VectorCandidateRow};
 use crate::types::{AttributeValue, Item};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -1104,8 +1104,7 @@ pub async fn execute<S: StorageBackend>(
     } else {
         storage
             .query_vector_candidates(
-                &request.table_name,
-                &request.index_name,
+                &meta.index_table(IndexKind::Vector, &request.index_name)?,
                 hash_scope.as_deref(),
             )
             .await?
@@ -1175,7 +1174,10 @@ pub async fn execute<S: StorageBackend>(
         .map(|(_, row)| (row.table_pk.clone(), row.table_sk.clone()))
         .collect();
     let items: HashMap<(String, String), String> = storage
-        .vector_items_for_keys(&request.table_name, &request.index_name, &survivor_keys)
+        .vector_items_for_keys(
+            &meta.index_table(IndexKind::Vector, &request.index_name)?,
+            &survivor_keys,
+        )
         .await?
         .into_iter()
         .map(|(pk, sk, item_json)| ((pk, sk), item_json))

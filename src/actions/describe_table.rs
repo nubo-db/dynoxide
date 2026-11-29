@@ -1,7 +1,8 @@
 use crate::actions::vector_lifecycle::VectorIndexLifecycle;
 use crate::actions::{TableDescription, build_table_description};
 use crate::errors::{DynoxideError, Result};
-use crate::storage_backend::{BackendError, StorageBackend};
+use crate::storage::TableMetadata;
+use crate::storage_backend::{BackendError, IndexKind, StorageBackend};
 use crate::types::ProjectionType;
 use serde::{Deserialize, Serialize};
 
@@ -52,9 +53,9 @@ const TABLE_SIZE_OVERHEAD_PER_ITEM: i64 = 0;
 /// hours; they are reported live here. `None` for both if the query fails.
 pub(crate) async fn item_count_and_size<S: StorageBackend>(
     storage: &S,
-    table_name: &str,
+    meta: &TableMetadata,
 ) -> (Option<i64>, Option<i64>) {
-    match storage.item_count_and_size(table_name).await {
+    match storage.item_count_and_size(meta.data_table()).await {
         Ok((count, bytes)) => (
             Some(count),
             Some(bytes + count * TABLE_SIZE_OVERHEAD_PER_ITEM),
@@ -68,7 +69,8 @@ pub(crate) async fn item_count_and_size<S: StorageBackend>(
 /// the plain sum of their projected item sizes, with no per-entry overhead: the
 /// figures DynamoDB reported in eu-west-2 on 9 October 2026 for an ALL GSI, a
 /// KEYS_ONLY GSI and a KEYS_ONLY LSI over the same four items. An index whose
-/// figures can't be read reports neither.
+/// figures can't be read, `meta` naming no table for it included, reports
+/// neither.
 ///
 /// A vector index reports its entries and the billable size each write stored
 /// with its entry: the vector at 4 bytes per dimension, its attribute's name,
@@ -77,6 +79,7 @@ pub(crate) async fn item_count_and_size<S: StorageBackend>(
 /// under KEYS_ONLY, not the projected items' own sizes.
 pub(crate) async fn fill_index_figures<S: StorageBackend>(
     storage: &S,
+    meta: &TableMetadata,
     desc: &mut TableDescription,
 ) {
     fn read(result: std::result::Result<(i64, i64), BackendError>) -> (Option<i64>, Option<i64>) {
@@ -85,7 +88,6 @@ pub(crate) async fn fill_index_figures<S: StorageBackend>(
             Err(_) => (None, None),
         }
     }
-    let table_name = desc.table_name.clone();
     // An ALL index's entries are whole base items, whose stored size the base
     // rows already hold, so the figures can come from a join. On a table with
     // vector indexes the stored size is the billed one, vector at 4 bytes per
@@ -96,27 +98,33 @@ pub(crate) async fn fill_index_figures<S: StorageBackend>(
     for gsi in desc.global_secondary_indexes.iter_mut().flatten() {
         let whole_items = stored_size_fits
             && gsi.projection.projection_type.clone().unwrap_or_default() == ProjectionType::ALL;
+        let Ok(index) = meta.index_table(IndexKind::Gsi, &gsi.index_name) else {
+            continue;
+        };
         (gsi.item_count, gsi.index_size_bytes) = read(
             storage
-                .gsi_item_count_and_size(&table_name, &gsi.index_name, whole_items)
+                .gsi_item_count_and_size(meta.data_table(), &index, whole_items)
                 .await,
         );
     }
     for lsi in desc.local_secondary_indexes.iter_mut().flatten() {
         let whole_items = stored_size_fits
             && lsi.projection.projection_type.clone().unwrap_or_default() == ProjectionType::ALL;
+        let Ok(index) = meta.index_table(IndexKind::Lsi, &lsi.index_name) else {
+            continue;
+        };
         (lsi.item_count, lsi.index_size_bytes) = read(
             storage
-                .lsi_item_count_and_size(&table_name, &lsi.index_name, whole_items)
+                .lsi_item_count_and_size(meta.data_table(), &index, whole_items)
                 .await,
         );
     }
     for vix in desc.vector_indexes.iter_mut().flatten() {
-        (vix.item_count, vix.index_size_bytes) = read(
-            storage
-                .vector_item_count_and_size(&table_name, &vix.index_name)
-                .await,
-        );
+        let Ok(index) = meta.index_table(IndexKind::Vector, &vix.index_name) else {
+            continue;
+        };
+        (vix.item_count, vix.index_size_bytes) =
+            read(storage.vector_item_count_and_size(&index).await);
     }
 }
 
@@ -144,11 +152,11 @@ pub async fn execute<S: StorageBackend>(
             ))
         })?;
 
-    let (item_count, table_size_bytes) = item_count_and_size(storage, &request.table_name).await;
+    let (item_count, table_size_bytes) = item_count_and_size(storage, &meta).await;
 
     let vector_phases = lifecycle.phases_armed_on(storage, &request.table_name);
     let mut desc = build_table_description(&meta, item_count, table_size_bytes, &vector_phases);
-    fill_index_figures(storage, &mut desc).await;
+    fill_index_figures(storage, &meta, &mut desc).await;
 
     Ok(DescribeTableResponse { table: desc })
 }
@@ -630,9 +638,13 @@ mod tests {
         let storage = Storage::memory().unwrap();
         create_indexed_table(&storage, false);
         put_captured_items(&storage);
+        let meta = storage.get_table_metadata("Sized").unwrap().unwrap();
+        let gsi = meta
+            .index_table(crate::storage_backend::IndexKind::Gsi, "gsiKeys")
+            .unwrap();
         storage
             .conn()
-            .execute_batch(r#"DROP TABLE "Sized::gsi::gsiKeys""#)
+            .execute_batch(&format!("DROP TABLE \"{}\"", gsi.name()))
             .unwrap();
 
         let figures = index_figures(&storage);

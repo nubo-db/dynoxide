@@ -1317,7 +1317,10 @@ impl Database<RusqliteBackend> {
         sk: &str,
         timestamp: f64,
     ) -> Result<()> {
-        self.with_storage(|s| s.touch_cached_at(table_name, pk, sk, timestamp))
+        self.with_storage(|s| {
+            let meta = s.require_table_metadata(table_name)?;
+            s.touch_cached_at(meta.data_table(), pk, sk, timestamp)
+        })
     }
 
     /// Get items ordered by `cached_at` (oldest first) for LRU eviction.
@@ -1329,7 +1332,10 @@ impl Database<RusqliteBackend> {
         table_name: &str,
         limit: usize,
     ) -> Result<Vec<(String, String, i64)>> {
-        self.with_storage(|s| s.get_lru_items(table_name, limit))
+        self.with_storage(|s| {
+            let meta = s.require_table_metadata(table_name)?;
+            s.get_lru_items(meta.data_table(), limit)
+        })
     }
 
     // -------------------------------------------------------------------
@@ -1862,13 +1868,15 @@ mod tests {
         // As a build before sets were sorted would have stored it.
         let stored: String = db
             .with_storage(|s| {
+                let meta = s.require_table_metadata("tbl")?;
+                let table = meta.data_table().name();
                 s.conn().execute(
-                    "UPDATE \"tbl\" SET item_json = replace(item_json, '\"SS\":[\"a\",\"b\"]', '\"SS\":[\"b\",\"a\"]') \
-                     WHERE item_json LIKE '%\"SS\":[\"a\",\"b\"]%'",
+                    &format!("UPDATE \"{table}\" SET item_json = replace(item_json, '\"SS\":[\"a\",\"b\"]', '\"SS\":[\"b\",\"a\"]') \
+                     WHERE item_json LIKE '%\"SS\":[\"a\",\"b\"]%'"),
                     [],
                 )?;
                 Ok(s.conn()
-                    .query_row("SELECT item_json FROM \"tbl\"", [], |row| row.get(0))?)
+                    .query_row(&format!("SELECT item_json FROM \"{table}\""), [], |row| row.get(0))?)
             })
             .unwrap();
         assert!(

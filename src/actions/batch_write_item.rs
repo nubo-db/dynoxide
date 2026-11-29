@@ -568,7 +568,7 @@ pub async fn execute<S: StorageBackend>(
                     helpers::with_write_transaction(storage, async {
                         let old_json = storage
                             .put_item_with_hash(
-                                table_name,
+                                meta.data_table(),
                                 &pk,
                                 &sk,
                                 &item_json,
@@ -579,7 +579,7 @@ pub async fn execute<S: StorageBackend>(
                         let old_item: Option<Item> =
                             old_json.and_then(|j| serde_json::from_str(&j).ok());
                         let target = super::gsi::IndexWrite {
-                            table_name,
+                            meta: &meta,
                             pk: &pk,
                             sk: &sk,
                             pk_attr: &key_schema.partition_key,
@@ -655,11 +655,11 @@ pub async fn execute<S: StorageBackend>(
                 // Base delete + index fan-out + stream are one atomic unit per item.
                 let (old_item, gsi_units, lsi_units, vector_bytes) =
                     helpers::with_write_transaction(storage, async {
-                        let old_json = storage.delete_item(table_name, &pk, &sk).await?;
+                        let old_json = storage.delete_item(meta.data_table(), &pk, &sk).await?;
                         let old_item: Option<Item> =
                             old_json.as_ref().and_then(|j| serde_json::from_str(j).ok());
                         let target = super::gsi::IndexWrite {
-                            table_name,
+                            meta: &meta,
                             pk: &pk,
                             sk: &sk,
                             pk_attr: &key_schema.partition_key,
@@ -775,7 +775,6 @@ pub async fn execute<S: StorageBackend>(
             if let Some(icm) = helpers::build_item_collection_metrics(
                 storage,
                 &meta,
-                tbl,
                 pk_str,
                 pk_attr,
                 pk_val,
@@ -1206,7 +1205,14 @@ mod tests {
         pollster::block_on(create_table::execute(&storage, create)).unwrap();
 
         // Break the second GSI's fan-out by dropping its physical table.
-        storage.drop_gsi_table("Orders", "PriorityIndex").unwrap();
+        let meta = storage.get_table_metadata("Orders").unwrap().unwrap();
+        storage
+            .drop_gsi_table(
+                &meta
+                    .index_table(crate::storage_backend::IndexKind::Gsi, "PriorityIndex")
+                    .unwrap(),
+            )
+            .unwrap();
 
         let batch = serde_json::from_value(serde_json::json!({
             "RequestItems": {
@@ -1223,9 +1229,11 @@ mod tests {
         );
 
         // The base write must roll back: no item landed.
-        let count =
-            pollster::block_on(<Storage as StorageBackend>::count_items(&storage, "Orders"))
-                .unwrap();
+        let count = pollster::block_on(<Storage as StorageBackend>::count_items(
+            &storage,
+            meta.data_table(),
+        ))
+        .unwrap();
         assert_eq!(
             count, 0,
             "batch put base write must roll back when fan-out fails"

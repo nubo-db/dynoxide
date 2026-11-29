@@ -3,7 +3,9 @@ use crate::errors::{DynoxideError, Result};
 #[cfg(any(feature = "native-sqlite", feature = "_has-encryption"))]
 use crate::storage_backend::clock::{Clock, SystemClock};
 #[cfg(any(feature = "native-sqlite", feature = "_has-encryption"))]
-use crate::storage_backend::sql_builders::{self, escape_table_name};
+use crate::storage_backend::names::{DataTable, IndexKind, IndexTable};
+#[cfg(any(feature = "native-sqlite", feature = "_has-encryption"))]
+use crate::storage_backend::sql_builders;
 use crate::types::AttributeValue;
 #[cfg(any(feature = "native-sqlite", feature = "_has-encryption"))]
 use rusqlite::{Connection, params};
@@ -780,8 +782,8 @@ impl Storage {
 
     /// Whether the data table of a listed table is there (see
     /// `StorageBackend::data_table_exists`).
-    pub(crate) fn data_table_exists(&self, table_name: &str) -> Result<bool> {
-        table_exists(&self.conn, table_name)
+    pub(crate) fn data_table_exists(&self, table: DataTable<'_>) -> Result<bool> {
+        table_exists(&self.conn, table.name())
     }
 
     /// The name of every table SQLite holds (see
@@ -832,20 +834,13 @@ impl Storage {
         Ok(())
     }
 
-    /// Whether a new table can't be stored under `table_name` (see
-    /// `StorageBackend::table_name_taken`).
-    pub(crate) fn table_name_taken(&self, table_name: &str) -> Result<bool> {
-        Ok(self
-            .conn
-            .query_row(sql_builders::TABLE_NAME_TAKEN, [table_name], |row| {
-                row.get(0)
-            })?)
-    }
-
     /// The tables `_tables` lists whose data table is there. A table whose
     /// data table is missing is one an interrupted CreateTable or DeleteTable
     /// left behind, which neither runs in a transaction; the steps leave it
     /// alone rather than fail every open of the file.
+    ///
+    /// Only the steps before schema version 13 call this, so every table is
+    /// stored under its own name.
     fn tables_with_data(&self) -> Result<Vec<String>> {
         let mut stmt = self.conn.prepare("SELECT table_name FROM _tables")?;
         let names = stmt
@@ -863,7 +858,7 @@ impl Storage {
     /// Migrate from schema v1 to v2: add `cached_at REAL` column to all data tables.
     fn migrate_v1_to_v2(&self) -> Result<()> {
         for table_name in self.tables_with_data()? {
-            let escaped = escape_table_name(&table_name);
+            let escaped = DataTable::pre_19(&table_name).escaped();
             self.add_column(&format!(
                 "ALTER TABLE \"{escaped}\" ADD COLUMN cached_at REAL"
             ))?;
@@ -898,8 +893,8 @@ impl Storage {
 
         for (table_name, gsi_json, lsi_json) in &tables {
             for (definitions, kind, columns) in [
-                (gsi_json, "gsi", "table_pk, table_sk"),
-                (lsi_json, "lsi", "base_pk, base_sk"),
+                (gsi_json, IndexKind::Gsi, "table_pk, table_sk"),
+                (lsi_json, IndexKind::Lsi, "base_pk, base_sk"),
             ] {
                 let Some(json) = definitions else { continue };
                 let Ok(indexes) = serde_json::from_str::<Vec<serde_json::Value>>(json) else {
@@ -909,12 +904,14 @@ impl Storage {
                     let Some(idx) = index.get("IndexName").and_then(|v| v.as_str()) else {
                         continue;
                     };
-                    let index_table = format!("{table_name}::{kind}::{idx}");
-                    if !table_exists(&self.conn, &index_table)? {
+                    // A file below schema version 5 stores every index under
+                    // the name builds before 1.9.0 gave it.
+                    let index_table = IndexTable::pre_19(table_name, kind, idx);
+                    if !table_exists(&self.conn, index_table.name())? {
                         continue;
                     }
-                    let escaped_table = escape_table_name(&index_table);
-                    let idx_name = escape_table_name(&format!("{index_table}::base_key"));
+                    let escaped_table = index_table.escaped();
+                    let idx_name = format!("{escaped_table}::base_key");
                     self.change_schema(&format!(
                         "CREATE INDEX IF NOT EXISTS \"{idx_name}\" ON \"{escaped_table}\" ({columns})"
                     ))?;
@@ -927,7 +924,7 @@ impl Storage {
     /// Migrate from schema v5 to v6: add `hash_prefix TEXT` column to all data tables.
     fn migrate_v5_to_v6(&self) -> Result<()> {
         for table_name in self.tables_with_data()? {
-            let escaped = escape_table_name(&table_name);
+            let escaped = DataTable::pre_19(&table_name).escaped();
             self.add_column(&format!(
                 "ALTER TABLE \"{escaped}\" ADD COLUMN hash_prefix TEXT NOT NULL DEFAULT ''"
             ))?;
@@ -1007,22 +1004,64 @@ impl Storage {
             return Ok(Some(cached.clone()));
         }
 
-        let (sql, params) =
-            sql_builders::get_table_metadata(table_name, self.physical_name_columns.get());
-        let mut stmt = self.conn.prepare(&sql)?;
-
-        let result = stmt.query_row(rusqlite::params_from_iter(params.iter()), row_to_metadata);
-
-        match result {
-            Ok(meta) => {
-                self.metadata_cache
-                    .borrow_mut()
-                    .insert(table_name.to_string(), meta.clone());
-                Ok(Some(meta))
+        let found = self.read_metadata(|columns| {
+            let (sql, params) = sql_builders::get_table_metadata(table_name, columns);
+            let mut stmt = self.conn.prepare(&sql)?;
+            match stmt.query_row(rusqlite::params_from_iter(params.iter()), row_to_metadata) {
+                Ok(meta) => Ok(Some(meta)),
+                Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+                Err(e) => Err(DynoxideError::from(e)),
             }
-            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
-            Err(e) => Err(DynoxideError::from(e)),
+        })?;
+        if let Some(meta) = &found {
+            self.metadata_cache
+                .borrow_mut()
+                .insert(table_name.to_string(), meta.clone());
         }
+        Ok(found)
+    }
+
+    /// Run `read`, a read of `_tables` rows, told whether to select the
+    /// physical name columns.
+    ///
+    /// A handle opened read-only on a file below schema version 13 selects
+    /// NULL in their place. Another process can bring the file up to date
+    /// while the handle is open, and the rows it then records name tables a
+    /// NULL would read wrongly: a `users` created beside `Users` would be read
+    /// from `Users`. So such a handle asks again after each read whether the
+    /// columns are there, and when they now are, reads again with them.
+    fn read_metadata<T>(&self, read: impl Fn(bool) -> Result<T>) -> Result<T> {
+        let columns = self.physical_name_columns.get();
+        let found = read(columns)?;
+        if columns || !self.physical_name_columns_appeared()? {
+            return Ok(found);
+        }
+        read(true)
+    }
+
+    /// Whether the physical name columns, absent when this handle last
+    /// looked, are there now. When they are, the handle selects them from now
+    /// on and forgets every cached row.
+    fn physical_name_columns_appeared(&self) -> Result<bool> {
+        let present: bool =
+            self.conn
+                .query_row(sql_builders::PHYSICAL_NAME_COLUMNS_EXIST, [], |row| {
+                    row.get(0)
+                })?;
+        if present {
+            self.reload_metadata_columns()?;
+        }
+        Ok(present)
+    }
+
+    /// [`Self::get_table_metadata`], with a table that isn't there as
+    /// `ResourceNotFoundException`.
+    pub(crate) fn require_table_metadata(&self, table_name: &str) -> Result<TableMetadata> {
+        self.get_table_metadata(table_name)?.ok_or_else(|| {
+            DynoxideError::ResourceNotFoundException(format!(
+                "Requested resource not found: Table: {table_name} not found"
+            ))
+        })
     }
 
     /// Delete metadata for a table.
@@ -1244,31 +1283,31 @@ impl Storage {
     // -----------------------------------------------------------------------
 
     /// Create a data table for a DynamoDB table.
-    pub fn create_data_table(&self, table_name: &str) -> Result<()> {
-        let (sql, params) = sql_builders::create_data_table(table_name);
+    pub fn create_data_table(&self, table: DataTable<'_>) -> Result<()> {
+        let (sql, params) = sql_builders::create_data_table(table);
         self.conn
             .execute(&sql, rusqlite::params_from_iter(params.iter()))?;
         Ok(())
     }
 
     /// Drop a data table.
-    pub fn drop_data_table(&self, table_name: &str) -> Result<()> {
-        let (sql, params) = sql_builders::drop_data_table(table_name);
+    pub fn drop_data_table(&self, table: DataTable<'_>) -> Result<()> {
+        let (sql, params) = sql_builders::drop_data_table(table);
         self.conn
             .execute(&sql, rusqlite::params_from_iter(params.iter()))?;
         Ok(())
     }
 
     /// Create a GSI table.
-    pub fn create_gsi_table(&self, table_name: &str, index_name: &str) -> Result<()> {
-        let (sql, _) = sql_builders::create_gsi_table(table_name, index_name);
+    pub fn create_gsi_table(&self, index: &IndexTable<'_>) -> Result<()> {
+        let (sql, _) = sql_builders::create_gsi_table(index);
         self.conn.execute_batch(&sql)?;
         Ok(())
     }
 
     /// Drop a GSI table.
-    pub fn drop_gsi_table(&self, table_name: &str, index_name: &str) -> Result<()> {
-        let (sql, params) = sql_builders::drop_gsi_table(table_name, index_name);
+    pub fn drop_gsi_table(&self, index: &IndexTable<'_>) -> Result<()> {
+        let (sql, params) = sql_builders::drop_gsi_table(index);
         self.conn
             .execute(&sql, rusqlite::params_from_iter(params.iter()))?;
         Ok(())
@@ -1282,15 +1321,14 @@ impl Storage {
     #[allow(clippy::too_many_arguments)]
     pub fn insert_gsi_item(
         &self,
-        table_name: &str,
-        index_name: &str,
+        index: &IndexTable<'_>,
         gsi_pk: &str,
         gsi_sk: &str,
         table_pk: &str,
         table_sk: &str,
         item_json: &str,
     ) -> Result<()> {
-        let sql = sql_builders::gsi_insert_sql(table_name, index_name);
+        let sql = sql_builders::gsi_insert_sql(index);
         let params = sql_builders::gsi_insert_params(gsi_pk, gsi_sk, table_pk, table_sk, item_json);
         self.conn
             .prepare_cached(&sql)?
@@ -1303,11 +1341,10 @@ impl Storage {
     /// once per row, but reuses the statement across the batch.
     pub fn insert_gsi_items(
         &self,
-        table_name: &str,
-        index_name: &str,
+        index: &IndexTable<'_>,
         rows: &[crate::storage_backend::GsiItemRow],
     ) -> Result<()> {
-        let sql = sql_builders::gsi_insert_sql(table_name, index_name);
+        let sql = sql_builders::gsi_insert_sql(index);
         let mut stmt = self.conn.prepare_cached(&sql)?;
         for row in rows {
             let params = sql_builders::gsi_insert_params(
@@ -1325,13 +1362,11 @@ impl Storage {
     /// Delete an item from a GSI table by base table primary key.
     pub fn delete_gsi_item(
         &self,
-        table_name: &str,
-        index_name: &str,
+        index: &IndexTable<'_>,
         table_pk: &str,
         table_sk: &str,
     ) -> Result<()> {
-        let (sql, params) =
-            sql_builders::delete_gsi_item(table_name, index_name, table_pk, table_sk);
+        let (sql, params) = sql_builders::delete_gsi_item(index, table_pk, table_sk);
         self.conn
             .prepare_cached(&sql)?
             .execute(rusqlite::params_from_iter(params.iter()))?;
@@ -1341,13 +1376,11 @@ impl Storage {
     /// Query items from a GSI table.
     pub fn query_gsi_items(
         &self,
-        table_name: &str,
-        index_name: &str,
+        index: &IndexTable<'_>,
         gsi_pk: &str,
         params: &QueryParams,
     ) -> Result<Vec<(String, String, String)>> {
-        let (sql, params_vec) =
-            sql_builders::query_gsi_items(table_name, index_name, gsi_pk, params);
+        let (sql, params_vec) = sql_builders::query_gsi_items(index, gsi_pk, params);
         let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt
             .query_map(rusqlite::params_from_iter(params_vec.iter()), |row| {
@@ -1361,11 +1394,10 @@ impl Storage {
     /// Scan all items from a GSI table.
     pub fn scan_gsi_items(
         &self,
-        table_name: &str,
-        index_name: &str,
+        index: &IndexTable<'_>,
         params: &ScanParams,
     ) -> Result<Vec<(String, String, String)>> {
-        let (sql, params_vec) = sql_builders::scan_gsi_items(table_name, index_name, params);
+        let (sql, params_vec) = sql_builders::scan_gsi_items(index, params);
         let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt
             .query_map(rusqlite::params_from_iter(params_vec.iter()), |row| {
@@ -1381,15 +1413,15 @@ impl Storage {
     // -----------------------------------------------------------------------
 
     /// Create an LSI table for a given base table and index name.
-    pub fn create_lsi_table(&self, table_name: &str, index_name: &str) -> Result<()> {
-        let (sql, _) = sql_builders::create_lsi_table(table_name, index_name);
+    pub fn create_lsi_table(&self, index: &IndexTable<'_>) -> Result<()> {
+        let (sql, _) = sql_builders::create_lsi_table(index);
         self.conn.execute_batch(&sql)?;
         Ok(())
     }
 
     /// Create a vector index shadow table.
-    pub fn create_vector_table(&self, table_name: &str, index_name: &str) -> Result<()> {
-        let (sql, _) = sql_builders::create_vector_table(table_name, index_name);
+    pub fn create_vector_table(&self, index: &IndexTable<'_>) -> Result<()> {
+        let (sql, _) = sql_builders::create_vector_table(index);
         self.conn.execute_batch(&sql)?;
         Ok(())
     }
@@ -1398,11 +1430,10 @@ impl Storage {
     /// cached prepared statement, mirroring [`Self::insert_gsi_items`].
     pub fn insert_vector_items(
         &self,
-        table_name: &str,
-        index_name: &str,
+        index: &IndexTable<'_>,
         rows: &[crate::storage_backend::VectorItemRow],
     ) -> Result<()> {
-        let sql = sql_builders::vector_insert_sql(table_name, index_name);
+        let sql = sql_builders::vector_insert_sql(index);
         let mut stmt = self.conn.prepare_cached(&sql)?;
         for row in rows {
             let params = sql_builders::vector_insert_params(
@@ -1423,13 +1454,11 @@ impl Storage {
     /// [`Self::delete_gsi_item`].
     pub fn delete_vector_item(
         &self,
-        table_name: &str,
-        index_name: &str,
+        index: &IndexTable<'_>,
         table_pk: &str,
         table_sk: &str,
     ) -> Result<()> {
-        let (sql, params) =
-            sql_builders::delete_vector_item(table_name, index_name, table_pk, table_sk);
+        let (sql, params) = sql_builders::delete_vector_item(index, table_pk, table_sk);
         self.conn
             .prepare_cached(&sql)?
             .execute(rusqlite::params_from_iter(params.iter()))?;
@@ -1441,12 +1470,10 @@ impl Storage {
     /// key (see the builder) so equal scores tie-break deterministically.
     pub fn query_vector_candidates(
         &self,
-        table_name: &str,
-        index_name: &str,
+        index: &IndexTable<'_>,
         hash_value: Option<&str>,
     ) -> Result<Vec<crate::storage_backend::VectorCandidateRow>> {
-        let (sql, params) =
-            sql_builders::query_vector_candidates(table_name, index_name, hash_value);
+        let (sql, params) = sql_builders::query_vector_candidates(index, hash_value);
         let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt
             .query_map(rusqlite::params_from_iter(params.iter()), |row| {
@@ -1465,14 +1492,13 @@ impl Storage {
     /// Load the projected entries for the keys a search returns.
     pub fn vector_items_for_keys(
         &self,
-        table_name: &str,
-        index_name: &str,
+        index: &IndexTable<'_>,
         keys: &[(String, String)],
     ) -> Result<Vec<(String, String, String)>> {
         if keys.is_empty() {
             return Ok(Vec::new());
         }
-        let (sql, params) = sql_builders::vector_items_for_keys(table_name, index_name, keys);
+        let (sql, params) = sql_builders::vector_items_for_keys(index, keys);
         let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt
             .query_map(rusqlite::params_from_iter(params.iter()), |row| {
@@ -1483,16 +1509,16 @@ impl Storage {
     }
 
     /// Drop a vector index shadow table.
-    pub fn drop_vector_table(&self, table_name: &str, index_name: &str) -> Result<()> {
-        let (sql, params) = sql_builders::drop_vector_table(table_name, index_name);
+    pub fn drop_vector_table(&self, index: &IndexTable<'_>) -> Result<()> {
+        let (sql, params) = sql_builders::drop_vector_table(index);
         self.conn
             .execute(&sql, rusqlite::params_from_iter(params.iter()))?;
         Ok(())
     }
 
     /// Drop an LSI table.
-    pub fn drop_lsi_table(&self, table_name: &str, index_name: &str) -> Result<()> {
-        let (sql, params) = sql_builders::drop_lsi_table(table_name, index_name);
+    pub fn drop_lsi_table(&self, index: &IndexTable<'_>) -> Result<()> {
+        let (sql, params) = sql_builders::drop_lsi_table(index);
         self.conn
             .execute(&sql, rusqlite::params_from_iter(params.iter()))?;
         Ok(())
@@ -1506,15 +1532,14 @@ impl Storage {
     #[allow(clippy::too_many_arguments)]
     pub fn insert_lsi_item(
         &self,
-        table_name: &str,
-        index_name: &str,
+        index: &IndexTable<'_>,
         pk: &str,
         sk: &str,
         base_pk: &str,
         base_sk: &str,
         item_json: &str,
     ) -> Result<()> {
-        let sql = sql_builders::lsi_insert_sql(table_name, index_name);
+        let sql = sql_builders::lsi_insert_sql(index);
         let params = sql_builders::lsi_insert_params(pk, sk, base_pk, base_sk, item_json);
         self.conn
             .prepare_cached(&sql)?
@@ -1525,12 +1550,11 @@ impl Storage {
     /// Delete an item from an LSI table by base table primary key.
     pub fn delete_lsi_item(
         &self,
-        table_name: &str,
-        index_name: &str,
+        index: &IndexTable<'_>,
         base_pk: &str,
         base_sk: &str,
     ) -> Result<()> {
-        let (sql, params) = sql_builders::delete_lsi_item(table_name, index_name, base_pk, base_sk);
+        let (sql, params) = sql_builders::delete_lsi_item(index, base_pk, base_sk);
         self.conn
             .prepare_cached(&sql)?
             .execute(rusqlite::params_from_iter(params.iter()))?;
@@ -1540,12 +1564,11 @@ impl Storage {
     /// Query items from an LSI table.
     pub fn query_lsi_items(
         &self,
-        table_name: &str,
-        index_name: &str,
+        index: &IndexTable<'_>,
         pk: &str,
         params: &QueryParams,
     ) -> Result<Vec<(String, String, String)>> {
-        let (sql, params_vec) = sql_builders::query_lsi_items(table_name, index_name, pk, params);
+        let (sql, params_vec) = sql_builders::query_lsi_items(index, pk, params);
         let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt
             .query_map(rusqlite::params_from_iter(params_vec.iter()), |row| {
@@ -1559,11 +1582,10 @@ impl Storage {
     /// Scan all items from an LSI table.
     pub fn scan_lsi_items(
         &self,
-        table_name: &str,
-        index_name: &str,
+        index: &IndexTable<'_>,
         params: &ScanParams,
     ) -> Result<Vec<(String, String, String)>> {
-        let (sql, params_vec) = sql_builders::scan_lsi_items(table_name, index_name, params);
+        let (sql, params_vec) = sql_builders::scan_lsi_items(index, params);
         let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt
             .query_map(rusqlite::params_from_iter(params_vec.iter()), |row| {
@@ -1592,8 +1614,18 @@ impl Storage {
 
     /// Rollback the current transaction.
     pub fn rollback(&self) -> Result<()> {
+        // A row read or changed inside the transaction may be one the rollback
+        // undoes, so the cache forgets every row rather than keep one that
+        // names tables no longer there.
+        self.forget_metadata();
         self.conn.execute_batch(sql_builders::ROLLBACK)?;
         Ok(())
+    }
+
+    /// Forget every cached metadata row, so the next read of each goes to
+    /// `_tables`.
+    pub(crate) fn forget_metadata(&self) {
+        self.metadata_cache.borrow_mut().clear();
     }
 
     /// The schema version the database records, or `None` when it records
@@ -1651,19 +1683,19 @@ impl Storage {
     /// Insert or replace an item.
     pub fn put_item(
         &self,
-        table_name: &str,
+        table: DataTable<'_>,
         pk: &str,
         sk: &str,
         item_json: &str,
         item_size: usize,
     ) -> Result<Option<String>> {
-        self.put_item_with_hash(table_name, pk, sk, item_json, item_size, "")
+        self.put_item_with_hash(table, pk, sk, item_json, item_size, "")
     }
 
     /// Put an item with an explicit hash prefix for parallel scan ordering.
     pub fn put_item_with_hash(
         &self,
-        table_name: &str,
+        table: DataTable<'_>,
         pk: &str,
         sk: &str,
         item_json: &str,
@@ -1671,10 +1703,10 @@ impl Storage {
         hash_prefix: &str,
     ) -> Result<Option<String>> {
         // First, try to get the old item for return value
-        let old_item = self.get_item(table_name, pk, sk)?;
+        let old_item = self.get_item(table, pk, sk)?;
 
         let (sql, params) =
-            sql_builders::put_item_with_hash(table_name, pk, sk, item_json, item_size, hash_prefix);
+            sql_builders::put_item_with_hash(table, pk, sk, item_json, item_size, hash_prefix);
         self.conn
             .execute(&sql, rusqlite::params_from_iter(params.iter()))?;
 
@@ -1687,10 +1719,10 @@ impl Storage {
     /// verbatim from each row, matching the import flow's semantics.
     pub fn put_base_items(
         &self,
-        table_name: &str,
+        table: DataTable<'_>,
         rows: &[crate::storage_backend::BaseItemRow],
     ) -> Result<()> {
-        let escaped = escape_table_name(table_name);
+        let escaped = table.escaped();
         let sql = format!(
             "INSERT OR REPLACE INTO \"{escaped}\" (pk, sk, item_json, item_size, cached_at, hash_prefix) \
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)"
@@ -1710,8 +1742,8 @@ impl Storage {
     }
 
     /// Get a single item by primary key.
-    pub fn get_item(&self, table_name: &str, pk: &str, sk: &str) -> Result<Option<String>> {
-        let (sql, params) = sql_builders::get_item(table_name, pk, sk);
+    pub fn get_item(&self, table: DataTable<'_>, pk: &str, sk: &str) -> Result<Option<String>> {
+        let (sql, params) = sql_builders::get_item(table, pk, sk);
         let result = self
             .conn
             .query_row(&sql, rusqlite::params_from_iter(params.iter()), |row| {
@@ -1726,8 +1758,8 @@ impl Storage {
     }
 
     /// Return the total item_size for all items sharing the given partition key.
-    pub fn get_partition_size(&self, table_name: &str, pk: &str) -> Result<i64> {
-        let (sql, params) = sql_builders::get_partition_size(table_name, pk);
+    pub fn get_partition_size(&self, table: DataTable<'_>, pk: &str) -> Result<i64> {
+        let (sql, params) = sql_builders::get_partition_size(table, pk);
         let size: i64 =
             self.conn
                 .query_row(&sql, rusqlite::params_from_iter(params.iter()), |row| {
@@ -1738,13 +1770,8 @@ impl Storage {
 
     /// Return the total size of LSI items for a given partition key.
     /// LSI items are stored as JSON text, so we use length(item_json).
-    pub fn get_lsi_partition_size(
-        &self,
-        table_name: &str,
-        index_name: &str,
-        pk: &str,
-    ) -> Result<i64> {
-        let (sql, params) = sql_builders::get_lsi_partition_size(table_name, index_name, pk);
+    pub fn get_lsi_partition_size(&self, index: &IndexTable<'_>, pk: &str) -> Result<i64> {
+        let (sql, params) = sql_builders::get_lsi_partition_size(index, pk);
         let size: i64 =
             self.conn
                 .query_row(&sql, rusqlite::params_from_iter(params.iter()), |row| {
@@ -1754,10 +1781,10 @@ impl Storage {
     }
 
     /// Delete an item by primary key. Returns the old item_json if it existed.
-    pub fn delete_item(&self, table_name: &str, pk: &str, sk: &str) -> Result<Option<String>> {
-        let old_item = self.get_item(table_name, pk, sk)?;
+    pub fn delete_item(&self, table: DataTable<'_>, pk: &str, sk: &str) -> Result<Option<String>> {
+        let old_item = self.get_item(table, pk, sk)?;
 
-        let (sql, params) = sql_builders::delete_item(table_name, pk, sk);
+        let (sql, params) = sql_builders::delete_item(table, pk, sk);
         self.conn
             .execute(&sql, rusqlite::params_from_iter(params.iter()))?;
 
@@ -1770,11 +1797,11 @@ impl Storage {
     /// Returns `(items, has_more)` where items is a vec of `(pk, sk, item_json)`.
     pub fn query_items(
         &self,
-        table_name: &str,
+        table: DataTable<'_>,
         pk: &str,
         params: &QueryParams,
     ) -> Result<Vec<(String, String, String)>> {
-        let (sql, params_vec) = sql_builders::query_items(table_name, pk, params);
+        let (sql, params_vec) = sql_builders::query_items(table, pk, params);
         let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt
             .query_map(rusqlite::params_from_iter(params_vec.iter()), |row| {
@@ -1791,10 +1818,10 @@ impl Storage {
     /// dynalite-compatible parallel scan behaviour.
     pub fn scan_items(
         &self,
-        table_name: &str,
+        table: DataTable<'_>,
         params: &ScanParams,
     ) -> Result<Vec<(String, String, String)>> {
-        let (sql, params_vec) = sql_builders::scan_items(table_name, params);
+        let (sql, params_vec) = sql_builders::scan_items(table, params);
         let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt
             .query_map(rusqlite::params_from_iter(params_vec.iter()), |row| {
@@ -1806,8 +1833,8 @@ impl Storage {
     }
 
     /// Count items in a table.
-    pub fn count_items(&self, table_name: &str) -> Result<i64> {
-        let (sql, params) = sql_builders::count_items(table_name);
+    pub fn count_items(&self, table: DataTable<'_>) -> Result<i64> {
+        let (sql, params) = sql_builders::count_items(table);
         let count: i64 =
             self.conn
                 .query_row(&sql, rusqlite::params_from_iter(params.iter()), |row| {
@@ -1817,8 +1844,8 @@ impl Storage {
     }
 
     /// Count items in a table and total their stored sizes, in one query.
-    pub fn item_count_and_size(&self, table_name: &str) -> Result<(i64, i64)> {
-        let (sql, params) = sql_builders::item_count_and_size(table_name);
+    pub fn item_count_and_size(&self, table: DataTable<'_>) -> Result<(i64, i64)> {
+        let (sql, params) = sql_builders::item_count_and_size(table);
         let stats: (i64, i64) =
             self.conn
                 .query_row(&sql, rusqlite::params_from_iter(params.iter()), |row| {
@@ -1831,16 +1858,14 @@ impl Storage {
     /// [`StorageBackend::gsi_item_count_and_size`](crate::storage_backend::StorageBackend::gsi_item_count_and_size).
     pub fn gsi_item_count_and_size(
         &self,
-        table_name: &str,
-        index_name: &str,
+        table: DataTable<'_>,
+        index: &IndexTable<'_>,
         whole_items: bool,
     ) -> Result<(i64, i64)> {
         if whole_items {
-            self.count_and_size(sql_builders::gsi_count_and_size_from_base(
-                table_name, index_name,
-            ))
+            self.count_and_size(sql_builders::gsi_count_and_size_from_base(table, index))
         } else {
-            self.count_and_size_entries(sql_builders::gsi_entries_item_json(table_name, index_name))
+            self.count_and_size_entries(sql_builders::gsi_entries_item_json(index))
         }
     }
 
@@ -1848,40 +1873,34 @@ impl Storage {
     /// [`StorageBackend::lsi_item_count_and_size`](crate::storage_backend::StorageBackend::lsi_item_count_and_size).
     pub fn lsi_item_count_and_size(
         &self,
-        table_name: &str,
-        index_name: &str,
+        table: DataTable<'_>,
+        index: &IndexTable<'_>,
         whole_items: bool,
     ) -> Result<(i64, i64)> {
         if whole_items {
-            self.count_and_size(sql_builders::lsi_count_and_size_from_base(
-                table_name, index_name,
-            ))
+            self.count_and_size(sql_builders::lsi_count_and_size_from_base(table, index))
         } else {
-            self.count_and_size_entries(sql_builders::lsi_entries_item_json(table_name, index_name))
+            self.count_and_size_entries(sql_builders::lsi_entries_item_json(index))
         }
     }
 
     /// Count a vector index's entries and total their stored billable sizes.
     /// See [`StorageBackend::vector_item_count_and_size`](crate::storage_backend::StorageBackend::vector_item_count_and_size).
-    pub fn vector_item_count_and_size(
-        &self,
-        table_name: &str,
-        index_name: &str,
-    ) -> Result<(i64, i64)> {
-        self.count_and_size(sql_builders::vector_count_and_size(table_name, index_name))
+    pub fn vector_item_count_and_size(&self, index: &IndexTable<'_>) -> Result<(i64, i64)> {
+        self.count_and_size(sql_builders::vector_count_and_size(index))
     }
 
     /// Rewrite the stored `item_size` of the given rows. See
     /// [`StorageBackend::set_item_sizes`](crate::storage_backend::StorageBackend::set_item_sizes).
     pub fn set_item_sizes(
         &self,
-        table_name: &str,
+        table: DataTable<'_>,
         sizes: &[(String, String, usize)],
     ) -> Result<()> {
         for (pk, sk, size) in sizes {
             #[cfg(test)]
             Self::count_down(&self.item_size_fault, "injected item size write failure")?;
-            let (sql, params) = sql_builders::set_item_size(table_name, pk, sk, *size);
+            let (sql, params) = sql_builders::set_item_size(table, pk, sk, *size);
             self.conn
                 .prepare_cached(&sql)?
                 .execute(rusqlite::params_from_iter(params.iter()))?;
@@ -1953,10 +1972,11 @@ impl Storage {
         let table_names = self.list_table_names()?;
         let mut stats = Vec::with_capacity(table_names.len());
         for name in table_names {
-            let sql = format!(
-                "SELECT COUNT(*), COALESCE(SUM(item_size), 0) FROM \"{}\"",
-                escape_table_name(&name)
-            );
+            // Deleted since the listing, by another process.
+            let Some(meta) = self.get_table_metadata(&name)? else {
+                continue;
+            };
+            let (sql, _) = sql_builders::item_count_and_size(meta.data_table());
             let (item_count, size_bytes): (i64, i64) = self
                 .conn
                 .query_row(&sql, [], |row| Ok((row.get(0)?, row.get(1)?)))?;
@@ -2265,15 +2285,17 @@ impl Storage {
 
     /// List tables that have streams enabled.
     pub fn list_stream_enabled_tables(&self) -> Result<Vec<TableMetadata>> {
-        let sql = format!(
-            "SELECT {} FROM _tables WHERE stream_enabled = 1 ORDER BY table_name",
-            sql_builders::table_metadata_columns(self.physical_name_columns.get())
-        );
-        let mut stmt = self.conn.prepare(&sql)?;
-        let rows = stmt
-            .query_map([], row_to_metadata)?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-        Ok(rows)
+        self.read_metadata(|columns| {
+            let sql = format!(
+                "SELECT {} FROM _tables WHERE stream_enabled = 1 ORDER BY table_name",
+                sql_builders::table_metadata_columns(columns)
+            );
+            let mut stmt = self.conn.prepare(&sql)?;
+            let rows = stmt
+                .query_map([], row_to_metadata)?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
     }
 
     // -----------------------------------------------------------------------
@@ -2297,15 +2319,17 @@ impl Storage {
 
     /// List tables that have TTL enabled.
     pub fn list_ttl_enabled_tables(&self) -> Result<Vec<TableMetadata>> {
-        let sql = format!(
-            "SELECT {} FROM _tables WHERE ttl_enabled = 1 ORDER BY table_name",
-            sql_builders::table_metadata_columns(self.physical_name_columns.get())
-        );
-        let mut stmt = self.conn.prepare(&sql)?;
-        let rows = stmt
-            .query_map([], row_to_metadata)?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-        Ok(rows)
+        self.read_metadata(|columns| {
+            let sql = format!(
+                "SELECT {} FROM _tables WHERE ttl_enabled = 1 ORDER BY table_name",
+                sql_builders::table_metadata_columns(columns)
+            );
+            let mut stmt = self.conn.prepare(&sql)?;
+            let rows = stmt
+                .query_map([], row_to_metadata)?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
     }
 
     /// Get the min and max sequence numbers for a shard.
@@ -2337,14 +2361,14 @@ impl Storage {
     /// Update the `cached_at` timestamp for a single item.
     pub fn touch_cached_at(
         &self,
-        table_name: &str,
+        table: DataTable<'_>,
         pk: &str,
         sk: &str,
         timestamp: f64,
     ) -> Result<()> {
         let sql = format!(
             "UPDATE \"{}\" SET cached_at = ?1 WHERE pk = ?2 AND sk = ?3",
-            escape_table_name(table_name)
+            table.escaped()
         );
         self.conn.execute(&sql, params![timestamp, pk, sk])?;
         Ok(())
@@ -2356,12 +2380,12 @@ impl Storage {
     /// are excluded (they were never cached from a remote source).
     pub fn get_lru_items(
         &self,
-        table_name: &str,
+        table: DataTable<'_>,
         limit: usize,
     ) -> Result<Vec<(String, String, i64)>> {
         let sql = format!(
             "SELECT pk, sk, item_size FROM \"{}\" WHERE cached_at IS NOT NULL ORDER BY cached_at ASC LIMIT ?1",
-            escape_table_name(table_name)
+            table.escaped()
         );
         let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt
@@ -2445,10 +2469,37 @@ pub struct TableMetadata {
     /// stored.
     pub physical_name: Option<String>,
     /// A JSON object from `{kind}:{index}` (`gsi`, `lsi` or `vector`) to the
-    /// SQLite table that index is stored in. `None`, or an index the object
-    /// leaves out, means `{table}::{kind}::{index}`, as every index created
-    /// before schema version 13 is stored.
+    /// SQLite table that index is stored in. For a row with no
+    /// `physical_name`, `None` or an index the object leaves out means
+    /// `{table}::{kind}::{index}`, as every index created before schema
+    /// version 13 is stored. A row with a `physical_name` records every one of
+    /// its indexes. Read both through [`Self::data_table`] and
+    /// [`Self::index_table`].
     pub index_tables: Option<String>,
+}
+
+impl TableMetadata {
+    /// The SQLite table this table's items are stored in.
+    pub fn data_table(&self) -> crate::storage_backend::DataTable<'_> {
+        crate::storage_backend::names::data_table(&self.table_name, self.physical_name.as_deref())
+    }
+
+    /// The SQLite table this table's `kind` index `index` is stored in. An
+    /// error when the row records names for its tables but none for this
+    /// index, which only a damaged row can do.
+    pub fn index_table(
+        &self,
+        kind: crate::storage_backend::IndexKind,
+        index: &str,
+    ) -> crate::errors::Result<crate::storage_backend::IndexTable<'_>> {
+        crate::storage_backend::names::index_table(
+            &self.table_name,
+            self.physical_name.as_deref(),
+            self.index_tables.as_deref(),
+            kind,
+            index,
+        )
+    }
 }
 
 /// Map a row from the _tables SELECT to a TableMetadata struct.
@@ -3942,6 +3993,7 @@ mod tests {
         // sort key attribute alone, and holding the item that lacks `b`.
         {
             let conn = Connection::open(&path).unwrap();
+            crate::actions::pre_19_files::store_under_old_names(&conn);
             conn.execute_batch(
                 "DELETE FROM \"Legacy::gsi::byKey\";
                  INSERT INTO \"Legacy::gsi::byKey\" (gsi_pk, gsi_sk, table_pk, table_sk, item_json)
@@ -4110,6 +4162,7 @@ mod tests {
             .unwrap();
         }
         let conn = Connection::open(path).unwrap();
+        crate::actions::pre_19_files::store_under_old_names(&conn);
         conn.execute_batch(
             "UPDATE \"Vec\" SET item_size = item_size + 7;
              DELETE FROM \"Legacy::gsi::byKey\";
@@ -4266,6 +4319,7 @@ mod tests {
         };
         let before = {
             let conn = Connection::open(&path).unwrap();
+            crate::actions::pre_19_files::store_under_old_names(&conn);
             conn.execute_batch(
                 "UPDATE \"Vec\" SET item_size = item_size + 7;
                  UPDATE _config SET value = '10' WHERE key = 'schema_version';",
@@ -5097,28 +5151,42 @@ mod tests {
     #[test]
     fn test_create_and_drop_data_table() {
         let storage = test_storage();
-        storage.create_data_table("MyTable").unwrap();
+        storage
+            .create_data_table(DataTable::named("MyTable"))
+            .unwrap();
 
         // Should be able to insert into it
         storage
-            .put_item("MyTable", "pk1", "", r#"{"pk":{"S":"pk1"}}"#, 10)
+            .put_item(
+                DataTable::named("MyTable"),
+                "pk1",
+                "",
+                r#"{"pk":{"S":"pk1"}}"#,
+                10,
+            )
             .unwrap();
 
-        let item = storage.get_item("MyTable", "pk1", "").unwrap();
+        let item = storage
+            .get_item(DataTable::named("MyTable"), "pk1", "")
+            .unwrap();
         assert!(item.is_some());
 
-        storage.drop_data_table("MyTable").unwrap();
+        storage
+            .drop_data_table(DataTable::named("MyTable"))
+            .unwrap();
     }
 
     #[test]
     fn test_item_crud() {
         let storage = test_storage();
-        storage.create_data_table("Items").unwrap();
+        storage
+            .create_data_table(DataTable::named("Items"))
+            .unwrap();
 
         // Put item
         let old = storage
             .put_item(
-                "Items",
+                DataTable::named("Items"),
                 "user#1",
                 "profile",
                 r#"{"name":{"S":"Alice"}}"#,
@@ -5128,23 +5196,33 @@ mod tests {
         assert!(old.is_none()); // No previous item
 
         // Get item
-        let item = storage.get_item("Items", "user#1", "profile").unwrap();
+        let item = storage
+            .get_item(DataTable::named("Items"), "user#1", "profile")
+            .unwrap();
         assert_eq!(item.unwrap(), r#"{"name":{"S":"Alice"}}"#);
 
         // Replace item (returns old)
         let old = storage
-            .put_item("Items", "user#1", "profile", r#"{"name":{"S":"Bob"}}"#, 18)
+            .put_item(
+                DataTable::named("Items"),
+                "user#1",
+                "profile",
+                r#"{"name":{"S":"Bob"}}"#,
+                18,
+            )
             .unwrap();
         assert_eq!(old.unwrap(), r#"{"name":{"S":"Alice"}}"#);
 
         // Delete item
-        let deleted = storage.delete_item("Items", "user#1", "profile").unwrap();
+        let deleted = storage
+            .delete_item(DataTable::named("Items"), "user#1", "profile")
+            .unwrap();
         assert_eq!(deleted.unwrap(), r#"{"name":{"S":"Bob"}}"#);
 
         // Item should be gone
         assert!(
             storage
-                .get_item("Items", "user#1", "profile")
+                .get_item(DataTable::named("Items"), "user#1", "profile")
                 .unwrap()
                 .is_none()
         );
@@ -5153,21 +5231,23 @@ mod tests {
     #[test]
     fn test_query_items() {
         let storage = test_storage();
-        storage.create_data_table("Orders").unwrap();
+        storage
+            .create_data_table(DataTable::named("Orders"))
+            .unwrap();
 
         // Insert several items for the same partition key
         for i in 1..=5 {
             let sk = format!("order#{i:03}");
             let json = format!(r#"{{"id":{{"N":"{i}"}}}}"#);
             storage
-                .put_item("Orders", "user#1", &sk, &json, 10)
+                .put_item(DataTable::named("Orders"), "user#1", &sk, &json, 10)
                 .unwrap();
         }
 
         // Query all for partition key
         let results = storage
             .query_items(
-                "Orders",
+                DataTable::named("Orders"),
                 "user#1",
                 &QueryParams {
                     forward: true,
@@ -5181,7 +5261,7 @@ mod tests {
         // Query with limit
         let results = storage
             .query_items(
-                "Orders",
+                DataTable::named("Orders"),
                 "user#1",
                 &QueryParams {
                     forward: true,
@@ -5195,7 +5275,7 @@ mod tests {
         // Query reverse
         let results = storage
             .query_items(
-                "Orders",
+                DataTable::named("Orders"),
                 "user#1",
                 &QueryParams {
                     forward: false,
@@ -5211,19 +5291,29 @@ mod tests {
     #[test]
     fn test_scan_items() {
         let storage = test_storage();
-        storage.create_data_table("ScanTest").unwrap();
+        storage
+            .create_data_table(DataTable::named("ScanTest"))
+            .unwrap();
 
-        storage.put_item("ScanTest", "a", "1", r#"{}"#, 2).unwrap();
-        storage.put_item("ScanTest", "b", "2", r#"{}"#, 2).unwrap();
-        storage.put_item("ScanTest", "c", "3", r#"{}"#, 2).unwrap();
+        storage
+            .put_item(DataTable::named("ScanTest"), "a", "1", r#"{}"#, 2)
+            .unwrap();
+        storage
+            .put_item(DataTable::named("ScanTest"), "b", "2", r#"{}"#, 2)
+            .unwrap();
+        storage
+            .put_item(DataTable::named("ScanTest"), "c", "3", r#"{}"#, 2)
+            .unwrap();
 
-        let results = storage.scan_items("ScanTest", &Default::default()).unwrap();
+        let results = storage
+            .scan_items(DataTable::named("ScanTest"), &Default::default())
+            .unwrap();
         assert_eq!(results.len(), 3);
 
         // Scan with limit
         let results = storage
             .scan_items(
-                "ScanTest",
+                DataTable::named("ScanTest"),
                 &ScanParams {
                     limit: Some(2),
                     ..Default::default()
@@ -5235,7 +5325,7 @@ mod tests {
         // Scan with pagination
         let results = storage
             .scan_items(
-                "ScanTest",
+                DataTable::named("ScanTest"),
                 &ScanParams {
                     limit: Some(2),
                     exclusive_start_pk: Some("a"),
@@ -5251,20 +5341,34 @@ mod tests {
     #[test]
     fn test_count_items() {
         let storage = test_storage();
-        storage.create_data_table("CountTest").unwrap();
+        storage
+            .create_data_table(DataTable::named("CountTest"))
+            .unwrap();
 
-        assert_eq!(storage.count_items("CountTest").unwrap(), 0);
+        assert_eq!(
+            storage.count_items(DataTable::named("CountTest")).unwrap(),
+            0
+        );
 
-        storage.put_item("CountTest", "a", "", r#"{}"#, 2).unwrap();
-        storage.put_item("CountTest", "b", "", r#"{}"#, 2).unwrap();
+        storage
+            .put_item(DataTable::named("CountTest"), "a", "", r#"{}"#, 2)
+            .unwrap();
+        storage
+            .put_item(DataTable::named("CountTest"), "b", "", r#"{}"#, 2)
+            .unwrap();
 
-        assert_eq!(storage.count_items("CountTest").unwrap(), 2);
+        assert_eq!(
+            storage.count_items(DataTable::named("CountTest")).unwrap(),
+            2
+        );
     }
 
     #[test]
     fn test_gsi_table_lifecycle() {
         let storage = test_storage();
-        storage.create_gsi_table("Orders", "ByDate").unwrap();
+        storage
+            .create_gsi_table(&IndexTable::named("Orders", IndexKind::Gsi, "ByDate"))
+            .unwrap();
 
         // Should be able to write to the GSI table via raw SQL
         let gsi_name = "Orders::gsi::ByDate";
@@ -5280,7 +5384,9 @@ mod tests {
             )
             .unwrap();
 
-        storage.drop_gsi_table("Orders", "ByDate").unwrap();
+        storage
+            .drop_gsi_table(&IndexTable::named("Orders", IndexKind::Gsi, "ByDate"))
+            .unwrap();
     }
 
     #[test]

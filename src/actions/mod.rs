@@ -29,6 +29,8 @@ pub mod query;
 pub mod scan;
 pub(crate) mod schema_migrations;
 pub mod search_vectors;
+#[cfg(all(test, any(feature = "native-sqlite", feature = "_has-encryption")))]
+mod stored_names_tests;
 pub mod tag_resource;
 pub mod transact_get_items;
 pub mod transact_write_items;

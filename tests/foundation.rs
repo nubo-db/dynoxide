@@ -1,9 +1,26 @@
 //! Phase 1 integration tests: types, storage, errors working together.
 
 use dynoxide::errors::DynoxideError;
-use dynoxide::storage::Storage;
+use dynoxide::storage::{Storage, TableMetadata};
 use dynoxide::types::{self, AttributeValue, Item};
 use std::collections::HashMap;
+
+/// The metadata of `name`, recording a table with a string partition key
+/// first if there isn't one. The metadata names the SQLite tables the table
+/// is stored in.
+fn table(storage: &Storage, name: &str) -> TableMetadata {
+    if !storage.table_exists(name).unwrap() {
+        storage
+            .insert_table_metadata(&dynoxide::storage::CreateTableMetadata {
+                table_name: name,
+                key_schema: r#"[{"AttributeName":"pk","KeyType":"HASH"}]"#,
+                attribute_definitions: r#"[{"AttributeName":"pk","AttributeType":"S"}]"#,
+                ..Default::default()
+            })
+            .unwrap();
+    }
+    storage.get_table_metadata(name).unwrap().unwrap()
+}
 
 // ---------------------------------------------------------------------------
 // Storage lifecycle
@@ -23,7 +40,8 @@ fn test_storage_lifecycle() {
 #[test]
 fn test_item_roundtrip_through_storage() {
     let storage = Storage::memory().unwrap();
-    storage.create_data_table("Items").unwrap();
+    let table = table(&storage, "Items");
+    storage.create_data_table(table.data_table()).unwrap();
 
     // Build a rich DynamoDB item
     let mut item: Item = HashMap::new();
@@ -53,9 +71,12 @@ fn test_item_roundtrip_through_storage() {
 
     // Store and retrieve
     storage
-        .put_item("Items", &pk, &sk, &json, item_size)
+        .put_item(table.data_table(), &pk, &sk, &json, item_size)
         .unwrap();
-    let retrieved = storage.get_item("Items", &pk, &sk).unwrap().unwrap();
+    let retrieved = storage
+        .get_item(table.data_table(), &pk, &sk)
+        .unwrap()
+        .unwrap();
     let retrieved_item: Item = serde_json::from_str(&retrieved).unwrap();
 
     assert_eq!(retrieved_item["name"], AttributeValue::S("Alice".into()));
@@ -70,7 +91,8 @@ fn test_item_roundtrip_through_storage() {
 #[test]
 fn test_number_sort_keys_order_correctly_in_sqlite() {
     let storage = Storage::memory().unwrap();
-    storage.create_data_table("Numbers").unwrap();
+    let table = table(&storage, "Numbers");
+    storage.create_data_table(table.data_table()).unwrap();
 
     // Insert items with numeric sort keys in random order
     let numbers = vec!["100", "-5", "0", "42", "-100", "0.5", "-0.5", "1000"];
@@ -78,13 +100,15 @@ fn test_number_sort_keys_order_correctly_in_sqlite() {
     for num in &numbers {
         let sk = AttributeValue::N(num.to_string()).to_key_string().unwrap();
         let json = format!(r#"{{"val":{{"N":"{num}"}}}}"#);
-        storage.put_item("Numbers", "pk1", &sk, &json, 10).unwrap();
+        storage
+            .put_item(table.data_table(), "pk1", &sk, &json, 10)
+            .unwrap();
     }
 
     // Query and verify they come back in correct numeric order
     let results = storage
         .query_items(
-            "Numbers",
+            table.data_table(),
             "pk1",
             &dynoxide::storage::QueryParams {
                 forward: true,
@@ -95,7 +119,10 @@ fn test_number_sort_keys_order_correctly_in_sqlite() {
 
     let mut prev_num: Option<f64> = None;
     for (_, sk, _) in &results {
-        let json_str = storage.get_item("Numbers", "pk1", sk).unwrap().unwrap();
+        let json_str = storage
+            .get_item(table.data_table(), "pk1", sk)
+            .unwrap()
+            .unwrap();
         let item: HashMap<String, AttributeValue> = serde_json::from_str(&json_str).unwrap();
         if let AttributeValue::N(n) = &item["val"] {
             let current: f64 = n.parse().unwrap();
@@ -194,7 +221,8 @@ fn test_full_table_lifecycle() {
             ..Default::default()
         })
         .unwrap();
-    storage.create_data_table("Users").unwrap();
+    let table = table(&storage, "Users");
+    storage.create_data_table(table.data_table()).unwrap();
 
     // Verify metadata
     let meta = storage.get_table_metadata("Users").unwrap().unwrap();
@@ -204,7 +232,7 @@ fn test_full_table_lifecycle() {
     // Insert items
     storage
         .put_item(
-            "Users",
+            table.data_table(),
             "user#1",
             "profile",
             r#"{"name":{"S":"Alice"}}"#,
@@ -213,7 +241,7 @@ fn test_full_table_lifecycle() {
         .unwrap();
     storage
         .put_item(
-            "Users",
+            table.data_table(),
             "user#1",
             "settings",
             r#"{"theme":{"S":"dark"}}"#,
@@ -221,13 +249,19 @@ fn test_full_table_lifecycle() {
         )
         .unwrap();
     storage
-        .put_item("Users", "user#2", "profile", r#"{"name":{"S":"Bob"}}"#, 18)
+        .put_item(
+            table.data_table(),
+            "user#2",
+            "profile",
+            r#"{"name":{"S":"Bob"}}"#,
+            18,
+        )
         .unwrap();
 
     // Query by partition key
     let results = storage
         .query_items(
-            "Users",
+            table.data_table(),
             "user#1",
             &dynoxide::storage::QueryParams {
                 forward: true,
@@ -238,18 +272,22 @@ fn test_full_table_lifecycle() {
     assert_eq!(results.len(), 2);
 
     // Scan all
-    let all = storage.scan_items("Users", &Default::default()).unwrap();
+    let all = storage
+        .scan_items(table.data_table(), &Default::default())
+        .unwrap();
     assert_eq!(all.len(), 3);
 
     // Delete item
-    let deleted = storage.delete_item("Users", "user#1", "profile").unwrap();
+    let deleted = storage
+        .delete_item(table.data_table(), "user#1", "profile")
+        .unwrap();
     assert!(deleted.is_some());
 
     // Count
-    assert_eq!(storage.count_items("Users").unwrap(), 2);
+    assert_eq!(storage.count_items(table.data_table()).unwrap(), 2);
 
     // Drop table
-    storage.drop_data_table("Users").unwrap();
+    storage.drop_data_table(table.data_table()).unwrap();
     storage.delete_table_metadata("Users").unwrap();
     assert!(!storage.table_exists("Users").unwrap());
 }

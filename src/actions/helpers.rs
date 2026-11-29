@@ -1,6 +1,6 @@
 use crate::errors::{DynoxideError, Result};
 use crate::storage::TableMetadata;
-use crate::storage_backend::StorageBackend;
+use crate::storage_backend::{IndexKind, StorageBackend};
 use crate::types::{
     AttributeDefinition, AttributeValue, KeySchemaElement, KeyType, ScalarAttributeType,
 };
@@ -1279,7 +1279,6 @@ pub fn parse_table_name_from_arn(arn: &str) -> Result<&str> {
 pub async fn build_item_collection_metrics<S: StorageBackend>(
     storage: &S,
     meta: &TableMetadata,
-    table_name: &str,
     pk_str: &str,
     pk_attr: &str,
     pk_value: &AttributeValue,
@@ -1290,7 +1289,9 @@ pub async fn build_item_collection_metrics<S: StorageBackend>(
         return Ok(None);
     }
 
-    let mut partition_bytes = storage.get_partition_size(table_name, pk_str).await?;
+    let mut partition_bytes = storage
+        .get_partition_size(meta.data_table(), pk_str)
+        .await?;
 
     // Include LSI table sizes - DynamoDB's 10GB item collection limit applies
     // to the aggregate across base table and all LSIs.
@@ -1298,9 +1299,8 @@ pub async fn build_item_collection_metrics<S: StorageBackend>(
         && let Ok(lsis) = serde_json::from_str::<Vec<crate::types::LocalSecondaryIndex>>(lsi_json)
     {
         for lsi in &lsis {
-            let lsi_size = storage
-                .get_lsi_partition_size(table_name, &lsi.index_name, pk_str)
-                .await?;
+            let index = meta.index_table(IndexKind::Lsi, &lsi.index_name)?;
+            let lsi_size = storage.get_lsi_partition_size(&index, pk_str).await?;
             partition_bytes += lsi_size;
         }
     }

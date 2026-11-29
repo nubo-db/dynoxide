@@ -1,0 +1,412 @@
+//! Reads and writes on files an earlier build wrote, once the open has
+//! brought them up to date: every request reaches the SQLite tables `_tables`
+//! records for its table and indexes, whichever naming style they are in.
+
+use crate::Database;
+use crate::actions::pre_19_files::pre_19_index_name;
+use crate::actions::pre_19_files::{
+    OldTable, assert_physical_names_hold, index_tables, request, sqlite_tables, stored_names,
+    write_pre_19_file,
+};
+use crate::storage_backend::sql_builders::{IndexKind, encoded_index_name, encoded_table_name};
+use serde_json::{Value, json};
+
+fn temp_path() -> (tempfile::TempDir, String) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db").to_str().unwrap().to_string();
+    (dir, path)
+}
+
+fn from<T: serde::de::DeserializeOwned>(value: Value) -> T {
+    serde_json::from_value(value).unwrap()
+}
+
+/// The GSI `byG` on `g`, projecting every attribute.
+fn by_g() -> Value {
+    json!({
+        "AttributeDefinitions": [
+            {"AttributeName": "pk", "AttributeType": "S"},
+            {"AttributeName": "g", "AttributeType": "S"}
+        ],
+        "GlobalSecondaryIndexes": [{
+            "IndexName": "byG",
+            "KeySchema": [{"AttributeName": "g", "KeyType": "HASH"}],
+            "Projection": {"ProjectionType": "ALL"}
+        }]
+    })
+}
+
+/// A table with the GSI `byG`, and `count` items whose `v` is `{name} {i}`.
+fn gsi_table(name: &str, count: usize) -> OldTable {
+    let items = (0..count)
+        .map(|i| json!({"pk": {"S": format!("k{i}")}, "g": {"S": "x"}, "v": {"S": format!("{name} {i}")}}))
+        .collect();
+    OldTable::new(request(name, by_g()), items)
+}
+
+fn create(db: &Database, name: &str) {
+    db.create_table(from(request(name, by_g()))).unwrap();
+}
+
+fn put(db: &Database, table: &str, pk: &str, v: &str) -> crate::Result<()> {
+    let item = json!({"pk": {"S": pk}, "g": {"S": "x"}, "v": {"S": v}});
+    db.put_item(from(json!({"TableName": table, "Item": item})))
+        .map(|_| ())
+}
+
+fn get_v(db: &Database, table: &str, pk: &str) -> crate::Result<Option<String>> {
+    db.get_item(from(json!({"TableName": table, "Key": {"pk": {"S": pk}}})))
+        .map(|res| {
+            serde_json::to_value(res).unwrap()["Item"]["v"]["S"]
+                .as_str()
+                .map(str::to_string)
+        })
+}
+
+fn values<T: serde::Serialize>(items: Option<Vec<T>>) -> Vec<String> {
+    let mut out: Vec<String> = items
+        .unwrap_or_default()
+        .iter()
+        .map(|item| {
+            serde_json::to_value(item).unwrap()["v"]["S"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string()
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+fn scan_v(db: &Database, table: &str) -> Vec<String> {
+    values(db.scan(from(json!({"TableName": table}))).unwrap().items)
+}
+
+fn query_index(db: &Database, table: &str, index: &str, attr: &str, value: &str) -> Vec<Value> {
+    let req = json!({
+        "TableName": table,
+        "IndexName": index,
+        "KeyConditionExpression": "#a = :v",
+        "ExpressionAttributeNames": {"#a": attr},
+        "ExpressionAttributeValues": {":v": {"S": value}}
+    });
+    let items = db.query(from(req)).unwrap().items.unwrap_or_default();
+    let mut items: Vec<Value> = items
+        .iter()
+        .map(|item| serde_json::to_value(item).unwrap())
+        .collect();
+    items.sort_by_key(|item| item["pk"]["S"].as_str().unwrap().to_string());
+    items
+}
+
+fn query_g(db: &Database, table: &str) -> Vec<String> {
+    let mut out: Vec<String> = query_index(db, table, "byG", "g", "x")
+        .iter()
+        .map(|item| item["v"]["S"].as_str().unwrap().to_string())
+        .collect();
+    out.sort();
+    out
+}
+
+fn delete(db: &Database, table: &str) {
+    db.delete_table(from(json!({"TableName": table}))).unwrap();
+}
+
+#[test]
+fn a_pre_19_users_beside_a_new_users_each_keep_their_own_items() {
+    let (_dir, path) = temp_path();
+    write_pre_19_file(&path, 12, &[gsi_table("Users", 3)]);
+    let db = Database::new(&path).unwrap();
+    create(&db, "users");
+    put(&db, "users", "k0", "lower").unwrap();
+
+    assert_eq!(scan_v(&db, "Users"), ["Users 0", "Users 1", "Users 2"]);
+    assert_eq!(scan_v(&db, "users"), ["lower"]);
+    assert_eq!(query_g(&db, "Users"), ["Users 0", "Users 1", "Users 2"]);
+    assert_eq!(query_g(&db, "users"), ["lower"]);
+    assert_eq!(
+        get_v(&db, "Users", "k0").unwrap().as_deref(),
+        Some("Users 0")
+    );
+    drop(db);
+
+    assert_eq!(stored_names(&path, "Users"), (None, None));
+    assert_eq!(
+        stored_names(&path, "users").0,
+        Some(encoded_table_name("users"))
+    );
+    let tables = sqlite_tables(&path);
+    assert!(tables.contains("Users") && tables.contains("Users::gsi::byG"));
+    assert_eq!(assert_physical_names_hold(&path), 4);
+}
+
+#[test]
+fn a_pre_19_table_deleted_and_recreated_gets_an_encoded_name() {
+    let (_dir, path) = temp_path();
+    write_pre_19_file(&path, 12, &[gsi_table("Users", 3)]);
+    let db = Database::new(&path).unwrap();
+    delete(&db, "Users");
+    create(&db, "Users");
+    assert!(scan_v(&db, "Users").is_empty());
+    put(&db, "Users", "k0", "new").unwrap();
+    assert_eq!(query_g(&db, "Users"), ["new"]);
+    drop(db);
+
+    assert_eq!(
+        stored_names(&path, "Users").0,
+        Some(encoded_table_name("Users"))
+    );
+    let tables = sqlite_tables(&path);
+    assert!(!tables.contains("Users"), "{tables:?}");
+    assert!(!tables.contains("Users::gsi::byG"), "{tables:?}");
+    assert_eq!(assert_physical_names_hold(&path), 2);
+}
+
+#[test]
+fn a_gsi_added_to_a_pre_19_table_gets_an_encoded_name() {
+    let (_dir, path) = temp_path();
+    write_pre_19_file(&path, 12, &[gsi_table("Users", 3)]);
+    let db = Database::new(&path).unwrap();
+    db.update_table(from(json!({
+        "TableName": "Users",
+        "AttributeDefinitions": [{"AttributeName": "v", "AttributeType": "S"}],
+        "GlobalSecondaryIndexUpdates": [{"Create": {
+            "IndexName": "byV",
+            "KeySchema": [{"AttributeName": "v", "KeyType": "HASH"}],
+            "Projection": {"ProjectionType": "KEYS_ONLY"}
+        }}]
+    })))
+    .unwrap();
+    let added = encoded_index_name("Users", IndexKind::Gsi, "byV");
+    assert_eq!(
+        index_tables(&path, "Users"),
+        [("gsi:byV".to_string(), added.clone())].into()
+    );
+    // Backfilled from the base table, and kept up to date.
+    assert_eq!(query_index(&db, "Users", "byV", "v", "Users 1").len(), 1);
+    put(&db, "Users", "k9", "new").unwrap();
+    assert_eq!(
+        query_index(&db, "Users", "byV", "v", "new"),
+        [json!({"pk": {"S": "k9"}, "v": {"S": "new"}})]
+    );
+    assert_eq!(query_g(&db, "Users").len(), 4);
+
+    db.update_table(from(json!({
+        "TableName": "Users",
+        "GlobalSecondaryIndexUpdates": [{"Delete": {"IndexName": "byV"}}]
+    })))
+    .unwrap();
+    assert!(index_tables(&path, "Users").is_empty());
+    assert!(!sqlite_tables(&path).contains(&added));
+    assert_eq!(query_g(&db, "Users").len(), 4);
+    drop(db);
+    assert_eq!(stored_names(&path, "Users").0, None);
+    assert_eq!(assert_physical_names_hold(&path), 2);
+}
+
+/// A `users` a CreateTable before 1.8.1 left half made beside `Users`: its
+/// writes went to `Users`. Once the open gives it tables of its own, it reads
+/// empty, and nothing done to it reaches `Users`.
+#[test]
+fn a_half_created_table_reads_its_own_empty_tables_not_its_twins() {
+    let (_dir, path) = temp_path();
+    write_pre_19_file(&path, 12, &[gsi_table("Users", 3), gsi_table("users", 2)]);
+    let db = Database::new(&path).unwrap();
+
+    assert_eq!(get_v(&db, "users", "k0").unwrap(), None);
+    assert!(scan_v(&db, "users").is_empty());
+    assert!(query_g(&db, "users").is_empty());
+    // Both wrote keys k0 and k1 to the one SQLite table, so it holds three
+    // items.
+    let users = scan_v(&db, "Users");
+    assert_eq!(users.len(), 3);
+
+    put(&db, "users", "k0", "lower").unwrap();
+    assert_eq!(scan_v(&db, "users"), ["lower"]);
+    assert_eq!(scan_v(&db, "Users"), users);
+    delete(&db, "users");
+    assert_eq!(scan_v(&db, "Users"), users);
+    assert_eq!(query_g(&db, "Users"), users);
+}
+
+/// Two GSIs whose names differ only in case shared one table before 1.8.1.
+/// The open gives each a table of its own and drops the shared one, and
+/// every write after that reaches both, each with its own projection.
+#[test]
+fn writes_reach_both_case_only_gsis_that_once_shared_a_table() {
+    let (_dir, path) = temp_path();
+    let definitions = json!({
+        "AttributeDefinitions": [
+            {"AttributeName": "pk", "AttributeType": "S"},
+            {"AttributeName": "g", "AttributeType": "S"},
+            {"AttributeName": "h", "AttributeType": "S"}
+        ],
+        "GlobalSecondaryIndexes": [
+            {
+                "IndexName": "byG",
+                "KeySchema": [{"AttributeName": "g", "KeyType": "HASH"}],
+                "Projection": {"ProjectionType": "ALL"}
+            },
+            {
+                "IndexName": "BYG",
+                "KeySchema": [{"AttributeName": "h", "KeyType": "HASH"}],
+                "Projection": {"ProjectionType": "KEYS_ONLY"}
+            }
+        ]
+    });
+    let items = (0..6)
+        .map(|i| {
+            json!({
+                "pk": {"S": format!("k{i}")},
+                "g": {"S": format!("g{}", i % 2)},
+                "h": {"S": format!("h{}", i % 3)},
+                "v": {"S": format!("old {i}")}
+            })
+        })
+        .collect();
+    write_pre_19_file(
+        &path,
+        12,
+        &[OldTable::new(request("Tbl", definitions), items)],
+    );
+    let db = Database::new(&path).unwrap();
+    assert!(!sqlite_tables(&path).contains("Tbl::gsi::byG"));
+
+    let item = json!({"pk": {"S": "k9"}, "g": {"S": "g1"}, "h": {"S": "h2"}, "v": {"S": "new"}});
+    db.put_item(from(json!({"TableName": "Tbl", "Item": item.clone()})))
+        .unwrap();
+    let by_g = query_index(&db, "Tbl", "byG", "g", "g1");
+    assert_eq!(by_g.len(), 4);
+    assert_eq!(by_g[3], item);
+    let by_h = query_index(&db, "Tbl", "BYG", "h", "h2");
+    assert_eq!(by_h.len(), 3);
+    assert_eq!(by_h[2], json!({"pk": {"S": "k9"}, "h": {"S": "h2"}}));
+
+    // An update moving the item between partitions moves both entries.
+    db.update_item(from(json!({
+        "TableName": "Tbl",
+        "Key": {"pk": {"S": "k9"}},
+        "UpdateExpression": "SET g = :g, h = :h",
+        "ExpressionAttributeValues": {":g": {"S": "g0"}, ":h": {"S": "h0"}}
+    })))
+    .unwrap();
+    assert_eq!(query_index(&db, "Tbl", "byG", "g", "g1").len(), 3);
+    assert_eq!(query_index(&db, "Tbl", "byG", "g", "g0").len(), 4);
+    assert_eq!(query_index(&db, "Tbl", "BYG", "h", "h2").len(), 2);
+    assert_eq!(query_index(&db, "Tbl", "BYG", "h", "h0").len(), 3);
+    db.delete_item(from(
+        json!({"TableName": "Tbl", "Key": {"pk": {"S": "k9"}}}),
+    ))
+    .unwrap();
+    assert_eq!(query_index(&db, "Tbl", "byG", "g", "g0").len(), 3);
+    assert_eq!(query_index(&db, "Tbl", "BYG", "h", "h0").len(), 2);
+}
+
+/// Another handle on the same file deletes and recreates a table these
+/// handles have cached, so the cached rows name a table that is gone. The next read or
+/// write through this handle misses, writing nothing, and the one after it
+/// reaches the new table.
+#[test]
+fn a_stale_cached_row_misses_rather_than_writing_elsewhere() {
+    let (_dir, path) = temp_path();
+    write_pre_19_file(&path, 12, &[gsi_table("Users", 3)]);
+    // One handle to read through and one to write through, since a miss on
+    // either forgets every row the handle has cached.
+    let reader = Database::new(&path).unwrap();
+    let writer = Database::new(&path).unwrap();
+    assert_eq!(scan_v(&reader, "Users").len(), 3);
+    assert_eq!(scan_v(&writer, "Users").len(), 3);
+
+    let other = Database::new(&path).unwrap();
+    delete(&other, "Users");
+    create(&other, "Users");
+
+    let error = get_v(&reader, "Users", "k0").unwrap_err();
+    assert!(
+        matches!(error, crate::DynoxideError::ResourceNotFoundException(_)),
+        "{error:?}"
+    );
+    assert_eq!(get_v(&reader, "Users", "k0").unwrap(), None);
+
+    let error = put(&writer, "Users", "k0", "through the writer").unwrap_err();
+    assert!(
+        matches!(error, crate::DynoxideError::ResourceNotFoundException(_)),
+        "{error:?}"
+    );
+    assert!(scan_v(&other, "Users").is_empty());
+    put(&writer, "Users", "k0", "through the writer").unwrap();
+    assert_eq!(scan_v(&other, "Users"), ["through the writer"]);
+    assert_eq!(query_g(&other, "Users"), ["through the writer"]);
+}
+
+/// A handle opened read-only on a file below schema version 13 selects NULL
+/// for the columns that file lacks. Once another handle brings the file up to
+/// date and creates `users` beside `Users`, this handle reads `users` from its
+/// own table, not from `Users`'.
+#[cfg(unix)]
+#[test]
+fn a_read_only_handle_follows_names_recorded_after_it_opened() {
+    use std::os::unix::fs::PermissionsExt;
+    let set_mode = |path: &str, mode: u32| {
+        if std::path::Path::new(path).exists() {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+        }
+    };
+    let (_dir, path) = temp_path();
+    write_pre_19_file(&path, 12, &[gsi_table("Users", 3)]);
+    set_mode(&path, 0o444);
+    let reader = Database::new(&path).unwrap();
+    assert_eq!(
+        get_v(&reader, "Users", "k0").unwrap().as_deref(),
+        Some("Users 0")
+    );
+
+    for file in [path.clone(), format!("{path}-wal"), format!("{path}-shm")] {
+        set_mode(&file, 0o644);
+    }
+    let writer = Database::new(&path).unwrap();
+    create(&writer, "users");
+    put(&writer, "users", "k0", "lower").unwrap();
+
+    assert_eq!(
+        get_v(&reader, "users", "k0").unwrap().as_deref(),
+        Some("lower")
+    );
+    assert_eq!(scan_v(&reader, "users"), ["lower"]);
+    assert_eq!(query_g(&reader, "users"), ["lower"]);
+    assert_eq!(
+        get_v(&reader, "Users", "k0").unwrap().as_deref(),
+        Some("Users 0")
+    );
+    let stats = reader.table_stats().unwrap();
+    let counts: Vec<_> = stats
+        .iter()
+        .map(|s| (s.table_name.as_str(), s.item_count))
+        .collect();
+    assert_eq!(counts, [("Users", 3), ("users", 1)]);
+}
+
+/// A row a 1.8.x process adds to a file at schema version 13, which it
+/// should refuse, has NULL in both columns and a table under its own name,
+/// and is read under that name.
+#[test]
+fn a_row_with_no_stored_names_is_read_under_its_own_name() {
+    let (_dir, path) = temp_path();
+    write_pre_19_file(&path, 12, &[gsi_table("Old", 2)]);
+    drop(Database::new(&path).unwrap());
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.execute_batch(&format!(
+        "INSERT INTO _tables (table_name, key_schema, attribute_definitions, gsi_definitions, \
+         created_at, table_id) SELECT 'Late', key_schema, attribute_definitions, gsi_definitions, \
+         created_at, 'id-late' FROM _tables WHERE table_name = 'Old';
+         CREATE TABLE \"Late\" AS SELECT * FROM \"Old\";
+         CREATE TABLE \"{gsi}\" AS SELECT * FROM \"{old_gsi}\";",
+        gsi = pre_19_index_name("Late", IndexKind::Gsi, "byG"),
+        old_gsi = pre_19_index_name("Old", IndexKind::Gsi, "byG"),
+    ))
+    .unwrap();
+    drop(conn);
+    let db = Database::new(&path).unwrap();
+    assert_eq!(scan_v(&db, "Late"), ["Old 0", "Old 1"]);
+    assert_eq!(query_g(&db, "Late"), ["Old 0", "Old 1"]);
+}

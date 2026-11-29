@@ -415,7 +415,7 @@ async fn execute_inner<S: StorageBackend>(
         helpers::with_write_transaction(storage, async {
             // Evaluate ConditionExpression against existing item
             if let Some(ref cond_expr) = request.condition_expression {
-                let existing_json = storage.get_item(&request.table_name, &pk, &sk).await?;
+                let existing_json = storage.get_item(meta.data_table(), &pk, &sk).await?;
                 let existing_item: HashMap<String, AttributeValue> = existing_json
                     .as_ref()
                     .and_then(|j| serde_json::from_str(j).ok())
@@ -446,7 +446,7 @@ async fn execute_inner<S: StorageBackend>(
             tracker.check_unused()?;
 
             // Delete item (returns old item_json)
-            let old_json = storage.delete_item(&request.table_name, &pk, &sk).await?;
+            let old_json = storage.delete_item(meta.data_table(), &pk, &sk).await?;
 
             // Parse the old item once, here, for the index capacity delta, the
             // stream record and the response.
@@ -454,7 +454,7 @@ async fn execute_inner<S: StorageBackend>(
                 old_json.as_ref().and_then(|j| serde_json::from_str(j).ok());
 
             let target = super::gsi::IndexWrite {
-                table_name: &request.table_name,
+                meta: &meta,
                 pk: &pk,
                 sk: &sk,
                 pk_attr: &key_schema.partition_key,
@@ -498,7 +498,6 @@ async fn execute_inner<S: StorageBackend>(
     let item_collection_metrics = helpers::build_item_collection_metrics(
         storage,
         &meta,
-        &request.table_name,
         &pk,
         &key_schema.partition_key,
         pk_value
@@ -571,7 +570,14 @@ mod tests {
         seed_two_gsi_table_with_item(&storage);
 
         // Break the second GSI's fan-out by dropping its physical table.
-        storage.drop_gsi_table("Orders", "PriorityIndex").unwrap();
+        let meta = storage.get_table_metadata("Orders").unwrap().unwrap();
+        storage
+            .drop_gsi_table(
+                &meta
+                    .index_table(crate::storage_backend::IndexKind::Gsi, "PriorityIndex")
+                    .unwrap(),
+            )
+            .unwrap();
 
         let del = serde_json::from_value(serde_json::json!({
             "TableName": "Orders",
@@ -585,9 +591,11 @@ mod tests {
         );
 
         // The base delete must roll back: the item is still present.
-        let count =
-            pollster::block_on(<Storage as StorageBackend>::count_items(&storage, "Orders"))
-                .unwrap();
+        let count = pollster::block_on(<Storage as StorageBackend>::count_items(
+            &storage,
+            meta.data_table(),
+        ))
+        .unwrap();
         assert_eq!(count, 1, "base delete must roll back when fan-out fails");
     }
 }

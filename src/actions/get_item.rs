@@ -209,7 +209,7 @@ pub async fn execute<S: StorageBackend>(
     let (pk, sk) = helpers::extract_key_strings(&request.key, &key_schema)?;
 
     // Fetch item
-    let item_json = storage.get_item(&request.table_name, &pk, &sk).await?;
+    let item_json = storage.get_item(meta.data_table(), &pk, &sk).await?;
     let item: Option<HashMap<String, AttributeValue>> =
         item_json.and_then(|json| serde_json::from_str::<Item>(&json).ok());
 

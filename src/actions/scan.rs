@@ -1,7 +1,7 @@
 use crate::actions::helpers;
 use crate::errors::{DynoxideError, Result};
 use crate::expressions;
-use crate::storage_backend::StorageBackend;
+use crate::storage_backend::{IndexKind, StorageBackend};
 use crate::types::{AttributeValue, Item};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -747,17 +747,15 @@ pub async fn execute<S: StorageBackend>(
     let rows = if let Some(ref index_name) = request.index_name {
         if is_lsi {
             storage
-                .scan_lsi_items(&request.table_name, index_name, &scan_params)
+                .scan_lsi_items(&meta.index_table(IndexKind::Lsi, index_name)?, &scan_params)
                 .await?
         } else {
             storage
-                .scan_gsi_items(&request.table_name, index_name, &scan_params)
+                .scan_gsi_items(&meta.index_table(IndexKind::Gsi, index_name)?, &scan_params)
                 .await?
         }
     } else {
-        storage
-            .scan_items(&request.table_name, &scan_params)
-            .await?
+        storage.scan_items(meta.data_table(), &scan_params).await?
     };
 
     // Parse filter expression if present

@@ -539,7 +539,7 @@ pub async fn execute<S: StorageBackend>(
             // TODO: validation must precede this call -- if reaching this line, caller has already validated keys.
             let (pk, sk) = helpers::extract_key_strings(key, &key_schema)?;
 
-            if let Some(item_json) = storage.get_item(table_name, &pk, &sk).await? {
+            if let Some(item_json) = storage.get_item(meta.data_table(), &pk, &sk).await? {
                 let item: Item = serde_json::from_str(&item_json).map_err(|e| {
                     DynoxideError::InternalServerError(format!("Bad item JSON: {e}"))
                 })?;

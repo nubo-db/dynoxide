@@ -24,6 +24,7 @@
 
 pub mod clock;
 pub mod error;
+pub mod names;
 // Internal: the shared SQL contract between the rusqlite and wasm backends.
 // `pub` only because both backend modules consume it across the cfg split; it
 // is not a stable API, hence `#[doc(hidden)]`.
@@ -55,6 +56,7 @@ pub use clock::{Clock, ManualClock, SystemClock};
 pub use error::BackendError;
 #[cfg(any(feature = "native-sqlite", feature = "_has-encryption"))]
 pub use error::from_rusqlite;
+pub use names::{DataTable, IndexKind, IndexTable};
 #[doc(hidden)]
 pub use sql_builders::SqlParam;
 #[cfg(feature = "wasm-sqlite")]
@@ -168,15 +170,13 @@ pub struct VectorCandidateRow {
 pub enum IndexWriteOp {
     /// Remove this base key's entry from a GSI table.
     DeleteGsi {
-        table_name: String,
-        index_name: String,
+        index: IndexTable<'static>,
         table_pk: String,
         table_sk: String,
     },
     /// Insert (or replace) this item's projected entry into a GSI table.
     InsertGsi {
-        table_name: String,
-        index_name: String,
+        index: IndexTable<'static>,
         gsi_pk: String,
         gsi_sk: String,
         table_pk: String,
@@ -185,15 +185,13 @@ pub enum IndexWriteOp {
     },
     /// Remove this base key's entry from an LSI table.
     DeleteLsi {
-        table_name: String,
-        index_name: String,
+        index: IndexTable<'static>,
         base_pk: String,
         base_sk: String,
     },
     /// Insert (or replace) this item's projected entry into an LSI table.
     InsertLsi {
-        table_name: String,
-        index_name: String,
+        index: IndexTable<'static>,
         pk: String,
         sk: String,
         base_pk: String,
@@ -202,8 +200,7 @@ pub enum IndexWriteOp {
     },
     /// Remove this base key's row from a vector index shadow table.
     DeleteVector {
-        table_name: String,
-        index_name: String,
+        index: IndexTable<'static>,
         table_pk: String,
         table_sk: String,
     },
@@ -214,8 +211,7 @@ pub enum IndexWriteOp {
     /// a fan-out pays for the largest variant, and the size should stay
     /// pinned by `InsertGsi` (see the size test below).
     InsertVector {
-        table_name: String,
-        index_name: String,
+        index: IndexTable<'static>,
         row: Box<VectorItemRow>,
     },
 }
@@ -391,7 +387,7 @@ pub trait StorageBackend: private::Sealed {
     /// case: a listed table's data table, or one of its index tables
     /// (`<table>::gsi::<index>` and the like). A file an earlier release
     /// damaged can list a table that lacks either.
-    async fn data_table_exists(&self, table_name: &str) -> Result<bool, BackendError>;
+    async fn data_table_exists(&self, table: DataTable<'_>) -> Result<bool, BackendError>;
 
     /// The name of every table SQLite holds, as stored, its own included.
     #[doc(hidden)]
@@ -424,49 +420,27 @@ pub trait StorageBackend: private::Sealed {
     #[doc(hidden)]
     async fn reload_metadata_columns(&self) -> Result<(), BackendError>;
 
-    /// Whether a new table can't be stored under `table_name`: SQLite holds a
-    /// table of that name ignoring case, the name starts `sqlite_`, or a table
-    /// is listed under it in another case.
-    #[doc(hidden)]
-    async fn table_name_taken(&self, table_name: &str) -> Result<bool, BackendError>;
-
     // -----------------------------------------------------------------------
     // Dynamic data tables (DDL)
     // -----------------------------------------------------------------------
 
-    async fn create_data_table(&self, table_name: &str) -> Result<(), BackendError>;
+    async fn create_data_table(&self, table: DataTable<'_>) -> Result<(), BackendError>;
 
-    async fn drop_data_table(&self, table_name: &str) -> Result<(), BackendError>;
+    async fn drop_data_table(&self, table: DataTable<'_>) -> Result<(), BackendError>;
 
-    async fn create_gsi_table(
-        &self,
-        table_name: &str,
-        index_name: &str,
-    ) -> Result<(), BackendError>;
+    async fn create_gsi_table(&self, index: &IndexTable<'_>) -> Result<(), BackendError>;
 
-    async fn drop_gsi_table(&self, table_name: &str, index_name: &str) -> Result<(), BackendError>;
+    async fn drop_gsi_table(&self, index: &IndexTable<'_>) -> Result<(), BackendError>;
 
-    async fn create_lsi_table(
-        &self,
-        table_name: &str,
-        index_name: &str,
-    ) -> Result<(), BackendError>;
+    async fn create_lsi_table(&self, index: &IndexTable<'_>) -> Result<(), BackendError>;
 
-    async fn drop_lsi_table(&self, table_name: &str, index_name: &str) -> Result<(), BackendError>;
+    async fn drop_lsi_table(&self, index: &IndexTable<'_>) -> Result<(), BackendError>;
 
     /// Create the physical shadow table for a vector index.
-    async fn create_vector_table(
-        &self,
-        table_name: &str,
-        index_name: &str,
-    ) -> Result<(), BackendError>;
+    async fn create_vector_table(&self, index: &IndexTable<'_>) -> Result<(), BackendError>;
 
     /// Drop the physical shadow table for a vector index, if it exists.
-    async fn drop_vector_table(
-        &self,
-        table_name: &str,
-        index_name: &str,
-    ) -> Result<(), BackendError>;
+    async fn drop_vector_table(&self, index: &IndexTable<'_>) -> Result<(), BackendError>;
 
     /// Bulk-insert many rows into one vector shadow table.
     ///
@@ -477,8 +451,7 @@ pub trait StorageBackend: private::Sealed {
     /// for live-write maintenance.
     async fn insert_vector_items(
         &self,
-        table_name: &str,
-        index_name: &str,
+        index: &IndexTable<'_>,
         rows: &[VectorItemRow],
     ) -> Result<(), BackendError>;
 
@@ -487,8 +460,7 @@ pub trait StorageBackend: private::Sealed {
     /// [`delete_gsi_item`](Self::delete_gsi_item).
     async fn delete_vector_item(
         &self,
-        table_name: &str,
-        index_name: &str,
+        index: &IndexTable<'_>,
         table_pk: &str,
         table_sk: &str,
     ) -> Result<(), BackendError>;
@@ -499,8 +471,7 @@ pub trait StorageBackend: private::Sealed {
     /// primary key so equal scores tie-break deterministically.
     async fn query_vector_candidates(
         &self,
-        table_name: &str,
-        index_name: &str,
+        index: &IndexTable<'_>,
         hash_value: Option<&str>,
     ) -> Result<Vec<VectorCandidateRow>, BackendError>;
 
@@ -514,8 +485,7 @@ pub trait StorageBackend: private::Sealed {
     /// omitted rather than erroring.
     async fn vector_items_for_keys(
         &self,
-        table_name: &str,
-        index_name: &str,
+        index: &IndexTable<'_>,
         keys: &[(String, String)],
     ) -> Result<Vec<(String, String, String)>, BackendError>;
 
@@ -526,8 +496,7 @@ pub trait StorageBackend: private::Sealed {
     #[allow(clippy::too_many_arguments)]
     async fn insert_gsi_item(
         &self,
-        table_name: &str,
-        index_name: &str,
+        index: &IndexTable<'_>,
         gsi_pk: &str,
         gsi_sk: &str,
         table_pk: &str,
@@ -543,31 +512,27 @@ pub trait StorageBackend: private::Sealed {
     /// covers single writes during normal fan-out.
     async fn insert_gsi_items(
         &self,
-        table_name: &str,
-        index_name: &str,
+        index: &IndexTable<'_>,
         rows: &[GsiItemRow],
     ) -> Result<(), BackendError>;
 
     async fn delete_gsi_item(
         &self,
-        table_name: &str,
-        index_name: &str,
+        index: &IndexTable<'_>,
         table_pk: &str,
         table_sk: &str,
     ) -> Result<(), BackendError>;
 
     async fn query_gsi_items(
         &self,
-        table_name: &str,
-        index_name: &str,
+        index: &IndexTable<'_>,
         gsi_pk: &str,
         params: &QueryParams<'_>,
     ) -> Result<Vec<(String, String, String)>, BackendError>;
 
     async fn scan_gsi_items(
         &self,
-        table_name: &str,
-        index_name: &str,
+        index: &IndexTable<'_>,
         params: &ScanParams<'_>,
     ) -> Result<Vec<(String, String, String)>, BackendError>;
 
@@ -578,8 +543,7 @@ pub trait StorageBackend: private::Sealed {
     #[allow(clippy::too_many_arguments)]
     async fn insert_lsi_item(
         &self,
-        table_name: &str,
-        index_name: &str,
+        index: &IndexTable<'_>,
         pk: &str,
         sk: &str,
         base_pk: &str,
@@ -589,24 +553,21 @@ pub trait StorageBackend: private::Sealed {
 
     async fn delete_lsi_item(
         &self,
-        table_name: &str,
-        index_name: &str,
+        index: &IndexTable<'_>,
         base_pk: &str,
         base_sk: &str,
     ) -> Result<(), BackendError>;
 
     async fn query_lsi_items(
         &self,
-        table_name: &str,
-        index_name: &str,
+        index: &IndexTable<'_>,
         pk: &str,
         params: &QueryParams<'_>,
     ) -> Result<Vec<(String, String, String)>, BackendError>;
 
     async fn scan_lsi_items(
         &self,
-        table_name: &str,
-        index_name: &str,
+        index: &IndexTable<'_>,
         params: &ScanParams<'_>,
     ) -> Result<Vec<(String, String, String)>, BackendError>;
 
@@ -630,74 +591,54 @@ pub trait StorageBackend: private::Sealed {
         for op in ops {
             match op {
                 IndexWriteOp::DeleteGsi {
-                    table_name,
-                    index_name,
+                    index,
                     table_pk,
                     table_sk,
                 } => {
-                    self.delete_gsi_item(table_name, index_name, table_pk, table_sk)
-                        .await?;
+                    self.delete_gsi_item(index, table_pk, table_sk).await?;
                 }
                 IndexWriteOp::InsertGsi {
-                    table_name,
-                    index_name,
+                    index,
                     gsi_pk,
                     gsi_sk,
                     table_pk,
                     table_sk,
                     item_json,
                 } => {
-                    self.insert_gsi_item(
-                        table_name, index_name, gsi_pk, gsi_sk, table_pk, table_sk, item_json,
-                    )
-                    .await?;
+                    self.insert_gsi_item(index, gsi_pk, gsi_sk, table_pk, table_sk, item_json)
+                        .await?;
                 }
                 IndexWriteOp::DeleteLsi {
-                    table_name,
-                    index_name,
+                    index,
                     base_pk,
                     base_sk,
                 } => {
-                    self.delete_lsi_item(table_name, index_name, base_pk, base_sk)
-                        .await?;
+                    self.delete_lsi_item(index, base_pk, base_sk).await?;
                 }
                 IndexWriteOp::InsertLsi {
-                    table_name,
-                    index_name,
+                    index,
                     pk,
                     sk,
                     base_pk,
                     base_sk,
                     item_json,
                 } => {
-                    self.insert_lsi_item(
-                        table_name, index_name, pk, sk, base_pk, base_sk, item_json,
-                    )
-                    .await?;
+                    self.insert_lsi_item(index, pk, sk, base_pk, base_sk, item_json)
+                        .await?;
                 }
                 IndexWriteOp::DeleteVector {
-                    table_name,
-                    index_name,
+                    index,
                     table_pk,
                     table_sk,
                 } => {
-                    self.delete_vector_item(table_name, index_name, table_pk, table_sk)
-                        .await?;
+                    self.delete_vector_item(index, table_pk, table_sk).await?;
                 }
-                IndexWriteOp::InsertVector {
-                    table_name,
-                    index_name,
-                    row,
-                } => {
+                IndexWriteOp::InsertVector { index, row } => {
                     // The batch-shaped insert with a one-row slice: no separate
                     // per-item method exists because the row struct already
                     // carries the full column set.
-                    self.insert_vector_items(
-                        table_name,
-                        index_name,
-                        std::slice::from_ref(row.as_ref()),
-                    )
-                    .await?;
+                    self.insert_vector_items(index, std::slice::from_ref(row.as_ref()))
+                        .await?;
                 }
             }
         }
@@ -738,7 +679,7 @@ pub trait StorageBackend: private::Sealed {
 
     async fn put_item(
         &self,
-        table_name: &str,
+        table: DataTable<'_>,
         pk: &str,
         sk: &str,
         item_json: &str,
@@ -748,7 +689,7 @@ pub trait StorageBackend: private::Sealed {
     #[allow(clippy::too_many_arguments)]
     async fn put_item_with_hash(
         &self,
-        table_name: &str,
+        table: DataTable<'_>,
         pk: &str,
         sk: &str,
         item_json: &str,
@@ -765,51 +706,51 @@ pub trait StorageBackend: private::Sealed {
     /// [`put_item_with_hash`](Self::put_item_with_hash).
     async fn put_base_items(
         &self,
-        table_name: &str,
+        table: DataTable<'_>,
         rows: &[BaseItemRow],
     ) -> Result<(), BackendError>;
 
     async fn get_item(
         &self,
-        table_name: &str,
+        table: DataTable<'_>,
         pk: &str,
         sk: &str,
     ) -> Result<Option<String>, BackendError>;
 
-    async fn get_partition_size(&self, table_name: &str, pk: &str) -> Result<i64, BackendError>;
+    async fn get_partition_size(&self, table: DataTable<'_>, pk: &str)
+    -> Result<i64, BackendError>;
 
     async fn get_lsi_partition_size(
         &self,
-        table_name: &str,
-        index_name: &str,
+        index: &IndexTable<'_>,
         pk: &str,
     ) -> Result<i64, BackendError>;
 
     async fn delete_item(
         &self,
-        table_name: &str,
+        table: DataTable<'_>,
         pk: &str,
         sk: &str,
     ) -> Result<Option<String>, BackendError>;
 
     async fn query_items(
         &self,
-        table_name: &str,
+        table: DataTable<'_>,
         pk: &str,
         params: &QueryParams<'_>,
     ) -> Result<Vec<(String, String, String)>, BackendError>;
 
     async fn scan_items(
         &self,
-        table_name: &str,
+        table: DataTable<'_>,
         params: &ScanParams<'_>,
     ) -> Result<Vec<(String, String, String)>, BackendError>;
 
-    async fn count_items(&self, table_name: &str) -> Result<i64, BackendError>;
+    async fn count_items(&self, table: DataTable<'_>) -> Result<i64, BackendError>;
 
     /// The number of items in a data table and the sum of their stored
     /// `item_size`, which is the DynamoDB item size each write computed.
-    async fn item_count_and_size(&self, table_name: &str) -> Result<(i64, i64), BackendError>;
+    async fn item_count_and_size(&self, table: DataTable<'_>) -> Result<(i64, i64), BackendError>;
 
     /// The number of entries in a GSI and the total of their projected item
     /// sizes: its `ItemCount` and `IndexSizeBytes`. `whole_items` is true for
@@ -818,16 +759,16 @@ pub trait StorageBackend: private::Sealed {
     /// entry's stored JSON.
     async fn gsi_item_count_and_size(
         &self,
-        table_name: &str,
-        index_name: &str,
+        table: DataTable<'_>,
+        index: &IndexTable<'_>,
         whole_items: bool,
     ) -> Result<(i64, i64), BackendError>;
 
     /// [`gsi_item_count_and_size`](Self::gsi_item_count_and_size) for an LSI.
     async fn lsi_item_count_and_size(
         &self,
-        table_name: &str,
-        index_name: &str,
+        table: DataTable<'_>,
+        index: &IndexTable<'_>,
         whole_items: bool,
     ) -> Result<(i64, i64), BackendError>;
 
@@ -835,15 +776,14 @@ pub trait StorageBackend: private::Sealed {
     /// billable sizes: its `ItemCount` and `IndexSizeBytes`.
     async fn vector_item_count_and_size(
         &self,
-        table_name: &str,
-        index_name: &str,
+        index: &IndexTable<'_>,
     ) -> Result<(i64, i64), BackendError>;
 
     /// Rewrite the stored `item_size` of the given rows, each a
     /// `(pk, sk, item_size)`, leaving the rows otherwise unchanged.
     async fn set_item_sizes(
         &self,
-        table_name: &str,
+        table: DataTable<'_>,
         sizes: &[(String, String, usize)],
     ) -> Result<(), BackendError>;
 
@@ -856,7 +796,7 @@ pub trait StorageBackend: private::Sealed {
     /// `limit` is 0.
     async fn fill_hash_prefixes(
         &self,
-        table_name: &str,
+        table: DataTable<'_>,
         fill: &[(String, String, String)],
         after: Option<i64>,
         limit: usize,
@@ -960,7 +900,7 @@ pub trait StorageBackend: private::Sealed {
 
     async fn touch_cached_at(
         &self,
-        table_name: &str,
+        table: DataTable<'_>,
         pk: &str,
         sk: &str,
         timestamp: f64,
@@ -968,7 +908,7 @@ pub trait StorageBackend: private::Sealed {
 
     async fn get_lru_items(
         &self,
-        table_name: &str,
+        table: DataTable<'_>,
         limit: usize,
     ) -> Result<Vec<(String, String, i64)>, BackendError>;
 }

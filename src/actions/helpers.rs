@@ -319,11 +319,15 @@ fn validate_item_keys_inner(
     Ok(())
 }
 
-/// A secondary-index key attribute and its declared scalar type.
+/// A secondary-index key attribute, its declared scalar type and the side of
+/// the index key it sits on.
 struct IndexKeyEntry {
     index_name: String,
     attr: String,
     declared: ScalarAttributeType,
+    /// A sort key attribute, held to 1,024 bytes where a partition key
+    /// attribute is held to 2,048.
+    sort_key: bool,
 }
 
 /// How a present index key value is invalid for its declared type.
@@ -334,6 +338,11 @@ enum IndexKeyViolation {
     },
     EmptyString,
     EmptyBinary,
+    /// A value longer than a key of its kind can be.
+    TooLarge {
+        actual: usize,
+        max: usize,
+    },
 }
 
 impl IndexKeyViolation {
@@ -354,6 +363,13 @@ impl IndexKeyViolation {
                 "One or more parameter values are not valid. A value specified for a secondary \
                  index key is not supported. The AttributeValue for a key attribute cannot \
                  contain an empty binary value. IndexName: {index}, IndexKey: {attr}"
+            ),
+            // Captured on DynamoDB in eu-west-2, 2026-11-29, for a 2,049-byte
+            // partition key of a global secondary index, on BatchWriteItem
+            // and on UpdateItem.
+            IndexKeyViolation::TooLarge { actual, max } => format!(
+                "One or more parameter values were invalid: Size limit exceeded for Index Key \
+                 {attr} Actual Size: {actual} bytes Max Size: {max} bytes IndexName: {index}"
             ),
         }
     }
@@ -391,11 +407,14 @@ fn index_key_entries(meta: &TableMetadata) -> Result<Vec<IndexKeyEntry>> {
     // Every attribute of a multi-attribute GSI key is checked, in key-schema
     // order, partition key attributes first.
     for gsi in super::gsi::parse_gsi_defs(meta)? {
-        for attr in gsi.hash_attrs.iter().chain(&gsi.range_attrs) {
+        let hash = gsi.hash_attrs.iter().map(|attr| (attr, false));
+        let range = gsi.range_attrs.iter().map(|attr| (attr, true));
+        for (attr, sort_key) in hash.chain(range) {
             entries.push(IndexKeyEntry {
                 declared: declared(attr)?,
                 attr: attr.clone(),
                 index_name: gsi.index_name.clone(),
+                sort_key,
             });
         }
     }
@@ -407,18 +426,25 @@ fn index_key_entries(meta: &TableMetadata) -> Result<Vec<IndexKeyEntry>> {
                 declared: declared(&sk)?,
                 attr: sk,
                 index_name: lsi.index_name,
+                sort_key: true,
             });
         }
     }
     Ok(entries)
 }
 
-/// Classify a present index key value against its declared type, or `None` if valid.
+/// Classify a present index key value against its declared type and the size
+/// limit for its side of the key, or `None` if valid.
+///
+/// A value of the right type is held to the size a table key of the same kind
+/// is: 2,048 bytes for a partition key attribute and 1,024 for a sort key
+/// attribute. The length is already to hand, so the check costs a comparison.
 fn check_index_key_value(
     val: &AttributeValue,
     declared: &ScalarAttributeType,
+    sort_key: bool,
 ) -> Option<IndexKeyViolation> {
-    match (val, declared) {
+    let empty = match (val, declared) {
         (AttributeValue::S(s), ScalarAttributeType::S) => {
             s.is_empty().then_some(IndexKeyViolation::EmptyString)
         }
@@ -426,11 +452,22 @@ fn check_index_key_value(
         (AttributeValue::B(b), ScalarAttributeType::B) => {
             b.is_empty().then_some(IndexKeyViolation::EmptyBinary)
         }
-        _ => Some(IndexKeyViolation::TypeMismatch {
-            actual: val.type_name(),
-            expected: declared.clone(),
-        }),
-    }
+        _ => {
+            return Some(IndexKeyViolation::TypeMismatch {
+                actual: val.type_name(),
+                expected: declared.clone(),
+            });
+        }
+    };
+    empty.or_else(|| {
+        let max = if sort_key {
+            MAX_SORT_KEY_BYTES
+        } else {
+            MAX_PARTITION_KEY_BYTES
+        };
+        let actual = key_attribute_size(val);
+        (actual > max).then_some(IndexKeyViolation::TooLarge { actual, max })
+    })
 }
 
 /// AWS's message for an empty-string secondary-index key set by an update expression.
@@ -468,7 +505,7 @@ fn run_index_key_validation(
             // before sets were sorted holds the same set in another order.
             continue;
         }
-        if let Some(violation) = check_index_key_value(val, &entry.declared) {
+        if let Some(violation) = check_index_key_value(val, &entry.declared, entry.sort_key) {
             violations.push((entry.index_name.clone(), entry.attr.clone(), violation));
         }
     }
@@ -495,8 +532,9 @@ fn run_index_key_validation(
             };
             Err(DynoxideError::KeyEmptyValueValidation(msg))
         }
-        // TypeMismatch only: a wrong-type index key stays a plain ValidationException
-        // (a ValidationError cancellation reason inside a transaction).
+        // A wrong-type or oversized index key is a plain ValidationException (a
+        // ValidationError cancellation reason inside a transaction), in the
+        // same words whether a put or an update set it.
         other => Err(DynoxideError::ValidationException(
             other.message(&attr, &index),
         )),
@@ -694,6 +732,12 @@ fn validate_key_type_for_key_op(
     Ok(())
 }
 
+/// The most bytes a partition key value can hold, on a table or an index.
+pub(crate) const MAX_PARTITION_KEY_BYTES: usize = 2048;
+
+/// The most bytes a sort key value can hold, on a table or an index.
+pub(crate) const MAX_SORT_KEY_BYTES: usize = 1024;
+
 /// DynamoDB's refusal of a partition key value over 2,048 bytes, spelled as
 /// it spells it (no space before the figure).
 pub(crate) const HASH_KEY_TOO_LARGE: &str = "One or more parameter values were invalid: \
@@ -755,9 +799,9 @@ pub(crate) fn refuse_key_attribute_targets(
 /// 2,048 bytes for a partition key, over 1,024 for a sort key.
 pub(crate) fn key_size_refusal(value: &AttributeValue, sort_key: bool) -> Option<DynoxideError> {
     let (limit, message) = if sort_key {
-        (1024, RANGE_KEY_TOO_LARGE)
+        (MAX_SORT_KEY_BYTES, RANGE_KEY_TOO_LARGE)
     } else {
-        (2048, HASH_KEY_TOO_LARGE)
+        (MAX_PARTITION_KEY_BYTES, HASH_KEY_TOO_LARGE)
     };
     (key_attribute_size(value) > limit)
         .then(|| DynoxideError::ValidationException(message.to_string()))

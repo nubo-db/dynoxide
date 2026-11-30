@@ -854,6 +854,20 @@ The crate moves to `dynoxide-rs` 5.0.0: see Breaking (Rust API).
     parallel Scan of a local index, and a Scan resumed from an
     `ExclusiveStartKey`, are charged on the entries rounded once.
 
+- **A secondary index key value is held to the size of a table key.** A write
+  that set a global secondary index's partition key attribute to more than
+  2,048 bytes was accepted and the item stored. It is now refused with
+  `One or more parameter values were invalid: Size limit exceeded for Index
+  Key gpk Actual Size: 2049 bytes Max Size: 2048 bytes IndexName: gsi1`, and
+  nothing is written: a BatchWriteItem is refused whole. DynamoDB gave that
+  answer to BatchWriteItem and UpdateItem in eu-west-2 on 29 November 2026.
+  PutItem, a transaction's Put and Update (as a `ValidationError`
+  cancellation reason), a PartiQL INSERT and UPDATE and an import go through
+  the same check and get the same answer. A sort key attribute of a global or
+  local secondary index is held to 1,024 bytes in the same words, which is
+  the table sort key's limit applied to an index and not something captured.
+  An update that leaves an oversized value alone is not refused for it.
+
 ### Changed
 
 #### Breaking (Rust API)

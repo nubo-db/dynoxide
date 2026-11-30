@@ -2,7 +2,8 @@
 //!
 //! DynamoDB limits how often some settings can change and reports when some
 //! of them last did: a table's class can change twice in 30 days, and the
-//! table description carries the time of the last change. All of that has
+//! table description carries the time of the last class change and of the
+//! last switch to on-demand billing. All of that has
 //! to outlive the process, so it is stored with the database rather than held
 //! in memory the way [`pending_changes`](super::pending_changes) is.
 //!
@@ -45,6 +46,23 @@ pub(crate) struct SettingChanges {
         skip_serializing_if = "Vec::is_empty"
     )]
     table_class_changes: Vec<f64>,
+
+    /// Whether UpdateTable has ever moved the table from one billing mode to
+    /// the other.
+    #[serde(
+        rename = "BillingModeSwitched",
+        default,
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    billing_mode_switched: bool,
+
+    /// When UpdateTable last switched the table to on-demand billing.
+    #[serde(
+        rename = "LastUpdateToPayPerRequestDateTime",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    last_update_to_pay_per_request: Option<f64>,
 }
 
 impl SettingChanges {
@@ -104,6 +122,25 @@ impl SettingChanges {
     /// When the table's class last changed, if UpdateTable has changed it.
     pub(crate) fn table_class_last_update(&self) -> Option<f64> {
         self.table_class_changes.last().copied()
+    }
+
+    /// Record that UpdateTable moved the table to `billing_mode` from the
+    /// other mode at `now`.
+    pub(crate) fn record_billing_mode_switch(&mut self, billing_mode: &str, now: f64) {
+        self.billing_mode_switched = true;
+        if billing_mode == "PAY_PER_REQUEST" {
+            self.last_update_to_pay_per_request = Some(now);
+        }
+    }
+
+    /// Whether UpdateTable has ever switched the table's billing mode.
+    pub(crate) fn billing_mode_switched(&self) -> bool {
+        self.billing_mode_switched
+    }
+
+    /// When UpdateTable last switched the table to on-demand billing.
+    pub(crate) fn last_update_to_pay_per_request(&self) -> Option<f64> {
+        self.last_update_to_pay_per_request
     }
 }
 

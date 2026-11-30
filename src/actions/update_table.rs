@@ -1175,6 +1175,7 @@ pub async fn execute<S: StorageBackend>(
     }
 
     // All validation passed; perform mutations inside a single transaction.
+    let mut billing_mode_switches = false;
     helpers::with_write_transaction(storage, async {
         // The SQLite tables the table's indexes are stored in, read again from
         // `_tables` under the write lock and edited as indexes are added and
@@ -1374,7 +1375,6 @@ pub async fn execute<S: StorageBackend>(
         // class the table ends up in.
         if class_changes {
             changes.record_table_class_change(changed_at);
-            changes.store(storage, &request.table_name).await?;
         }
 
         // Handle on-demand throughput changes
@@ -1411,6 +1411,16 @@ pub async fn execute<S: StorageBackend>(
                     .clear_on_demand_throughput(&request.table_name)
                     .await?;
             }
+            // A request for the mode the table is already in switches
+            // nothing, and is not recorded as a switch: DynamoDB accepts one
+            // for on-demand, and what it then reports wasn't captured.
+            if billing_mode != current_billing_mode {
+                changes.record_billing_mode_switch(billing_mode, changed_at);
+                billing_mode_switches = true;
+            }
+        }
+        if class_changes || billing_mode_switches {
+            changes.store(storage, &request.table_name).await?;
         }
 
         // Handle stream specification changes

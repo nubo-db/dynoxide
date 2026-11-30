@@ -1869,6 +1869,14 @@ The next crate release is `dynoxide-rs` 5.0.0.
   class it gives the time of the last change as well, as eu-west-2 did on 29
   November 2026. A table still in the class it was created with has no
   `LastUpdateDateTime`.
+- **DescribeTable keeps `BillingModeSummary` after UpdateTable switches the
+  billing mode.** A table switched to `PROVISIONED` was described with no
+  summary, and one switched back to `PAY_PER_REQUEST` with no
+  `LastUpdateToPayPerRequestDateTime`. The first is now described with a
+  `BillingModeSummary` of `PROVISIONED`, and the second with the time of the
+  switch, as eu-west-2 answered on 29 November 2026. Tables that have never
+  been switched are described as before: no summary on a provisioned table,
+  and no time on an on-demand one. `TableThroughputModeSummary` is unchanged.
 - **An `EXISTS(SELECT ...)` statement works in ExecuteTransaction.** Every one
   was refused with `EXISTS can only be used in ExecuteTransaction write
   requests.` A statement such as `EXISTS(SELECT * FROM "t" WHERE pk = ? AND sk

@@ -343,7 +343,7 @@ pub(crate) fn table_id_of(meta: &crate::storage::TableMetadata) -> String {
 /// table reports while one is being created.
 ///
 /// `changes` is the table's stored record of when its settings last changed,
-/// which the table class summary reports from.
+/// which the billing mode and table class summaries report from.
 pub(crate) fn build_table_description(
     meta: &crate::storage::TableMetadata,
     item_count: Option<i64>,
@@ -613,9 +613,18 @@ pub(crate) fn build_table_description(
         item_count,
         table_size_bytes,
         provisioned_throughput,
+        // A table UpdateTable has switched to provisioned is described with
+        // its billing mode, and one switched back to on-demand with the time
+        // of that switch as well (eu-west-2, 29 November 2026). A table that
+        // has been provisioned since it was created is described without a
+        // summary, as before.
         billing_mode_summary: match billing_mode.as_deref() {
             Some("PAY_PER_REQUEST") => Some(BillingModeSummary {
                 billing_mode: "PAY_PER_REQUEST".to_string(),
+                last_update_to_pay_per_request_date_time: changes.last_update_to_pay_per_request(),
+            }),
+            _ if changes.billing_mode_switched() => Some(BillingModeSummary {
+                billing_mode: "PROVISIONED".to_string(),
                 last_update_to_pay_per_request_date_time: None,
             }),
             _ => None,

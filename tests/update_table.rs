@@ -1409,10 +1409,12 @@ fn test_switch_pay_per_request_to_provisioned() {
     // DescribeTable should reflect PROVISIONED with throughput values
     let desc_req = serde_json::from_value(json!({"TableName": "TestTable"})).unwrap();
     let desc_resp = db.describe_table(desc_req).unwrap();
-    // BillingModeSummary should be absent for PROVISIONED tables
-    assert!(
-        desc_resp.table.billing_mode_summary.is_none(),
-        "BillingModeSummary should be None for PROVISIONED tables"
+    // A table switched to PROVISIONED is described with its billing mode
+    // (eu-west-2, 29 November 2026). This used to expect no summary.
+    let summary = desc_resp.table.billing_mode_summary.as_ref();
+    assert_eq!(
+        summary.map(|s| s.billing_mode.as_str()),
+        Some("PROVISIONED")
     );
     let pt = desc_resp
         .table
@@ -1792,7 +1794,12 @@ fn test_update_table_switch_to_provisioned_clears_on_demand_throughput() {
     db.update_table(req).unwrap();
 
     let desc = describe(&db, "OdtClear");
-    assert!(desc.billing_mode_summary.is_none());
+    // The switch is described with the mode the table went to (eu-west-2,
+    // 29 November 2026). This used to expect no summary.
+    assert_eq!(
+        desc.billing_mode_summary.map(|s| s.billing_mode),
+        Some("PROVISIONED".to_string())
+    );
     assert!(desc.on_demand_throughput.is_none());
 }
 

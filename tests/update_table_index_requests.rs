@@ -199,6 +199,32 @@ fn a_new_index_on_a_provisioned_table_keeps_the_throughput_it_was_given() {
     assert_eq!(index["ProvisionedThroughput"]["WriteCapacityUnits"], 2);
 }
 
+/// What a new index's capacity unit below 1 is refused with. Not sent to
+/// DynamoDB: AWS's API reference gives each unit of a `ProvisionedThroughput`
+/// a minimum of 1, and the words are those an Update action's unit gets.
+const CREATE_READ_UNITS_BELOW_ONE: &str = "1 validation error detected: Value '0' at \
+     'globalSecondaryIndexUpdates.1.member.create.provisionedThroughput.readCapacityUnits' \
+     failed to satisfy constraint: Member must have value greater than or equal to 1";
+
+#[test]
+fn a_new_index_with_a_capacity_unit_below_one_is_refused() {
+    let db = database();
+    let mut action = create_action("zero-reads", "gk");
+    action["Create"]["ProvisionedThroughput"] =
+        json!({"ReadCapacityUnits": 0, "WriteCapacityUnits": 5});
+    refused(
+        &db,
+        json!({
+            "TableName": PROVISIONED,
+            "AttributeDefinitions": [string("gk")],
+            "GlobalSecondaryIndexUpdates": [action]
+        }),
+        "ValidationException",
+        CREATE_READ_UNITS_BELOW_ONE,
+    );
+    assert!(index_names(&db, PROVISIONED).is_empty());
+}
+
 #[test]
 fn throughput_for_a_new_index_on_an_on_demand_table_is_refused() {
     let db = database();
@@ -763,7 +789,19 @@ mod over_http {
         let mut with_throughput = create_action("with-throughput", "gk");
         with_throughput["Create"]["ProvisionedThroughput"] =
             json!({"ReadCapacityUnits": 1, "WriteCapacityUnits": 1});
+        let mut zero_reads = create_action("zero-reads", "gk");
+        zero_reads["Create"]["ProvisionedThroughput"] =
+            json!({"ReadCapacityUnits": 0, "WriteCapacityUnits": 5});
         let cases = [
+            (
+                json!({
+                    "TableName": PROVISIONED,
+                    "AttributeDefinitions": [string("gk")],
+                    "GlobalSecondaryIndexUpdates": [zero_reads]
+                }),
+                "com.amazon.coral.validate#ValidationException",
+                CREATE_READ_UNITS_BELOW_ONE.to_string(),
+            ),
             (
                 json!({
                     "TableName": ON_DEMAND,

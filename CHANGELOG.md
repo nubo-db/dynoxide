@@ -1145,6 +1145,14 @@ The crate moves to `dynoxide-rs` 5.0.0: see Breaking (Rust API).
     takes an index without any, and keeps an index's throughput only when it
     names both units. A capacity above 1,000,000,000,000 is still accepted
     for an index, as it is on CreateTable, where the table's own is refused.
+  - A new index's `ProvisionedThroughput` with a unit below 1 gets
+    `ValidationException`. For a read unit of 0 that is `1 validation error
+    detected: Value '0' at
+    'globalSecondaryIndexUpdates.1.member.create.provisionedThroughput.readCapacityUnits'
+    failed to satisfy constraint: Member must have value greater than or
+    equal to 1`, the words an Update action's unit gets. 1.8.1 accepted it and
+    made the index. This wasn't sent to DynamoDB: AWS's API reference gives
+    each capacity unit a minimum of 1.
   - An `INCLUDE` projection with no `NonKeyAttributes`: `ProjectionType is
     INCLUDE, but NonKeyAttributes is not specified`.
   - The same name twice in the request's `AttributeDefinitions`: `Attribute

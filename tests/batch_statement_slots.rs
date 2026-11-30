@@ -339,6 +339,70 @@ fn an_update_that_fails_for_another_reason_names_no_table() {
     );
 }
 
+/// Not run on DynamoDB: what a batch is charged when a member is refused for
+/// how its statement is written, with a keyword as an attribute name, a
+/// table name in single quotes or two paths under one name. Such a member
+/// attempted nothing, so it adds nothing to the charge of the member that
+/// ran, and it writes nothing.
+#[test]
+fn a_member_refused_for_how_it_is_written_is_charged_nothing() {
+    let db = things();
+    let charged = |statements: Value| {
+        let request: BatchExecuteStatementRequest = serde_json::from_value(
+            json!({"Statements": statements, "ReturnConsumedCapacity": "TOTAL"}),
+        )
+        .unwrap();
+        let response = serde_json::to_value(db.batch_execute_statement(request).unwrap()).unwrap();
+        let errors: Vec<Value> = response["Responses"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|slot| slot["Error"]["Message"].clone())
+            .collect();
+        (response["ConsumedCapacity"].clone(), errors)
+    };
+    let not_well_formed = "Statement wasn't well formed, can't be processed: ";
+    for (refused, message) in [
+        (
+            r#"INSERT INTO "Things" VALUE {'pk': 'kw', size: 'x'}"#,
+            format!("{not_well_formed}Unexpected keyword"),
+        ),
+        (
+            r#"INSERT INTO 'Things' VALUE {'pk': 'sq'}"#,
+            format!("{not_well_formed}Expected identifier for simple path"),
+        ),
+    ] {
+        let (capacity, errors) = charged(json!([
+            {"Statement": r#"UPDATE "Things" SET n = n + 1 WHERE pk = 'ctr'"#},
+            {"Statement": refused}
+        ]));
+        assert_eq!(errors, vec![Value::Null, json!(message)], "{refused}");
+        assert_eq!(
+            capacity,
+            json!([{"TableName": "Things", "CapacityUnits": 1.0}]),
+            "{refused}"
+        );
+    }
+    let (capacity, errors) = charged(json!([
+        {"Statement": r#"SELECT * FROM "Things" WHERE pk = 'ctr'"#},
+        {"Statement": r#"SELECT m.x, x FROM "Things" WHERE pk = 'doc'"#}
+    ]));
+    assert_eq!(
+        errors,
+        vec![
+            Value::Null,
+            json!("Duplicate identifiers in select clause: x")
+        ]
+    );
+    assert_eq!(
+        capacity,
+        json!([{"TableName": "Things", "CapacityUnits": 0.5}])
+    );
+    let scan: dynoxide::actions::scan::ScanRequest =
+        serde_json::from_value(json!({"TableName": "Things"})).unwrap();
+    assert_eq!(db.scan(scan).unwrap().count, 4, "a refused member wrote");
+}
+
 /// What a member refused for the statement itself puts in its slot is left as
 /// it was: the error and no table name. Neither case here was run again.
 #[test]

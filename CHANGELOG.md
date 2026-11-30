@@ -377,8 +377,9 @@ The crate moves to `dynoxide-rs` 5.0.0: see Breaking (Rust API).
   large, an item already there. The new refusal is made only of an INSERT
   that would have been carried out, and nothing is written. In
   BatchExecuteStatement the statement still counts towards `Provided list of
-  item keys contains duplicates`, and in ExecuteTransaction the refusal is
-  reported against its statement once no statement is cancelled.
+  item keys contains duplicates` and, refused, adds nothing to the batch's
+  `ConsumedCapacity`; in ExecuteTransaction the refusal is reported against
+  its statement once no statement is cancelled.
 - **A PartiQL SELECT list can't name two paths that come back under one
   name.** `SELECT m.a.b, m.l[0].b FROM ...` returned a single `b`, the second
   path's. It is now refused with `Duplicate identifiers in select clause: b`,
@@ -1158,8 +1159,9 @@ The next crate release is `dynoxide-rs` 5.0.0.
   captured: pairs of two sort-key equalities, of `sk <` and `sk >`, of `sk <>`
   and a filter, pairs with a third arm, and two wide alternations on the sort
   key. Each reads its partition and is charged for that read and for 256
-  one-unit branches, which is what the same clause one pair narrower costs at
-  most when its rows are small.
+  branches, at one unit each with `ConsistentRead` and half a unit without
+  (128.5 for a small partition), which is what the same clause one pair
+  narrower costs at most when its rows are small.
 - **A SELECT on an index may filter on an attribute the index doesn't carry
   when the key is named inside each OR branch.** `(pk = 'P' AND lsk = 1 AND
   not_projected = 'a') OR (pk = 'P' AND lsk = 3 AND projected = 'b')` on a

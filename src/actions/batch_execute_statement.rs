@@ -505,10 +505,14 @@ pub async fn execute<S: StorageBackend>(
                 // once the statement has got as far as it used to, and what
                 // an INSERT wrote goes with its transaction.
                 let held = partiql::executor::held_refusal(&stmt);
+                let mut refused_as_read = false;
                 let run = async {
                     let page = run.await?;
                     match held {
-                        Some(message) => Err(DynoxideError::ValidationException(message)),
+                        Some(message) => {
+                            refused_as_read = true;
+                            Err(DynoxideError::ValidationException(message))
+                        }
                         None => Ok(page),
                     }
                 };
@@ -574,8 +578,13 @@ pub async fn execute<S: StorageBackend>(
                         // that is the one kind whose attempt can be sized
                         // without reading anything. Everything else falls back
                         // to the one-unit minimum.
+                        //
+                        // A statement refused for how it is written attempted
+                        // nothing and is charged nothing, as one refused while
+                        // it is read is.
                         if let Some(ref name) = table
                             && !refused_before_reading
+                            && !refused_as_read
                         {
                             let units = attempted_units(
                                 storage,

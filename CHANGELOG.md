@@ -799,7 +799,10 @@ The crate moves to `dynoxide-rs` 5.0.0: see Breaking (Rust API).
     none: it reads the stream whose sequence numbers hold its position, or,
     from the start, the table's current stream. The `ShardId` forms from
     earlier releases (`shardId-00000001-<table>`, and the form an import
-    used before 1.5.0) name the table's current stream only.
+    used before 1.5.0) name no stream, so they are read through any of the
+    table's stream ARNs, and return that stream's records only. Records an
+    import wrote under the second form stay readable through the stream that
+    holds them after the table's stream is disabled and enabled again.
   - ListStreams lists a disabled stream that is the only one its table has.
     With no `TableName`, tables come in name order.
   - `LatestStreamLabel` stays with `LatestStreamArn`, and UpdateTable answers

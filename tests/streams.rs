@@ -1220,16 +1220,17 @@ fn a_shard_id_from_an_earlier_stream_is_refused() {
     assert_eq!(record_keys(&get_records(&db, &current)), ["a"]);
 
     // The shard ID earlier releases described names no stream in particular,
-    // so it is read as the table's current stream's, and refused through an
-    // earlier stream's ARN.
+    // so it reads whichever stream the ARN names, and only that stream's
+    // records.
     let stored = iterator_for(&db, "Evt", "shardId-00000001-Evt", "TRIM_HORIZON");
     assert_eq!(record_keys(&get_records(&db, &stored)), ["a"]);
-    match through_old("shardId-00000001-Evt") {
-        Err(dynoxide::DynoxideError::ResourceNotFoundException(message)) => {
-            assert_eq!(message, SHARD_NOT_FOUND)
-        }
-        other => panic!("{other:?}"),
-    }
+    let iterator = through_old("shardId-00000001-Evt")
+        .unwrap()
+        .shard_iterator
+        .unwrap();
+    let page = get_records(&db, &iterator);
+    assert_eq!(record_keys(&page), ["old"]);
+    assert!(page.next_shard_iterator.is_none());
 }
 
 #[test]

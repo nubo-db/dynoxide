@@ -47,8 +47,8 @@ Conformance fixes ship as patch releases (minor releases up to 1.8.0), so behavi
     were inconsistent);
   - the page with no `NextShardIterator` is the one that reaches the shard's
     last record;
-  - the `ShardId` forms from releases before 1.8.1 name the table's current
-    stream only.
+  - the `ShardId` forms from releases before 1.8.1 name no stream, and read
+    the records of whichever of the table's streams the ARN names.
 
 ### 1.8.2
 

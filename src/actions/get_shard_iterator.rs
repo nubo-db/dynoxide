@@ -118,7 +118,6 @@ pub async fn execute<S: StorageBackend>(
     // iterators, over the records it holds (eu-west-2, 29 November 2026), and
     // so does one whose table has been deleted.
     let streams = storage.table_streams(table_name).await?;
-    let newest = streams.first().map(|stream| stream.label.clone());
     let stream = streams
         .into_iter()
         .find(|stream| stream.label == label)
@@ -153,10 +152,13 @@ pub async fn execute<S: StorageBackend>(
     // a shard of the table's earlier stream given with the ARN of its later
     // one included (eu-west-2, 26 November 2026).
     //
-    // Two older forms are still read, through the table's newest stream only,
-    // since they name no stream: the stored form, which releases before 1.8.1
-    // returned from DescribeStream, and `shardId-{table}-000000`, which an
-    // import wrote records under before 1.5.0.
+    // Two older forms are still read: the stored form, which releases before
+    // 1.8.1 returned from DescribeStream, and `shardId-{table}-000000`, which
+    // an import wrote records under before 1.5.0. They name no stream, so
+    // each is read through whichever of the table's streams the ARN names,
+    // and GetRecords holds the read to that stream's records. Records an
+    // import wrote under the second form stay readable through the stream
+    // that holds them once a later stream has been enabled.
     let shard_missing = || {
         DynoxideError::ResourceNotFoundException(
             "Requested resource not found: Shard does not exist".to_string(),
@@ -164,8 +166,6 @@ pub async fn execute<S: StorageBackend>(
     };
     let shard_id = if request.shard_id == crate::streams::public_shard_id(table_name, Some(label)) {
         crate::streams::shard_id(table_name)
-    } else if newest.as_deref() != Some(label) {
-        return Err(shard_missing());
     } else if request.shard_id == crate::streams::shard_id(table_name) {
         request.shard_id.clone()
     } else {

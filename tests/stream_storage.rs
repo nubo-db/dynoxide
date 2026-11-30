@@ -748,27 +748,17 @@ fn a_file_from_before_the_stream_history_opens_with_each_streams_row() {
     assert_eq!(read(&db, &second), (keys(&["k4"]), false));
     assert_eq!(tags(&db, &live), json!([{"Key": "kept", "Value": "v"}]));
     assert_eq!(tags(&db, &second), json!([]));
-    // The import's ShardId names no stream, so it is read through the
-    // table's current stream only, where it holds nothing, and refused
-    // through the earlier one.
+    // The import's ShardId names no stream, so it is read through either
+    // stream's ARN, each holding the read to its own records: the earlier
+    // stream keeps the imported record, and the current one has none.
     assert_eq!(
         read_through(&db, &second, Some("shardId-Live-000000")),
         (Vec::<String>::new(), false)
     );
-    let request = json!({
-        "StreamArn": live,
-        "ShardId": "shardId-Live-000000",
-        "ShardIteratorType": "TRIM_HORIZON"
-    });
-    match db.get_shard_iterator(serde_json::from_value(request).unwrap()) {
-        Err(DynoxideError::ResourceNotFoundException(message)) => {
-            assert_eq!(
-                message,
-                "Requested resource not found: Shard does not exist"
-            )
-        }
-        other => panic!("{other:?}"),
-    }
+    assert_eq!(
+        read_through(&db, &live, Some("shardId-Live-000000")),
+        (keys(&["imported"]), true)
+    );
 }
 
 /// A release that stored no stream label leaves an enabled stream with none.

@@ -61,10 +61,10 @@ still use the region `dynoxide`.
 Each stream has one shard. Its ID has DynamoDB's shape, such as
 `shardId-00000001795697354493-ebb9c0b7`, and stays the same for the life of the
 stream. Releases before 1.8.1 returned `shardId-00000001-` followed by the table
-name, and GetShardIterator still accepts that form through the ARN of the
-table's current stream. Any other ID, an earlier stream's shard asked for through
-a later stream's ARN included, is refused with `ResourceNotFoundException`, as
-DynamoDB refuses it.
+name, and GetShardIterator still accepts that form through the ARN of any of
+the table's streams, reading that stream's records. Any other ID, an earlier
+stream's shard asked for through a later stream's ARN included, is refused with
+`ResourceNotFoundException`, as DynamoDB refuses it.
 
 A shard has a `StartingSequenceNumber` from the moment its stream is enabled,
 below the number of the first record written to it, and no

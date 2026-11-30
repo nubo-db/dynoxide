@@ -337,11 +337,42 @@ pub async fn execute<S: StorageBackend>(
         ));
     }
 
+    // A SELECT on a table whose key conditions overlap is refused in its own
+    // slot, in ExecuteStatement's words (captured eu-west-2 and us-east-1,
+    // 2026-10-09). Worked out once here, as the duplicate check needs it too.
+    let overlaps: Vec<Option<String>> = request
+        .statements
+        .iter()
+        .zip(&prepared)
+        .map(|(stmt_req, p)| {
+            let stmt = p.stmt.as_ref().ok()?;
+            if !matches!(stmt, partiql::parser::Statement::Select { .. })
+                || partiql::parser::index_name(stmt).is_some()
+            {
+                return None;
+            }
+            let resolved = tables.get(partiql::parser::table_name(stmt)?)?;
+            let params = stmt_req.parameters.as_deref().unwrap_or_default();
+            partiql::executor::reject_overlapping_select(stmt, params, resolved)
+                .err()
+                .map(|e| e.to_string())
+        })
+        .collect();
+
     // Two statements against one item are rejected up front, reads included. A
     // statement whose key cannot be read off the request has no target and is
-    // left to fail on its own terms below.
+    // left to fail on its own terms below. Neither does a SELECT refused for
+    // overlapping key conditions count as naming an item: it fails alone, and
+    // a sibling naming the same key runs (run on DynamoDB in eu-west-2,
+    // 2026-11-29).
     let mut seen_targets = HashSet::new();
-    for target in counted().filter_map(|p| p.target.as_ref()) {
+    let named = prepared
+        .iter()
+        .zip(&own_refusals)
+        .zip(&overlaps)
+        .filter(|((_, refusal), overlap)| refusal.is_none() && overlap.is_none())
+        .filter_map(|((p, _), _)| p.target.as_ref());
+    for target in named {
         if !seen_targets.insert(target) {
             return Err(DynoxideError::ValidationException(
                 "Provided list of item keys contains duplicates".to_string(),
@@ -355,8 +386,12 @@ pub async fn execute<S: StorageBackend>(
     let mut read_units: Vec<(String, usize, bool)> = Vec::new();
     let mut failures: Vec<(String, f64)> = Vec::new();
 
-    for ((stmt_req, prepared), own_refusal) in
-        request.statements.iter().zip(prepared).zip(own_refusals)
+    for (((stmt_req, prepared), own_refusal), overlap) in request
+        .statements
+        .iter()
+        .zip(prepared)
+        .zip(own_refusals)
+        .zip(overlaps)
     {
         if let Some(message) = own_refusal {
             responses.push(BatchStatementResponse {
@@ -420,10 +455,8 @@ pub async fn execute<S: StorageBackend>(
                     Some(resolved) if matches!(stmt, partiql::parser::Statement::Select { .. }) => {
                         if partiql::parser::index_name(&stmt).is_some() {
                             Some(unkeyed())
-                        } else if let Err(e) =
-                            partiql::executor::reject_overlapping_select(&stmt, params, resolved)
-                        {
-                            Some(e.to_string())
+                        } else if overlap.is_some() {
+                            overlap
                         } else {
                             match partiql::executor::keyed_select(&stmt, params, resolved) {
                                 partiql::executor::KeyedSelect::ByPrimaryKey => None,
@@ -545,7 +578,17 @@ pub async fn execute<S: StorageBackend>(
                         // alike (captured eu-west-2 and us-east-1, 2026-10-10),
                         // and with the refusal of an UPDATE of a key attribute
                         // (captured eu-west-2 and us-east-1, 10 October 2026).
-                        let echoes_table = code != "ValidationError" || refused_before_reading;
+                        // So is an UPDATE that fails on the value it finds
+                        // stored: an operand of the wrong type (`SET s = s + 1`
+                        // on a string) and a path through a value that is not
+                        // a document (`SET m.x.y = 1` on a number), both run on
+                        // DynamoDB in eu-west-2, 2026-11-29.
+                        let failed_on_stored_value = code == "ValidationError"
+                            && (message == crate::expressions::OPERAND_TYPE
+                                || message == crate::expressions::INVALID_UPDATE_PATH);
+                        let echoes_table = code != "ValidationError"
+                            || refused_before_reading
+                            || failed_on_stored_value;
                         BatchStatementResponse {
                             error: Some(BatchStatementError {
                                 code,

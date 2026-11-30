@@ -97,35 +97,29 @@ pub async fn require_table<S: StorageBackend>(
         })
 }
 
-/// The row for `validated.table_name`, read from `_tables` under the caller's
-/// write lock, for a write that changes the row or drops the tables it names.
-///
-/// `validated` is the row the request was checked against, which may have
-/// come from this process's cache. Another process sharing the file can have
-/// deleted the table, created it again under other names, or added or
-/// dropped an index since then, and acting on the old row would drop tables
-/// that are no longer the table's, or write names and definitions over the
-/// new row's. So unless the row is still the one the request was checked
-/// against, the request is refused with `ResourceNotFoundException`, as a
-/// read through a stale row is, and the next request uses the row as it now
-/// is.
-pub async fn require_unchanged_table<S: StorageBackend>(
+/// The row for `table_name`, read from `_tables` rather than from any cache,
+/// for a write that changes the row or drops the tables it names. Run under
+/// the caller's write lock, it is the row as it now is: another process
+/// sharing the file can have deleted the table, created it again under other
+/// names, or added or dropped an index since this process cached it. A table
+/// that has gone is `ResourceNotFoundException`.
+pub async fn require_current_table<S: StorageBackend>(
     storage: &S,
-    validated: &TableMetadata,
+    table_name: &str,
 ) -> Result<TableMetadata> {
-    let table_name = validated.table_name.as_str();
-    let current = storage.fresh_table_metadata(table_name).await?;
-    match current {
-        Some(current) if same_table_and_indexes(validated, &current) => Ok(current),
-        _ => Err(DynoxideError::ResourceNotFoundException(format!(
-            "Requested resource not found: Table: {table_name} not found"
-        ))),
-    }
+    storage
+        .fresh_table_metadata(table_name)
+        .await?
+        .ok_or_else(|| {
+            DynoxideError::ResourceNotFoundException(format!(
+                "Requested resource not found: Table: {table_name} not found"
+            ))
+        })
 }
 
 /// Whether two reads of a table's row describe the same table, with the same
 /// keys, indexes and stored names.
-fn same_table_and_indexes(a: &TableMetadata, b: &TableMetadata) -> bool {
+pub fn same_table_and_indexes(a: &TableMetadata, b: &TableMetadata) -> bool {
     a.table_id == b.table_id
         && a.key_schema == b.key_schema
         && a.attribute_definitions == b.attribute_definitions

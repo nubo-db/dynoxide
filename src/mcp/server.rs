@@ -850,6 +850,11 @@ pub struct ListStreamsParams {
     #[schemars(description = "Filter streams by table name")]
     pub table_name: Option<String>,
 
+    #[schemars(
+        description = "ARN of the last stream on the page before, to list the streams after it (the last_evaluated_stream_arn of that page)"
+    )]
+    pub exclusive_start_stream_arn: Option<String>,
+
     /// Passed to the operation's own decoder as given, as the HTTP API reads
     /// it; the schema still advertises an unsigned integer.
     #[schemars(
@@ -863,6 +868,11 @@ pub struct ListStreamsParams {
 pub struct DescribeStreamParams {
     #[schemars(description = "ARN of the stream to describe")]
     pub stream_arn: String,
+
+    #[schemars(
+        description = "DescribeStream's ExclusiveStartShardId. A stream here has one shard, which every answer returns, so there is never a later page to ask for"
+    )]
+    pub exclusive_start_shard_id: Option<String>,
 
     /// Passed to the operation's own decoder as given, as the HTTP API reads
     /// it; the schema still advertises an unsigned integer.
@@ -908,7 +918,9 @@ pub struct GetRecordsParams {
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct TagResourceParams {
-    #[schemars(description = "ARN of the resource (table ARN)")]
+    #[schemars(
+        description = "ARN of the resource: a table's ARN, or a stream's ARN for the stream's own tags, which are separate from its table's"
+    )]
     pub resource_arn: String,
 
     #[schemars(description = "Array of tags: [{Key: \"env\", Value: \"prod\"}, ...]")]
@@ -917,7 +929,9 @@ pub struct TagResourceParams {
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct UntagResourceParams {
-    #[schemars(description = "ARN of the resource (table ARN)")]
+    #[schemars(
+        description = "ARN of the resource: a table's ARN, or a stream's ARN for the stream's own tags, which are separate from its table's"
+    )]
     pub resource_arn: String,
 
     #[schemars(description = "Array of tag keys to remove: [\"env\", \"team\"]")]
@@ -926,7 +940,9 @@ pub struct UntagResourceParams {
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct ListTagsOfResourceParams {
-    #[schemars(description = "ARN of the resource (table ARN)")]
+    #[schemars(
+        description = "ARN of the resource: a table's ARN, or a stream's ARN for the stream's own tags, which are separate from its table's"
+    )]
     pub resource_arn: String,
 }
 
@@ -2642,7 +2658,7 @@ impl McpServer {
     // Tags
     // -----------------------------------------------------------------------
 
-    #[tool(description = "[WRITE] Add tags to a DynamoDB table.")]
+    #[tool(description = "[WRITE] Add tags to a DynamoDB table, or to one of its streams.")]
     fn tag_resource(
         &self,
         Parameters(params): Parameters<TagResourceParams>,
@@ -2664,7 +2680,7 @@ impl McpServer {
         }
     }
 
-    #[tool(description = "[WRITE] Remove tags from a DynamoDB table.")]
+    #[tool(description = "[WRITE] Remove tags from a DynamoDB table, or from one of its streams.")]
     fn untag_resource(
         &self,
         Parameters(params): Parameters<UntagResourceParams>,
@@ -2682,7 +2698,7 @@ impl McpServer {
         }
     }
 
-    #[tool(description = "List tags for a DynamoDB table.")]
+    #[tool(description = "List tags for a DynamoDB table, or for one of its streams.")]
     fn list_tags_of_resource(
         &self,
         Parameters(params): Parameters<ListTagsOfResourceParams>,
@@ -2700,7 +2716,9 @@ impl McpServer {
     // Streams
     // -----------------------------------------------------------------------
 
-    #[tool(description = "List DynamoDB Streams, optionally filtered by table name.")]
+    #[tool(
+        description = "List DynamoDB Streams, optionally filtered by table name. A table's disabled streams are listed beside the one it has enabled; describe_stream says which is which."
+    )]
     fn list_streams(
         &self,
         Parameters(params): Parameters<ListStreamsParams>,
@@ -2711,6 +2729,10 @@ impl McpServer {
             "ListStreams",
             vec![
                 ("TableName", string_member(params.table_name)),
+                (
+                    "ExclusiveStartStreamArn",
+                    string_member(params.exclusive_start_stream_arn),
+                ),
                 ("Limit", params.limit),
             ],
         ) {
@@ -2723,7 +2745,9 @@ impl McpServer {
         }
     }
 
-    #[tool(description = "Get details about a DynamoDB Stream including its shards.")]
+    #[tool(
+        description = "Get details about a DynamoDB Stream including its shards. A stream that was disabled is still described, with StreamStatus DISABLED and a closed shard, and its records can still be read."
+    )]
     fn describe_stream(
         &self,
         Parameters(params): Parameters<DescribeStreamParams>,
@@ -2734,6 +2758,10 @@ impl McpServer {
                 "DescribeStream",
                 vec![
                     ("StreamArn", Some(params.stream_arn.into())),
+                    (
+                        "ExclusiveStartShardId",
+                        string_member(params.exclusive_start_shard_id),
+                    ),
                     ("Limit", params.limit),
                 ],
             ) {
@@ -2765,7 +2793,9 @@ impl McpServer {
         }
     }
 
-    #[tool(description = "Read stream records using a shard iterator.")]
+    #[tool(
+        description = "Read stream records using a shard iterator. Keep reading with the NextShardIterator each page returns; a page without one is the end of a disabled stream's shard."
+    )]
     fn get_records(
         &self,
         Parameters(params): Parameters<GetRecordsParams>,
@@ -3173,7 +3203,13 @@ fn flatten_table_description(desc: &crate::actions::TableDescription) -> serde_j
         })
         .unwrap_or_default();
 
-    let stream_enabled = desc.latest_stream_arn.is_some();
+    // From the stream specification, which a table has only while its
+    // stream is enabled. Its latest stream's ARN stays once the stream is
+    // disabled, so it doesn't say.
+    let stream_enabled = desc
+        .stream_specification
+        .as_ref()
+        .is_some_and(|spec| spec.stream_enabled);
 
     let billing_mode = desc
         .billing_mode_summary

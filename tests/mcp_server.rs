@@ -9064,3 +9064,143 @@ fn a_tool_takes_the_arn_of_a_table_where_it_takes_the_name() {
     drop(child.stdin.take());
     let _ = child.wait();
 }
+
+/// The stream tools follow a stream through its life as the HTTP API does:
+/// a disabled stream is still listed, described and read to its end, the
+/// table's flat description says whether a stream is enabled now, and a
+/// stream's ARN takes tags of its own.
+#[test]
+fn the_stream_tools_follow_a_stream_once_it_is_disabled_and_replaced() {
+    let mut child = spawn_mcp();
+    init_mcp(&mut child);
+    let mut id = 0;
+    let mut call = |name: &str, args: Value| {
+        id += 1;
+        let resp = call_tool(&mut child, id, name, args);
+        assert!(!is_tool_error(&resp), "{name}: {resp}");
+        tool_content(&resp)
+    };
+
+    call(
+        "create_table",
+        json!({
+            "table_name": "Evt",
+            "key_schema": [{"attribute_name": "pk", "key_type": "HASH"}],
+            "attribute_definitions": [{"attribute_name": "pk", "attribute_type": "S"}],
+            "stream_specification": {"stream_enabled": true, "stream_view_type": "NEW_IMAGE"}
+        }),
+    );
+    call(
+        "put_item",
+        json!({"table_name": "Evt", "item": {"pk": {"S": "a"}}}),
+    );
+    assert_eq!(
+        call("describe_table", json!({"table_name": "Evt"}))["stream_enabled"],
+        true
+    );
+    let listed = call("list_streams", json!({"table_name": "Evt"}));
+    let first = listed["Streams"][0]["StreamArn"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    call(
+        "update_table",
+        json!({"table_name": "Evt", "stream_specification": {"stream_enabled": false}}),
+    );
+    // The table keeps its latest stream's ARN, and has no stream enabled.
+    assert_eq!(
+        call("describe_table", json!({"table_name": "Evt"}))["stream_enabled"],
+        false
+    );
+    let raw = call("describe_table", json!({"table_name": "Evt", "raw": true}));
+    assert_eq!(raw["Table"]["LatestStreamArn"], first.as_str());
+    assert!(raw["Table"].get("StreamSpecification").is_none(), "{raw}");
+
+    // The tool takes a shard to start after, as DescribeStream does.
+    let described = call(
+        "describe_stream",
+        json!({"stream_arn": first, "exclusive_start_shard_id": "shardId-none"}),
+    );
+    let description = &described["StreamDescription"];
+    assert_eq!(description["StreamStatus"], "DISABLED");
+    let shard = &description["Shards"][0];
+    assert!(shard["SequenceNumberRange"]["EndingSequenceNumber"].is_string());
+
+    let iterator = call(
+        "get_shard_iterator",
+        json!({
+            "stream_arn": first,
+            "shard_id": shard["ShardId"],
+            "shard_iterator_type": "TRIM_HORIZON"
+        }),
+    );
+    let page = call(
+        "get_records",
+        json!({"shard_iterator": iterator["ShardIterator"]}),
+    );
+    assert_eq!(page["Records"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        page["Records"][0]["dynamodb"]["Keys"],
+        json!({"pk": {"S": "a"}})
+    );
+    assert!(page.get("NextShardIterator").is_none(), "{page}");
+
+    // A stream enabled again is a second one, and the list can be continued
+    // from the first.
+    call(
+        "update_table",
+        json!({
+            "table_name": "Evt",
+            "stream_specification": {"stream_enabled": true, "stream_view_type": "KEYS_ONLY"}
+        }),
+    );
+    let listed = call("list_streams", json!({"table_name": "Evt"}));
+    assert_eq!(listed["Streams"].as_array().unwrap().len(), 2);
+    assert_eq!(listed["Streams"][0]["StreamArn"], first.as_str());
+    let second = listed["Streams"][1]["StreamArn"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let page = call("list_streams", json!({"table_name": "Evt", "limit": 1}));
+    assert_eq!(page["Streams"].as_array().unwrap().len(), 1);
+    assert_eq!(page["LastEvaluatedStreamArn"], first.as_str());
+    let rest = call(
+        "list_streams",
+        json!({"table_name": "Evt", "exclusive_start_stream_arn": first}),
+    );
+    assert_eq!(rest["Streams"].as_array().unwrap().len(), 1);
+    assert_eq!(rest["Streams"][0]["StreamArn"], second.as_str());
+    assert_eq!(
+        call("describe_stream", json!({"stream_arn": second}))["StreamDescription"]["StreamStatus"],
+        "ENABLED"
+    );
+
+    // A stream's tags are its own.
+    call(
+        "tag_resource",
+        json!({"resource_arn": second, "tags": [{"Key": "scope", "Value": "stream"}]}),
+    );
+    assert_eq!(
+        call("list_tags_of_resource", json!({"resource_arn": second}))["Tags"],
+        json!([{"Key": "scope", "Value": "stream"}])
+    );
+    let table_arn = second.split_once("/stream/").unwrap().0;
+    for other in [table_arn, first.as_str()] {
+        assert_eq!(
+            call("list_tags_of_resource", json!({"resource_arn": other}))["Tags"],
+            json!([])
+        );
+    }
+    call(
+        "untag_resource",
+        json!({"resource_arn": second, "tag_keys": ["scope"]}),
+    );
+    assert_eq!(
+        call("list_tags_of_resource", json!({"resource_arn": second}))["Tags"],
+        json!([])
+    );
+
+    drop(child.stdin.take());
+    let _ = child.wait();
+}

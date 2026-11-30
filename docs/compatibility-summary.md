@@ -33,14 +33,20 @@ Conformance fixes ship as patch releases (minor releases up to 1.8.0), so behavi
 - **Streams keep their history**, matching DynamoDB (captured against
   eu-west-2 on 26 and 29 November 2026):
   - a disabled stream is still described, as `DISABLED` with a closed shard,
-    listed and read, where it used to be answered as missing;
-  - each stream returns only the records written while it was enabled, where
-    a stream enabled again, and an earlier stream's ARN, returned every record
-    the table had produced;
-  - deleting a table keeps its streams, where it used to delete them;
-  - ListStreams lists a table's streams newest first;
-  - a read of a closed shard ends on the page that reaches its last record,
-    with no `NextShardIterator`;
+    listed and read, where it used to be answered as missing, and the read
+    ends with no `NextShardIterator`;
+  - a stream enabled again starts empty and the earlier one keeps its own
+    records, where a stream enabled again, and an earlier stream's ARN,
+    returned every record the table had produced;
+  - deleting a table keeps its streams, listed and described as `DISABLED`,
+    where it used to delete them;
+  - ListStreams lists a table's streams newest first.
+
+  Not captured, and following from the above:
+  - a deleted table's streams can still be read (DynamoDB's reads of them
+    were inconsistent);
+  - the page with no `NextShardIterator` is the one that reaches the shard's
+    last record;
   - the `ShardId` forms from releases before 1.8.1 name the table's current
     stream only.
 

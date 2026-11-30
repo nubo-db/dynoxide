@@ -804,8 +804,9 @@ The crate moves to `dynoxide-rs` 5.0.0: see Breaking (Rust API).
     With no `TableName`, tables come in name order.
   - `LatestStreamLabel` stays with `LatestStreamArn`, and UpdateTable answers
     the disabling request with the description DescribeTable then gives.
-  - A deleted table's streams can still be read through their ARNs, and the
-    table created again under the name starts after their last record.
+  - A deleted table's streams can still be read through their ARNs, where
+    DynamoDB's reads of them were inconsistent, and the table created again
+    under the name starts after their last record.
 
   The open that moves a file to schema version 14 records each table's
   stream from `_tables`, and that stream holds every record stored before.

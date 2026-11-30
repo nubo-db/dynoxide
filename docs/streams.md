@@ -94,11 +94,12 @@ A disabled stream stays, as it does on DynamoDB:
   out on the first stream reads only its records, however long it is kept.
 - ListStreams lists every stream a table has had, newest first.
 
-Deleting a table keeps its streams, as on DynamoDB. The one it had enabled is
-`DISABLED` from then on, and its records can still be read through its ARN. A
-table created again under the name gets a new stream, which starts after the
-deleted table's last record, and ListStreams lists it first, before the deleted
-table's.
+Deleting a table keeps its streams, as on DynamoDB: they are still listed, and
+the one it had enabled is described as `DISABLED` from then on. A table created
+again under the name gets a new stream, which starts empty, and ListStreams
+lists it first, before the deleted table's. Dynoxide also keeps a deleted
+table's stream records readable through its streams' ARNs, where DynamoDB's
+reads of them were inconsistent.
 
 Dynoxide keeps every stream and its records. DynamoDB removes a stream's
 records after 24 hours.

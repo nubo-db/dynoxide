@@ -2031,9 +2031,13 @@ mod tests {
         )
         .unwrap();
 
-        // The index is active once the table has been described.
-        db.describe_table(serde_json::from_value(serde_json::json!({"TableName": "tbl"})).unwrap())
+        // The index is active once the table has been described twice.
+        for _ in 0..2 {
+            db.describe_table(
+                serde_json::from_value(serde_json::json!({"TableName": "tbl"})).unwrap(),
+            )
             .unwrap();
+        }
 
         // The update doesn't touch g, and the stored set in its old order has
         // to read as untouched: the refusal is the one for a key the update

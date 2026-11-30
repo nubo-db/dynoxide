@@ -1101,7 +1101,7 @@ fn test_update_table_billing_mode_round_trip() {
 }
 
 #[test]
-fn a_gsi_added_through_update_table_is_readable_after_one_describe_table() {
+fn a_gsi_added_through_update_table_is_readable_after_two_describe_tables() {
     let mut child = spawn_mcp();
     init_mcp(&mut child);
 
@@ -1159,7 +1159,8 @@ fn a_gsi_added_through_update_table_is_readable_after_one_describe_table() {
         "The table does not have the specified index: byG"
     );
 
-    // The step the tool description tells a caller to take.
+    // The step the tool description tells a caller to take: describe the
+    // table twice. The first call reports the index still being created.
     let resp = call_tool(
         &mut child,
         5,
@@ -1167,8 +1168,21 @@ fn a_gsi_added_through_update_table_is_readable_after_one_describe_table() {
         json!({"table_name": "Late"}),
     );
     assert!(!is_tool_error(&resp), "{resp}");
+    assert_eq!(tool_content(&resp)["status"], "UPDATING");
+    assert_eq!(tool_content(&resp)["gsis"][0]["index_status"], "CREATING");
+    let resp = call_tool(&mut child, 7, "query", query.clone());
+    assert!(is_tool_error(&resp), "{resp}");
+    let resp = call_tool(
+        &mut child,
+        8,
+        "describe_table",
+        json!({"table_name": "Late"}),
+    );
+    assert!(!is_tool_error(&resp), "{resp}");
+    assert_eq!(tool_content(&resp)["status"], "ACTIVE");
+    assert_eq!(tool_content(&resp)["gsis"][0]["index_status"], "ACTIVE");
 
-    let resp = call_tool(&mut child, 6, "query", query);
+    let resp = call_tool(&mut child, 9, "query", query);
     assert!(!is_tool_error(&resp), "{resp}");
     assert_eq!(tool_content(&resp)["Count"], 1);
 

@@ -3806,10 +3806,9 @@ fn resolve_index(meta: &crate::storage::TableMetadata, index_name: &str) -> Resu
             table,
         });
     }
-    if let Some(gsi) = crate::actions::gsi::parse_gsi_defs(meta)?
-        .into_iter()
-        .find(|g| g.index_name == index_name)
-    {
+    // An index that is still being created reads as one the table does not
+    // have, as it does to Query and Scan, and falls through to that answer.
+    if let Some(gsi) = crate::actions::gsi::find_readable_gsi(meta, index_name)? {
         let table = meta.index_table(IndexKind::Gsi, index_name)?.into_owned();
         return Ok(ResolvedIndex {
             def: gsi,

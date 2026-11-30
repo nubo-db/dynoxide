@@ -9,9 +9,14 @@
 //! type is accepted; and the finished index holds the items whose key is
 //! present and of the declared type, and no others.
 //!
+//! While it builds, DynamoDB also refuses to delete the table (us-west-2, 29
+//! November 2026), and a describe sent straight after the request shows the
+//! index CREATING (eu-west-2, 29 November 2026).
+//!
 //! Dynoxide builds the index inside the request and holds it as still being
-//! created until the table is next described. These tests walk that window
-//! and what the index holds after it.
+//! created until the table has been described twice: the first describe
+//! shows it CREATING and the second ACTIVE. Nothing else ends the window.
+//! These tests walk it and what the index holds after it.
 
 use dynoxide::Database;
 use serde_json::{Value, json};
@@ -138,6 +143,18 @@ fn describe(db: &Database) -> Value {
     serde_json::to_value(response).unwrap()["Table"].clone()
 }
 
+/// Describe the table the two times it takes a new index to become active.
+fn finish_the_build(db: &Database) -> Value {
+    describe(db);
+    describe(db)
+}
+
+fn delete_table(db: &Database) -> Result<(), Refusal> {
+    db.delete_table(serde_json::from_value(json!({"TableName": TABLE})).unwrap())
+        .map(|_| ())
+        .map_err(refusal)
+}
+
 fn index_of<'a>(table: &'a Value, index: &str) -> &'a Value {
     table["GlobalSecondaryIndexes"]
         .as_array()
@@ -216,9 +233,17 @@ fn the_request_is_answered_with_the_index_creating_and_nothing_backfilled() {
 }
 
 #[test]
-fn the_next_describe_reports_the_index_active_and_so_does_every_one_after() {
+fn the_first_describe_reports_the_index_creating_and_every_one_after_it_active() {
     let db = seeded();
     create_index(&db).unwrap();
+
+    let table = describe(&db);
+    assert_eq!(table["TableStatus"], "UPDATING");
+    let index = index_of(&table, INDEX);
+    assert_eq!(index["IndexStatus"], "CREATING");
+    assert_eq!(index["Backfilling"], false);
+    assert_eq!(index["ItemCount"], 0);
+    assert_eq!(index["IndexSizeBytes"], 0);
 
     for _ in 0..3 {
         let table = describe(&db);
@@ -257,7 +282,7 @@ fn describing_another_table_leaves_the_index_being_created() {
 }
 
 #[test]
-fn reads_of_the_index_are_refused_until_the_table_is_described() {
+fn reads_of_the_index_are_refused_until_the_table_is_described_twice() {
     let db = seeded();
     create_index(&db).unwrap();
 
@@ -271,6 +296,14 @@ fn reads_of_the_index_are_refused_until_the_table_is_described() {
     }
     // The table itself reads as before.
     assert_eq!(get(&db, "before-1")["gk"], json!({"S": "backfill"}));
+
+    // The first describe sees the index being created and leaves it so.
+    describe(&db);
+    assert_eq!(
+        query_index(&db, "backfill"),
+        Err(validation(NOT_THERE_TO_READ))
+    );
+    assert_eq!(scan_index(&db), Err(validation(NOT_THERE_TO_READ)));
 
     describe(&db);
     assert_eq!(
@@ -290,8 +323,11 @@ fn a_clone_of_the_database_sees_the_same_window() {
         scan_index(&other_handle),
         Err(validation(NOT_THERE_TO_READ))
     );
+    // The two describes count wherever they come from.
     describe(&other_handle);
-    assert_eq!(scan_index(&db).unwrap().len(), 4);
+    assert_eq!(scan_index(&db), Err(validation(NOT_THERE_TO_READ)));
+    describe(&db);
+    assert_eq!(scan_index(&other_handle).unwrap().len(), 4);
 }
 
 #[test]
@@ -300,15 +336,16 @@ fn creating_the_same_index_again_is_a_resource_in_use() {
     create_index(&db).unwrap();
 
     // Two spaces after "created.", as DynamoDB writes it.
-    assert_eq!(
-        create_index(&db),
-        Err((
-            "ResourceInUseException".to_string(),
-            "Attempt to change a resource which is still in use: Index is being created.  \
-             Table: Built Index: by-gk"
-                .to_string()
-        ))
-    );
+    let being_created = Err((
+        "ResourceInUseException".to_string(),
+        "Attempt to change a resource which is still in use: Index is being created.  \
+         Table: Built Index: by-gk"
+            .to_string(),
+    ));
+    assert_eq!(create_index(&db), being_created);
+    // Still so once a describe has seen the index being created.
+    describe(&db);
+    assert_eq!(create_index(&db), being_created);
 
     // Once the index is active the same request is a duplicate.
     describe(&db);
@@ -320,28 +357,38 @@ fn creating_the_same_index_again_is_a_resource_in_use() {
     );
 }
 
+// DynamoDB's refusal of a second index create was seen on 29 November 2026.
+// A delete of another index, and of an index the table does not have, were
+// not sent to it: they follow the vector index family, which answers both
+// this way.
 #[test]
 fn another_index_change_is_refused_while_one_is_being_created() {
     let db = seeded();
     create_index_named(&db, "first", "g1").unwrap();
-    describe(&db);
+    finish_the_build(&db);
     create_index(&db).unwrap();
 
     let one_at_a_time = Err((
         "LimitExceededException".to_string(),
         ONE_AT_A_TIME.to_string(),
     ));
-    assert_eq!(create_index_named(&db, "third", "g3"), one_at_a_time);
-    assert_eq!(delete_index(&db, "first"), one_at_a_time);
-    // Refused before the name is looked up, as two changes in one call are.
-    assert_eq!(delete_index(&db, "never-there"), one_at_a_time);
+    // Asked before the describe that sees the index being created, and after.
+    for describes in 0..2 {
+        assert_eq!(create_index_named(&db, "third", "g3"), one_at_a_time);
+        assert_eq!(delete_index(&db, "first"), one_at_a_time);
+        // Refused before the name is looked up, as two changes in one call are.
+        assert_eq!(delete_index(&db, "never-there"), one_at_a_time);
+        if describes == 0 {
+            describe(&db);
+        }
+    }
 
     let table = describe(&db);
     assert_eq!(table["GlobalSecondaryIndexes"].as_array().unwrap().len(), 2);
 
     // With the index active, each is accepted in its turn.
     create_index_named(&db, "third", "g3").unwrap();
-    describe(&db);
+    finish_the_build(&db);
     delete_index(&db, "first").unwrap();
     assert_eq!(
         describe(&db)["GlobalSecondaryIndexes"]
@@ -352,22 +399,35 @@ fn another_index_change_is_refused_while_one_is_being_created() {
     );
 }
 
+// DynamoDB was seen to refuse this delete while the index was in its resource
+// allocation phase (29 November 2026). The code and message it gave were not
+// recorded, so these are the ones captured for a vector index in the same
+// phase (eu-west-2, 23 August 2026): the wording is inferred. DynamoDB accepts
+// the delete later in a build; the window here has no later phase.
 #[test]
-fn deleting_the_index_being_created_cancels_it() {
+fn deleting_the_index_being_created_is_refused() {
     let db = seeded();
     create_index(&db).unwrap();
 
-    let answered = delete_index(&db, INDEX).unwrap();
-    assert_eq!(answered["TableStatus"], "ACTIVE");
-    assert!(answered.get("GlobalSecondaryIndexes").is_none());
+    let allocating = Err((
+        "ResourceInUseException".to_string(),
+        "Attempt to change a resource which is still in use: Index creation is in resource \
+         allocation phase. Retry deletion during backfilling phase or when the index is active. \
+         Table: Built Index: by-gk"
+            .to_string(),
+    ));
+    assert_eq!(delete_index(&db, INDEX), allocating);
+    let table = describe(&db);
+    assert_eq!(index_of(&table, INDEX)["IndexStatus"], "CREATING");
+    assert_eq!(delete_index(&db, INDEX), allocating);
 
-    // Nothing is being created any more, so another index can be.
-    create_index_named(&db, "after", "g2").unwrap();
-    // And the cancelled one can be asked for again, with a window of its own.
-    describe(&db);
-    let announced = create_index(&db).unwrap();
-    assert_eq!(index_of(&announced, INDEX)["IndexStatus"], "CREATING");
-    assert_eq!(index_of(&announced, "after")["IndexStatus"], "ACTIVE");
+    // The refused deletes changed nothing: the index goes active with its
+    // entries, and can then be deleted.
+    let table = describe(&db);
+    assert_eq!(index_of(&table, INDEX)["IndexStatus"], "ACTIVE");
+    assert_eq!(scan_index(&db).unwrap().len(), 4);
+    let answered = delete_index(&db, INDEX).unwrap();
+    assert!(answered.get("GlobalSecondaryIndexes").is_none());
 }
 
 #[test]
@@ -390,7 +450,7 @@ fn an_update_that_changes_no_index_still_describes_the_one_being_created() {
 fn the_backfill_takes_the_items_whose_key_is_present_and_of_the_declared_type() {
     let db = seeded();
     create_index(&db).unwrap();
-    describe(&db);
+    finish_the_build(&db);
 
     assert_eq!(
         scan_index(&db).unwrap(),
@@ -433,6 +493,14 @@ fn a_write_during_the_build_is_accepted_whatever_its_index_key_and_indexed_if_it
         json!({"pk": {"S": "during-wrong-type"}, "gk": {"N": "7"}})
     );
 
+    // The same holds once a describe has seen the index being created.
+    describe(&db);
+    put(
+        &db,
+        json!({"pk": {"S": "later-wrong-type"}, "gk": {"N": "8"}}),
+    )
+    .unwrap();
+
     describe(&db);
     assert_eq!(
         scan_index(&db).unwrap(),
@@ -454,7 +522,7 @@ fn a_batch_write_during_the_build_is_held_to_the_same_rule() {
     )
     .unwrap();
 
-    describe(&db);
+    finish_the_build(&db);
     assert_eq!(query_index(&db, "batch").unwrap(), ["batch-fits"]);
     assert!(
         !scan_index(&db)
@@ -467,7 +535,7 @@ fn a_batch_write_during_the_build_is_held_to_the_same_rule() {
 fn the_active_index_holds_writes_to_its_key_type() {
     let db = seeded();
     create_index(&db).unwrap();
-    describe(&db);
+    finish_the_build(&db);
 
     assert_eq!(
         put(&db, json!({"pk": {"S": "after"}, "gk": {"N": "7"}})),
@@ -480,7 +548,7 @@ fn the_active_index_holds_writes_to_its_key_type() {
 fn an_item_left_out_for_its_key_type_cannot_be_updated_until_the_update_fixes_the_key() {
     let db = seeded();
     create_index(&db).unwrap();
-    describe(&db);
+    finish_the_build(&db);
 
     // The update does not touch gk, but the item it would store still carries
     // a number where the index wants a string.
@@ -517,7 +585,7 @@ fn an_item_left_out_for_its_key_type_cannot_be_updated_until_the_update_fixes_th
 fn removing_the_mistyped_key_also_frees_the_item() {
     let db = seeded();
     create_index(&db).unwrap();
-    describe(&db);
+    finish_the_build(&db);
 
     db.update_item(
         serde_json::from_value(json!({
@@ -546,7 +614,7 @@ fn removing_the_mistyped_key_also_frees_the_item() {
 fn a_transacted_or_partiql_update_of_a_left_out_item_is_refused_too() {
     let db = seeded();
     create_index(&db).unwrap();
-    describe(&db);
+    finish_the_build(&db);
 
     let transacted = db
         .transact_write_items(
@@ -559,9 +627,17 @@ fn a_transacted_or_partiql_update_of_a_left_out_item_is_refused_too() {
             .unwrap(),
         )
         .unwrap_err();
-    assert!(
-        transacted.to_string().contains("ValidationError"),
-        "{transacted}"
+    assert_eq!(
+        serde_json::from_str::<Value>(&transacted.to_json()).unwrap(),
+        json!({
+            "__type": "com.amazonaws.dynamodb.v20120810#TransactionCanceledException",
+            "Message": "Transaction cancelled, please refer cancellation reasons for specific \
+                        reasons [ValidationError]",
+            "CancellationReasons": [{
+                "Code": "ValidationError",
+                "Message": KEEPS_A_MISTYPED_KEY
+            }]
+        })
     );
 
     let statement = db
@@ -579,12 +655,32 @@ fn a_transacted_or_partiql_update_of_a_left_out_item_is_refused_too() {
 }
 
 #[test]
-fn deleting_the_table_is_not_held_off_and_takes_the_window_with_it() {
+fn deleting_the_table_is_refused_until_the_index_is_active() {
     let db = seeded();
     create_index(&db).unwrap();
 
-    db.delete_table(serde_json::from_value(json!({"TableName": TABLE})).unwrap())
-        .unwrap();
+    let indexes_are_changing = Err((
+        "ResourceInUseException".to_string(),
+        "Attempt to change a resource which is still in use: Cannot delete table while \
+         indexes are being created, updated, or deleted."
+            .to_string(),
+    ));
+    // Asked twice: a refused delete does not bring the index any nearer.
+    assert_eq!(delete_table(&db), indexes_are_changing);
+    assert_eq!(delete_table(&db), indexes_are_changing);
+
+    // The describe that sees the index being created leaves the table held,
+    // and the refused deletes left the table and its index where they were.
+    let table = describe(&db);
+    assert_eq!(table["TableStatus"], "UPDATING");
+    assert_eq!(index_of(&table, INDEX)["IndexStatus"], "CREATING");
+    assert_eq!(delete_table(&db), indexes_are_changing);
+    assert_eq!(get(&db, "before-1")["gk"], json!({"S": "backfill"}));
+
+    let table = describe(&db);
+    assert_eq!(table["TableStatus"], "ACTIVE");
+    assert_eq!(index_of(&table, INDEX)["IndexStatus"], "ACTIVE");
+    delete_table(&db).unwrap();
 
     // A table made again under the name, with the index made with it, has
     // nothing being created.
@@ -644,6 +740,63 @@ fn an_index_made_with_its_table_has_no_window() {
     );
     // And another index can be asked for at once.
     create_index_named(&db, "second", "g2").unwrap();
+}
+
+/// What each PartiQL route answers to a read through `index`: ExecuteStatement,
+/// BatchExecuteStatement and ExecuteTransaction, in that order, each as the
+/// JSON it returned or the refusal it gave.
+fn partiql_reads(db: &Database, index: &str) -> [Result<Value, Refusal>; 3] {
+    let read = format!("SELECT * FROM \"{TABLE}\".\"{index}\" WHERE gk = 'backfill'");
+    [
+        db.execute_statement(serde_json::from_value(json!({"Statement": read})).unwrap())
+            .map(|r| serde_json::to_value(r).unwrap())
+            .map_err(refusal),
+        db.batch_execute_statement(
+            serde_json::from_value(json!({"Statements": [{"Statement": read}]})).unwrap(),
+        )
+        .map(|r| serde_json::to_value(r).unwrap())
+        .map_err(refusal),
+        db.execute_transaction(
+            serde_json::from_value(json!({"TransactStatements": [{"Statement": read}]})).unwrap(),
+        )
+        .map(|r| serde_json::to_value(r).unwrap())
+        .map_err(refusal),
+    ]
+}
+
+// Not captured for PartiQL: DynamoDB's answer is recorded for Query and Scan,
+// and a PartiQL read is held to the same rule in the words it already uses
+// for an index the table does not have, which leave the name out.
+#[test]
+fn a_partiql_read_of_the_index_answers_as_for_one_the_table_never_had() {
+    let db = seeded();
+    create_index(&db).unwrap();
+    let never_there = partiql_reads(&db, "never-there");
+    assert_eq!(
+        never_there[0],
+        Err(validation("The table does not have the specified index"))
+    );
+
+    // Before the describe that sees the index being created, and after it.
+    assert_eq!(partiql_reads(&db, INDEX), never_there);
+    describe(&db);
+    assert_eq!(partiql_reads(&db, INDEX), never_there);
+    let whole_index = db
+        .execute_statement(
+            serde_json::from_value(json!({"Statement": "SELECT * FROM \"Built\".\"by-gk\""}))
+                .unwrap(),
+        )
+        .map(|_| ())
+        .map_err(refusal);
+    assert_eq!(whole_index, never_there[0].clone().map(|_| ()));
+
+    describe(&db);
+    let [statement, batched, transacted] = partiql_reads(&db, INDEX);
+    assert_eq!(statement.unwrap()["Items"].as_array().unwrap().len(), 4);
+    // A batched or transacted statement never reads an index, whatever state
+    // it is in, so these two answer the same before the build and after it.
+    assert_eq!(batched, never_there[1]);
+    assert_eq!(transacted, never_there[2]);
 }
 
 #[cfg(feature = "http-server")]
@@ -733,6 +886,27 @@ mod over_http {
         )
         .await;
         assert_eq!(status, 200, "{accepted}");
+
+        // The first describe sees the index being created, and the window
+        // stays: the index can't be read and the table can't be deleted.
+        let (_, described) = send(&url, "DescribeTable", json!({"TableName": TABLE})).await;
+        let table = &described["Table"];
+        assert_eq!(table["TableStatus"], "UPDATING");
+        assert_eq!(index_of(table, INDEX)["IndexStatus"], "CREATING");
+        assert_eq!(index_of(table, INDEX)["Backfilling"], false);
+        assert_eq!(index_of(table, INDEX)["ItemCount"], 0);
+        let (status, _) = send(&url, "Scan", scan.clone()).await;
+        assert_eq!(status, 400);
+        let (status, refused) = send(&url, "DeleteTable", json!({"TableName": TABLE})).await;
+        assert_eq!(status, 400);
+        assert_eq!(
+            refused,
+            json!({
+                "__type": "com.amazonaws.dynamodb.v20120810#ResourceInUseException",
+                "message": "Attempt to change a resource which is still in use: Cannot delete \
+                            table while indexes are being created, updated, or deleted."
+            })
+        );
 
         let (_, described) = send(&url, "DescribeTable", json!({"TableName": TABLE})).await;
         let table = &described["Table"];

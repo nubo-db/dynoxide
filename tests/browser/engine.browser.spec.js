@@ -603,13 +603,14 @@ test("UpdateTable adds a GSI to a populated table and backfills the existing row
         ExpressionAttributeValues: { ":g": { S: "rock" } },
       });
     // The index is built inside the request, but it is announced as CREATING
-    // and can't be read until the table has been described.
+    // and can't be read until the table has been described twice.
     let earlyErr = null;
     try {
       await queryGenre();
     } catch (e) {
       earlyErr = e.message;
     }
+    const firstDesc = await client.execute("DescribeTable", { TableName: table.TableName });
     const desc = await client.execute("DescribeTable", { TableName: table.TableName });
     const q = await queryGenre();
     const out = {
@@ -618,6 +619,7 @@ test("UpdateTable adds a GSI to a populated table and backfills the existing row
       earlyErr,
       count: q.Count,
       songs: q.Items.map((i) => i.song.S).sort(),
+      firstIndexStatus: find(firstDesc.Table) && find(firstDesc.Table).IndexStatus,
       indexStatus: find(desc.Table) && find(desc.Table).IndexStatus,
     };
     client.terminate();
@@ -627,7 +629,9 @@ test("UpdateTable adds a GSI to a populated table and backfills the existing row
   expect(result.mode).toBe("opfs");
   expect(result.announcedStatus).toBe("CREATING");
   expect(result.earlyErr).toContain("The table does not have the specified index: GenreIndex");
-  // One DescribeTable settles it: the index is ACTIVE in that answer and after.
+  // The first DescribeTable sees the index CREATING. The second settles it:
+  // the index is ACTIVE in that answer and after.
+  expect(result.firstIndexStatus).toBe("CREATING");
   expect(result.indexStatus).toBe("ACTIVE");
   expect(result.count).toBe(2); // s1 and s3 were backfilled into the new index
   expect(result.songs).toEqual(["s1", "s3"]);

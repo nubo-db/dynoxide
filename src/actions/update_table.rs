@@ -303,6 +303,18 @@ pub struct UpdateTableResponse {
 const ONE_ONLINE_INDEX: &str = "Subscriber limit exceeded: Only 1 online index can be created or deleted \
      simultaneously per table";
 
+/// DynamoDB's refusal to delete an index whose creation has not got as far as
+/// backfilling. Captured for a vector index (eu-west-2, 23 August 2026), and
+/// given for a global secondary index too, where the refusal was seen and its
+/// words were not.
+fn index_creation_is_allocating(table_name: &str, index_name: &str) -> String {
+    format!(
+        "Attempt to change a resource which is still in use: Index creation is in resource \
+         allocation phase. Retry deletion during backfilling phase or when the index is active. \
+         Table: {table_name} Index: {index_name}"
+    )
+}
+
 /// The largest read or write capacity DynamoDB reads as a value at all.
 const MAX_THROUGHPUT: i64 = 1_000_000_000_000;
 
@@ -549,12 +561,27 @@ pub async fn execute<S: StorageBackend>(
 
     // The limit is per table as well as per call. While an index added by an
     // earlier UpdateTable is still being created, which here is until the
-    // table is next described, a create or delete of any other index is
-    // refused, and a second create of the index itself is answered as a
-    // resource in use (eu-west-2, 29 November 2026). The one action let
-    // through is a delete of the index being created, which is how the vector
-    // family cancels a create. Only an index the table still defines counts,
-    // so an entry for one that has gone cannot refuse every later update.
+    // second DescribeTable of the table after it, no index of the table can
+    // be created or deleted. What DynamoDB was seen to answer, and what is
+    // carried over from the vector family, whose answers during a create were
+    // captured in eu-west-2 on 23 August 2026:
+    //
+    // - A second create of the index being created is a resource in use
+    //   (captured for this family, eu-west-2, 29 November 2026).
+    // - A create of another index gets the one-at-a-time limit. The check that
+    //   asserts this got past it on DynamoDB on 29 November 2026 and failed at
+    //   a later step, so the answer was seen in a run that did not pass.
+    // - A delete of another index, and a delete naming an index the table
+    //   does not have, get the same limit. Neither was sent to DynamoDB for
+    //   this family: the vector family's answers are the model.
+    // - A delete of the index being created is refused. DynamoDB was seen to
+    //   refuse it while the index is in its resource allocation phase (29
+    //   November 2026); its words were not recorded, so the vector family's
+    //   are used. DynamoDB lets the delete through later in a build, to cancel
+    //   it. The window here has no later phase, so it never does.
+    //
+    // Only an index the table still defines counts, so an entry for one that
+    // has gone cannot refuse every later update.
     let pending = pending_changes::on_table(&request.table_name);
     let being_created = current_gsis
         .iter()
@@ -575,9 +602,12 @@ pub async fn execute<S: StorageBackend>(
                     ONE_ONLINE_INDEX.to_string(),
                 ));
             }
-            if let Some(ref delete) = update.delete
-                && delete.index_name != being_created
-            {
+            if let Some(ref delete) = update.delete {
+                if delete.index_name == being_created {
+                    return Err(DynoxideError::ResourceInUseException(
+                        index_creation_is_allocating(&request.table_name, &delete.index_name),
+                    ));
+                }
                 return Err(DynoxideError::LimitExceededException(
                     ONE_ONLINE_INDEX.to_string(),
                 ));
@@ -867,12 +897,9 @@ pub async fn execute<S: StorageBackend>(
         if let Some(delete) = targeted
             && !creating.get(&delete.index_name).accepts_delete()
         {
-            return Err(DynoxideError::ResourceInUseException(format!(
-                "Attempt to change a resource which is still in use: Index creation is \
-                     in resource allocation phase. Retry deletion during backfilling phase \
-                     or when the index is active. Table: {} Index: {}",
-                request.table_name, delete.index_name
-            )));
+            return Err(DynoxideError::ResourceInUseException(
+                index_creation_is_allocating(&request.table_name, &delete.index_name),
+            ));
         }
 
         for update in updates {
@@ -1342,8 +1369,9 @@ pub async fn execute<S: StorageBackend>(
 
     // A global secondary index is armed and forgotten on the same terms. The
     // index is built and its rows are in place, but it is held as still being
-    // created until the table is next described: the answer below announces
-    // it CREATING, and reads of it are refused until then.
+    // created until the table has been described twice: the answer below and
+    // the first describe announce it CREATING, and reads of it are refused
+    // until the second.
     for update in request.global_secondary_index_updates.iter().flatten() {
         if let Some(ref create) = update.create {
             pending_changes::arm_index_build(&request.table_name, &create.index_name);

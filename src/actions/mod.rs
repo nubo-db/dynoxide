@@ -345,7 +345,7 @@ pub(crate) fn build_table_description(
     let table_name = &meta.table_name;
 
     // An index added through UpdateTable is CREATING, with nothing backfilled
-    // yet, until the table is next described (see `pending_changes`). Asked
+    // yet, until the table has been described twice (see `pending_changes`). Asked
     // of the defined indexes only, so an entry for an index that has gone
     // cannot hold the table at UPDATING.
     let mut an_index_is_creating = false;

@@ -8,13 +8,21 @@
 //! straight after asking for it would pass here and fail against DynamoDB.
 //!
 //! A change is held here as pending until its table has been described a set
-//! number of times: once, for an index build or a change of provisioned
-//! throughput. The describe that uses up the
-//! last of them reports the change finished, and so does everything after it,
-//! so an SDK waiter returns on its first poll and nothing waits on a clock.
+//! number of times: twice for an index build, once for a change of
+//! provisioned throughput. The describe that uses up the last of them reports
+//! the change finished, and so does everything after it. An index build is
+//! seen `CREATING` by the first describe after it, as it is on DynamoDB, and
+//! `ACTIVE` by the second, so an SDK waiter returns on its second poll and
+//! nothing waits on a clock.
 //! [`vector_lifecycle`](super::vector_lifecycle) times its window instead,
 //! because DynamoDB's answers during a vector index's creation are captured
 //! phase by phase.
+//!
+//! Only a `DescribeTable` of the table moves a change on. On DynamoDB the
+//! work finishes by itself, so a client that answers a refusal by sending
+//! the same request again gets through in the end. Here it never does: it
+//! has to describe the table, which the SDK waiters do and a bare retry loop
+//! does not. That is the price of having no clock, and the changelog says so.
 //!
 //! The registry only decides what is reported and what is refused. The data is
 //! already in its final state when a change is armed, so settling one is a
@@ -32,8 +40,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// How many describes of its table an index added through `UpdateTable` stays
-/// pending for.
-pub(crate) const INDEX_BUILD_DESCRIBES: u32 = 1;
+/// pending for. Two, because DynamoDB shows the index `CREATING` to a describe
+/// sent straight after the request (eu-west-2, 29 November 2026): the first
+/// describe here sees it so, and the second ends the build.
+pub(crate) const INDEX_BUILD_DESCRIBES: u32 = 2;
 
 /// How many describes of a table a change to its provisioned throughput stays
 /// pending for.

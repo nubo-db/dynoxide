@@ -366,8 +366,9 @@ fn update_unrelated_set_is_refused_for_a_legacy_mistyped_index_key() {
         .unwrap(),
     )
     .unwrap();
-    // While the index is still being created, which is until the table is
-    // described, its key type isn't enforced and the update goes through.
+    // While the index is still being created, which is until the table has
+    // been described twice, its key type isn't enforced and the update goes
+    // through.
     update(
         &db,
         json!({"pk": {"S": "p"}, "sk": {"S": "s"}}),
@@ -375,8 +376,10 @@ fn update_unrelated_set_is_refused_for_a_legacy_mistyped_index_key() {
         json!({":v": {"S": "x"}}),
     )
     .unwrap();
-    db.describe_table(serde_json::from_value(json!({"TableName": "IdxT"})).unwrap())
-        .unwrap();
+    for _ in 0..2 {
+        db.describe_table(serde_json::from_value(json!({"TableName": "IdxT"})).unwrap())
+            .unwrap();
+    }
 
     // Unrelated SET -- gk untouched, and still a number.
     let err = update(

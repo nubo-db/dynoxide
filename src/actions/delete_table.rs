@@ -104,7 +104,24 @@ pub async fn execute<S: StorageBackend>(
             &request.table_name,
             vector_indexes.iter().map(|v| v.index_name.as_str()),
         );
-        if vector_phases.any_creating() {
+        // A global secondary index being created holds the table the same
+        // way, with the same words (us-west-2, 29 November 2026). Its window
+        // ends at the second DescribeTable of the table and at nothing else,
+        // so a caller that sends the delete again without describing is
+        // refused every time, where on DynamoDB the build ends by itself. The
+        // same care is taken over definitions that have gone or will not
+        // parse.
+        let pending = super::pending_changes::on_table(&request.table_name);
+        let a_gsi_is_being_created = current
+            .gsi_definitions
+            .as_ref()
+            .and_then(|json| {
+                serde_json::from_str::<Vec<crate::types::GlobalSecondaryIndex>>(json).ok()
+            })
+            .unwrap_or_default()
+            .iter()
+            .any(|gsi| pending.index(&gsi.index_name));
+        if vector_phases.any_creating() || a_gsi_is_being_created {
             return Err(DynoxideError::ResourceInUseException(
                 "Attempt to change a resource which is still in use: Cannot delete table \
                  while indexes are being created, updated, or deleted."
@@ -118,10 +135,10 @@ pub async fn execute<S: StorageBackend>(
         // and any of the drops can fail and return early. Left until the end,
         // a half-finished delete would leak an entry per attempt.
         lifecycle.forget_table(&request.table_name);
-        // A global secondary index that is still being created does not hold
-        // the delete off, and what was pending goes with the table. Forgotten
-        // here for the same reason: a later table of this name starts with
-        // nothing pending even if a drop below fails.
+        // What is still pending on the table, a throughput change or an entry
+        // for an index that has since gone, goes with it for the same reason:
+        // a later table of this name starts with nothing pending even if a
+        // drop below fails.
         super::pending_changes::forget_table(&request.table_name);
 
         // Drop every table the row records, then the row. Each drop allows
@@ -162,8 +179,8 @@ pub async fn execute<S: StorageBackend>(
     })
     .await?;
 
-    // Build response with DELETING status. The guard above ruled out a creating
-    // vector index, so every phase in the set reports ACTIVE, and nothing is
+    // Build response with DELETING status. The guard above ruled out an index
+    // being created, so every phase in the set reports ACTIVE, and nothing is
     // pending on a table that has just been forgotten.
     let mut desc = build_table_description(
         &current,

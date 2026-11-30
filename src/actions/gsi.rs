@@ -299,21 +299,27 @@ pub fn parse_gsi_defs(meta: &TableMetadata) -> Result<Vec<GsiDef>> {
     Ok(defs)
 }
 
-/// The global secondary index of this name, for a read of it.
+/// The global secondary index of this name if a read can use it, which one
+/// that is still being created cannot.
 ///
-/// An index that is still being created is not there to read: DynamoDB answers
-/// a Query or Scan of one as it does for a name the table has never had
-/// (eu-west-2, 29 November 2026).
-fn readable_gsi(meta: &TableMetadata, index_name: &str) -> Result<GsiDef> {
-    parse_gsi_defs(meta)?
+/// DynamoDB answers a Query or Scan of an index being created as it does for
+/// a name the table has never had (eu-west-2, 29 November 2026). A PartiQL
+/// read is held to the same rule, in its own wording, without a capture of
+/// its own.
+pub(crate) fn find_readable_gsi(meta: &TableMetadata, index_name: &str) -> Result<Option<GsiDef>> {
+    Ok(parse_gsi_defs(meta)?
         .into_iter()
         .find(|g| g.index_name == index_name)
-        .filter(|g| !super::pending_changes::on_table(&meta.table_name).index(&g.index_name))
-        .ok_or_else(|| {
-            DynoxideError::ValidationException(format!(
-                "The table does not have the specified index: {index_name}"
-            ))
-        })
+        .filter(|g| !super::pending_changes::on_table(&meta.table_name).index(&g.index_name)))
+}
+
+/// The global secondary index of this name, for a Query or Scan of it.
+fn readable_gsi(meta: &TableMetadata, index_name: &str) -> Result<GsiDef> {
+    find_readable_gsi(meta, index_name)?.ok_or_else(|| {
+        DynoxideError::ValidationException(format!(
+            "The table does not have the specified index: {index_name}"
+        ))
+    })
 }
 
 /// Build the projected item_json for an index (GSI or LSI) based on projection type.

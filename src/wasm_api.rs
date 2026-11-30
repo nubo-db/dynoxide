@@ -100,8 +100,8 @@ impl<'a> DispatchContext<'a> {
     }
 
     /// Borrow the engine's pending changes too, so an index added through
-    /// `UpdateTable` is held as still being created until its table is next
-    /// described, as it is on the native build. A context without them
+    /// `UpdateTable` is held as still being created until its table has been
+    /// described twice, as it is on the native build. A context without them
     /// finishes every change inside the request that makes it.
     pub fn with_pending_changes(
         mut self,
@@ -1347,7 +1347,7 @@ mod tests {
             ]
         }"#;
         // One engine across the calls, as a browser session has: the index is
-        // held as still being created until the table is described.
+        // held as still being created until the table has been described twice.
         let engine = EngineState::default();
         let resp: serde_json::Value =
             serde_json::from_str(&run_with(&backend, &engine, "UpdateTable", update).unwrap())
@@ -1371,16 +1371,27 @@ mod tests {
             "{refused}"
         );
 
-        let described: serde_json::Value = serde_json::from_str(
-            &run_with(
-                &backend,
-                &engine,
-                "DescribeTable",
-                r#"{"TableName":"Music"}"#,
+        let describe = || -> serde_json::Value {
+            serde_json::from_str(
+                &run_with(
+                    &backend,
+                    &engine,
+                    "DescribeTable",
+                    r#"{"TableName":"Music"}"#,
+                )
+                .unwrap(),
             )
-            .unwrap(),
-        )
-        .unwrap();
+            .unwrap()
+        };
+        let described = describe();
+        assert_eq!(described["Table"]["TableStatus"], "UPDATING");
+        assert_eq!(
+            described["Table"]["GlobalSecondaryIndexes"][0]["IndexStatus"],
+            "CREATING"
+        );
+        assert!(run_with(&backend, &engine, "Query", q).is_err());
+
+        let described = describe();
         assert_eq!(described["Table"]["TableStatus"], "ACTIVE");
         assert_eq!(
             described["Table"]["GlobalSecondaryIndexes"][0]["IndexStatus"],

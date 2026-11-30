@@ -143,8 +143,8 @@ async fn execute_inner<S: StorageBackend>(
             // for a secondary index key value. DynamoDB was captured holding
             // the last two in eu-west-2 on 2026-11-29. An import has no
             // DynamoDB counterpart to capture; it holds an item to them so
-            // that nothing it stores is an item every later write would
-            // refuse. It fails whole, as for any other invalid item, so data
+            // that it stores nothing a live write could not have stored.
+            // It fails whole, as for any other invalid item, so data
             // an earlier release stored past a limit cannot be imported as it
             // is. An item with another fault, anywhere in the import, is
             // still reported for that fault.

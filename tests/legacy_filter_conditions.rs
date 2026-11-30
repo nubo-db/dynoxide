@@ -190,22 +190,82 @@ fn an_expected_in_with_many_values_is_checked_on_every_write() {
 
 #[test]
 fn a_scan_filter_naming_thousands_of_attributes_runs() {
-    // Each condition holds for every item: none of them has an `a<n>`.
+    // One condition for each of `a0` to `a1999`, over a table in which every
+    // one of them decides an item of its own: item `w<n>` holds `a<n>` and no
+    // other, and three items hold none. A condition left out of the filter,
+    // or joined to its neighbours the wrong way, changes which items match.
+    const CONDITIONS: usize = 2_000;
     let db = db();
-    let conditions: serde_json::Map<String, Value> = (0..5_000)
-        .map(|n| (format!("a{n}"), json!({"ComparisonOperator": "NULL"})))
+    db.create_table(request(json!({
+        "TableName": "Wide",
+        "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
+        "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}],
+        "BillingMode": "PAY_PER_REQUEST"
+    })))
+    .unwrap();
+    let mut with_one: Vec<String> = Vec::new();
+    for n in 0..CONDITIONS {
+        let mut item = json!({"pk": {"S": format!("w{n:04}")}});
+        item[format!("a{n}")] = json!({"BOOL": true});
+        db.put_item(request(json!({"TableName": "Wide", "Item": item})))
+            .unwrap();
+        with_one.push(format!("w{n:04}"));
+    }
+    let with_none: Vec<String> = ["plain-1", "plain-2", "plain-3"]
+        .iter()
+        .map(|pk| {
+            db.put_item(request(
+                json!({"TableName": "Wide", "Item": {"pk": {"S": pk}}}),
+            ))
+            .unwrap();
+            pk.to_string()
+        })
         .collect();
-    for operator in ["AND", "OR"] {
+    let everything: Vec<String> = with_one.iter().chain(&with_none).cloned().collect();
+
+    let matching = |comparison: &str, operator: &str| -> Vec<String> {
+        let conditions: serde_json::Map<String, Value> = (0..CONDITIONS)
+            .map(|n| (format!("a{n}"), json!({"ComparisonOperator": comparison})))
+            .collect();
         let scan = db
             .scan(request(json!({
-                "TableName": "Tbl",
-                "Select": "COUNT",
+                "TableName": "Wide",
                 "ScanFilter": conditions,
                 "ConditionalOperator": operator
             })))
             .unwrap();
-        assert_eq!((scan.count, scan.scanned_count), (5, 5), "{operator}");
-    }
+        assert_eq!(
+            scan.scanned_count,
+            CONDITIONS + 3,
+            "{comparison} {operator}"
+        );
+        assert!(scan.last_evaluated_key.is_none(), "{comparison} {operator}");
+        let mut keys: Vec<String> = scan
+            .items
+            .unwrap_or_default()
+            .iter()
+            .map(|item| {
+                serde_json::to_value(&item["pk"]).unwrap()["S"]
+                    .as_str()
+                    .unwrap()
+                    .to_string()
+            })
+            .collect();
+        keys.sort();
+        keys
+    };
+    let sorted = |mut keys: Vec<String>| {
+        keys.sort();
+        keys
+    };
+    // Every attribute absent: only the items that hold none of them.
+    assert_eq!(matching("NULL", "AND"), sorted(with_none.clone()));
+    // Any attribute absent: every item, each lacking all but one at most.
+    assert_eq!(matching("NULL", "OR"), sorted(everything));
+    // Any attribute present: each item that holds one, and no other.
+    assert_eq!(matching("NOT_NULL", "OR"), sorted(with_one));
+    // Every attribute present: no item holds more than one.
+    assert_eq!(matching("NOT_NULL", "AND"), Vec::<String>::new());
 }
 
 #[test]

@@ -1378,6 +1378,16 @@ The crate moves to `dynoxide-rs` 5.0.0: see Breaking (Rust API).
 
   Not built yet: real delays in seconds, a time limit that ends a state
   nobody asks about, and index reads that lag behind writes.
+- **TagResource refuses more than 50 tags in a request, and a key that starts
+  `aws:`.** Both used to be accepted when the table ended up with 50 tags or
+  fewer. A request carrying 51 tags now gets `ValidationException` with
+  `Number of Tags exceed the current limit for the provided ResourceArn`,
+  whatever the table already holds. A key with the reserved prefix gets `Tag
+  Key cannot be prefixed with aws:, Key: <key>`. Neither request applies any
+  of its tags, as eu-west-2 answered on 29 November 2026. The prefix is
+  matched in lower case, which is the only case that was sent. A request that
+  takes a table past 50 tags in total keeps its old message, and tags sent
+  with CreateTable aren't checked for either rule: neither was captured.
 
 ### Changed
 

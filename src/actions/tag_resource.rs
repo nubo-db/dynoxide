@@ -15,6 +15,12 @@ pub struct TagResourceRequest {
 #[derive(Debug, Default, Serialize)]
 pub struct TagResourceResponse {}
 
+/// How many tags one TagResource request can carry.
+const MAX_TAGS_PER_REQUEST: usize = 50;
+
+/// The prefix DynamoDB keeps for tags of its own.
+const RESERVED_KEY_PREFIX: &str = "aws:";
+
 pub async fn execute<S: StorageBackend>(
     storage: &S,
     request: TagResourceRequest,
@@ -31,6 +37,14 @@ pub async fn execute<S: StorageBackend>(
     if request.tags.is_empty() {
         return Err(DynoxideError::ValidationException(
             "Atleast one Tag needs to be provided as Input.".to_string(),
+        ));
+    }
+    // One request carries at most 50 tags, and one over the limit applies
+    // none of them (eu-west-2, 29 November 2026). The limit on what a table
+    // holds once the tags are merged is the backend's.
+    if request.tags.len() > MAX_TAGS_PER_REQUEST {
+        return Err(DynoxideError::ValidationException(
+            "Number of Tags exceed the current limit for the provided ResourceArn".to_string(),
         ));
     }
     for tag in &request.tags {
@@ -74,6 +88,14 @@ fn validate_tag(tag: &Tag) -> Result<()> {
              Tag key must be between 1 and 128 characters"
                 .to_string(),
         ));
+    }
+    // A key with the reserved prefix is refused with the key named, and the
+    // request's other tags are not applied (eu-west-2, 29 November 2026).
+    if tag.key.starts_with(RESERVED_KEY_PREFIX) {
+        return Err(DynoxideError::ValidationException(format!(
+            "Tag Key cannot be prefixed with {RESERVED_KEY_PREFIX}, Key: {}",
+            tag.key
+        )));
     }
     if tag.value.len() > 256 {
         return Err(DynoxideError::ValidationException(

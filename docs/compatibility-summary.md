@@ -59,7 +59,9 @@ Conformance fixes ship as patch releases (minor releases up to 1.8.0), so behavi
     `NonKeyAttributes`, a 21st global secondary index, or an index that takes
     the table past 100 projected attributes across its indexes;
   - UpdateTable naming the same attribute twice in `AttributeDefinitions`;
-  - CreateTable with more than 100 projected attributes across its indexes.
+  - CreateTable with more than 100 projected attributes across its indexes;
+  - TagResource with more than 50 tags in one request, or with a key that
+    starts `aws:`.
 - **Error codes and messages change.** UpdateTable deleting or updating a
   global secondary index the table doesn't have answers
   `ResourceNotFoundException` naming the index and the table. The Update used

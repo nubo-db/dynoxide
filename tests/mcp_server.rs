@@ -6066,9 +6066,9 @@ fn a_map_argument_that_is_not_dynamodb_json_names_the_argument() {
     let _ = child.wait();
 }
 
-/// The tools without the envelope keep their operation's own layer: GetItem
-/// and TransactWriteItems read values on the current layer, bare, and the
-/// batch, TransactGetItems and PartiQL operations on the older one, which
+/// The tools without the envelope keep their operation's own layer: GetItem,
+/// TransactWriteItems and TransactGetItems read values on the current layer,
+/// bare, and the batch write and PartiQL operations on the older one, which
 /// reads `1e2147483647` as Java's `BigDecimal` does and calls it an underflow
 /// (tests/value_layers.rs).
 #[test]
@@ -6092,21 +6092,32 @@ fn other_tools_read_values_on_their_operations_layer() {
                      supported range";
     let tiny = json!({"N": "1e2147483647"});
     let select = "SELECT * FROM \"Layers\" WHERE pk = ?";
-    // The batch_write_item and transact_get_items cases read on the older
-    // layer only through the tool's entry in the operation map. The three
-    // PartiQL cases get the same answer without it, from the actions
-    // themselves, so they pin the tool's answer whatever the map says.
+    // TransactGetItems reads a key's number on the current layer, where the
+    // same text is an overflow (31 of 33 regions on 2026-11-13, and eu-west-2
+    // on 2026-11-29).
+    let resp = call_tool(
+        &mut child,
+        4,
+        "transact_get_items",
+        json!({"transact_items": [{"Get": {"TableName": "Layers", "Key": {"pk": tiny}}}]}),
+    );
+    assert_eq!(
+        tool_error(&resp),
+        validation_error(
+            "Number overflow. Attempting to store a number with magnitude larger than \
+             supported range"
+        )
+    );
+    // The batch_write_item case reads on the older layer only through the
+    // tool's entry in the operation map. The three PartiQL cases get the same
+    // answer without it, from the actions themselves, so they pin the tool's
+    // answer whatever the map says.
     let older: Vec<(&str, Value, (String, String))> = vec![
         (
             "batch_write_item",
             json!({"request_items": {"Layers": [
                 {"PutRequest": {"Item": {"pk": {"S": "a"}, "v": tiny}}}
             ]}}),
-            validation_error(underflow),
-        ),
-        (
-            "transact_get_items",
-            json!({"transact_items": [{"Get": {"TableName": "Layers", "Key": {"pk": tiny}}}]}),
             validation_error(underflow),
         ),
         (

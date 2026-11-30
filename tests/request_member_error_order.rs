@@ -325,7 +325,9 @@ async fn a_malformed_table_name_is_echoed_differently_by_the_two_batch_operation
     );
 
     // Beside a bad enum the echo is JSON, as it was when that shape was last
-    // captured (eu-west-2, 2026-11-13).
+    // captured (eu-west-2, 2026-11-13). Not captured as a rule: no capture
+    // shows the echo's form depending on the enum, only the last answer to
+    // each shape.
     assert_eq!(
         refusal(
             &url,

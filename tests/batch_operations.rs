@@ -345,14 +345,26 @@ fn test_batch_write_exceeds_25_items() {
     }))
     .unwrap();
 
-    let err = db.batch_write_item(req).unwrap_err();
-    let msg = format!("{err:?}");
+    // One fault for the whole map, with the request echoed (captured for 26
+    // puts to one table on 29 November 2026: in full in us-west-2, and its
+    // end in eu-west-2). On 13 November 2026 eu-west-2 named the table and
+    // echoed nothing.
+    let msg = db.batch_write_item(req).unwrap_err().to_string();
     assert!(
-        msg.contains("Member must have length less than or equal to 25"),
+        msg.starts_with(
+            "1 validation error detected: Value '{Tbl=[WriteRequest(putRequest=PutRequest(item={"
+        ),
         "Got: {msg}"
     );
-    // One fault for the table, with no echo (captured eu-west-2, 2026-11-13).
-    assert!(msg.contains("at 'RequestItems.Tbl.member'"), "Got: {msg}");
+    assert!(
+        msg.ends_with(
+            "deleteRequest=null)]}' at 'requestItems' failed to satisfy constraint: Map value \
+             must satisfy constraint: [Member must have length less than or equal to 25, Member \
+             must have length greater than or equal to 1]"
+        ),
+        "Got: {msg}"
+    );
+    assert_eq!(msg.matches("WriteRequest(").count(), 26, "Got: {msg}");
 }
 
 #[test]
@@ -791,7 +803,8 @@ fn test_batch_write_empty_request_items_is_refused_as_a_missing_one() {
     // An empty RequestItems is refused in the words of a missing one, with no
     // envelope, where BatchGetItem gives a length error (captured eu-west-2,
     // 29 November 2026). On 11 and 12 November 2026 eu-west-2 gave
-    // BatchGetItem's answer here and us-east-1 gave this one.
+    // BatchGetItem's answer here each time, and us-east-1 gave that answer to
+    // one capture and this one to another.
     let db = setup_db();
 
     let req: BatchWriteItemRequest = serde_json::from_value(serde_json::json!({

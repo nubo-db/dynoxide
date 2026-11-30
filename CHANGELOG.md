@@ -208,22 +208,45 @@ The crate moves to `dynoxide-rs` 5.0.0: see Breaking (Rust API).
   is spelt, which is not captured.
 
 - **BatchWriteItem with an empty `RequestItems` is refused as a missing one
-  again.** It answers `The requestItems parameter is required for
-  BatchWriteItem`, as DynamoDB did in eu-west-2 on 29 November 2026. 1.7.0
-  moved it to BatchGetItem's answer, `Value at 'RequestItems' failed to
-  satisfy constraint: Member must have length greater than or equal to 1`,
-  which eu-west-2 gave on 11 and 12 November. DynamoDB has given both, and
-  Dynoxide follows eu-west-2's latest. BatchGetItem is unchanged.
-- **BatchWriteItem echoes the request in its Java form for a table name that
-  breaks its constraints.** When that is the request's only fault the message
-  now reads `Value '{ab=[WriteRequest(putRequest=PutRequest(item={},
+  again.** `{"RequestItems": {}}` answers `The requestItems parameter is
+  required for BatchWriteItem`, as DynamoDB did in eu-west-2 on 29 November
+  2026. 1.7.0 moved it to BatchGetItem's answer, `Value at 'RequestItems'
+  failed to satisfy constraint: Member must have length greater than or equal
+  to 1`, which eu-west-2 gave on 11 and 12 November. DynamoDB has given both,
+  and Dynoxide follows eu-west-2's latest. The same map given by position,
+  the body `[{}]`, was not sent again and keeps the 1.7.0 answer. BatchGetItem
+  is unchanged.
+- **BatchWriteItem echoes the request in its Java form when a malformed table
+  name is the request's only fault.** One request was captured: on 29
+  November 2026 eu-west-2 answered a put of an empty item to the table name
+  `ab` with `Value '{ab=[WriteRequest(putRequest=PutRequest(item={},
   workloadProfileName=null), deleteRequest=null)]}' at 'requestItems' failed
-  to satisfy constraint: Map keys must satisfy constraint: ...`, as DynamoDB
-  answered in eu-west-2 on 29 November 2026. 1.7.0 echoed the request as
-  JSON, which eu-west-2 did on 12 and 13 November. Beside a
-  `ReturnConsumedCapacity` or `ReturnItemCollectionMetrics` outside its enum
-  the echo is still JSON, the last answer captured for that shape.
+  to satisfy constraint: Map keys must satisfy constraint: ...`. Every other
+  request whose only fault is a table name that breaks its constraints now
+  follows from that one. An item that isn't empty prints each value with all
+  its fields (`AttributeValue(s=a, n=null, ...)`), the form us-east-1 gave on
+  13 November. 1.7.0 echoed these requests as JSON, which eu-west-2 did on 12
+  and 13 November. Beside a `ReturnConsumedCapacity` or
+  `ReturnItemCollectionMetrics` outside its enum the echo is still JSON, the
+  last answer captured for that shape. No capture shows the form depending on
+  the enum, so that split is not a rule DynamoDB is known to follow.
   BatchGetItem's echo is JSON throughout.
+- **BatchWriteItem echoes the request when one table's list holds more than
+  25 requests.** When that is the request's only fault it now answers `Value
+  '{<table>=[WriteRequest(putRequest=PutRequest(item={pk=AttributeValue(s=k0,
+  n=null, ...)}, workloadProfileName=null), deleteRequest=null), ...]}' at
+  'requestItems' failed to satisfy constraint: Map value must satisfy
+  constraint: [Member must have length less than or equal to 25, Member must
+  have length greater than or equal to 1]`. This was captured on 29 November
+  2026 for 26 puts to one table. us-west-2 gave the text in full. eu-west-2
+  gave the same form, of which only the end was recorded, and printed each
+  attribute value as an object identity (`AttributeValue@c58d821b`) where
+  us-west-2 printed its fields. An identity can't be reproduced, so Dynoxide
+  prints the fields. 1.7.0 answered `Value at 'RequestItems.<table>.member'
+  failed to satisfy constraint: Member must have length less than or equal to
+  25`, which eu-west-2 gave on 13 November. An empty list, two or more lists
+  at fault, and a list over 25 beside a bad enum or a malformed table name
+  were not captured again and keep the 1.7.0 answers.
 
 ### Changed
 

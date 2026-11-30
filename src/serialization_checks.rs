@@ -51,6 +51,7 @@ pub(crate) fn pre_check_and_read_layer<'a>(
             .map_err(|e| crate::DynoxideError::SerializationException(e.to_string()))
     };
     let json = read(body)?;
+    let body_by_position = json.is_array();
     let (body, json) = match positional::rewrite(operation, body) {
         Some(rewritten) => {
             let json = read(&rewritten)?;
@@ -74,6 +75,19 @@ pub(crate) fn pre_check_and_read_layer<'a>(
         }
     }
     check_types(operation, &json)?;
+    // A BatchWriteItem body that gives an empty `RequestItems` by position
+    // keeps the answer captured for it, which is no longer the object form's.
+    // It is given here, where the body is still known to be positional, and
+    // after the type checks, which come ahead of an empty map in either form.
+    if operation == "BatchWriteItem"
+        && body_by_position
+        && json
+            .get("RequestItems")
+            .and_then(serde_json::Value::as_object)
+            .is_some_and(serde_json::Map::is_empty)
+    {
+        return Err(crate::actions::batch_write_item::empty_request_items_by_position());
+    }
     let layer = if crate::types::reads_on_older_layer(&json) {
         crate::validation::ValueLayer::Older
     } else {

@@ -12,14 +12,12 @@
 //! follows eu-west-2. Answers are compared as parsed JSON, since DynamoDB and
 //! Dynoxide order members differently, along with the HTTP status.
 //!
-//! Two BatchWriteItem rows no longer hold the answer eu-west-2 gave when
-//! their set was captured: an empty `RequestItems`, and a table name that
-//! breaks its constraints as the request's only fault. On 29 November 2026
-//! eu-west-2 answered the first differently, and answered the second fault
-//! differently on another request, a put of an empty item to the name `ab`.
-//! Both rows now hold the answer us-east-1 gave when the sets were captured,
-//! which is the later eu-west-2 form, and Dynoxide follows it. Each row's
-//! comment holds the earlier eu-west-2 answer.
+//! On 29 November 2026 eu-west-2 answered the faults of three BatchWriteItem
+//! rows in another form: one row's own request, and for the other two a
+//! request with the same fault and other names or values. The rows are kept
+//! as captured, and `ANSWERED_LATER` names them: for each, Dynoxide gives the
+//! row's us-east-1 answer, which is in the later form, and the entry says
+//! what was captured on the later date.
 
 #![cfg(feature = "http-server")]
 
@@ -53,6 +51,17 @@ struct LeftOut {
 struct ByShape {
     operation: &'static str,
     body: &'static str,
+}
+
+/// A row whose fault eu-west-2 has answered in another form since its set
+/// was captured, found by its operation and body. The row holds a us-east-1
+/// answer, which is in that later form, and Dynoxide must give it and not the
+/// eu-west-2 answer captured with the row. `later` says what was captured on
+/// the later date, and whether it was this request or another with the fault.
+struct AnsweredLater {
+    operation: &'static str,
+    body: &'static str,
+    later: &'static str,
 }
 
 /// Why a row whose answer echoes attribute values is left out: eu-west-2
@@ -125,16 +134,18 @@ fn fault_shapes(answer: &Value) -> (Vec<String>, Vec<String>) {
     (shapes, tables)
 }
 
-/// How many rows were sent, compared in full, compared by shape and left out.
-type Counts = (usize, usize, usize, usize);
+/// How many rows were sent, compared in full, compared by shape, left out and
+/// compared with us-east-1's answer for a row in `ANSWERED_LATER`.
+type Counts = (usize, usize, usize, usize, usize);
 
 /// Send every row, in order, to one server, and list each answer that differs
 /// from eu-west-2's. A row left out by name must keep the answer recorded for
-/// it, and a row compared by shape must match eu-west-2's answer in shape.
+/// it, a row compared by shape must match eu-west-2's answer in shape, and a
+/// row in `ANSWERED_LATER` must get us-east-1's answer.
 async fn replay(rows: &[Row], left_out_rows: &[LeftOut], by_shape_rows: &[ByShape]) -> Counts {
     let url = start_server().await;
     let mut wrong = Vec::new();
-    let (mut sent, mut compared, mut by_shape, mut left_out) = (0, 0, 0, 0);
+    let (mut sent, mut compared, mut by_shape, mut left_out, mut later) = (0, 0, 0, 0, 0);
     for row in rows {
         let expected: Value = serde_json::from_str(row.answer).unwrap();
         let other: Option<Value> = row.us_east_1.map(|a| serde_json::from_str(a).unwrap());
@@ -143,6 +154,32 @@ async fn replay(rows: &[Row], left_out_rows: &[LeftOut], by_shape_rows: &[ByShap
         }
         let (status, got) = send(&url, row.operation, row.body).await;
         sent += 1;
+        if let Some(l) = ANSWERED_LATER
+            .iter()
+            .find(|l| l.operation == row.operation && l.body == row.body)
+        {
+            later += 1;
+            match &other {
+                None => wrong.push(format!(
+                    "{} {} is in ANSWERED_LATER but holds no us-east-1 answer",
+                    row.operation, row.body
+                )),
+                Some(_) if got == expected => wrong.push(format!(
+                    "{} {} answers as eu-west-2 did when the row was captured: \
+                     ANSWERED_LATER says it must not ({})",
+                    row.operation, row.body, l.later
+                )),
+                Some(other) if status != status_of(other) || got != *other => wrong.push(format!(
+                    "{} {} (answered later: {})\n  expected {} {other}\n  got      {status} {got}",
+                    row.operation,
+                    row.body,
+                    l.later,
+                    status_of(other)
+                )),
+                Some(_) => {}
+            }
+            continue;
+        }
         if let Some(l) = left_out_rows
             .iter()
             .find(|l| l.operation == row.operation && l.body == row.body)
@@ -206,7 +243,8 @@ async fn replay(rows: &[Row], left_out_rows: &[LeftOut], by_shape_rows: &[ByShap
         }
     }
     println!(
-        "sent {sent} rows, compared {compared}, compared by shape {by_shape}, left out {left_out}"
+        "sent {sent} rows, compared {compared}, compared by shape {by_shape}, left out \
+         {left_out}, compared with us-east-1's answer {later}"
     );
     assert!(
         wrong.is_empty(),
@@ -214,7 +252,7 @@ async fn replay(rows: &[Row], left_out_rows: &[LeftOut], by_shape_rows: &[ByShap
         wrong.len(),
         wrong.join("\n")
     );
-    (sent, compared, by_shape, left_out)
+    (sent, compared, by_shape, left_out, later)
 }
 
 /// Each row left out names a row that is sent.
@@ -234,7 +272,7 @@ fn assert_left_out_rows_are_sent(rows: &[Row], left_out_rows: &[LeftOut]) {
 /// on its own, or beside one other fault.
 #[tokio::test]
 async fn malformed_request_items_answer_as_dynamodb_did() {
-    assert_eq!(replay(ROWS, LEFT_OUT, &[]).await, (50, 50, 0, 0));
+    assert_eq!(replay(ROWS, LEFT_OUT, &[]).await, (50, 49, 0, 0, 1));
 }
 
 /// The second set, captured on 13 November 2026: how those faults sit beside
@@ -244,7 +282,7 @@ async fn malformed_request_items_answer_as_dynamodb_did() {
 async fn faults_beside_other_faults_answer_as_dynamodb_did() {
     assert_eq!(
         replay(SECOND_ROWS, SECOND_LEFT_OUT, &[]).await,
-        (31, 30, 0, 1)
+        (31, 28, 0, 1, 2)
     );
 }
 
@@ -255,7 +293,7 @@ async fn faults_beside_other_faults_answer_as_dynamodb_did() {
 async fn limits_repeats_and_orders_answer_as_dynamodb_did() {
     assert_eq!(
         replay(THIRD_ROWS, THIRD_LEFT_OUT, THIRD_BY_SHAPE).await,
-        (28, 24, 3, 1)
+        (28, 24, 3, 1, 0)
     );
 }
 
@@ -263,7 +301,7 @@ async fn limits_repeats_and_orders_answer_as_dynamodb_did() {
 /// a malformed value elsewhere in the request, before or after the repeat.
 #[tokio::test]
 async fn a_repeated_table_answers_after_the_whole_map_as_dynamodb_did() {
-    assert_eq!(replay(FOURTH_ROWS, &[], &[]).await, (12, 12, 0, 0));
+    assert_eq!(replay(FOURTH_ROWS, &[], &[]).await, (12, 12, 0, 0, 0));
 }
 
 /// The fifth set, captured on 13 November 2026: a table written twice beside
@@ -271,7 +309,7 @@ async fn a_repeated_table_answers_after_the_whole_map_as_dynamodb_did() {
 /// the repeat, and the same value with no repeat.
 #[tokio::test]
 async fn a_repeated_table_outranks_constraint_faults_as_dynamodb_did() {
-    assert_eq!(replay(FIFTH_ROWS, &[], &[]).await, (13, 13, 0, 0));
+    assert_eq!(replay(FIFTH_ROWS, &[], &[]).await, (13, 13, 0, 0, 0));
 }
 
 /// The sixth set, captured on 13 November 2026: a member of the wrong JSON
@@ -279,7 +317,7 @@ async fn a_repeated_table_outranks_constraint_faults_as_dynamodb_did() {
 /// the map, with a table written twice and without.
 #[tokio::test]
 async fn members_ahead_of_the_map_are_read_first_as_dynamodb_did() {
-    assert_eq!(replay(SIXTH_ROWS, &[], &[]).await, (12, 12, 0, 0));
+    assert_eq!(replay(SIXTH_ROWS, &[], &[]).await, (12, 12, 0, 0, 0));
 }
 
 /// The seventh set, captured on 13 November 2026: two faults of different
@@ -288,8 +326,38 @@ async fn members_ahead_of_the_map_are_read_first_as_dynamodb_did() {
 async fn two_faults_and_a_stray_member_answer_as_dynamodb_did() {
     assert_eq!(
         replay(SEVENTH_ROWS, SEVENTH_LEFT_OUT, &[]).await,
-        (13, 5, 0, 8)
+        (13, 5, 0, 8, 0)
     );
+}
+
+/// Each entry of `ANSWERED_LATER` names one row, and that row holds the
+/// us-east-1 answer Dynoxide is to give.
+#[test]
+fn every_row_answered_later_is_sent_and_holds_the_other_answer() {
+    let sets: [&[Row]; 7] = [
+        ROWS,
+        SECOND_ROWS,
+        THIRD_ROWS,
+        FOURTH_ROWS,
+        FIFTH_ROWS,
+        SIXTH_ROWS,
+        SEVENTH_ROWS,
+    ];
+    for l in ANSWERED_LATER {
+        let found: Vec<&Row> = sets
+            .iter()
+            .flat_map(|rows| rows.iter())
+            .filter(|row| row.operation == l.operation && row.body == l.body)
+            .collect();
+        assert_eq!(found.len(), 1, "{} {} names one row", l.operation, l.body);
+        assert!(
+            found[0].us_east_1.is_some(),
+            "{} {} holds no us-east-1 answer",
+            l.operation,
+            l.body
+        );
+    }
+    assert_eq!(ANSWERED_LATER.len(), 3);
 }
 
 #[test]
@@ -309,6 +377,32 @@ fn every_row_left_out_is_sent() {
         );
     }
 }
+
+/// The rows whose faults eu-west-2 answered in another form on 29 November
+/// 2026.
+const ANSWERED_LATER: &[AnsweredLater] = &[
+    AnsweredLater {
+        operation: "BatchWriteItem",
+        body: r##"{"RequestItems": {}}"##,
+        later: "eu-west-2 gave this request, an empty RequestItems object, us-east-1's answer \
+                on 29 November 2026",
+    },
+    AnsweredLater {
+        operation: "BatchWriteItem",
+        body: r#"{"RequestItems":{"bad!name":[{"PutRequest":{"Item":{"pk":{"S":"k1"}}}}]}}"#,
+        later: "on 29 November 2026 eu-west-2 echoed the request in its Java model's form for \
+                this fault, on another request: a put of an empty item to the name ab. That \
+                request held no attribute value, so no later capture shows how one is printed",
+    },
+    AnsweredLater {
+        operation: "BatchWriteItem",
+        body: r#"{"RequestItems":{"_capture_20261113_sweep_none":[{"PutRequest":{"Item":{"pk":{"S":"k0"}}}},{"PutRequest":{"Item":{"pk":{"S":"k1"}}}},{"PutRequest":{"Item":{"pk":{"S":"k2"}}}},{"PutRequest":{"Item":{"pk":{"S":"k3"}}}},{"PutRequest":{"Item":{"pk":{"S":"k4"}}}},{"PutRequest":{"Item":{"pk":{"S":"k5"}}}},{"PutRequest":{"Item":{"pk":{"S":"k6"}}}},{"PutRequest":{"Item":{"pk":{"S":"k7"}}}},{"PutRequest":{"Item":{"pk":{"S":"k8"}}}},{"PutRequest":{"Item":{"pk":{"S":"k9"}}}},{"PutRequest":{"Item":{"pk":{"S":"k10"}}}},{"PutRequest":{"Item":{"pk":{"S":"k11"}}}},{"PutRequest":{"Item":{"pk":{"S":"k12"}}}},{"PutRequest":{"Item":{"pk":{"S":"k13"}}}},{"PutRequest":{"Item":{"pk":{"S":"k14"}}}},{"PutRequest":{"Item":{"pk":{"S":"k15"}}}},{"PutRequest":{"Item":{"pk":{"S":"k16"}}}},{"PutRequest":{"Item":{"pk":{"S":"k17"}}}},{"PutRequest":{"Item":{"pk":{"S":"k18"}}}},{"PutRequest":{"Item":{"pk":{"S":"k19"}}}},{"PutRequest":{"Item":{"pk":{"S":"k20"}}}},{"PutRequest":{"Item":{"pk":{"S":"k21"}}}},{"PutRequest":{"Item":{"pk":{"S":"k22"}}}},{"PutRequest":{"Item":{"pk":{"S":"k23"}}}},{"PutRequest":{"Item":{"pk":{"S":"k24"}}}},{"PutRequest":{"Item":{"pk":{"S":"k25"}}}}]}}"#,
+        later: "on 29 November 2026 eu-west-2 and us-west-2 gave 26 puts to one table this \
+                form, on another request with its own table name and keys. us-west-2 printed \
+                each attribute value with its fields, as us-east-1 did here, and eu-west-2 \
+                printed each as an object identity, which can't be reproduced",
+    },
+];
 
 const ROWS: &[Row] = &[
     Row {
@@ -589,16 +683,13 @@ const ROWS: &[Row] = &[
         answer: r##"{"__type":"com.amazon.coral.validate#ValidationException","message":"The requestItems parameter is required for BatchWriteItem"}"##,
         us_east_1: None,
     },
-    // eu-west-2's answer on 29 November 2026, which us-east-1 gave when this
-    // set was captured. On 11 and 12 November 2026 eu-west-2 answered as
-    // BatchGetItem does: "1 validation error detected: Value at 'RequestItems'
-    // failed to satisfy constraint: Member must have length greater than or
-    // equal to 1".
     Row {
         operation: "BatchWriteItem",
         body: r##"{"RequestItems": {}}"##,
-        answer: r##"{"__type":"com.amazon.coral.validate#ValidationException","message":"The requestItems parameter is required for BatchWriteItem"}"##,
-        us_east_1: None,
+        answer: r##"{"__type":"com.amazon.coral.validate#ValidationException","message":"1 validation error detected: Value at 'RequestItems' failed to satisfy constraint: Member must have length greater than or equal to 1"}"##,
+        us_east_1: Some(
+            r##"{"__type":"com.amazon.coral.validate#ValidationException","message":"The requestItems parameter is required for BatchWriteItem"}"##,
+        ),
     },
     Row {
         operation: "BatchWriteItem",
@@ -679,18 +770,13 @@ const SECOND_ROWS: &[Row] = &[
             r#"{"__type":"com.amazon.coral.validate#ValidationException","message":"2 validation errors detected: Value '{_capture_20261113_sweep_none=[WriteRequest(putRequest=PutRequest(item={pk=AttributeValue(s=k0, n=null, b=null, iNT=null, dECIMAL=null, dOUBLE=null, sS=null, nS=null, bS=null, iNTSET=null, dECIMALSET=null, dOUBLESET=null, m=null, l=null, nULL=null, bOOL=null)}, workloadProfileName=null), deleteRequest=null), WriteRequest(putRequest=PutRequest(item={pk=AttributeValue(s=k1, n=null, b=null, iNT=null, dECIMAL=null, dOUBLE=null, sS=null, nS=null, bS=null, iNTSET=null, dECIMALSET=null, dOUBLESET=null, m=null, l=null, nULL=null, bOOL=null)}, workloadProfileName=null), deleteRequest=null), WriteRequest(putRequest=PutRequest(item={pk=AttributeValue(s=k2, n=null, b=null, iNT=null, dECIMAL=null, dOUBLE=null, sS=null, nS=null, bS=null, iNTSET=null, dECIMALSET=null, dOUBLESET=null, m=null, l=null, nULL=null, bOOL=null)}, workloadProfileName=null), deleteRequest=null), WriteRequest(putRequest=PutRequest(item={pk=AttributeValue(s=k3, n=null, b=null, iNT=null, dECIMAL=null, dOUBLE=null, sS=null, nS=null, bS=null, iNTSET=null, dECIMALSET=null, dOUBLESET=null, m=null, l=null, nULL=null, bOOL=null)}, workloadProfileName=null), deleteRequest=null), WriteRequest(putRequest=PutRequest(item={pk=AttributeValue(s=k4, n=null, b=null, iNT=null, dECIMAL=null, dOUBLE=null, sS=null, nS=null, bS=null, iNTSET=null, dECIMALSET=null, dOUBLESET=null, m=null, l=null, nULL=null, bOOL=null)}, workloadProfileName=null), deleteRequest=null), WriteRequest(putRequest=PutRequest(item={pk=AttributeValue(s=k5, n=null, b=null, iNT=null, dECIMAL=null, dOUBLE=null, sS=null, nS=null, bS=null, iNTSET=null, dECIMALSET=null, dOUBLESET=null, m=null, l=null, nULL=null, bOOL=null)}, workloadProfileName=null), deleteRequest=null), WriteRequest(putRequest=PutRequest(item={pk=AttributeValue(s=k6, n=null, b=null, iNT=null, dECIMAL=null, dOUBLE=null, sS=null, nS=null, bS=null, iNTSET=null, dECIMALSET=null, dOUBLESET=null, m=null, l=null, nULL=null, bOOL=null)}, workloadProfileName=null), deleteRequest=null), WriteRequest(putRequest=PutRequest(item={pk=AttributeValue(s=k7, n=null, b=null, iNT=null, dECIMAL=null, dOUBLE=null, sS=null, nS=null, bS=null, iNTSET=null, dECIMALSET=null, dOUBLESET=null, m=null, l=null, nULL=null, bOOL=null)}, workloadProfileName=null), deleteRequest=null), WriteRequest(putRequest=PutRequest(item={pk=AttributeValue(s=k8, n=null, b=null, iNT=null, dECIMAL=null, dOUBLE=null, sS=null, nS=null, bS=null, iNTSET=null, dECIMALSET=null, dOUBLESET=null, m=null, l=null, nULL=null, bOOL=null)}, workloadProfileName=null), deleteRequest=null), WriteRequest(putRequest=PutRequest(item={pk=AttributeValue(s=k9, n=null, b=null, iNT=null, dECIMAL=null, dOUBLE=null, sS=null, nS=null, bS=null, iNTSET=null, dECIMALSET=null, dOUBLESET=null, m=null, l=null, nULL=null, bOOL=null)}, workloadProfileName=null), deleteRequest=null), WriteRequest(putRequest=PutRequest(item={pk=AttributeValue(s=k10, n=null, b=null, iNT=null, dECIMAL=null, dOUBLE=null, sS=null, nS=null, bS=null, iNTSET=null, dECIMALSET=null, dOUBLESET=null, m=null, l=null, nULL=null, bOOL=null)}, workloadProfileName=null), deleteRequest=null), WriteRequest(putRequest=PutRequest(item={pk=AttributeValue(s=k11, n=null, b=null, iNT=null, dECIMAL=null, dOUBLE=null, sS=null, nS=null, bS=null, iNTSET=null, dECIMALSET=null, dOUBLESET=null, m=null, l=null, nULL=null, bOOL=null)}, workloadProfileName=null), deleteRequest=null), WriteRequest(putRequest=PutRequest(item={pk=AttributeValue(s=k12, n=null, b=null, iNT=null, dECIMAL=null, dOUBLE=null, sS=null, nS=null, bS=null, iNTSET=null, dECIMALSET=null, dOUBLESET=null, m=null, l=null, nULL=null, bOOL=null)}, workloadProfileName=null), deleteRequest=null), WriteRequest(putRequest=PutRequest(item={pk=AttributeValue(s=k13, n=null, b=null, iNT=null, dECIMAL=null, dOUBLE=null, sS=null, nS=null, bS=null, iNTSET=null, dECIMALSET=null, dOUBLESET=null, m=null, l=null, nULL=null, bOOL=null)}, workloadProfileName=null), deleteRequest=null), WriteRequest(putRequest=PutRequest(item={pk=AttributeValue(s=k14, n=null, b=null, iNT=null, dECIMAL=null, dOUBLE=null, sS=null, nS=null, bS=null, iNTSET=null, dECIMALSET=null, dOUBLESET=null, m=null, l=null, nULL=null, bOOL=null)}, workloadProfileName=null), deleteRequest=null), WriteRequest(putRequest=PutRequest(item={pk=AttributeValue(s=k15, n=null, b=null, iNT=null, dECIMAL=null, dOUBLE=null, sS=null, nS=null, bS=null, iNTSET=null, dECIMALSET=null, dOUBLESET=null, m=null, l=null, nULL=null, bOOL=null)}, workloadProfileName=null), deleteRequest=null), WriteRequest(putRequest=PutRequest(item={pk=AttributeValue(s=k16, n=null, b=null, iNT=null, dECIMAL=null, dOUBLE=null, sS=null, nS=null, bS=null, iNTSET=null, dECIMALSET=null, dOUBLESET=null, m=null, l=null, nULL=null, bOOL=null)}, workloadProfileName=null), deleteRequest=null), WriteRequest(putRequest=PutRequest(item={pk=AttributeValue(s=k17, n=null, b=null, iNT=null, dECIMAL=null, dOUBLE=null, sS=null, nS=null, bS=null, iNTSET=null, dECIMALSET=null, dOUBLESET=null, m=null, l=null, nULL=null, bOOL=null)}, workloadProfileName=null), deleteRequest=null), WriteRequest(putRequest=PutRequest(item={pk=AttributeValue(s=k18, n=null, b=null, iNT=null, dECIMAL=null, dOUBLE=null, sS=null, nS=null, bS=null, iNTSET=null, dECIMALSET=null, dOUBLESET=null, m=null, l=null, nULL=null, bOOL=null)}, workloadProfileName=null), deleteRequest=null), WriteRequest(putRequest=PutRequest(item={pk=AttributeValue(s=k19, n=null, b=null, iNT=null, dECIMAL=null, dOUBLE=null, sS=null, nS=null, bS=null, iNTSET=null, dECIMALSET=null, dOUBLESET=null, m=null, l=null, nULL=null, bOOL=null)}, workloadProfileName=null), deleteRequest=null), WriteRequest(putRequest=PutRequest(item={pk=AttributeValue(s=k20, n=null, b=null, iNT=null, dECIMAL=null, dOUBLE=null, sS=null, nS=null, bS=null, iNTSET=null, dECIMALSET=null, dOUBLESET=null, m=null, l=null, nULL=null, bOOL=null)}, workloadProfileName=null), deleteRequest=null), WriteRequest(putRequest=PutRequest(item={pk=AttributeValue(s=k21, n=null, b=null, iNT=null, dECIMAL=null, dOUBLE=null, sS=null, nS=null, bS=null, iNTSET=null, dECIMALSET=null, dOUBLESET=null, m=null, l=null, nULL=null, bOOL=null)}, workloadProfileName=null), deleteRequest=null), WriteRequest(putRequest=PutRequest(item={pk=AttributeValue(s=k22, n=null, b=null, iNT=null, dECIMAL=null, dOUBLE=null, sS=null, nS=null, bS=null, iNTSET=null, dECIMALSET=null, dOUBLESET=null, m=null, l=null, nULL=null, bOOL=null)}, workloadProfileName=null), deleteRequest=null), WriteRequest(putRequest=PutRequest(item={pk=AttributeValue(s=k23, n=null, b=null, iNT=null, dECIMAL=null, dOUBLE=null, sS=null, nS=null, bS=null, iNTSET=null, dECIMALSET=null, dOUBLESET=null, m=null, l=null, nULL=null, bOOL=null)}, workloadProfileName=null), deleteRequest=null), WriteRequest(putRequest=PutRequest(item={pk=AttributeValue(s=k24, n=null, b=null, iNT=null, dECIMAL=null, dOUBLE=null, sS=null, nS=null, bS=null, iNTSET=null, dECIMALSET=null, dOUBLESET=null, m=null, l=null, nULL=null, bOOL=null)}, workloadProfileName=null), deleteRequest=null), WriteRequest(putRequest=PutRequest(item={pk=AttributeValue(s=k25, n=null, b=null, iNT=null, dECIMAL=null, dOUBLE=null, sS=null, nS=null, bS=null, iNTSET=null, dECIMALSET=null, dOUBLESET=null, m=null, l=null, nULL=null, bOOL=null)}, workloadProfileName=null), deleteRequest=null)]}' at 'requestItems' failed to satisfy constraint: Map value must satisfy constraint: [Member must have length less than or equal to 25, Member must have length greater than or equal to 1]; Value 'BOGUS' at 'returnConsumedCapacity' failed to satisfy constraint: Member must satisfy enum value set: [INDEXES, TOTAL, NONE]"}"#,
         ),
     },
-    // eu-west-2 echoed the request in this form on 29 November 2026, for a
-    // put of an empty item to a two-character table name. The text here is
-    // us-east-1's answer to this request on 13 November 2026, since the later
-    // capture held no attribute value. On 13 November 2026 eu-west-2 echoed
-    // the request as JSON, with the same constraint:
-    // Value '{"bad!name":[{"PutRequest":{"Item":{"pk":{"S":"k1"}}}}]}' at
-    // 'requestItems'.
     Row {
         operation: "BatchWriteItem",
         body: r#"{"RequestItems":{"bad!name":[{"PutRequest":{"Item":{"pk":{"S":"k1"}}}}]}}"#,
-        answer: r#"{"__type":"com.amazon.coral.validate#ValidationException","message":"1 validation error detected: Value '{bad!name=[WriteRequest(putRequest=PutRequest(item={pk=AttributeValue(s=k1, n=null, b=null, iNT=null, dECIMAL=null, dOUBLE=null, sS=null, nS=null, bS=null, iNTSET=null, dECIMALSET=null, dOUBLESET=null, m=null, l=null, nULL=null, bOOL=null)}, workloadProfileName=null), deleteRequest=null)]}' at 'requestItems' failed to satisfy constraint: Map keys must satisfy constraint: [Member must have length less than or equal to 255, Member must have length greater than or equal to 3, Member must satisfy regular expression pattern: [a-zA-Z0-9_.-]+]"}"#,
-        us_east_1: None,
+        answer: r#"{"__type":"com.amazon.coral.validate#ValidationException","message":"1 validation error detected: Value '{\"bad!name\":[{\"PutRequest\":{\"Item\":{\"pk\":{\"S\":\"k1\"}}}}]}' at 'requestItems' failed to satisfy constraint: Map keys must satisfy constraint: [Member must have length less than or equal to 255, Member must have length greater than or equal to 3, Member must satisfy regular expression pattern: [a-zA-Z0-9_.-]+]"}"#,
+        us_east_1: Some(
+            r#"{"__type":"com.amazon.coral.validate#ValidationException","message":"1 validation error detected: Value '{bad!name=[WriteRequest(putRequest=PutRequest(item={pk=AttributeValue(s=k1, n=null, b=null, iNT=null, dECIMAL=null, dOUBLE=null, sS=null, nS=null, bS=null, iNTSET=null, dECIMALSET=null, dOUBLESET=null, m=null, l=null, nULL=null, bOOL=null)}, workloadProfileName=null), deleteRequest=null)]}' at 'requestItems' failed to satisfy constraint: Map keys must satisfy constraint: [Member must have length less than or equal to 255, Member must have length greater than or equal to 3, Member must satisfy regular expression pattern: [a-zA-Z0-9_.-]+]"}"#,
+        ),
     },
     Row {
         operation: "BatchWriteItem",

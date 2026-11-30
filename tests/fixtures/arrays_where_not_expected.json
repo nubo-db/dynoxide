@@ -1,5 +1,5 @@
 {
- "about": "Requests holding a JSON array where DynamoDB doesn't expect one, sent to eu-west-2 and us-east-1 on 11 and 12 November 2026, with the answers DynamoDB gave. Where the regions differ both answers are kept and `follows` names the one Dynoxide gives. The third round runs in order against a table holding {pk: a, x: 1}; every other request names a table that doesn't exist.",
+ "about": "Requests holding a JSON array where DynamoDB doesn't expect one, sent to eu-west-2 and us-east-1 on 11 and 12 November 2026, with the answers DynamoDB gave. One answer is later than that: row 30 of the seventh round holds the answer eu-west-2 gave that request on 29 November 2026, and its `why` holds the answer both regions gave on 11 and 12 November. Where the regions differ both answers are kept and `follows` names the one Dynoxide gives. The third round runs in order against a table holding {pk: a, x: 1}; every other request names a table that doesn't exist.",
  "rounds": [
   {
    "name": "first round",
@@ -1777,7 +1777,7 @@
       "__type": "com.amazon.coral.validate#ValidationException",
       "message": "The requestItems parameter is required for BatchWriteItem"
      },
-     "why": "eu-west-2's answer on 29 November 2026. When this round was captured both regions answered as BatchGetItem does: 1 validation error detected: Value at 'RequestItems' failed to satisfy constraint: Member must have length greater than or equal to 1"
+     "why": "This answer is eu-west-2's of 29 November 2026, not this round's. When the round was captured, on 11 and 12 November 2026, both regions answered as BatchGetItem does: 1 validation error detected: Value at 'RequestItems' failed to satisfy constraint: Member must have length greater than or equal to 1"
     },
     {
      "row": 31,
@@ -2573,15 +2573,6 @@
     "message": "1 validation error detected: Value null at 'requestItems.RequestItems.member.keys' failed to satisfy constraint: Member must not be null"
    },
    "reason": "an array holding an object with a RequestItems member is read by position as a RequestItems map naming a table called RequestItems, whose entry has no Keys, and is refused for the missing Keys"
-  },
-  {
-   "round": "second round",
-   "row": 8,
-   "answer": {
-    "__type": "com.amazon.coral.validate#ValidationException",
-    "message": "The requestItems parameter is required for BatchWriteItem"
-   },
-   "reason": "an array holding an empty object is read by position as an empty RequestItems, which eu-west-2 refused in these words on 29 November 2026 when it was sent as an object; the positional form was not sent again"
   },
   {
    "round": "seventh round",

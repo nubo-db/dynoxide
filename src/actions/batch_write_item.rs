@@ -84,10 +84,10 @@ impl TryFrom<BatchWriteItemWire> for BatchWriteItemRequest {
     /// - A put with no `Item` or a delete with no `Key` is a null member. Its
     ///   fault is listed with the request's other member constraints in the
     ///   older words: the request lists' lengths, with the request echoed in
-    ///   its Java model's `toString` (both regions still answer this way here,
-    ///   though eu-west-2 words a list's length differently on its own, see
-    ///   [`check_request`]), then the null members, tables in the order
-    ///   DynamoDB walks the map, then `ReturnConsumedCapacity` and
+    ///   its Java model's `toString` (both regions answered this way here on
+    ///   13 November, when eu-west-2 worded a list's length differently on
+    ///   its own, see [`check_request`]), then the null members, tables in
+    ///   the order DynamoDB walks the map, then `ReturnConsumedCapacity` and
     ///   `ReturnItemCollectionMetrics` outside their enums. A table name that
     ///   breaks its constraints is not listed.
     /// - A null list for a table or a null write request is refused alone,
@@ -269,21 +269,31 @@ fn accumulate_index_units(
     }
 }
 
-/// The request-level checks, in the order eu-west-2 reports them: an empty
-/// `RequestItems`; then each table's request list that is empty or holds more
-/// than 25, alone; then more than 25 requests in all, alone; then a table name
-/// that breaks its constraints together with ReturnConsumedCapacity and
-/// ReturnItemCollectionMetrics outside their enums.
+/// The request-level checks, in the order eu-west-2 reported them on 13
+/// November 2026: an empty `RequestItems`; then each table's request list that
+/// is empty or holds more than 25, alone; then more than 25 requests in all,
+/// alone; then a table name that breaks its constraints together with
+/// ReturnConsumedCapacity and ReturnItemCollectionMetrics outside their enums.
+/// eu-west-2 answered three of these requests in other words on 29 November
+/// 2026. Each check below says which words it gives and what was captured for
+/// them.
 ///
 /// Also run on the request-parsing path for a body nested too deep to decode,
 /// so a member error there is still reported ahead of the nesting error.
 pub(crate) fn check_request(request: &BatchWriteItemRequest) -> Result<()> {
     // An empty RequestItems is refused in the words of a missing one, with no
     // envelope, where BatchGetItem gives a length error in the standard
-    // envelope (captured eu-west-2, 29 November 2026). DynamoDB has given
-    // both answers here: on 11 and 12 November 2026 eu-west-2 gave
-    // BatchGetItem's envelope and us-east-1 gave this sentence. Dynoxide
-    // follows eu-west-2's latest.
+    // envelope (captured eu-west-2, 29 November 2026, for the body
+    // `{"RequestItems": {}}`). DynamoDB has given both answers to that body:
+    // on 11 and 12 November 2026 eu-west-2 gave BatchGetItem's envelope each
+    // time it was sent, and us-east-1 gave the envelope to one capture and
+    // this sentence to another. Dynoxide follows eu-west-2's latest.
+    //
+    // Not captured: an empty map beside a ReturnConsumedCapacity or
+    // ReturnItemCollectionMetrics outside its enum, which gets this sentence
+    // too. The same map given by position, the body `[{}]`, has not been sent
+    // since 12 November and keeps the answer captured for it, see
+    // [`empty_request_items_by_position`].
     if request.request_items.is_empty() {
         return Err(DynoxideError::ValidationException(
             "The requestItems parameter is required for BatchWriteItem".to_string(),
@@ -298,32 +308,82 @@ pub(crate) fn check_request(request: &BatchWriteItemRequest) -> Result<()> {
         request.return_item_collection_metrics.as_deref(),
     ))
     .collect();
+    let all_names_valid = request
+        .request_items
+        .keys()
+        .all(|name| crate::validation::member_table_name_is_valid(name));
 
-    // A table's request list that is empty or holds more than 25 is a fault
-    // of its own, one for each such table up to ten, with no echo, reported
-    // ahead of and without the enum faults or a table name that breaks its
-    // constraints (captured eu-west-2, 13 November 2026), in the order of
-    // `helpers::length_fault_order`. us-east-1 still gave the older form, one
-    // fault for the whole map with the request echoed in its Java model's
-    // `toString`, listed with the enum faults.
-    let mut length_faults: Vec<String> =
+    // The tables whose request list is empty or holds more than 25, in the
+    // order of `helpers::length_fault_order`, each with whether it is over.
+    let faulty_lists: Vec<(&str, bool)> =
         helpers::length_fault_order(request.request_items.keys().map(String::as_str))
             .into_iter()
-            .filter_map(|table_name| {
-                let requests = request.request_items[table_name].len();
-                let bound = if requests == 0 {
-                    "greater than or equal to 1"
-                } else if requests > 25 {
-                    "less than or equal to 25"
-                } else {
-                    return None;
-                };
-                Some(format!(
-                    "Value at 'RequestItems.{table_name}.member' failed to satisfy constraint: \
-                     Member must have length {bound}"
-                ))
+            .filter_map(|table_name| match request.request_items[table_name].len() {
+                0 => Some((table_name, false)),
+                requests if requests > 25 => Some((table_name, true)),
+                _ => None,
             })
             .collect();
+
+    // One list over 25, as the request's only fault, is reported once for the
+    // whole map, with the request echoed in its Java model's `toString`.
+    // Captured on 29 November 2026 for 26 puts to one table:
+    //
+    // - us-west-2 gave this text in full, each attribute value printed with
+    //   its sixteen fields.
+    // - eu-west-2 gave the same form. Only the last 3,000 characters of its
+    //   answer were kept, which hold the end of the echo and the constraint.
+    //   It printed each attribute value as an object identity
+    //   (`AttributeValue@c58d821b`), which nothing can reproduce, so the
+    //   values here are printed as us-west-2 printed them.
+    //
+    // On 13 November 2026 eu-west-2 gave this request the form below, with no
+    // echo, and us-east-1 gave this one. Not captured: the order of the
+    // tables in the echo when the request holds more than one.
+    //
+    // "Only fault" counts the faults reported with or ahead of a list's
+    // length: another list at fault, an enum, a table name, and the null
+    // members refused before this is reached. A fault checked after the
+    // length, such as a duplicate key or a write request holding both a put
+    // and a delete, was never reached before and still isn't, so it doesn't
+    // change the form. Not captured: any such request, bar one. The table of
+    // us-east-1's request on 13 November didn't exist and the 29 November
+    // table did, and both got this form.
+    if let [(_, true)] = faulty_lists[..]
+        && enum_faults.is_empty()
+        && all_names_valid
+    {
+        return Err(DynoxideError::ValidationException(
+            crate::validation::envelope_message(&format!(
+                "Value '{}' at 'requestItems' failed to satisfy constraint: {MAP_VALUE_CONSTRAINT}",
+                request_items_java_echo(&request.request_items)
+            )),
+        ));
+    }
+
+    // Every other request with such a list is answered as eu-west-2 answered
+    // on 13 November 2026: a fault of its own for each such table up to ten,
+    // with no echo, reported ahead of and without the enum faults or a table
+    // name that breaks its constraints. That is an empty list, two or more
+    // lists at fault, and a list over 25 beside an enum fault or a malformed
+    // table name. us-east-1 gave the echoed form above for these that day,
+    // listed with the enum faults. Not captured since: none of these was sent
+    // on 29 November, when eu-west-2's answer to the one list over 25 had
+    // changed, so its answer to them may have changed too.
+    let mut length_faults: Vec<String> = faulty_lists
+        .iter()
+        .map(|(table_name, over)| {
+            let bound = if *over {
+                "less than or equal to 25"
+            } else {
+                "greater than or equal to 1"
+            };
+            format!(
+                "Value at 'RequestItems.{table_name}.member' failed to satisfy constraint: \
+                 Member must have length {bound}"
+            )
+        })
+        .collect();
     // DynamoDB lists ten member faults at most.
     length_faults.truncate(10);
     if let Some(msg) = crate::validation::format_validation_errors(&length_faults) {
@@ -343,21 +403,22 @@ pub(crate) fn check_request(request: &BatchWriteItemRequest) -> Result<()> {
     // A table name that breaks its constraints is a constraint on the
     // RequestItems map's keys, reported once for the map with the request
     // echoed, ahead of the enum faults and listed with them. The echo's form
-    // follows the latest eu-west-2 answer to each shape, and DynamoDB has
-    // given both forms for both:
+    // is the one eu-west-2 last gave each shape:
     //
     // - As the only fault, the request is echoed in its Java model's
-    //   `toString` (captured eu-west-2, 29 November 2026, for a put of an
-    //   empty item to a two-character name). eu-west-2 echoed it as JSON on
-    //   12 and 13 November 2026, when us-east-1 gave each form on different
-    //   requests.
+    //   `toString`. Captured eu-west-2, 29 November 2026, for one request: a
+    //   put of an empty item to the name `ab`. Every other request with this
+    //   as its only fault follows from that one, and an item that isn't empty
+    //   prints each value with its fields, as us-east-1 printed them on 13
+    //   November 2026. eu-west-2 echoed such requests as JSON on 12 and 13
+    //   November 2026, when us-east-1 gave each form to different requests.
     // - Beside an enum fault, the request is echoed as JSON (captured
     //   eu-west-2, 13 November 2026). No later answer to this shape has been
     //   captured.
-    let all_names_valid = request
-        .request_items
-        .keys()
-        .all(|name| crate::validation::member_table_name_is_valid(name));
+    //
+    // Not captured as a rule: no capture shows the form depending on the enum
+    // fault. The two forms are what was last captured for each shape, and
+    // DynamoDB may give one form to both.
     let member_errors: Vec<String> = (!all_names_valid)
         .then(|| {
             let echo = if enum_faults.is_empty() {
@@ -378,6 +439,29 @@ pub(crate) fn check_request(request: &BatchWriteItemRequest) -> Result<()> {
     }
 
     Ok(())
+}
+
+/// The refusal for an empty `RequestItems` given by position, the body
+/// `[{}]`: a length error in the standard envelope, as BatchGetItem answers an
+/// empty map (captured eu-west-2, 11 and 12 November 2026; us-east-1 refused
+/// the body as an array). The same map given as an object got this answer
+/// then too, and the words of a missing member on 29 November 2026 (see
+/// [`check_request`]). The positional body was not sent again, so it keeps
+/// the answer captured for it. Not captured: whether it has moved as well,
+/// and the empty map by position beside the body's other members
+/// (`[{}, "TOTAL"]`), which gets this answer too, as it did before.
+#[cfg(any(
+    feature = "http-server",
+    feature = "wasm-sqlite",
+    feature = "mcp-server",
+    test
+))]
+pub(crate) fn empty_request_items_by_position() -> DynoxideError {
+    DynoxideError::ValidationException(
+        "1 validation error detected: Value at 'RequestItems' failed to satisfy constraint: \
+         Member must have length greater than or equal to 1"
+            .to_string(),
+    )
 }
 
 /// The `RequestItems` map echoed in its Java model's `toString`, as
@@ -947,12 +1031,13 @@ pub(crate) fn bound_echo(echo: String) -> String {
 /// for a table name that broke its constraints. On 13 November 2026 eu-west-2
 /// no longer echoed the map for a list's length and echoed it as JSON for a
 /// table name, and us-east-1 still gave this echo for both. On 29 November
-/// 2026 eu-west-2 gave this echo again for a table name (see
-/// [`check_request`]). Both regions still give it for a list too long beside
-/// a put with no `Item`, sometimes with each attribute value as an object
-/// hash instead, so no echo matches every answer byte for byte. Tables are in
-/// order of name, where DynamoDB's own order is its map's; attributes follow
-/// the Java map's order. Bounded by [`ECHO_LIMIT`].
+/// 2026 eu-west-2 gave this echo again, for a table name and for one list
+/// too long (see [`check_request`]). On 13 November both regions gave it for
+/// a list too long beside a put with no `Item`. Any of these answers may print
+/// each attribute value as an object hash instead, so no echo matches every
+/// answer byte for byte. Tables are in order of name, where DynamoDB's own
+/// order is its map's; attributes follow the Java map's order. Bounded by
+/// [`ECHO_LIMIT`].
 fn wire_request_items_echo(
     request_items: &helpers::WrittenTables<Option<Vec<Option<WriteRequestWire>>>>,
 ) -> String {

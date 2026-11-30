@@ -61,8 +61,10 @@ fn message(err: DynoxideError) -> String {
 
 /// BatchWriteItem echoes the whole RequestItems map when a table name breaks
 /// its constraints: in the Java model's form when that is the only fault, and
-/// as JSON beside an enum fault. One item of 200,000 small attributes is about
-/// 3 MB of request, as much echo as JSON and about 40 MB in the Java form.
+/// as JSON beside an enum fault. Those are the last answers captured for each
+/// shape. Not captured as a rule: no capture shows the form depending on the
+/// enum. One item of 200,000 small attributes is about 3 MB of request, as
+/// much echo as JSON and about 40 MB in the Java form.
 #[test]
 fn a_batch_write_echo_is_bounded() {
     let db = Database::memory().unwrap();
@@ -105,6 +107,51 @@ fn a_batch_write_echo_is_bounded() {
         );
         assert_cut(&message);
     }
+}
+
+/// BatchWriteItem echoes the whole RequestItems map in the Java model's form
+/// when one table's list holds more than 25 requests and nothing else is at
+/// fault. Twenty-six puts of 2,000 small attributes each are about 10 MB of
+/// echo.
+#[test]
+fn a_batch_write_echo_for_a_list_too_long_is_bounded() {
+    let db = Database::memory().unwrap();
+    let requests: Vec<WriteRequest> = (0..26)
+        .map(|_| WriteRequest {
+            put_request: Some(PutRequest {
+                item: (0..2_000)
+                    .map(|i| (format!("a{i}"), AttributeValue::N("1".to_string())))
+                    .collect(),
+            }),
+            delete_request: None,
+        })
+        .collect();
+    let mut request_items = HashMap::new();
+    request_items.insert("Tbl".to_string(), requests);
+    let message = message(
+        db.batch_write_item(BatchWriteItemRequest {
+            request_items,
+            ..Default::default()
+        })
+        .unwrap_err(),
+    );
+    assert!(
+        message.starts_with(
+            "1 validation error detected: Value '{Tbl=[WriteRequest(putRequest=PutRequest(item={"
+        ),
+        "unexpected message start: {}",
+        &message[..message.len().min(200)]
+    );
+    assert!(
+        message.ends_with(
+            "...' at 'requestItems' failed to satisfy constraint: Map value must satisfy \
+             constraint: [Member must have length less than or equal to 25, Member must have \
+             length greater than or equal to 1]"
+        ),
+        "unexpected message end: {}",
+        &message[message.len().saturating_sub(300)..]
+    );
+    assert_cut(&message);
 }
 
 /// BatchExecuteStatement echoes the statement list when it holds more than 25.

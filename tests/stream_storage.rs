@@ -1490,6 +1490,55 @@ fn an_enable_that_fails_part_way_leaves_no_new_stream() {
     assert_eq!(stream_arns(&db, "Evt").len(), 2);
 }
 
+/// A caller of the store's own methods can hold a transaction of its own
+/// around a stream change. A change that fails part way then undoes what it
+/// did before the caller commits, so the caller's commit keeps nothing of it.
+#[test]
+fn a_stream_change_that_fails_inside_a_callers_transaction_leaves_nothing_to_commit() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = temp_path(&dir);
+    let arn = {
+        let db = Database::new(&path).unwrap();
+        create(&db, "Evt", Some("NEW_IMAGE"));
+        put(&db, "Evt", "a");
+        stream_arns(&db, "Evt").remove(0)
+    };
+    // Enabling ends the open stream, adds the new one's row and then switches
+    // the stream on in `_tables` under its label. Fail the last.
+    fail_on(
+        &path,
+        "stop_label",
+        "UPDATE OF stream_label ON _tables WHEN NEW.stream_enabled = 1",
+    );
+    let before = (table_row(&path, "Evt"), history_rows(&path, "Evt"));
+
+    let storage = Storage::new(&path).unwrap();
+    storage.begin_transaction().unwrap();
+    assert_stopped(storage.enable_stream("Evt", "KEYS_ONLY", "6000000000.000000000"));
+    storage.commit().unwrap();
+    assert_eq!(
+        (table_row(&path, "Evt"), history_rows(&path, "Evt")),
+        before
+    );
+
+    // And a disable, which ends the stream's row and then switches the
+    // stream off in `_tables`.
+    fail_on(&path, "stop_off", "UPDATE OF stream_enabled ON _tables");
+    storage.begin_transaction().unwrap();
+    assert_stopped(storage.disable_stream("Evt"));
+    storage.commit().unwrap();
+    assert_eq!(
+        (table_row(&path, "Evt"), history_rows(&path, "Evt")),
+        before
+    );
+    drop(storage);
+
+    let db = Database::new(&path).unwrap();
+    assert_eq!(state(&db, &arn).0, "ENABLED");
+    put(&db, "Evt", "b");
+    assert_eq!(read(&db, &arn), (keys(&["a", "b"]), false));
+}
+
 /// DeleteTable ends the table's stream and removes its row in one write
 /// transaction, after every drop. Stopped at the last step, the table and
 /// its open stream are as they were.

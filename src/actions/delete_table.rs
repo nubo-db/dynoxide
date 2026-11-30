@@ -238,6 +238,9 @@ pub async fn execute<S: StorageBackend>(
         &super::pending_changes::PendingOn::default(),
     );
     desc.table_status = "DELETING".to_string();
+    // DynamoDB describes the table it is deleting without its global
+    // secondary indexes (eu-west-2, 29 November 2026).
+    desc.global_secondary_indexes = None;
 
     // With strict timing on, the name stays held as DELETING, with this
     // answer as its description, until it has been described twice, deleted

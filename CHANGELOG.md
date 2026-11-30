@@ -1793,6 +1793,10 @@ The next crate release is `dynoxide-rs` 5.0.0.
   switch, which wasn't sent. Nor was the third request with a delete of the
   table's last vector index beside the switch: it was refused on 12 August,
   and now gets the new message.
+- **DeleteTable's answer leaves out the table's global secondary indexes.**
+  It listed them, each still `ACTIVE`, beside a `TableStatus` of `DELETING`.
+  `TableDescription` now has no `GlobalSecondaryIndexes` member, as eu-west-2
+  answered on 29 November 2026. The rest of the description is unchanged.
 - **An `EXISTS(SELECT ...)` statement works in ExecuteTransaction.** Every one
   was refused with `EXISTS can only be used in ExecuteTransaction write
   requests.` A statement such as `EXISTS(SELECT * FROM "t" WHERE pk = ? AND sk

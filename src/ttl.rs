@@ -632,6 +632,9 @@ mod sweep_tests {
             }}]
         })))
         .unwrap();
+        // The index can't be read until the table has been described.
+        db.describe_table(request(json!({"TableName": "tbl"})))
+            .unwrap();
         assert_eq!(count(&db, "tbl", Some("byG")), 2 * P);
 
         assert_eq!(finish(&db, sweep), 3 * P);

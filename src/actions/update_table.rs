@@ -1,7 +1,7 @@
 use crate::actions::create_table::StreamSpecification;
-use crate::actions::vector_lifecycle::VectorIndexLifecycle;
+use crate::actions::vector_lifecycle::{VectorIndexLifecycle, VectorIndexPhases};
 use crate::actions::{TableDescription, build_table_description};
-use crate::actions::{gsi, helpers};
+use crate::actions::{gsi, helpers, pending_changes};
 use crate::errors::{DynoxideError, Result};
 use crate::storage_backend::{DataTable, IndexKind, IndexTable, StorageBackend};
 use crate::streams;
@@ -547,6 +547,44 @@ pub async fn execute<S: StorageBackend>(
         }
     }
 
+    // The limit is per table as well as per call. While an index added by an
+    // earlier UpdateTable is still being created, which here is until the
+    // table is next described, a create or delete of any other index is
+    // refused, and a second create of the index itself is answered as a
+    // resource in use (eu-west-2, 29 November 2026). The one action let
+    // through is a delete of the index being created, which is how the vector
+    // family cancels a create. Only an index the table still defines counts,
+    // so an entry for one that has gone cannot refuse every later update.
+    let pending = pending_changes::on_table(&request.table_name);
+    let being_created = current_gsis
+        .iter()
+        .map(|g| g.index_name.as_str())
+        .find(|name| pending.index(name));
+    if let Some(being_created) = being_created {
+        for update in request.global_secondary_index_updates.iter().flatten() {
+            if let Some(ref create) = update.create {
+                if create.index_name == being_created {
+                    // Two spaces after the full stop, as DynamoDB writes it.
+                    return Err(DynoxideError::ResourceInUseException(format!(
+                        "Attempt to change a resource which is still in use: Index is being \
+                         created.  Table: {} Index: {}",
+                        request.table_name, create.index_name
+                    )));
+                }
+                return Err(DynoxideError::LimitExceededException(
+                    ONE_ONLINE_INDEX.to_string(),
+                ));
+            }
+            if let Some(ref delete) = update.delete
+                && delete.index_name != being_created
+            {
+                return Err(DynoxideError::LimitExceededException(
+                    ONE_ONLINE_INDEX.to_string(),
+                ));
+            }
+        }
+    }
+
     // An Update of an index the table does not have is not found, on either
     // billing mode (eu-west-2, 29 November 2026). With a capacity too large
     // to be read as one, DynamoDB answers the blocked-action message instead.
@@ -1032,7 +1070,11 @@ pub async fn execute<S: StorageBackend>(
                     let into = names.meta.index_table(IndexKind::Gsi, &create.index_name)?;
                     storage.create_gsi_table(&into).await?;
 
-                    let gsi_p = gsi::gsi_to_def(&gsi_def)?;
+                    // The items already in the table were written before the
+                    // index had a say in its key's type, so the backfill
+                    // checks each against the declared type and passes over
+                    // one that doesn't match.
+                    let gsi_p = gsi::gsi_to_def(&gsi_def)?.checking_key_types(&attr_defs);
                     gsi::backfill_gsi_into(
                         storage,
                         names.meta.data_table(),
@@ -1273,6 +1315,7 @@ pub async fn execute<S: StorageBackend>(
     // or not the index finished creating: cancelling a creating index has to
     // clear its entry, or DeleteTable's guard keeps refusing on an index that
     // no longer exists.
+    let mut deleted_vector_indexes: Vec<&str> = Vec::new();
     if let Some(ref updates) = request.vector_index_updates {
         for update in updates {
             if let Some(ref create) = update.create {
@@ -1280,7 +1323,21 @@ pub async fn execute<S: StorageBackend>(
             }
             if let Some(ref delete) = update.delete {
                 lifecycle.disarm(&request.table_name, &delete.index_name);
+                deleted_vector_indexes.push(&delete.index_name);
             }
+        }
+    }
+
+    // A global secondary index is armed and forgotten on the same terms. The
+    // index is built and its rows are in place, but it is held as still being
+    // created until the table is next described: the answer below announces
+    // it CREATING, and reads of it are refused until then.
+    for update in request.global_secondary_index_updates.iter().flatten() {
+        if let Some(ref create) = update.create {
+            pending_changes::arm_index_build(&request.table_name, &create.index_name);
+        }
+        if let Some(ref delete) = update.delete {
+            pending_changes::forget_index(&request.table_name, &delete.index_name);
         }
     }
 
@@ -1289,9 +1346,45 @@ pub async fn execute<S: StorageBackend>(
     let vector_phases = lifecycle.phases_armed_on(storage, &request.table_name);
     let (item_count, table_size_bytes) =
         crate::actions::describe_table::item_count_and_size(storage, &updated_meta).await;
-    let mut desc =
-        build_table_description(&updated_meta, item_count, table_size_bytes, &vector_phases);
+    // Read again rather than reused from the checks above: this request may
+    // have armed or forgotten an index since. Not counted as a describe.
+    let pending = pending_changes::on_table(&request.table_name);
+    let mut desc = build_table_description(
+        &updated_meta,
+        item_count,
+        table_size_bytes,
+        &vector_phases,
+        &pending,
+    );
     crate::actions::describe_table::fill_index_figures(storage, &updated_meta, &mut desc).await;
+
+    // A vector index this request deleted is still listed in the answer, as
+    // DELETING, and gone from the next description (eu-west-2, 29 November
+    // 2026). Its rows went with the transaction above, so only the listing is
+    // kept, built from the definition as it stood before the delete.
+    if !deleted_vector_indexes.is_empty() {
+        let mut deleting = build_table_description(
+            &meta,
+            None,
+            None,
+            &VectorIndexPhases::default(),
+            &pending_changes::PendingOn::default(),
+        )
+        .vector_indexes
+        .unwrap_or_default();
+        deleting.retain(|v| {
+            deleted_vector_indexes
+                .iter()
+                .any(|name| *name == v.index_name)
+        });
+        for index in &mut deleting {
+            index.index_status = "DELETING".to_string();
+            index.backfilling = None;
+        }
+        desc.vector_indexes
+            .get_or_insert_with(Vec::new)
+            .extend(deleting);
+    }
 
     // The UpdateTable response echoes the merged ceilings with any -1 kept
     // verbatim; only DescribeTable afterwards shows the post-removal state.

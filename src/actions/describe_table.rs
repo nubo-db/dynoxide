@@ -1,5 +1,5 @@
 use crate::actions::vector_lifecycle::VectorIndexLifecycle;
-use crate::actions::{TableDescription, build_table_description};
+use crate::actions::{TableDescription, build_table_description, pending_changes};
 use crate::errors::{DynoxideError, Result};
 use crate::storage::TableMetadata;
 use crate::storage_backend::{BackendError, IndexKind, StorageBackend};
@@ -96,6 +96,11 @@ pub(crate) async fn fill_index_figures<S: StorageBackend>(
     // us-east-1, 2026-10-09), so there every entry is sized from its own JSON.
     let stored_size_fits = desc.vector_indexes.as_ref().is_none_or(Vec::is_empty);
     for gsi in desc.global_secondary_indexes.iter_mut().flatten() {
+        // An index still being created reports nothing backfilled, whatever
+        // its table already holds (eu-west-2, 29 November 2026).
+        if gsi.index_status == "CREATING" {
+            continue;
+        }
         let whole_items = stored_size_fits
             && gsi.projection.projection_type.clone().unwrap_or_default() == ProjectionType::ALL;
         let Ok(index) = meta.index_table(IndexKind::Gsi, &gsi.index_name) else {
@@ -159,7 +164,18 @@ pub async fn execute<S: StorageBackend>(
     let (item_count, table_size_bytes) = item_count_and_size(storage, &meta).await;
 
     let vector_phases = lifecycle.phases_armed_on(storage, &request.table_name);
-    let mut desc = build_table_description(&meta, item_count, table_size_bytes, &vector_phases);
+    // Describing the table is what brings a pending change nearer to
+    // finished, and a change this describe is the last for is reported as
+    // finished here. Only this handler counts: every other one that builds a
+    // description reads what is pending and leaves it as it was.
+    let pending = pending_changes::count_describe(&request.table_name);
+    let mut desc = build_table_description(
+        &meta,
+        item_count,
+        table_size_bytes,
+        &vector_phases,
+        &pending,
+    );
     fill_index_figures(storage, &meta, &mut desc).await;
 
     Ok(DescribeTableResponse { table: desc })

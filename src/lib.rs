@@ -186,6 +186,7 @@ pub use stderr::stderr_line;
 /// `docs/versioning.md`.
 pub const PRODUCT_VERSION: &str = env!("DYNOXIDE_PRODUCT_VERSION");
 
+use actions::pending_changes::PendingChanges;
 use actions::vector_lifecycle::VectorIndexLifecycle;
 
 /// Options for `Database::import_items()`.
@@ -714,6 +715,7 @@ pub struct Database<S = RusqliteBackend> {
     inner: Arc<handoff_mutex::HandoffMutex<S>>,
     tokens: Arc<TokenCaches>,
     vector_lifecycle: Arc<VectorIndexLifecycle>,
+    pending_changes: Arc<PendingChanges>,
 }
 
 /// Serialises backend access on the backend-neutral build. On wasm this is an
@@ -746,6 +748,7 @@ pub struct Database<S> {
     inner: Arc<BackendMutex<S>>,
     tokens: Arc<TokenCaches>,
     vector_lifecycle: Arc<VectorIndexLifecycle>,
+    pending_changes: Arc<PendingChanges>,
 }
 
 // Hand-written so cloning never requires `S: Clone`; only the `Arc`s clone.
@@ -755,6 +758,7 @@ impl<S> Clone for Database<S> {
             inner: Arc::clone(&self.inner),
             tokens: Arc::clone(&self.tokens),
             vector_lifecycle: Arc::clone(&self.vector_lifecycle),
+            pending_changes: Arc::clone(&self.pending_changes),
         }
     }
 }
@@ -768,6 +772,7 @@ impl Database<RusqliteBackend> {
             inner: Arc::new(handoff_mutex::HandoffMutex::new(storage)),
             tokens: Arc::new(TokenCaches::new()),
             vector_lifecycle: Arc::new(VectorIndexLifecycle::new()),
+            pending_changes: Arc::new(PendingChanges::new()),
         })
     }
 
@@ -804,6 +809,7 @@ impl Database<RusqliteBackend> {
             inner: Arc::new(handoff_mutex::HandoffMutex::new(storage)),
             tokens: Arc::new(TokenCaches::new()),
             vector_lifecycle: Arc::new(VectorIndexLifecycle::new()),
+            pending_changes: Arc::new(PendingChanges::new()),
         })
     }
 
@@ -814,6 +820,7 @@ impl Database<RusqliteBackend> {
             inner: Arc::new(handoff_mutex::HandoffMutex::new(storage)),
             tokens: Arc::new(TokenCaches::new()),
             vector_lifecycle: Arc::new(VectorIndexLifecycle::new()),
+            pending_changes: Arc::new(PendingChanges::new()),
         })
     }
 
@@ -829,10 +836,15 @@ impl Database<RusqliteBackend> {
             inner: Arc::new(handoff_mutex::HandoffMutex::new(storage)),
             tokens: Arc::new(TokenCaches::new()),
             vector_lifecycle: Arc::new(VectorIndexLifecycle::new()),
+            pending_changes: Arc::new(PendingChanges::new()),
         })
     }
 
     /// Execute a closure with exclusive access to the storage layer.
+    ///
+    /// Every operation on this engine comes through here or through
+    /// [`with_storage_mut`](Self::with_storage_mut), so this is where its
+    /// handlers are given the engine's pending changes to read and arm.
     pub(crate) fn with_storage<F, T>(&self, f: F) -> Result<T>
     where
         F: FnOnce(&storage::Storage) -> Result<T>,
@@ -841,7 +853,7 @@ impl Database<RusqliteBackend> {
             .inner
             .lock()
             .map_err(|e| DynoxideError::InternalServerError(format!("Lock poisoned: {e}")))?;
-        f(&guard)
+        actions::pending_changes::scope(&self.pending_changes, || f(&guard))
     }
 
     /// Execute a closure with mutable exclusive access to the storage layer.
@@ -853,7 +865,7 @@ impl Database<RusqliteBackend> {
             .inner
             .lock()
             .map_err(|e| DynoxideError::InternalServerError(format!("Lock poisoned: {e}")))?;
-        f(&mut guard)
+        actions::pending_changes::scope(&self.pending_changes, || f(&mut guard))
     }
 
     // -------------------------------------------------------------------
@@ -1445,13 +1457,16 @@ impl Database<RusqliteBackend> {
     /// the current database as it was. A snapshot in WAL mode may be left with
     /// its `-wal` and `-shm` files beside it. After a restore, transactions
     /// cached for idempotent retries and vector index creation windows are
-    /// forgotten, as the data they described has been replaced.
+    /// forgotten, as the data they described has been replaced. So is an
+    /// index still held as being created: every index in the restored data is
+    /// active.
     pub fn restore_from(&self, path: &str) -> Result<()> {
         self.restore_with(|s| s.restore_from(path))
     }
 
     /// Run `restore` and forget what this engine remembers about the data it
-    /// replaced: the idempotency caches and the vector index creation windows.
+    /// replaced: the idempotency caches, the vector index creation windows and
+    /// the changes held as pending.
     ///
     /// Lock ordering is cache-then-storage, as in [`run_idempotent`]: both
     /// token caches are taken before the storage lock, never after it, so a
@@ -1467,6 +1482,7 @@ impl Database<RusqliteBackend> {
             restore(s)?;
             tokens.clear();
             self.vector_lifecycle.forget_all();
+            self.pending_changes.forget_all();
             Ok(())
         })
     }
@@ -1522,6 +1538,7 @@ impl Database<WasmBridgeBackend> {
             inner: Arc::new(BackendMutex::new(backend)),
             tokens: Arc::new(TokenCaches::new()),
             vector_lifecycle: Arc::new(VectorIndexLifecycle::new()),
+            pending_changes: Arc::new(PendingChanges::new()),
         })
     }
 
@@ -1567,13 +1584,28 @@ impl Database<WasmBridgeBackend> {
         &self.vector_lifecycle
     }
 
+    /// The changes this instance holds as pending, for a dispatch that has to
+    /// report or enforce them. Outlives any single call, so an index added by
+    /// one dispatch is still being created when the next one looks.
+    pub(crate) fn pending_changes(&self) -> &Arc<PendingChanges> {
+        &self.pending_changes
+    }
+
+    /// Run one handler call with this instance's pending changes as the ones
+    /// it reads and arms, as `with_storage` does on the native build.
+    async fn scoped<F: std::future::Future>(&self, handler: F) -> F::Output {
+        actions::pending_changes::scope_async(Some(Arc::clone(&self.pending_changes)), handler)
+            .await
+    }
+
     /// Create a new DynamoDB table.
     pub async fn create_table(
         &self,
         request: actions::create_table::CreateTableRequest,
     ) -> Result<actions::create_table::CreateTableResponse> {
         let backend = self.backend().await;
-        actions::create_table::execute(&*backend, request).await
+        self.scoped(actions::create_table::execute(&*backend, request))
+            .await
     }
 
     /// Delete a DynamoDB table.
@@ -1582,7 +1614,12 @@ impl Database<WasmBridgeBackend> {
         request: actions::delete_table::DeleteTableRequest,
     ) -> Result<actions::delete_table::DeleteTableResponse> {
         let backend = self.backend().await;
-        actions::delete_table::execute(&*backend, request, &self.vector_lifecycle).await
+        self.scoped(actions::delete_table::execute(
+            &*backend,
+            request,
+            &self.vector_lifecycle,
+        ))
+        .await
     }
 
     /// Describe a DynamoDB table.
@@ -1591,7 +1628,12 @@ impl Database<WasmBridgeBackend> {
         request: actions::describe_table::DescribeTableRequest,
     ) -> Result<actions::describe_table::DescribeTableResponse> {
         let backend = self.backend().await;
-        actions::describe_table::execute(&*backend, request, &self.vector_lifecycle).await
+        self.scoped(actions::describe_table::execute(
+            &*backend,
+            request,
+            &self.vector_lifecycle,
+        ))
+        .await
     }
 
     /// List DynamoDB tables.
@@ -1600,7 +1642,8 @@ impl Database<WasmBridgeBackend> {
         request: actions::list_tables::ListTablesRequest,
     ) -> Result<actions::list_tables::ListTablesResponse> {
         let backend = self.backend().await;
-        actions::list_tables::execute(&*backend, request).await
+        self.scoped(actions::list_tables::execute(&*backend, request))
+            .await
     }
 
     /// Put an item into a DynamoDB table.
@@ -1609,7 +1652,8 @@ impl Database<WasmBridgeBackend> {
         request: actions::put_item::PutItemRequest,
     ) -> Result<actions::put_item::PutItemResponse> {
         let backend = self.backend().await;
-        actions::put_item::execute(&*backend, request).await
+        self.scoped(actions::put_item::execute(&*backend, request))
+            .await
     }
 
     /// Get an item from a DynamoDB table.
@@ -1618,7 +1662,8 @@ impl Database<WasmBridgeBackend> {
         request: actions::get_item::GetItemRequest,
     ) -> Result<actions::get_item::GetItemResponse> {
         let backend = self.backend().await;
-        actions::get_item::execute(&*backend, request).await
+        self.scoped(actions::get_item::execute(&*backend, request))
+            .await
     }
 
     /// Delete an item from a DynamoDB table.
@@ -1627,7 +1672,8 @@ impl Database<WasmBridgeBackend> {
         request: actions::delete_item::DeleteItemRequest,
     ) -> Result<actions::delete_item::DeleteItemResponse> {
         let backend = self.backend().await;
-        actions::delete_item::execute(&*backend, request).await
+        self.scoped(actions::delete_item::execute(&*backend, request))
+            .await
     }
 
     /// Query a DynamoDB table or secondary index.
@@ -1636,7 +1682,8 @@ impl Database<WasmBridgeBackend> {
         request: actions::query::QueryRequest,
     ) -> Result<actions::query::QueryResponse> {
         let backend = self.backend().await;
-        actions::query::execute(&*backend, request).await
+        self.scoped(actions::query::execute(&*backend, request))
+            .await
     }
 
     /// Scan a DynamoDB table or secondary index.
@@ -1645,7 +1692,8 @@ impl Database<WasmBridgeBackend> {
         request: actions::scan::ScanRequest,
     ) -> Result<actions::scan::ScanResponse> {
         let backend = self.backend().await;
-        actions::scan::execute(&*backend, request).await
+        self.scoped(actions::scan::execute(&*backend, request))
+            .await
     }
 
     /// Search a vector index, as [`Database::search_vectors`] on the native
@@ -1656,7 +1704,12 @@ impl Database<WasmBridgeBackend> {
         request: actions::search_vectors::SearchVectorsRequest,
     ) -> Result<actions::search_vectors::SearchVectorsResponse> {
         let backend = self.backend().await;
-        actions::search_vectors::execute(&*backend, request, &self.vector_lifecycle).await
+        self.scoped(actions::search_vectors::execute(
+            &*backend,
+            request,
+            &self.vector_lifecycle,
+        ))
+        .await
     }
 }
 
@@ -1828,6 +1881,43 @@ mod tests {
     }
 
     #[test]
+    fn a_restore_leaves_no_index_held_as_being_created() {
+        let dir = tempfile::tempdir().unwrap();
+        let (db, _) = database_with_snapshot(&dir);
+        db.update_table(
+            serde_json::from_value(serde_json::json!({
+                "TableName": "tbl",
+                "AttributeDefinitions": [{"AttributeName": "g", "AttributeType": "S"}],
+                "GlobalSecondaryIndexUpdates": [{"Create": {
+                    "IndexName": "byG",
+                    "KeySchema": [{"AttributeName": "g", "KeyType": "HASH"}],
+                    "Projection": {"ProjectionType": "ALL"}
+                }}]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let scan_index = || {
+            db.scan(
+                serde_json::from_value(serde_json::json!({"TableName": "tbl", "IndexName": "byG"}))
+                    .unwrap(),
+            )
+        };
+        assert!(
+            scan_index().is_err(),
+            "the index is held as being created until the table is described"
+        );
+
+        // A snapshot taken now holds the index, and restoring it starts a
+        // table whose index nothing is building.
+        let with_index = dir.path().join("with-index.db");
+        let with_index = with_index.to_str().unwrap();
+        db.vacuum_into(with_index).unwrap();
+        db.restore_from(with_index).unwrap();
+        assert_eq!(scan_index().unwrap().count, 0);
+    }
+
+    #[test]
     fn a_restore_forgets_cached_transactions_and_vector_windows() {
         let dir = tempfile::tempdir().unwrap();
         let snapshot = dir.path().join("before.db");
@@ -1887,7 +1977,7 @@ mod tests {
     }
 
     #[test]
-    fn an_unrelated_update_leaves_an_unsorted_stored_set_under_an_index_key_alone() {
+    fn an_unrelated_update_reads_an_unsorted_stored_set_under_an_index_key_as_unchanged() {
         let db = Database::memory().unwrap();
         db.create_table(
             serde_json::from_value(serde_json::json!({
@@ -1941,16 +2031,29 @@ mod tests {
         )
         .unwrap();
 
-        db.update_item(
-            serde_json::from_value(serde_json::json!({
-                "TableName": "tbl",
-                "Key": {"pk": {"S": "k"}},
-                "UpdateExpression": "SET note = :v",
-                "ExpressionAttributeValues": {":v": {"S": "x"}}
-            }))
-            .unwrap(),
-        )
-        .expect("an update that doesn't touch g must not re-check g against the index");
+        // The index is active once the table has been described.
+        db.describe_table(serde_json::from_value(serde_json::json!({"TableName": "tbl"})).unwrap())
+            .unwrap();
+
+        // The update doesn't touch g, and the stored set in its old order has
+        // to read as untouched: the refusal is the one for a key the update
+        // keeps at the wrong type, where a key it had changed would be named
+        // as a type mismatch against the index.
+        let err = db
+            .update_item(
+                serde_json::from_value(serde_json::json!({
+                    "TableName": "tbl",
+                    "Key": {"pk": {"S": "k"}},
+                    "UpdateExpression": "SET note = :v",
+                    "ExpressionAttributeValues": {":v": {"S": "x"}}
+                }))
+                .unwrap(),
+            )
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "The update expression attempted to update the secondary index key to unsupported type"
+        );
     }
 
     #[test]

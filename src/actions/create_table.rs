@@ -382,11 +382,14 @@ pub async fn execute<S: StorageBackend>(
     // An index created with its table is never armed: measured in eu-west-2 on
     // 2026-08-21 it reaches ACTIVE in the same DescribeTable poll as the table,
     // so there is no window to report and an empty phase set says exactly that.
+    // Nothing is pending on a new table either: its indexes are created with
+    // it.
     let mut desc = build_table_description(
         &meta,
         Some(0),
         Some(0),
         &crate::actions::vector_lifecycle::VectorIndexPhases::default(),
+        &crate::actions::pending_changes::PendingOn::default(),
     );
     // CreateTable response shows CREATING status (table is usable immediately
     // but DynamoDB API contract says newly-created tables start as CREATING)

@@ -32,7 +32,7 @@ These gaps account for the whole of the conformance skip count.
 
 Vector search is the same engine as native: exact brute-force KNN, the same `f32` storage, the same scoring and the same tie break, so a query answers identically either side. The candidate load for a search is a single bridge crossing rather than one per entry. A database persisted before the vector column existed is migrated on open, so an OPFS database created by an older build keeps working and gains vector search.
 
-One fidelity note on what *is* supported: adding a GSI is synchronous. The new index is immediately `ACTIVE` and immediately usable, where AWS reports it `CREATING` and backfills in the background. The backfilled data matches; only the lifecycle is compressed. This is the same behaviour as the native build.
+One fidelity note on what *is* supported: adding a GSI builds the index inside the `UpdateTable` call, where AWS backfills in the background. The answer still reports the index `CREATING` and the table `UPDATING`, and the index can't be queried or scanned until the table has been described once. That `DescribeTable` reports it `ACTIVE`, so an SDK waiter returns on its first poll. Closing the client ends the window as well: an index reopened from OPFS is active. This is the same behaviour as the native build.
 
 A vector index added through `UpdateTable` is different. It:
 

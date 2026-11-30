@@ -64,6 +64,17 @@ Conformance fixes ship as patch releases (minor releases up to 1.8.0), so behavi
   global secondary index the table doesn't have answers
   `ResourceNotFoundException` naming the index and the table. The Update used
   to answer `ValidationException`.
+- **An index added by UpdateTable can't be read until the table is
+  described.** UpdateTable answers with the index `CREATING` and the table
+  `UPDATING`, and the next DescribeTable reports both `ACTIVE`. Before that
+  call a Query or Scan of the index is refused, as is another index create or
+  delete. Code that waits for the table with an SDK waiter is unaffected; code
+  that reads the index straight after UpdateTable needs a DescribeTable first.
+- **Items with an index key of the wrong type are treated as DynamoDB treats
+  them.** A new index's backfill leaves them out, where it used to index them.
+  UpdateItem on such an item is refused with `The update expression attempted
+  to update the secondary index key to unsupported type` until the update sets
+  the key to the declared type or removes it.
 
 ### 1.8.2
 
@@ -428,10 +439,20 @@ The behaviour above, and where AWS's own documentation contradicts it, is
 written up in [what the DynamoDB vector search docs get
 wrong](https://martinhicks.dev/articles/dynamodb-vector-search-docs-get-wrong).
 
-Adding a GSI is still compressed: the new index is `ACTIVE` and queryable the
-moment `UpdateTable` returns, and `Backfilling` is never reported for it. The
-errors that only arise while a GSI is still filling are unreachable here for
-that reason.
+Adding a GSI has a window too, measured in calls where the vector index's is
+measured in seconds. `UpdateTable` builds the index inside the request and
+answers with the table `UPDATING` and the index `CREATING`, with `Backfilling`
+false. The index stays that way until the table is next described: that
+`DescribeTable` reports it `ACTIVE`, and it is active from then on. An SDK
+waiter returns on its first poll. Until then a Query or Scan of the index is
+refused with `The table does not have the specified index: <index>`, a second
+create of it is a `ResourceInUseException`, another index create or delete is
+the one-at-a-time `LimitExceededException`, and a write whose key for the index
+is of the wrong type is accepted and left out of the index. Those are DynamoDB's
+answers during a build (eu-west-2, 29 November 2026). What isn't reproduced:
+`Backfilling` never reads `true`, a `DescribeTable` never shows the index
+`CREATING`, and the table can be deleted during the build. A restart leaves
+every index active.
 
 Vector search is exact brute-force KNN rather than an approximate index, which
 is difference 1 above. At emulator and embedded scale that reaches a correct

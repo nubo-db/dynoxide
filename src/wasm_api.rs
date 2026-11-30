@@ -75,7 +75,11 @@ pub const SUPPORTED_OPS: &[&str] = &[
 pub struct DispatchContext<'a> {
     tokens: &'a crate::TokenCaches,
     vector_lifecycle: &'a crate::actions::vector_lifecycle::VectorIndexLifecycle,
+    pending_changes: Option<&'a PendingChangesHandle>,
 }
+
+/// An engine's pending changes, shared the way the engine holds them.
+type PendingChangesHandle = std::sync::Arc<crate::actions::pending_changes::PendingChanges>;
 
 impl<'a> DispatchContext<'a> {
     /// Borrow an engine's caches and vector index lifecycle for the span of one
@@ -91,7 +95,27 @@ impl<'a> DispatchContext<'a> {
         Self {
             tokens,
             vector_lifecycle,
+            pending_changes: None,
         }
+    }
+
+    /// Borrow the engine's pending changes too, so an index added through
+    /// `UpdateTable` is held as still being created until its table is next
+    /// described, as it is on the native build. A context without them
+    /// finishes every change inside the request that makes it.
+    pub fn with_pending_changes(
+        mut self,
+        pending_changes: &'a std::sync::Arc<crate::actions::pending_changes::PendingChanges>,
+    ) -> Self {
+        self.pending_changes = Some(pending_changes);
+        self
+    }
+
+    /// Run `request` with this context's pending changes as the ones its
+    /// handlers read and arm. Set around every poll, since this thread
+    /// answers other requests between them.
+    async fn scoped<F: std::future::Future>(&self, request: F) -> F::Output {
+        crate::actions::pending_changes::scope_async(self.pending_changes.cloned(), request).await
     }
 }
 
@@ -163,11 +187,14 @@ pub async fn dispatch_http<S: StorageBackend>(
         Some((body, stand_ins)) => {
             crate::number_tokens::with_stand_ins_async(
                 Some(stand_ins),
-                answer_http(backend, ctx, target, &body, auth),
+                ctx.scoped(answer_http(backend, ctx, target, &body, auth)),
             )
             .await
         }
-        None => answer_http(backend, ctx, target, body, auth).await,
+        None => {
+            ctx.scoped(answer_http(backend, ctx, target, body, auth))
+                .await
+        }
     }
 }
 
@@ -312,10 +339,10 @@ pub async fn dispatch<S: StorageBackend>(
     let Some((request_json, stand_ins)) =
         crate::number_tokens::stand_in_malformed_numbers(request_json)
     else {
-        return answer(backend, ctx, op, request_json).await;
+        return ctx.scoped(answer(backend, ctx, op, request_json)).await;
     };
     crate::number_tokens::with_stand_ins_async(Some(stand_ins), async {
-        answer(backend, ctx, op, &request_json)
+        ctx.scoped(answer(backend, ctx, op, &request_json))
             .await
             .map_err(|json| {
                 if crate::number_tokens::error_quotes_stand_in(&json) {
@@ -603,7 +630,8 @@ mod engine {
         let backend = db.backend().await;
         dispatch(
             &*backend,
-            &DispatchContext::new(db.token_caches(), db.vector_lifecycle()),
+            &DispatchContext::new(db.token_caches(), db.vector_lifecycle())
+                .with_pending_changes(db.pending_changes()),
             &op,
             &request_json,
         )
@@ -639,7 +667,8 @@ mod engine {
         };
         let outcome = super::dispatch_http(
             &*backend,
-            &DispatchContext::new(db.token_caches(), db.vector_lifecycle()),
+            &DispatchContext::new(db.token_caches(), db.vector_lifecycle())
+                .with_pending_changes(db.pending_changes()),
             target.as_deref(),
             &body,
             auth,
@@ -679,11 +708,13 @@ mod tests {
     struct EngineState {
         tokens: crate::TokenCaches,
         vector_lifecycle: crate::actions::vector_lifecycle::VectorIndexLifecycle,
+        pending_changes: std::sync::Arc<crate::actions::pending_changes::PendingChanges>,
     }
 
     impl EngineState {
         fn ctx(&self) -> DispatchContext<'_> {
             DispatchContext::new(&self.tokens, &self.vector_lifecycle)
+                .with_pending_changes(&self.pending_changes)
         }
     }
 
@@ -1315,20 +1346,88 @@ mod tests {
                 }}
             ]
         }"#;
-        let resp = run(&backend, "UpdateTable", update).unwrap();
+        // One engine across the calls, as a browser session has: the index is
+        // held as still being created until the table is described.
+        let engine = EngineState::default();
+        let resp: serde_json::Value =
+            serde_json::from_str(&run_with(&backend, &engine, "UpdateTable", update).unwrap())
+                .unwrap();
+        let announced = &resp["TableDescription"];
+        assert_eq!(announced["TableStatus"], "UPDATING");
+        assert_eq!(
+            announced["GlobalSecondaryIndexes"][0]["IndexName"],
+            "GenreIndex"
+        );
+        assert_eq!(
+            announced["GlobalSecondaryIndexes"][0]["IndexStatus"],
+            "CREATING"
+        );
+        assert_eq!(announced["GlobalSecondaryIndexes"][0]["Backfilling"], false);
+
+        let q = r#"{"TableName":"Music","IndexName":"GenreIndex","KeyConditionExpression":"genre = :g","ExpressionAttributeValues":{":g":{"S":"rock"}}}"#;
+        let refused = run_with(&backend, &engine, "Query", q).unwrap_err();
         assert!(
-            resp.contains("GenreIndex"),
-            "the response should describe the new GSI"
+            refused.contains("The table does not have the specified index: GenreIndex"),
+            "{refused}"
+        );
+
+        let described: serde_json::Value = serde_json::from_str(
+            &run_with(
+                &backend,
+                &engine,
+                "DescribeTable",
+                r#"{"TableName":"Music"}"#,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(described["Table"]["TableStatus"], "ACTIVE");
+        assert_eq!(
+            described["Table"]["GlobalSecondaryIndexes"][0]["IndexStatus"],
+            "ACTIVE"
         );
 
         // The pre-existing rows were backfilled: a query on the new index returns
         // the two rock rows.
-        let q = r#"{"TableName":"Music","IndexName":"GenreIndex","KeyConditionExpression":"genre = :g","ExpressionAttributeValues":{":g":{"S":"rock"}}}"#;
         let qv: serde_json::Value =
-            serde_json::from_str(&run(&backend, "Query", q).unwrap()).unwrap();
+            serde_json::from_str(&run_with(&backend, &engine, "Query", q).unwrap()).unwrap();
         assert_eq!(qv["Count"], 2);
 
         assert!(SUPPORTED_OPS.contains(&"UpdateTable"));
+    }
+
+    #[test]
+    fn a_context_without_pending_changes_finishes_an_index_inside_the_request() {
+        let backend = Storage::memory().unwrap();
+        seed_music(&backend);
+        let tokens = crate::TokenCaches::default();
+        let lifecycle = crate::actions::vector_lifecycle::VectorIndexLifecycle::default();
+        let ctx = DispatchContext::new(&tokens, &lifecycle);
+
+        let update = r#"{
+            "TableName": "Music",
+            "AttributeDefinitions": [{"AttributeName": "genre", "AttributeType": "S"}],
+            "GlobalSecondaryIndexUpdates": [{"Create": {
+                "IndexName": "GenreIndex",
+                "KeySchema": [{"AttributeName": "genre", "KeyType": "HASH"}],
+                "Projection": {"ProjectionType": "ALL"}
+            }}]
+        }"#;
+        let resp: serde_json::Value = serde_json::from_str(
+            &pollster::block_on(dispatch(&backend, &ctx, "UpdateTable", update)).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            resp["TableDescription"]["GlobalSecondaryIndexes"][0]["IndexStatus"],
+            "ACTIVE"
+        );
+
+        let q = r#"{"TableName":"Music","IndexName":"GenreIndex","KeyConditionExpression":"genre = :g","ExpressionAttributeValues":{":g":{"S":"rock"}}}"#;
+        let qv: serde_json::Value = serde_json::from_str(
+            &pollster::block_on(dispatch(&backend, &ctx, "Query", q)).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(qv["Count"], 2);
     }
 
     // --- HTTP envelope -----------------------------------------------------

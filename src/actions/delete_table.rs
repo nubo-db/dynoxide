@@ -118,6 +118,11 @@ pub async fn execute<S: StorageBackend>(
         // and any of the drops can fail and return early. Left until the end,
         // a half-finished delete would leak an entry per attempt.
         lifecycle.forget_table(&request.table_name);
+        // A global secondary index that is still being created does not hold
+        // the delete off, and what was pending goes with the table. Forgotten
+        // here for the same reason: a later table of this name starts with
+        // nothing pending even if a drop below fails.
+        super::pending_changes::forget_table(&request.table_name);
 
         // Drop every table the row records, then the row. Each drop allows
         // for a table that isn't there, as one an interrupted create in an
@@ -158,8 +163,15 @@ pub async fn execute<S: StorageBackend>(
     .await?;
 
     // Build response with DELETING status. The guard above ruled out a creating
-    // index, so every phase in the set reports ACTIVE.
-    let mut desc = build_table_description(&current, Some(0), Some(0), &vector_phases);
+    // vector index, so every phase in the set reports ACTIVE, and nothing is
+    // pending on a table that has just been forgotten.
+    let mut desc = build_table_description(
+        &current,
+        Some(0),
+        Some(0),
+        &vector_phases,
+        &super::pending_changes::PendingOn::default(),
+    );
     desc.table_status = "DELETING".to_string();
 
     Ok(DeleteTableResponse {

@@ -1101,6 +1101,82 @@ fn test_update_table_billing_mode_round_trip() {
 }
 
 #[test]
+fn a_gsi_added_through_update_table_is_readable_after_one_describe_table() {
+    let mut child = spawn_mcp();
+    init_mcp(&mut child);
+
+    call_tool(
+        &mut child,
+        1,
+        "create_table",
+        json!({
+            "table_name": "Late",
+            "key_schema": [{"attribute_name": "pk", "key_type": "HASH"}],
+            "attribute_definitions": [{"attribute_name": "pk", "attribute_type": "S"}],
+            "billing_mode": "PAY_PER_REQUEST"
+        }),
+    );
+    let resp = call_tool(
+        &mut child,
+        2,
+        "put_item",
+        json!({"table_name": "Late", "item": {"pk": {"S": "a"}, "g": {"S": "x"}}}),
+    );
+    assert!(!is_tool_error(&resp), "{resp}");
+
+    let resp = call_tool(
+        &mut child,
+        3,
+        "update_table",
+        json!({
+            "table_name": "Late",
+            "attribute_definitions": [{"AttributeName": "g", "AttributeType": "S"}],
+            "global_secondary_index_updates": [{"Create": {
+                "IndexName": "byG",
+                "KeySchema": [{"AttributeName": "g", "KeyType": "HASH"}],
+                "Projection": {"ProjectionType": "ALL"}
+            }}]
+        }),
+    );
+    assert!(!is_tool_error(&resp), "{resp}");
+    let announced = tool_content(&resp);
+    assert_eq!(announced["TableDescription"]["TableStatus"], "UPDATING");
+    assert_eq!(
+        announced["TableDescription"]["GlobalSecondaryIndexes"][0]["IndexStatus"],
+        "CREATING"
+    );
+
+    let query = json!({
+        "table_name": "Late",
+        "index_name": "byG",
+        "key_condition_expression": "g = :g",
+        "expression_attribute_values": {":g": {"S": "x"}}
+    });
+    let resp = call_tool(&mut child, 4, "query", query.clone());
+    assert!(is_tool_error(&resp), "{resp}");
+    assert_eq!(
+        tool_content(&resp)["message"],
+        "The table does not have the specified index: byG"
+    );
+
+    // The step the tool description tells a caller to take.
+    let resp = call_tool(
+        &mut child,
+        5,
+        "describe_table",
+        json!({"table_name": "Late"}),
+    );
+    assert!(!is_tool_error(&resp), "{resp}");
+
+    let resp = call_tool(&mut child, 6, "query", query);
+    assert!(!is_tool_error(&resp), "{resp}");
+    assert_eq!(tool_content(&resp)["Count"], 1);
+
+    drop(child.stdin.take());
+    let _ = child.wait();
+}
+
+#[test]
 fn test_update_table_table_class() {
     let mut child = spawn_mcp();
     init_mcp(&mut child);

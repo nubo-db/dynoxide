@@ -325,10 +325,13 @@ fn update_remove_index_key_allowed() {
 }
 
 #[test]
-fn update_unrelated_set_does_not_revalidate_legacy_bad_index_key() {
-    // The decisive touched-only case: a row with a pre-existing bad index key value
-    // (here a numeric gk under an S-typed GSI added afterwards) must accept an
-    // unrelated update without re-rejecting the untouched value.
+fn update_unrelated_set_is_refused_for_a_legacy_mistyped_index_key() {
+    // A row with a pre-existing index key of the wrong type (here a numeric gk
+    // under an S-typed GSI added afterwards) is left out of the index, and an
+    // update that doesn't touch gk is refused once the index is active: the
+    // item it would store still carries the number (eu-west-2, 29 November
+    // 2026). This test used to pin the opposite, as an inference from the
+    // touched-only rule the empty values follow.
     let db = Database::memory().unwrap();
     db.create_table(serde_json::from_value(json!({
         "TableName": "IdxT",
@@ -363,11 +366,43 @@ fn update_unrelated_set_does_not_revalidate_legacy_bad_index_key() {
         .unwrap(),
     )
     .unwrap();
-    // Unrelated SET -- gk untouched, so the legacy value is not re-validated.
+    // While the index is still being created, which is until the table is
+    // described, its key type isn't enforced and the update goes through.
     update(
         &db,
         json!({"pk": {"S": "p"}, "sk": {"S": "s"}}),
         "SET custom_field = :v",
+        json!({":v": {"S": "x"}}),
+    )
+    .unwrap();
+    db.describe_table(serde_json::from_value(json!({"TableName": "IdxT"})).unwrap())
+        .unwrap();
+
+    // Unrelated SET -- gk untouched, and still a number.
+    let err = update(
+        &db,
+        json!({"pk": {"S": "p"}, "sk": {"S": "s"}}),
+        "SET other_field = :v",
+        json!({":v": {"S": "x"}}),
+    )
+    .unwrap_err();
+    assert_eq!(
+        err,
+        "The update expression attempted to update the secondary index key to unsupported type"
+    );
+
+    // An update that gives gk a string is accepted, and frees the item.
+    update(
+        &db,
+        json!({"pk": {"S": "p"}, "sk": {"S": "s"}}),
+        "SET gk = :v",
+        json!({":v": {"S": "now-a-string"}}),
+    )
+    .unwrap();
+    update(
+        &db,
+        json!({"pk": {"S": "p"}, "sk": {"S": "s"}}),
+        "SET other_field = :v",
         json!({":v": {"S": "x"}}),
     )
     .unwrap();

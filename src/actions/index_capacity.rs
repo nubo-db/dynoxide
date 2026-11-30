@@ -375,6 +375,7 @@ mod tests {
             range_attrs: Vec::new(),
             projection_type: ProjectionType::INCLUDE,
             non_key_attributes: Some(vec!["proj".to_string()]),
+            key_types: None,
         }
     }
 
@@ -387,6 +388,7 @@ mod tests {
             range_attrs: Vec::new(),
             projection_type: ProjectionType::ALL,
             non_key_attributes: None,
+            key_types: None,
         }
     }
 
@@ -399,6 +401,7 @@ mod tests {
             range_attrs: Vec::new(),
             projection_type: ProjectionType::KEYS_ONLY,
             non_key_attributes: None,
+            key_types: None,
         }
     }
 
@@ -412,6 +415,7 @@ mod tests {
             range_attrs: vec!["lsiSk".to_string()],
             projection_type: ProjectionType::INCLUDE,
             non_key_attributes: Some(vec!["proj".to_string()]),
+            key_types: None,
         }
     }
 

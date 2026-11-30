@@ -5,7 +5,10 @@
 use crate::errors::{DynoxideError, Result};
 use crate::storage::TableMetadata;
 use crate::storage_backend::{DataTable, IndexKind, IndexTable, IndexWriteOp, StorageBackend};
-use crate::types::{AttributeValue, GlobalSecondaryIndex, Item, KeyType, ProjectionType};
+use crate::types::{
+    AttributeDefinition, AttributeValue, GlobalSecondaryIndex, Item, KeyType, ProjectionType,
+    ScalarAttributeType,
+};
 use std::collections::HashMap;
 
 /// Where a write lands in the base table, how the table's own keys are named,
@@ -56,12 +59,46 @@ pub struct IndexDef {
     pub range_attrs: Vec<String>,
     pub projection_type: ProjectionType,
     pub non_key_attributes: Option<Vec<String>>,
+    /// The declared type of each key attribute, where an item's key values
+    /// have to be checked against them before it is given an entry: the
+    /// backfill of a new index, and a write made while an index is still
+    /// being created, which is accepted whatever its key's type. `None`
+    /// everywhere else, where a write is refused for a key of the wrong type
+    /// before it gets as far as an entry.
+    pub key_types: Option<HashMap<String, ScalarAttributeType>>,
 }
 
 /// Type alias retained for backward compatibility.
 pub type GsiDef = IndexDef;
 
 impl IndexDef {
+    /// This index, with every key value checked against the type
+    /// `attr_defs` declares for it. See [`IndexDef::key_types`].
+    pub(crate) fn checking_key_types(mut self, attr_defs: &[AttributeDefinition]) -> Self {
+        self.key_types = Some(
+            attr_defs
+                .iter()
+                .filter(|def| self.is_key_attr(&def.attribute_name))
+                .map(|def| (def.attribute_name.clone(), def.attribute_type.clone()))
+                .collect(),
+        );
+        self
+    }
+
+    /// Whether `value` may be the key attribute `attr` of an entry. Always
+    /// true where the key types are not being checked.
+    fn is_of_key_type(&self, attr: &str, value: &AttributeValue) -> bool {
+        let Some(declared) = self.key_types.as_ref().and_then(|types| types.get(attr)) else {
+            return true;
+        };
+        matches!(
+            (value, declared),
+            (AttributeValue::S(_), ScalarAttributeType::S)
+                | (AttributeValue::N(_), ScalarAttributeType::N)
+                | (AttributeValue::B(_), ScalarAttributeType::B)
+        )
+    }
+
     /// Whether an entry in this index carries `attr`.
     ///
     /// The index keys and the base table keys are always carried, whatever the
@@ -119,10 +156,14 @@ impl IndexDef {
     /// The `(pk, sk)` key strings for this item's index entry, or `None` if the
     /// item is excluded. Sparse-index behaviour: an item missing any key
     /// attribute, or holding a non-scalar where a key is expected, is not
-    /// projected into the index.
+    /// projected into the index. Nor, where the key types are being checked
+    /// (see [`IndexDef::key_types`]), is one holding a key of another type.
     pub fn index_key_strings(&self, item: &Item) -> Option<(String, String)> {
         let values = |attrs: &[String]| -> Option<Vec<&AttributeValue>> {
-            attrs.iter().map(|a| item.get(a)).collect()
+            attrs
+                .iter()
+                .map(|a| item.get(a).filter(|value| self.is_of_key_type(a, value)))
+                .collect()
         };
         let pk = composite_key_string(&values(&self.hash_attrs)?)?;
         let sk = if self.range_attrs.is_empty() {
@@ -202,6 +243,7 @@ pub fn gsi_to_def(gsi: &GlobalSecondaryIndex) -> Result<GsiDef> {
         range_attrs,
         projection_type: gsi.projection.projection_type.clone().unwrap_or_default(),
         non_key_attributes: gsi.projection.non_key_attributes.clone(),
+        key_types: None,
     })
 }
 
@@ -231,7 +273,47 @@ pub fn parse_gsi_defs(meta: &TableMetadata) -> Result<Vec<GsiDef>> {
         None => return Ok(Vec::new()),
     };
 
-    gsis.iter().map(gsi_to_def).collect()
+    let mut defs: Vec<GsiDef> = gsis.iter().map(gsi_to_def).collect::<Result<_>>()?;
+
+    // A write made while an index is still being created is accepted with a
+    // key of any type, so the index's entries are checked on the way in
+    // rather than trusted. With nothing pending, which is nearly always, this
+    // costs one read of a counter.
+    let pending = super::pending_changes::on_table(&meta.table_name);
+    if !pending.no_index() {
+        let attr_defs: Vec<AttributeDefinition> = serde_json::from_str(&meta.attribute_definitions)
+            .map_err(|e| {
+                DynoxideError::InternalServerError(format!("Bad attribute definitions JSON: {e}"))
+            })?;
+        defs = defs
+            .into_iter()
+            .map(|def| {
+                if pending.index(&def.index_name) {
+                    def.checking_key_types(&attr_defs)
+                } else {
+                    def
+                }
+            })
+            .collect();
+    }
+    Ok(defs)
+}
+
+/// The global secondary index of this name, for a read of it.
+///
+/// An index that is still being created is not there to read: DynamoDB answers
+/// a Query or Scan of one as it does for a name the table has never had
+/// (eu-west-2, 29 November 2026).
+fn readable_gsi(meta: &TableMetadata, index_name: &str) -> Result<GsiDef> {
+    parse_gsi_defs(meta)?
+        .into_iter()
+        .find(|g| g.index_name == index_name)
+        .filter(|g| !super::pending_changes::on_table(&meta.table_name).index(&g.index_name))
+        .ok_or_else(|| {
+            DynoxideError::ValidationException(format!(
+                "The table does not have the specified index: {index_name}"
+            ))
+        })
 }
 
 /// Build the projected item_json for an index (GSI or LSI) based on projection type.
@@ -400,14 +482,7 @@ pub fn parse_gsi_key_attrs(
     meta: &TableMetadata,
     index_name: &str,
 ) -> Result<(Vec<String>, Vec<String>)> {
-    let gsi = parse_gsi_defs(meta)?
-        .into_iter()
-        .find(|g| g.index_name == index_name)
-        .ok_or_else(|| {
-            DynoxideError::ValidationException(format!(
-                "The table does not have the specified index: {index_name}"
-            ))
-        })?;
+    let gsi = readable_gsi(meta, index_name)?;
     Ok((gsi.hash_attrs, gsi.range_attrs))
 }
 
@@ -445,10 +520,16 @@ pub(crate) async fn rebuild_multi_attribute_gsis<S: StorageBackend>(storage: &S)
             continue;
         }
         let key_schema = super::helpers::parse_key_schema(&meta)?;
+        let attr_defs: Vec<AttributeDefinition> = serde_json::from_str(&meta.attribute_definitions)
+            .map_err(|e| {
+                DynoxideError::InternalServerError(format!("Bad attribute definitions JSON: {e}"))
+            })?;
         for def in parse_gsi_defs(&meta)? {
             if def.hash_attrs.len() <= 1 && def.range_attrs.len() <= 1 {
                 continue;
             }
+            // A rebuild is a backfill, and takes the items a backfill takes.
+            let def = def.checking_key_types(&attr_defs);
             let index = IndexTable::pre_19(&table_name, IndexKind::Gsi, &def.index_name);
             storage.drop_gsi_table(&index).await?;
             storage.create_gsi_table(&index).await?;
@@ -466,20 +547,18 @@ pub fn parse_gsi_key_schema(
     meta: &TableMetadata,
     index_name: &str,
 ) -> Result<(String, Option<String>)> {
-    let gsi_defs = parse_gsi_defs(meta)?;
-    let gsi = gsi_defs
-        .into_iter()
-        .find(|g| g.index_name == index_name)
-        .ok_or_else(|| {
-            DynoxideError::ValidationException(format!(
-                "The table does not have the specified index: {index_name}"
-            ))
-        })?;
+    let gsi = readable_gsi(meta, index_name)?;
     Ok((gsi.pk_attr, gsi.sk_attr))
 }
 
 /// Backfill the items of the data table `from` into the GSI table `into`,
 /// processing in batches.
+///
+/// An item missing a key attribute is passed over, and so is one whose key
+/// value is of another type than the index declares when `gsi_def` checks
+/// key types (see [`IndexDef::checking_key_types`]), which every caller's
+/// does. DynamoDB leaves both out of a new index and keeps them in the table
+/// (eu-west-2, 29 November 2026).
 pub(crate) async fn backfill_gsi_into<S: StorageBackend>(
     storage: &S,
     from: DataTable<'_>,

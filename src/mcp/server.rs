@@ -2320,7 +2320,7 @@ impl McpServer {
     // -----------------------------------------------------------------------
 
     #[tool(
-        description = "[WRITE] Update a table: add/remove GSIs, change stream settings, switch BillingMode, ProvisionedThroughput or OnDemandThroughput, change TableClass, or toggle DeletionProtectionEnabled."
+        description = "[WRITE] Update a table: add/remove GSIs, change stream settings, switch BillingMode, ProvisionedThroughput or OnDemandThroughput, change TableClass, or toggle DeletionProtectionEnabled. A GSI added here is reported CREATING and can't be queried or scanned until describe_table has been called for the table once; that call reports it ACTIVE. Only one GSI can be created or deleted at a time, so call describe_table before the next index change too."
     )]
     fn update_table(
         &self,
@@ -2968,6 +2968,9 @@ impl ServerHandler for McpServer {
             - Items use DynamoDB JSON format: `{\"pk\": {\"S\": \"value\"}, \"age\": {\"N\": \"30\"}}`\n\
             - Tool names prefixed with `[WRITE]` modify data; `[DESTRUCTIVE]` may cause data loss.\n\
             - In read-only mode (`--read-only`), all write tools return an error.\n\
+            - A GSI added with `update_table` is reported `CREATING` until `describe_table` is next \
+            called for its table. Call it once before a query or scan of the new index, or before \
+            another index change.\n\
             - Batch tools accept both PascalCase and snake_case keys (e.g. `PutRequest` or `put_request`).\n\
             - The item, query, scan, search_vectors, batch_get_item, batch_write_item, \
             transaction and PartiQL tools take `return_consumed_capacity`: TOTAL or INDEXES adds \

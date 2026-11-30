@@ -455,20 +455,40 @@ const UPDATE_EMPTY_BINARY_INDEX_KEY_MSG: &str = "One or more parameter values ar
      The update expression attempted to update a secondary index key to a value that is not \
      supported. The AttributeValue for a key attribute cannot contain an empty binary value.";
 
+/// DynamoDB's refusal of an update that would store an item whose index key,
+/// untouched by the update, is not of the type the index declares. Such an
+/// item was written before the index existed and left out of it, and it can't
+/// be updated until the update itself gives the key a value of the right type
+/// or removes it (eu-west-2, 29 November 2026).
+const UPDATE_KEEPS_MISTYPED_INDEX_KEY_MSG: &str =
+    "The update expression attempted to update the secondary index key to unsupported type";
+
 /// Reject the first invalid index key present in `item`, naming the
-/// alphabetically-first offending index as DynamoDB does. With `before` set, only
-/// attributes whose value changed are checked.
+/// alphabetically-first offending index as DynamoDB does. With `before` set, an
+/// attribute the update leaves as it was is refused only for being of the
+/// wrong type, and in the update's own words.
+///
+/// An index that is still being created does not hold a write to its key's
+/// type: the write is accepted and the item is left out of the index (see
+/// [`gsi::IndexDef::key_types`](super::gsi::IndexDef)).
 fn run_index_key_validation(
     item: &HashMap<String, AttributeValue>,
     meta: &TableMetadata,
     before: Option<&HashMap<String, AttributeValue>>,
 ) -> Result<()> {
     let entries = index_key_entries(meta)?;
+    let pending = super::pending_changes::on_table(&meta.table_name);
     let mut violations: Vec<(String, String, IndexKeyViolation)> = Vec::new();
+    let mut keeps_a_mistyped_key = false;
     for entry in &entries {
         let Some(val) = item.get(&entry.attr) else {
             continue; // absent -> sparse, not an error
         };
+        let violation = check_index_key_value(val, &entry.declared);
+        let mistyped = matches!(violation, Some(IndexKeyViolation::TypeMismatch { .. }));
+        if mistyped && pending.index(&entry.index_name) {
+            continue;
+        }
         if let Some(before) = before
             && before
                 .get(&entry.attr)
@@ -476,13 +496,21 @@ fn run_index_key_validation(
         {
             // Unchanged by this update. Sets compare as sets: a row stored
             // before sets were sorted holds the same set in another order.
+            keeps_a_mistyped_key |= mistyped;
             continue;
         }
-        if let Some(violation) = check_index_key_value(val, &entry.declared) {
+        if let Some(violation) = violation {
             violations.push((entry.index_name.clone(), entry.attr.clone(), violation));
         }
     }
     let Some((index, attr, violation)) = violations.into_iter().min_by(|a, b| a.0.cmp(&b.0)) else {
+        // What the update itself sets is reported first, above. With nothing
+        // wrong there, a key it leaves at the wrong type still refuses it.
+        if keeps_a_mistyped_key {
+            return Err(DynoxideError::ValidationException(
+                UPDATE_KEEPS_MISTYPED_INDEX_KEY_MSG.to_string(),
+            ));
+        }
         return Ok(());
     };
     match violation {
@@ -523,9 +551,10 @@ pub fn validate_index_key_attributes(
     run_index_key_validation(item, meta, None)
 }
 
-/// Like [`validate_index_key_attributes`], but only checks index keys this update
+/// Like [`validate_index_key_attributes`], but checks the index keys this update
 /// changed against `before`, so an unrelated update never re-rejects an untouched
-/// value. Used by the update-shaped paths.
+/// empty value. An untouched key of the wrong type does refuse it. Used by the
+/// update-shaped paths.
 pub fn validate_updated_index_keys(
     before: &HashMap<String, AttributeValue>,
     after: &HashMap<String, AttributeValue>,

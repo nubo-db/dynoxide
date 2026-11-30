@@ -95,7 +95,15 @@ fn test_update_table_create_gsi() {
     let gsis = resp.table_description.global_secondary_indexes.unwrap();
     assert_eq!(gsis.len(), 1);
     assert_eq!(gsis[0].index_name, "GSI1");
-    assert_eq!(gsis[0].index_status, "ACTIVE");
+    // The request announces the index as being created, and the next describe
+    // reports it active (the first half as DynamoDB answered in eu-west-2 on
+    // 29 November 2026).
+    assert_eq!(gsis[0].index_status, "CREATING");
+    let described = describe(&db, "TestTable");
+    assert_eq!(
+        described.global_secondary_indexes.unwrap()[0].index_status,
+        "ACTIVE"
+    );
 }
 
 #[test]
@@ -226,6 +234,7 @@ fn test_update_table_create_gsi_backfills_existing_items() {
     }))
     .unwrap();
     db.update_table(req).unwrap();
+    describe(&db, "TestTable");
 
     // Query the GSI: should find backfilled items
     let query_req = serde_json::from_value(json!({
@@ -289,6 +298,7 @@ fn test_update_table_create_gsi_backfill_skips_item_without_sort_key() {
     }))
     .unwrap();
     db.update_table(req).unwrap();
+    describe(&db, "TestTable");
 
     let scan_req = serde_json::from_value(json!({
         "TableName": "TestTable",
@@ -471,6 +481,8 @@ fn test_update_table_create_multiple_gsis_sequentially() {
     }))
     .unwrap();
     db.update_table(req).unwrap();
+    // One index is created at a time, so GSI1 has to be active first.
+    describe(&db, "TestTable");
 
     // Add GSI2 in a separate call
     let req: UpdateTableRequest = serde_json::from_value(json!({
@@ -530,6 +542,8 @@ fn test_update_table_create_gsi_merges_delta_attribute_definitions() {
     }))
     .unwrap();
     db.update_table(req).unwrap();
+    // One index is created at a time, so GSI1 has to be active first.
+    describe(&db, "TestTable");
 
     // Add GSI2, again passing ONLY the new index's key attributes.
     let req: UpdateTableRequest = serde_json::from_value(json!({
@@ -940,7 +954,9 @@ fn test_update_table_response_includes_table_description() {
     let desc = &resp.table_description;
 
     assert_eq!(desc.table_name, "TestTable");
-    assert_eq!(desc.table_status, "ACTIVE");
+    // A table with an index being created is UPDATING (eu-west-2, 29
+    // November 2026).
+    assert_eq!(desc.table_status, "UPDATING");
     assert!(!desc.table_arn.is_empty());
     assert!(desc.key_schema.len() == 2);
     assert!(desc.creation_date_time.is_some());
@@ -997,6 +1013,7 @@ fn test_update_table_gsi_projection_types() {
     }))
     .unwrap();
     db.update_table(req).unwrap();
+    describe(&db, "TestTable");
 
     // Query GSI: should only return key attributes
     let query_req = serde_json::from_value(json!({
@@ -1396,6 +1413,9 @@ fn test_provisioned_to_provisioned_different_throughput_accepted() {
     db.update_table(req).unwrap();
 }
 
+/// Describe a table. An index added through UpdateTable is held as still
+/// being created until its table is described, so a test that adds one and
+/// then reads it, or adds another, describes the table in between.
 fn describe(db: &Database, name: &str) -> dynoxide::actions::TableDescription {
     db.describe_table(DescribeTableRequest {
         table_name: name.to_string(),

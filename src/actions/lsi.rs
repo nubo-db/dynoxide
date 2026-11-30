@@ -38,6 +38,7 @@ pub fn lsi_to_def(lsi: &LocalSecondaryIndex) -> Result<LsiDef> {
         range_attrs,
         projection_type: lsi.projection.projection_type.clone().unwrap_or_default(),
         non_key_attributes: lsi.projection.non_key_attributes.clone(),
+        key_types: None,
     })
 }
 

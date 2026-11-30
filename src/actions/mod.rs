@@ -25,6 +25,9 @@ pub(crate) mod lsi;
 pub(crate) mod partitions;
 #[cfg(all(test, any(feature = "native-sqlite", feature = "_has-encryption")))]
 pub(crate) mod pre_19_files;
+// Public for the handle alone, as `vector_lifecycle` is: a caller driving
+// `wasm_api::dispatch` hands the engine's registry to its context.
+pub mod pending_changes;
 pub mod put_item;
 pub mod query;
 pub mod scan;
@@ -212,6 +215,9 @@ pub struct TableThroughputModeSummary {
 }
 
 /// GSI description (returned in TableDescription).
+///
+/// `Backfilling` is `false` on an index that is still being created and
+/// absent on any other, as the vector index's is.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct GlobalSecondaryIndexDescription {
     #[serde(rename = "IndexName")]
@@ -224,6 +230,8 @@ pub struct GlobalSecondaryIndexDescription {
     pub projection: Projection,
     #[serde(rename = "IndexStatus")]
     pub index_status: String,
+    #[serde(rename = "Backfilling", skip_serializing_if = "Option::is_none")]
+    pub backfilling: Option<bool>,
     #[serde(
         rename = "ProvisionedThroughput",
         skip_serializing_if = "Option::is_none"
@@ -310,11 +318,17 @@ fn table_id_for(table_name: &str, created_at: i64) -> String {
 /// reading it here is what stops two responses describing the same table at
 /// the same instant from disagreeing: an `UpdateTable` touching a GSI while a
 /// vector index is creating returns a full table description too.
+///
+/// `pending` is what the engine still holds as unfinished on the table, read
+/// once by the caller for the same reason. A global secondary index's status
+/// is derived from it here and nowhere else, and so is the `UPDATING` its
+/// table reports while one is being created.
 pub(crate) fn build_table_description(
     meta: &crate::storage::TableMetadata,
     item_count: Option<i64>,
     table_size_bytes: Option<i64>,
     vector_phases: &vector_lifecycle::VectorIndexPhases,
+    pending: &pending_changes::PendingOn,
 ) -> TableDescription {
     use crate::streams;
 
@@ -330,16 +344,24 @@ pub(crate) fn build_table_description(
 
     let table_name = &meta.table_name;
 
+    // An index added through UpdateTable is CREATING, with nothing backfilled
+    // yet, until the table is next described (see `pending_changes`). Asked
+    // of the defined indexes only, so an entry for an index that has gone
+    // cannot hold the table at UPDATING.
+    let mut an_index_is_creating = false;
     let global_secondary_indexes = gsi_definitions.map(|gsis| {
         gsis.into_iter()
             .map(|gsi| {
                 let idx_arn = streams::index_arn(table_name, &gsi.index_name);
+                let creating = pending.index(&gsi.index_name);
+                an_index_is_creating |= creating;
                 GlobalSecondaryIndexDescription {
                     index_name: gsi.index_name,
                     index_arn: idx_arn,
                     key_schema: gsi.key_schema,
                     projection: gsi.projection,
-                    index_status: "ACTIVE".to_string(),
+                    index_status: if creating { "CREATING" } else { "ACTIVE" }.to_string(),
+                    backfilling: creating.then_some(false),
                     provisioned_throughput: Some(if let Some(pt) = gsi.provisioned_throughput {
                         TableProvisionedThroughputDescription {
                             read_capacity_units: pt.read_capacity_units.unwrap_or(0) as u64,
@@ -420,12 +442,14 @@ pub(crate) fn build_table_description(
     // A vector index allocating resources holds the base table at UPDATING;
     // it returns to ACTIVE for the backfill, which is the far longer half and
     // the state a readiness check should be written against (captured
-    // eu-west-2, 2026-08-23).
-    let table_status = if vector_phases.any_holding_table_updating() {
-        "UPDATING".to_string()
-    } else {
-        meta.table_status.clone()
-    };
+    // eu-west-2, 2026-08-23). So does a global secondary index that is still
+    // being created, or a pending change to the table itself.
+    let table_status =
+        if vector_phases.any_holding_table_updating() || an_index_is_creating || pending.table() {
+            "UPDATING".to_string()
+        } else {
+            meta.table_status.clone()
+        };
 
     let billing_mode = meta.billing_mode.clone();
 

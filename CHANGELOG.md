@@ -1100,6 +1100,46 @@ The crate moves to `dynoxide-rs` 5.0.0: see Breaking (Rust API).
   30 November 2026 with `c` present. The Update of a transaction refuses it
   too because it shares the parser, which was not captured.
 
+- **A global secondary index added by UpdateTable is `CREATING` until the
+  table is next described.** It used to be `ACTIVE` and readable as soon as
+  UpdateTable returned. UpdateTable now answers with the table `UPDATING` and
+  the index `CREATING`, with `Backfilling` false and an `ItemCount` of 0, as
+  DynamoDB did in eu-west-2 on 29 November 2026. The index is still built
+  inside the request, and no timer is involved: the first DescribeTable for
+  the table reports the index `ACTIVE`, and it is active from then on. An SDK
+  waiter for the table makes that call, so code that waits before reading the
+  index needs no change. Code that reads the index straight after UpdateTable
+  needs one DescribeTable first. Until then:
+  - Query and Scan of the index get `ValidationException` with `The table
+    does not have the specified index: <index>`.
+  - Creating the same index again gets `ResourceInUseException` with `Attempt
+    to change a resource which is still in use: Index is being created.`,
+    then two spaces and `Table: <table> Index: <index>`.
+  - Creating another index, or deleting another one, gets the
+    `LimitExceededException` for one index change at a time. A delete of the
+    index being created is accepted and cancels it; DynamoDB's answer to that
+    wasn't captured.
+  - A write whose key for the new index is of the wrong type is accepted, and
+    the item is left out of the index.
+
+  This holds for the HTTP server, the MCP tools, the wasm build and the
+  embedded `Database`, whose clones share it. It is kept in memory, so a
+  restart or a restore leaves every index active. An index created with its
+  table is active at once, as before.
+- **A new index's backfill leaves out items whose key is of the wrong type.**
+  An item holding a number where the new index declares a string used to be
+  indexed under the number. It is now left out of the index and kept in the
+  table, as eu-west-2 did on 29 November 2026.
+- **UpdateItem refuses an update that keeps an index key of the wrong type.**
+  An item can hold one if it was written before the index existed or while it
+  was being created. Once the index is active, an update that leaves the
+  attribute as it is gets `ValidationException` with `The update expression
+  attempted to update the secondary index key to unsupported type`, and one
+  that sets the attribute to a value of the declared type is accepted
+  (eu-west-2, 29 November 2026). These updates used to be accepted. An update
+  that removes the attribute is accepted too, and a TransactWriteItems Update
+  and a PartiQL `UPDATE` follow the same rule; DynamoDB's answers for those
+  three weren't captured.
 - **UpdateTable refuses the index changes DynamoDB refuses.** These requests
   used to be accepted and are now answered as DynamoDB answered them in
   eu-west-2 on 29 November 2026:
@@ -1792,6 +1832,14 @@ The next crate release is `dynoxide-rs` 5.0.0.
 - `actions::update_table::CreateGsiAction` gains a public
   `provisioned_throughput` field, so code that builds one with a struct
   literal needs to set it or add `..Default::default()`.
+- `actions::GlobalSecondaryIndexDescription` gains a public `backfilling`
+  field, `Some(false)` while the index is being created and `None` otherwise.
+  Code that builds one with a struct literal needs to set it or add
+  `..Default::default()`.
+- Not breaking, but new: `actions::pending_changes::PendingChanges` holds the
+  indexes still being created, and `wasm_api::DispatchContext` takes one
+  through `with_pending_changes`. A dispatch context built without it finishes
+  an index inside the request, as before.
 
 ## [1.8.2] - 2026-12-03
 

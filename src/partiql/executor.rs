@@ -4453,8 +4453,9 @@ async fn execute_delete<S: StorageBackend>(
 
 /// Run an `EXISTS(SELECT ...)`: read the one item its key names and hold it
 /// to the WHERE clause. It fails as a condition does when the item does not
-/// meet the clause (run on DynamoDB in eu-west-2, 2026-11-29) and, taken from
-/// what the statement asks, when there is no such item.
+/// meet the clause (run on DynamoDB in eu-west-2, 2026-11-29). It fails the
+/// same way when there is no such item, which is taken from what the
+/// statement asks and is not captured.
 ///
 /// The failure never carries the item, whatever
 /// `ReturnValuesOnConditionCheckFailure` the statement asks for: with

@@ -1570,9 +1570,10 @@ fn an_exists_statement_naming_only_the_key_is_refused() {
     assert_eq!(target_v(&db), "0");
 }
 
-/// What the captures do not cover is taken from what an EXISTS is: a check of
-/// one item that writes nothing. One naming part of the key, or with no WHERE
-/// clause, is not a read of a single item; an item that is not there fails the
+/// None of this is captured. It is taken from what an EXISTS is: a check of
+/// one item that writes nothing. One naming part of the key, with no WHERE
+/// clause, or with its key under a top-level `OR`, is not a read of a single
+/// item; one on its own is accepted; an item that is not there fails the
 /// check; and it counts as a write beside a SELECT, and as an operation on its
 /// item.
 #[test]

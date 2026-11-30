@@ -138,6 +138,25 @@ The crate moves to `dynoxide-rs` 5.0.0: see Breaking (Rust API).
   the list's length it is, further out it is not. A REMOVE returns under
   UPDATED_NEW the element that moved into the index it named. Captured on
   DynamoDB in eu-west-2 and us-west-2 on 29 November 2026.
+- **A TransactGetItems projection returns only the attributes it names.** The
+  key attributes were added to every projected item, so `ProjectionExpression:
+  "a.b, x"` returned `pk` as well. It now returns `a.b` and `x` and nothing
+  else, as DynamoDB did in eu-west-2 on 29 November 2026. Name the key in the
+  projection to get it back. GetItem and BatchGetItem never added it and are
+  unchanged.
+- **TransactGetItems refuses a response of more than 4 MB.** Eleven items of
+  about 390 KB each were all returned. The request is now refused with
+  `Payload in response is too large.`, as DynamoDB refused it in eu-west-2 on
+  29 November 2026. The size is measured on the items as returned, after any
+  projection.
+- **A TransactWriteItems `ClientRequestToken` is matched on the return options
+  too.** A replay that changed `ReturnConsumedCapacity`, or added
+  `ReturnItemCollectionMetrics`, was answered from the first call's result. It
+  is now an `IdempotentParameterMismatchException`, as DynamoDB answered in
+  eu-west-2 on 29 November 2026 for `TOTAL` then `NONE` and for `SIZE` added.
+  An option left out counts as `NONE`. ExecuteTransaction still leaves
+  `ReturnConsumedCapacity` out of the match: what DynamoDB does there has not
+  been captured.
 
 ### Changed
 
@@ -219,6 +238,54 @@ The next crate release is `dynoxide-rs` 5.0.0.
     error detected: ` lead it lacked. Only Binary was captured. The other
     values ADD can't add to, a string, a BOOL, a NULL and a map, get the same
     lead from the same code.
+- **An `EXISTS(SELECT ...)` statement works in ExecuteTransaction.** Every one
+  was refused with `EXISTS can only be used in ExecuteTransaction write
+  requests.` A statement such as `EXISTS(SELECT * FROM "t" WHERE pk = ? AND sk
+  = ? AND flag = ?)` is now a condition check beside the transaction's writes:
+  the transaction commits when the item meets the condition, and is cancelled
+  with `ConditionalCheckFailed` for that statement and `None` for the others
+  when it doesn't, as on DynamoDB in eu-west-2 on 29 November 2026. One that
+  names the key and no further condition is refused with `EXISTS() must
+  contain a single item read with additional condition`. ExecuteStatement and
+  BatchExecuteStatement refuse the statement as before. (#226)
+- **TransactWriteItems returns `ItemCollectionMetrics`.** With
+  `ReturnItemCollectionMetrics: SIZE`, a committed transaction now reports
+  each item collection its Puts, Updates and Deletes wrote to, for tables with
+  a local secondary index, under the table's name. The field was always left
+  out. A same-token replay returns the first call's metrics. (#344)
+- **A reused `ClientRequestToken` is refused in DynamoDB's words.** The
+  `IdempotentParameterMismatchException` from TransactWriteItems and
+  ExecuteTransaction now reads `Specified idempotent token was used with
+  different request parameters within the idempotency window`, where it read
+  `An error occurred (IdempotentParameterMismatchException)`. The MCP tools and
+  the wasm build carry the same message.
+- **A number spelt another way is the same TransactWriteItems request.** A
+  replay that sent `{"N": "1.0"}` where the first call sent `{"N": "1"}` was a
+  mismatch. Numbers and number sets are now compared by value, so it replays,
+  as it did on DynamoDB in eu-west-2 and us-east-1 in October 2026. A string
+  that happens to look like a number is still compared as written. (#233)
+- **A transacted key that doesn't fit its table's schema is the only reason
+  reported.** When one action's key had the wrong type and another action's
+  condition failed, the cancellation listed both. It now gives `None` for
+  every action but the one with the bad key, as DynamoDB did in eu-west-2 on
+  29 November 2026.
+- **TransactWriteItems checks its actions one at a time, in request order.**
+  It ran each kind of check across every action in turn, so an empty attribute
+  name in the second action was reported ahead of a condition syntax error in
+  the first, and a request nested too deep for the JSON parser followed a
+  different order again. The first action with a problem is now the one
+  reported on both paths.
+- **A TransactWriteItems request over 4 MB says how large it was.** The
+  refusal now reads `Transaction payload size cannot exceed 4MB. Payload Size:
+  4393092`, with the request's own total, where it read `Collection size of
+  items exceeded, ...`.
+- **TransactGetItems refuses a key's malformed number or repeated set member
+  as GetItem does.** A key such as `{"N": "abc"}` is refused up front with
+  `The parameter cannot be converted to a numeric value: abc`, and a repeated
+  set member with `One or more parameter values were invalid: Input collection
+  ["a", "b", "b"] contains duplicates.`, the wording 31 of 33 regions gave on
+  13 November 2026 and eu-west-2 still gave on 29 November. The
+  `transact_get_items` MCP tool follows.
 
 ## [1.8.2] - 2026-12-03
 

@@ -542,19 +542,27 @@ fn throughput(db: &Database, units: u32) -> Result<Value, Refusal> {
     )
 }
 
+/// Create the provisioned table `Paid` and return what CreateTable answered.
+fn create_paid(db: &Database) -> Value {
+    answer(
+        db.create_table(
+            serde_json::from_value(json!({
+                "TableName": "Paid",
+                "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}],
+                "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
+                "ProvisionedThroughput": {"ReadCapacityUnits": 1, "WriteCapacityUnits": 1}
+            }))
+            .unwrap(),
+        ),
+    )
+    .unwrap()["TableDescription"]
+        .clone()
+}
+
 #[test]
 fn a_throughput_change_polled_with_update_table_takes_the_eighth_change() {
     let db = strict();
-    db.create_table(
-        serde_json::from_value(json!({
-            "TableName": "Paid",
-            "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}],
-            "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
-            "ProvisionedThroughput": {"ReadCapacityUnits": 1, "WriteCapacityUnits": 1}
-        }))
-        .unwrap(),
-    )
-    .unwrap();
+    create_paid(&db);
     describe(&db, "Paid").unwrap();
     assert_eq!(status(&db, "Paid"), "ACTIVE");
 
@@ -571,6 +579,30 @@ fn a_throughput_change_polled_with_update_table_takes_the_eighth_change() {
     }
     assert_eq!(
         throughput(&db, 5).unwrap()["TableDescription"]["TableStatus"],
+        "UPDATING"
+    );
+}
+
+// A throughput change still being applied when its table is deleted goes with
+// the table. A new table of the same name, once it is served as ready, takes a
+// throughput change at once.
+#[test]
+fn a_throughput_change_goes_with_its_table_and_does_not_hold_a_new_one() {
+    let db = strict();
+    create_paid(&db);
+    describe(&db, "Paid").unwrap();
+    assert_eq!(status(&db, "Paid"), "ACTIVE");
+    throughput(&db, 6).unwrap();
+    delete_table(&db, "Paid").unwrap();
+
+    let arn = create_paid(&db)["TableArn"].as_str().unwrap().to_string();
+    db.tag_resource(
+        serde_json::from_value(json!({"ResourceArn": arn, "Tags": [{"Key": "k", "Value": "v"}]}))
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        throughput(&db, 7).unwrap()["TableDescription"]["TableStatus"],
         "UPDATING"
     );
 }

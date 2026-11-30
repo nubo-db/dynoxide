@@ -7,9 +7,16 @@
 //! attribute it does not hold reads each item from the table, and each of
 //! those reads is charged to the table rounded up to 4 KB on its own.
 //!
-//! The refusals were captured on DynamoDB in eu-west-2 on 2026-11-29, and the
-//! capacity figures in eu-west-2 and us-west-2 on the same day. Dynoxide used
-//! to answer every one of these requests from the index entry alone.
+//! The refusals, the Query's fetch and its capacity figures were captured on
+//! DynamoDB in eu-west-2 on 2026-11-29. Dynoxide used to answer every one of
+//! these requests from the index entry alone.
+//!
+//! A Scan of a local secondary index fetches too. That was not captured: it
+//! follows DynamoDB's API reference and the Query capture, and its section
+//! says so. The last section pins requests nothing was captured for.
+//!
+//! Some tests here passed before any of the fixes. Each says so: it guards an
+//! answer the fixes must not move.
 
 use dynoxide::Database;
 use serde_json::{Value, json};
@@ -224,17 +231,29 @@ fn a_global_index_scan_refuses_a_projection_naming_an_attribute_it_does_not_hold
 #[test]
 fn every_attribute_the_index_does_not_hold_is_listed() {
     // Only a refusal naming one attribute was captured for Query and Scan.
-    // With two, PartiQL's refusal lists both in an order that follows neither
-    // the statement nor the alphabet, and nothing says what decides it. Until
-    // a Query naming two is captured, they are listed in the order asked for.
+    // With two, they are listed in the order asked for, which is not
+    // captured. DynamoDB's refusal of a PartiQL statement naming two listed
+    // them in an order that followed neither the statement nor the alphabet
+    // (captured eu-west-2 and us-east-1, 2026-11-14). If a Query's list is
+    // built the same way, the order asked for is wrong for one of the two
+    // orders a pair can be asked in.
     let db = including();
-    let message = "One or more parameter values were invalid: \
-        Global secondary index by-gk does not project [unheld, dropped]";
-    let projection = json!({"ProjectionExpression": "unheld, kept, dropped"});
-    assert_eq!(query_refusal(&db, of_index(projection.clone())).1, message);
-    assert_eq!(scan_refusal(&db, scan_of_index(projection)).1, message);
+    for (asked, listed) in [
+        ("unheld, kept, dropped", "[unheld, dropped]"),
+        ("dropped, kept, unheld", "[dropped, unheld]"),
+    ] {
+        let message = format!(
+            "One or more parameter values were invalid: \
+             Global secondary index by-gk does not project {listed}"
+        );
+        let projection = json!({"ProjectionExpression": asked});
+        assert_eq!(query_refusal(&db, of_index(projection.clone())).1, message);
+        assert_eq!(scan_refusal(&db, scan_of_index(projection)).1, message);
+    }
 }
 
+/// Passed before the fixes. It guards the other side of the refusal: a
+/// projection of what the index holds is still served.
 #[test]
 fn a_global_index_serves_a_projection_of_what_it_holds() {
     let db = including();
@@ -264,6 +283,8 @@ fn a_global_index_serves_a_projection_of_what_it_holds() {
     );
 }
 
+/// Passed before the fixes. It guards the table's own read, which the index's
+/// refusal must not reach.
 #[test]
 fn the_table_itself_returns_the_attribute_its_index_refused() {
     let db = including();
@@ -313,6 +334,8 @@ fn a_global_index_query_refuses_a_filter_on_an_attribute_it_does_not_hold() {
     }
 }
 
+/// Passed before the fixes. It guards a filter on what the index holds, the
+/// table's keys included, which the filter refusal must not reach.
 #[test]
 fn a_global_index_query_filters_on_what_the_index_holds() {
     let db = including();
@@ -342,6 +365,8 @@ fn a_global_index_query_filters_on_what_the_index_holds() {
     );
 }
 
+/// Passed before the fixes. It guards the captured answer of a Scan, which
+/// accepts the filter a Query refuses.
 #[test]
 fn a_global_index_scan_filtering_on_an_attribute_it_does_not_hold_matches_nothing() {
     let db = including();
@@ -498,6 +523,8 @@ fn payloads() -> Value {
         .collect()
 }
 
+/// Passed before the fixes. It guards the read that fetches nothing: the
+/// index answers alone and the table is charged nothing.
 #[test]
 fn a_local_index_answers_alone_when_asked_only_for_what_it_holds() {
     let db = sized();
@@ -605,6 +632,8 @@ fn every_item_a_local_index_fetches_is_rounded_up_on_its_own() {
     assert_eq!(first["ConsumedCapacity"], charged(1.0, 1.0));
 }
 
+/// Passed before the fixes. It guards the charge of an index that holds
+/// everything, which the item-by-item rounding must not reach.
 #[test]
 fn an_index_holding_everything_is_charged_on_the_bytes_added_up() {
     // Nothing is fetched, so nothing is rounded item by item: 15,360 bytes are
@@ -1156,51 +1185,439 @@ fn a_local_index_scan_that_fetches_nothing_is_charged_as_it_was() {
 // ---------------------------------------------------------------------------
 // Not captured
 // ---------------------------------------------------------------------------
+//
+// Requests beside the captured ones that were not sent to DynamoDB. Each test
+// pins the answer Dynoxide gives today and says what is not known, so a change
+// to one shows up as a failure and is made on purpose.
 
-/// Requests beside the captured ones that were not sent to DynamoDB, and how
-/// each is answered until one is.
+/// A strongly consistent Query of `lsi-inc` for the one item in its partition,
+/// through the legacy `KeyConditions`.
+fn of_including_local_legacy(extra: Value) -> Value {
+    with(
+        json!({
+            "TableName": SIZED, "IndexName": "lsi-inc", "ConsistentRead": true,
+            "KeyConditions": {"pk": {
+                "ComparisonOperator": "EQ", "AttributeValueList": [{"S": "inc"}]
+            }}
+        }),
+        extra,
+    )
+}
+
+/// The type and message a PartiQL statement is refused with.
+fn statement_refusal(db: &Database, statement: &str) -> (&'static str, String) {
+    let err = db
+        .execute_statement(request(json!({"Statement": statement})))
+        .expect_err(statement);
+    (err.error_type(), err.to_string())
+}
+
 #[test]
-fn requests_nothing_was_captured_for() {
-    let including = including();
+fn a_legacy_query_filter_reads_whatever_the_query_read() {
+    // Not captured. A QueryFilter on an attribute the index does not hold is
+    // never refused, where a FilterExpression is. It reads what the Query
+    // read: the entry when the index answers alone, the item when the Query
+    // fetches it from the table.
+    let filter = json!({"dropped": {
+        "ComparisonOperator": "EQ", "AttributeValueList": [{"S": "dropped-value"}]
+    }});
+    let matched = |answer: &Value| (answer["Count"].clone(), answer["ScannedCount"].clone());
 
-    // A legacy QueryFilter on an attribute a global index does not hold is
-    // answered as it always was: no entry has the attribute, so none matches.
-    let legacy_filter = query(
-        &including,
+    // On a global index nothing is ever fetched, so nothing matches. This
+    // answer is the one Dynoxide gave before any of this file's fixes, and it
+    // must not move without a capture.
+    let on_global = query(
+        &including(),
         of_index_legacy(json!({
             "QueryFilter": {"dropped": {
                 "ComparisonOperator": "EQ", "AttributeValueList": [{"S": "dropped-1"}]
             }}
         })),
     );
-    assert_eq!(
-        (&legacy_filter["Count"], &legacy_filter["ScannedCount"]),
-        (&json!(0), &json!(3))
-    );
+    assert_eq!(matched(&on_global), (json!(0), json!(3)));
 
-    // A filter on an attribute a local index does not hold, on a Query that
-    // fetches each item from the table, reads the fetched item. Under Select
-    // ALL_ATTRIBUTES it always did. Where the fetch is for a named attribute
-    // it is new with the fetch: the filter used to read the entry and match
-    // nothing.
-    let sized = sized();
+    let db = sized();
+    // A local index answering alone: the same, as before the fixes.
+    let alone = query(
+        &db,
+        of_including_local_legacy(json!({"QueryFilter": filter})),
+    );
+    assert_eq!(matched(&alone), (json!(0), json!(1)));
+    let held = query(
+        &db,
+        of_including_local_legacy(json!({"QueryFilter": filter, "AttributesToGet": ["kept"]})),
+    );
+    assert_eq!(matched(&held), (json!(0), json!(1)));
+
+    // A local index fetching: the filter reads the fetched item and matches.
+    // Under Select ALL_ATTRIBUTES it did before the fixes. Under an
+    // AttributesToGet naming an attribute the index does not hold it is new
+    // with the fetch: that Query used to match nothing.
+    let whole = query(
+        &db,
+        of_including_local_legacy(json!({"QueryFilter": filter, "Select": "ALL_ATTRIBUTES"})),
+    );
+    assert_eq!(whole["Items"], json!([included_item()]));
+    let by_name = query(
+        &db,
+        of_including_local_legacy(json!({"QueryFilter": filter, "AttributesToGet": ["dropped"]})),
+    );
+    assert_eq!(
+        by_name["Items"],
+        json!([{"dropped": {"S": "dropped-value"}}])
+    );
+}
+
+#[test]
+fn a_local_index_query_that_fetches_filters_on_the_item_it_fetched() {
+    // Not captured. Nothing captured covers a Query of a local index that
+    // both selects and filters on an attribute the index does not hold, and
+    // Dynoxide's answer to the filter depends on what the Query projects:
+    //
+    //   - fetching, by Select ALL_ATTRIBUTES or by name, the filter reads the
+    //     fetched item and matches;
+    //   - projecting only what the index holds, or nothing, it is refused,
+    //     which is the captured answer for that request;
+    //   - the PartiQL statement that selects and filters on the attribute is
+    //     refused as well, so Query and PartiQL disagree.
+    let db = sized();
     let filter = json!({
         "FilterExpression": "dropped = :d",
         "ExpressionAttributeValues": {":p": {"S": "inc"}, ":d": {"S": "dropped-value"}}
     });
-    let fetched_whole = query(
-        &sized,
-        of_including_local(with(filter.clone(), json!({"Select": "ALL_ATTRIBUTES"}))),
-    );
-    assert_eq!(fetched_whole["Items"], json!([included_item()]));
-    let fetched_by_name = query(
-        &sized,
-        of_including_local(with(filter, json!({"ProjectionExpression": "dropped"}))),
-    );
+    let asking = |extra: Value| of_including_local(with(filter.clone(), extra));
+
+    // As before the fixes: Select ALL_ATTRIBUTES always fetched.
+    let whole = query(&db, asking(json!({"Select": "ALL_ATTRIBUTES"})));
+    assert_eq!(whole["Items"], json!([included_item()]));
+
+    // New with the fetch by name: these used to read the entry and match
+    // nothing. The second names an attribute the item does not have.
+    let by_name = query(&db, asking(json!({"ProjectionExpression": "dropped"})));
     assert_eq!(
-        fetched_by_name["Items"],
+        by_name["Items"],
         json!([{"dropped": {"S": "dropped-value"}}])
     );
+    let by_another_name = query(&db, asking(json!({"ProjectionExpression": "payload"})));
+    assert_eq!(
+        (&by_another_name["Count"], &by_another_name["Items"]),
+        (&json!(1), &json!([{}]))
+    );
+
+    let refused = (VALIDATION, LOCAL_FILTER_NOT_PROJECTED.to_string());
+    assert_eq!(query_refusal(&db, asking(json!({}))), refused);
+    assert_eq!(
+        query_refusal(&db, asking(json!({"ProjectionExpression": "kept"}))),
+        refused
+    );
+    assert_eq!(
+        query_refusal(&db, asking(json!({"Select": "COUNT"}))),
+        refused
+    );
+    assert_eq!(
+        statement_refusal(
+            &db,
+            "SELECT dropped FROM \"sized\".\"lsi-inc\" \
+             WHERE pk = 'inc' AND dropped = 'dropped-value'",
+        ),
+        refused
+    );
+}
+
+#[test]
+fn a_local_index_query_fetching_by_name_pages_on_the_bytes_it_fetched() {
+    // Not captured. A Query that fetches by name used to read the entries
+    // alone, so all eight came back on one page. The page is now cut where
+    // Select ALL_ATTRIBUTES already cut it: on the fourth item, the one that
+    // takes the data read from the table past 1 MB. A Query whose last item
+    // is the one that reached 1 MB hands back no key.
+    let db = eight_large_items();
+    let of_large = |extra: Value| {
+        with(
+            of_local("lsi-keys", extra),
+            json!({"ExpressionAttributeValues": {":p": {"S": "big"}}}),
+        )
+    };
+    let alone = query(&db, of_large(json!({"ProjectionExpression": "sk"})));
+    assert_eq!(alone["Count"], json!(8));
+    assert_eq!(alone["LastEvaluatedKey"], Value::Null);
+
+    for request in [
+        json!({"ProjectionExpression": "sk, payload"}),
+        json!({"AttributesToGet": ["sk", "payload"]}),
+        json!({"Select": "ALL_ATTRIBUTES"}),
+    ] {
+        let mut counts = Vec::new();
+        let mut seen = Vec::new();
+        let mut start: Option<Value> = None;
+        loop {
+            let mut body = of_large(request.clone());
+            if request.get("AttributesToGet").is_some() {
+                // The legacy list goes with the legacy key condition.
+                body.as_object_mut()
+                    .unwrap()
+                    .remove("KeyConditionExpression");
+                body.as_object_mut()
+                    .unwrap()
+                    .remove("ExpressionAttributeValues");
+                body["KeyConditions"] = json!({"pk": {
+                    "ComparisonOperator": "EQ", "AttributeValueList": [{"S": "big"}]
+                }});
+            }
+            if let Some(key) = start.take() {
+                body["ExclusiveStartKey"] = key;
+            }
+            let page = query(&db, body);
+            counts.push(page["Count"].as_u64().unwrap());
+            assert!(counts.len() <= 3, "{request}");
+            for item in page["Items"].as_array().unwrap() {
+                assert_eq!(item["payload"]["S"].as_str().unwrap().len(), 300_000);
+                seen.push(item["sk"]["S"].as_str().unwrap().to_string());
+            }
+            match &page["LastEvaluatedKey"] {
+                Value::Null => break,
+                key => {
+                    assert_eq!(
+                        key,
+                        &json!({"pk": {"S": "big"}, "lsk": {"S": "3"}, "sk": {"S": "3"}}),
+                        "{request}"
+                    );
+                    start = Some(key.clone());
+                }
+            }
+        }
+        assert_eq!(counts, [4, 4], "{request}");
+        assert_eq!(seen, ["0", "1", "2", "3", "4", "5", "6", "7"], "{request}");
+    }
+}
+
+#[test]
+fn a_page_of_fetched_items_is_cut_on_their_bytes_and_not_on_their_charge() {
+    // Not captured. Three hundred items of 299 bytes are charged a block
+    // each, 300 units and 1.2 MB of blocks, but hold under 90 KB between
+    // them, so they come back on one page.
+    let db = Database::memory().unwrap();
+    db.create_table(request(sized_table())).unwrap();
+    for n in 0..300 {
+        let item = json!({
+            "pk": {"S": "small"}, "sk": {"S": format!("{n:03}")},
+            "lsk": {"S": format!("{n:03}")}, "payload": {"S": "x".repeat(274)}
+        });
+        db.put_item(request(json!({"TableName": SIZED, "Item": item})))
+            .unwrap();
+    }
+    let fetched = query(
+        &db,
+        with(
+            of_local("lsi-keys", json!({"ProjectionExpression": "payload"})),
+            json!({"ExpressionAttributeValues": {":p": {"S": "small"}}}),
+        ),
+    );
+    assert_eq!(fetched["Count"], json!(300));
+    assert_eq!(fetched["LastEvaluatedKey"], Value::Null);
+    assert_eq!(
+        fetched["ConsumedCapacity"]["Table"],
+        json!({"CapacityUnits": 300.0})
+    );
+}
+
+/// A key of `by-gk` that is one attribute short.
+fn malformed_start_key() -> Value {
+    json!({"gk": {"S": "shared"}})
+}
+
+/// A key of `by-gk` whose index key is a number where the schema has a string.
+fn wrongly_typed_start_key() -> Value {
+    json!({"gk": {"N": "1"}, "pk": {"S": "item-1"}})
+}
+
+#[test]
+fn where_a_scan_refuses_a_projection_among_its_other_checks() {
+    // DynamoDB refuses Select ALL_ATTRIBUTES on a global index that does not
+    // project everything ahead of the starting key's checks (captured
+    // eu-west-2 and eu-central-1, 20 October 2026). The projection refusal
+    // sits beside that one, so it comes ahead of them too. Where it falls
+    // itself was not captured. Both of these keys alone are refused.
+    let db = including();
+    let held = json!({"ProjectionExpression": "kept"});
+    assert_eq!(
+        scan_refusal(
+            &db,
+            scan_of_index(with(
+                held.clone(),
+                json!({"ExclusiveStartKey": malformed_start_key()})
+            ))
+        )
+        .1,
+        "The provided starting key is invalid"
+    );
+    assert_eq!(
+        scan_refusal(
+            &db,
+            scan_of_index(with(
+                held,
+                json!({"ExclusiveStartKey": wrongly_typed_start_key()})
+            ))
+        )
+        .1,
+        "One or more parameter values were invalid: \
+         Type mismatch for Index Key gk Expected: S Actual: N IndexName: by-gk"
+    );
+
+    for (case, extra) in [
+        (
+            "a malformed starting key",
+            json!({"ProjectionExpression": "dropped", "ExclusiveStartKey": malformed_start_key()}),
+        ),
+        (
+            "a wrongly typed starting key",
+            json!({
+                "ProjectionExpression": "dropped",
+                "ExclusiveStartKey": wrongly_typed_start_key()
+            }),
+        ),
+        (
+            "AttributesToGet and a malformed starting key",
+            json!({"AttributesToGet": ["dropped"], "ExclusiveStartKey": malformed_start_key()}),
+        ),
+    ] {
+        assert_eq!(
+            scan_refusal(&db, scan_of_index(extra)),
+            (VALIDATION, NOT_PROJECTED.to_string()),
+            "{case}"
+        );
+    }
+
+    // A strongly consistent read of a global index is refused first.
+    assert_eq!(
+        scan_refusal(
+            &db,
+            scan_of_index(json!({"ProjectionExpression": "dropped", "ConsistentRead": true}))
+        )
+        .1,
+        "Consistent reads are not supported on global secondary indexes"
+    );
+}
+
+#[test]
+fn where_a_query_refuses_what_an_index_does_not_hold_among_its_other_checks() {
+    // Not captured: nothing pins where either refusal falls among a Query's
+    // other checks. Today both come after the starting key's checks, the key
+    // condition's, the refusal of a filter on a key and the refusal of a
+    // strongly consistent read of a global index.
+    let db = including();
+    let projection = json!({"ProjectionExpression": "dropped"});
+    let filter = json!({
+        "FilterExpression": "dropped = :d",
+        "ExpressionAttributeValues": {":gk": {"S": "shared"}, ":d": {"S": "dropped-1"}}
+    });
+    for (asked, unheld) in [("projection", &projection), ("filter", &filter)] {
+        for (case, extra, message) in [
+            (
+                "a malformed starting key",
+                json!({"ExclusiveStartKey": malformed_start_key()}),
+                "The provided starting key is invalid",
+            ),
+            (
+                "a wrongly typed starting key",
+                json!({"ExclusiveStartKey": wrongly_typed_start_key()}),
+                "The provided starting key is invalid",
+            ),
+            (
+                "a starting key from another partition",
+                json!({"ExclusiveStartKey": {"gk": {"S": "elsewhere"}, "pk": {"S": "item-1"}}}),
+                "The provided starting key is outside query boundaries based on provided conditions",
+            ),
+            (
+                "a key condition on another attribute",
+                json!({"KeyConditionExpression": "pk = :gk"}),
+                "Query condition missed key schema element: gk",
+            ),
+            (
+                "a strongly consistent read",
+                json!({"ConsistentRead": true}),
+                "Consistent reads are not supported on global secondary indexes",
+            ),
+        ] {
+            let body = of_index(with((*unheld).clone(), extra));
+            assert_eq!(query_refusal(&db, body).1, message, "{asked}: {case}");
+        }
+    }
+
+    // A filter on a key is refused ahead of both.
+    let on_a_key = "Filter Expression can only contain non-primary key attributes: \
+                    Primary key attribute: gk";
+    assert_eq!(
+        query_refusal(
+            &db,
+            of_index(json!({"ProjectionExpression": "dropped", "FilterExpression": "gk = :gk"}))
+        )
+        .1,
+        on_a_key
+    );
+    assert_eq!(
+        query_refusal(
+            &db,
+            of_index(json!({
+                "FilterExpression": "gk = :gk AND dropped = :d",
+                "ExpressionAttributeValues": {":gk": {"S": "shared"}, ":d": {"S": "dropped-1"}}
+            }))
+        )
+        .1,
+        on_a_key
+    );
+
+    // Where a projection and a filter both name an attribute the index does
+    // not hold, the projection is the one refused.
+    assert_eq!(
+        query_refusal(&db, of_index(with(projection.clone(), filter.clone()))),
+        (VALIDATION, NOT_PROJECTED.to_string())
+    );
+
+    // Both refusals come before any entry is read: a partition holding
+    // nothing gets them too.
+    let nothing = json!({":gk": {"S": "nothing-here"}});
+    assert_eq!(
+        query_refusal(
+            &db,
+            of_index(with(
+                projection,
+                json!({"ExpressionAttributeValues": nothing})
+            ))
+        ),
+        (VALIDATION, NOT_PROJECTED.to_string())
+    );
+    assert_eq!(
+        query_refusal(
+            &db,
+            of_index(json!({
+                "FilterExpression": "dropped = :d",
+                "ExpressionAttributeValues": {
+                    ":gk": {"S": "nothing-here"}, ":d": {"S": "dropped-1"}
+                }
+            }))
+        ),
+        (VALIDATION, FILTER_NOT_PROJECTED.to_string())
+    );
+}
+
+#[test]
+fn a_filter_refusal_lists_its_attributes_in_alphabetical_order() {
+    // Only a refusal naming one attribute was captured. With two, a Query
+    // lists them alphabetically whatever order the filter names them in,
+    // where a projection's refusal keeps the order asked for and a PartiQL
+    // statement's lists a filter's attributes in statement order. DynamoDB's
+    // order for two is not known for either list.
+    let db = including();
+    let message = "One or more parameter values were invalid: Secondary index by-gk \
+        does not project one or more filter attributes: [dropped, unheld]";
+    for filter in ["unheld = :d OR dropped = :d", "dropped = :d OR unheld = :d"] {
+        let body = of_index(json!({
+            "FilterExpression": filter,
+            "ExpressionAttributeValues": {":gk": {"S": "shared"}, ":d": {"S": "dropped-1"}}
+        }));
+        assert_eq!(query_refusal(&db, body).1, message, "{filter}");
+    }
 }
 
 // ---------------------------------------------------------------------------

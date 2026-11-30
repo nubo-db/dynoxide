@@ -700,6 +700,66 @@ async fn a_batch_does_not_say_what_is_wrong_with_an_arn_key() {
 }
 
 #[tokio::test]
+async fn a_batch_write_echoes_its_request_in_its_java_form_for_a_faulty_arn_key() {
+    // Captured on 2026-11-29 for a put of one item under each of these five
+    // keys, the key being the request's only fault. DynamoDB printed the
+    // item's value as an object identity (`AttributeValue@...`), which
+    // nothing can reproduce, so the value is printed here with its fields,
+    // as it is in the echo for a malformed table name.
+    let (url, _db) = server_with_orders().await;
+    let value = "AttributeValue(s=refused, n=null, b=null, iNT=null, dECIMAL=null, \
+                 dOUBLE=null, sS=null, nS=null, bS=null, iNTSET=null, dECIMALSET=null, \
+                 dOUBLESET=null, m=null, l=null, nULL=null, bOOL=null)";
+    let faulty = [
+        with_segment(ARN, 3, "us-east-1"),
+        with_segment(ARN, 5, "dummy/Orders"),
+        format!("{ARN}/index/by-g"),
+        format!("{ARN}/stream/2026-01-01T00:00:00.000"),
+        with_segment(ARN, 2, ""),
+    ];
+    for bad in &faulty {
+        assert_eq!(
+            refused(
+                &url,
+                "BatchWriteItem",
+                json!({"RequestItems": {bad: [{"PutRequest": {"Item": key("refused")}}]}}),
+            )
+            .await,
+            validation(format!(
+                "1 validation error detected: Value '{{{bad}=[WriteRequest(\
+                 putRequest=PutRequest(item={{pk={value}}}, workloadProfileName=null), \
+                 deleteRequest=null)]}}' at 'requestItems' failed to satisfy constraint: \
+                 {BATCH_ARN_KEY}"
+            )),
+            "{bad}"
+        );
+    }
+
+    // Not captured. Beside a ReturnConsumedCapacity outside its enum, the
+    // request is echoed as JSON, as it is for a malformed table name there.
+    let bad = &faulty[0];
+    let (name, message) = refused(
+        &url,
+        "BatchWriteItem",
+        json!({
+            "RequestItems": {bad: [{"PutRequest": {"Item": key("refused")}}]},
+            "ReturnConsumedCapacity": "SOME"
+        }),
+    )
+    .await;
+    assert_eq!(name, "ValidationException");
+    let echo = json!({bad: [{"PutRequest": {"Item": key("refused")}}]});
+    assert!(
+        message.starts_with(&format!(
+            "2 validation errors detected: Value '{echo}' at 'requestItems' failed to \
+             satisfy constraint: {BATCH_ARN_KEY}; "
+        )),
+        "{message}"
+    );
+    assert_eq!(read(&url, "refused").await, Value::Null);
+}
+
+#[tokio::test]
 async fn a_batch_naming_one_table_both_ways_works_on_one_entry() {
     let (url, _db) = server_with_orders().await;
     for pk in ["one", "two"] {

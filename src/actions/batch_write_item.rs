@@ -420,6 +420,10 @@ pub(crate) fn check_request(request: &BatchWriteItemRequest) -> Result<()> {
     //   prints each value with its fields, as us-east-1 printed them on 13
     //   November 2026. eu-west-2 echoed such requests as JSON on 12 and 13
     //   November 2026, when us-east-1 gave each form to different requests.
+    //   A key that is a table's ARN with a fault in it is echoed in this form
+    //   too, under the constraint `table_arn::request_items_key_constraint`
+    //   gives it (captured 29 November 2026, for a put of one item under each
+    //   of five faulty ARNs).
     // - Beside an enum fault, the request is echoed as JSON (captured
     //   eu-west-2, 13 November 2026). No later answer to this shape has been
     //   captured.

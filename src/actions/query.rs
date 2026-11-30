@@ -110,9 +110,20 @@ pub(crate) fn select_rejection(select: &str) -> Option<String> {
 }
 
 /// An `AttributesToGet` list with nothing in it. Dynoxide accepted it and
-/// returned each item with no attributes (captured on a Query of a global
-/// secondary index on DynamoDB in eu-west-2, 2026-11-29). Its place ahead of a
-/// `Limit` below 1, when a request has both faults, is a guess.
+/// returned each item with no attributes. Captured on a Query of a global
+/// secondary index through `KeyConditions` on DynamoDB in eu-west-2,
+/// 2026-11-29, in a request with nothing else wrong; a Query of the table is
+/// answered the same by inference.
+///
+/// Where it sits among a request's other faults was not captured. The message
+/// is worded as a `Limit` below 1 is by the layer that checks a request first
+/// (`Value at 'Limit' ...`), so it is reported with that one and ahead of
+/// whatever `Limit` is ahead of: a table name too short or unknown, a missing
+/// key condition, `Select: COUNT`, a ProjectionExpression beside the list.
+/// Those were reported before this check existed. With both faults the two
+/// are reported together, this one first: a guess, from the members'
+/// alphabetical order, which the captured `Limit` and `TableName` pair is in.
+/// A request with no `TableName` is still answered about that alone.
 const EMPTY_ATTRIBUTES_TO_GET: &str = "Value at 'AttributesToGet' failed to satisfy constraint: \
      Member must have length greater than or equal to 1";
 

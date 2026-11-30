@@ -353,6 +353,9 @@ fn an_empty_string_for_a_table_key_value_is_refused() {
     assert_eq!(legacy.to_string(), empty("pk"));
 }
 
+/// Captured on a table with no sort key, which is the table used here. A
+/// table with one, and an index's partition key, are answered the same by
+/// inference.
 #[test]
 fn a_range_comparison_on_a_partition_key_reports_a_value_of_the_wrong_type_first() {
     let db = db();
@@ -407,8 +410,11 @@ fn a_range_comparison_on_a_partition_key_reports_a_value_of_the_wrong_type_first
 
 #[test]
 fn a_legacy_key_condition_operator_no_key_can_take_is_not_indexable() {
-    // Captured for NE, CONTAINS and NULL on the sort key; IN, NOT_NULL and
-    // NOT_CONTAINS are inferred from them.
+    // Captured for NE, CONTAINS and NULL on a table's sort key; IN, NOT_NULL
+    // and NOT_CONTAINS are inferred from them. The same operators on a
+    // partition key, on an index's keys or on an attribute that is no key
+    // get the same answer from Dynoxide, and nobody asked DynamoDB about
+    // those.
     let db = db();
     let on_pk = json!({"ComparisonOperator": "EQ", "AttributeValueList": [{"S": "p"}]});
     for (operator, values) in [

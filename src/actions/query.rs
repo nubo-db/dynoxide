@@ -1450,7 +1450,8 @@ fn key_condition_error(expr: &str, err: String) -> String {
 /// whose value is not the key's type is reported for the type first: `pk <= :v`
 /// with a number against a string key is a schema type mismatch, and with a
 /// string it is a key condition DynamoDB doesn't support (captured on a table
-/// with no sort key on DynamoDB in eu-west-2, 2026-11-29).
+/// with no sort key on DynamoDB in eu-west-2, 2026-11-29; a table with a sort
+/// key and an index's partition key are answered the same by inference).
 fn partition_key_type_mismatch(
     condition: &expressions::key_condition::KeyCondition,
     partition_keys: &[String],
@@ -1488,7 +1489,8 @@ fn partition_key_type_mismatch(
 /// An equality on a table's own key with an empty string for its value is
 /// refused, naming the key. Dynoxide ran the Query and found nothing, since
 /// no item can have that key (captured for the partition key and the sort key
-/// on DynamoDB in eu-west-2, 2026-11-29).
+/// in a KeyConditionExpression on DynamoDB in eu-west-2, 2026-11-29; the same
+/// key given through legacy `KeyConditions` is refused by inference).
 fn check_key_condition_values_not_empty(
     bound: &expressions::key_condition::BoundKeyCondition,
 ) -> Result<()> {

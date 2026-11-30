@@ -3,10 +3,27 @@
 //! a type or function name it doesn't have, more than 300 operators and an
 //! `IN` with more than 100 operands.
 //!
-//! Captured on DynamoDB in eu-west-2, 2026-11-29. A ConditionExpression on
-//! PutItem, UpdateItem and DeleteItem answers in the request-validation
-//! envelope; a FilterExpression on Query and Scan answers bare and names
-//! itself.
+//! Each rule is tested on every operation that takes a condition. What was
+//! captured on DynamoDB (eu-west-2, 2026-11-29), each time in a request with
+//! nothing else wrong, is narrower:
+//!
+//! - an operand with no order: on all nine operations, with every ordering
+//!   comparison on PutItem and in a Scan filter and one or two on the rest;
+//! - an operand repeated: on DeleteItem and in a Scan filter;
+//! - a type name DynamoDB doesn't have: on DeleteItem, in a Query filter and
+//!   on a transaction's ConditionCheck;
+//! - a filter's BETWEEN bounds: the wrong way round on Scan and Query, of two
+//!   types on Scan;
+//! - `Size` and `SIZE`, and `size()` in parentheses: in a Scan filter;
+//! - `attribute_exists((`: on PutItem and on a transaction's Put;
+//! - the operator limit in a Scan filter, and the IN limit in a Query filter.
+//!
+//! The same rule on the other operations is inferred from those, and so is
+//! whatever else a test's comment says is.
+//!
+//! A ConditionExpression on PutItem, UpdateItem and DeleteItem answers in the
+//! request-validation envelope; a FilterExpression on Query and Scan answers
+//! bare and names itself.
 
 use dynoxide::Database;
 use dynoxide::DynoxideError;
@@ -184,7 +201,9 @@ fn between_bound_cases() -> Vec<(&'static str, Value, Value, &'static str)> {
 #[test]
 fn a_filter_expression_between_with_bad_bounds_is_refused_as_a_filter_expression() {
     // Dynoxide ran these and returned no items: the bounds were only checked
-    // on a ConditionExpression.
+    // on a ConditionExpression. Captured: bounds the wrong way round in a
+    // Scan filter and in a Query filter, and bounds of two types in a Scan
+    // filter. Bounds of two types in a Query filter are inferred.
     let db = db();
     for (expr, names, values, detail) in between_bound_cases() {
         let want = format!("Invalid FilterExpression: {detail}");
@@ -468,7 +487,12 @@ fn repeated_operand_cases() -> Vec<(&'static str, Value, Value, &'static str, &'
 #[test]
 fn an_operator_given_the_same_path_twice_is_refused() {
     // Only `contains` was checked; the rest ran, and `score = score` held for
-    // every item that has a score.
+    // every item that has a score. Captured on DeleteItem (`=` and
+    // `begins_with`) and in a Scan filter (`<>`, `>`, `begins_with` and
+    // `attribute_type`, with a top-level attribute, `info.label` and
+    // `#names`). The other seven operations, the other comparisons and a
+    // path ending in a list index, which is written `[l, [0]]` by analogy
+    // with the captured `[info, label]`, are inferred.
     let db = db();
     for (expr, names, values, operator, first) in repeated_operand_cases() {
         let detail = not_distinct(operator, first);
@@ -764,8 +788,10 @@ const TOO_MANY_OPERATORS: &str = "The expression contains too many operators; op
 
 #[test]
 fn an_expression_with_more_than_300_operators_is_refused() {
-    // Captured on a Scan filter; the limit is documented for every
-    // expression. Dynoxide had no limit.
+    // Captured in a Scan filter, as a chain of comparisons joined by AND:
+    // 150 run and 151 are refused. Every other operation here is held to the
+    // limit because DynamoDB's documentation gives it for an expression, not
+    // because it was captured there. Dynoxide had no limit.
     let db = db();
     let fifteen = json!({":v": {"N": "15"}});
     assert_refused_everywhere(
@@ -808,6 +834,7 @@ fn an_expression_with_more_than_300_operators_is_refused() {
 
 #[test]
 fn an_in_counts_as_one_operator_however_many_operands_it_has() {
+    // Captured in a Scan filter; the other operations are inferred.
     let db = db();
     let (in_100, mut values) = in_clause(100);
     values[":v"] = json!({"N": "15"});
@@ -827,8 +854,9 @@ fn an_in_counts_as_one_operator_however_many_operands_it_has() {
 
 #[test]
 fn an_in_with_more_than_100_operands_is_refused() {
-    // Captured on a Query filter; the limit is documented for every
-    // expression. Dynoxide had no limit.
+    // Captured in a Query filter only. Every other operation here is held to
+    // the limit because DynamoDB's documentation gives it for an expression.
+    // Dynoxide had no limit.
     let db = db();
     let (in_101, values) = in_clause(101);
     assert_refused_everywhere(

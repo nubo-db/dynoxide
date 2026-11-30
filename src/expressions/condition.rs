@@ -140,11 +140,20 @@ const MAX_IN_OPERANDS: usize = 100;
 /// expression is read.
 ///
 /// AND, OR, NOT, a comparison, BETWEEN, IN and a function call each count as
-/// one operator, so an IN counts one however many operands it has: 150
-/// comparisons joined by AND are 299 and run, and one more clause, a
-/// comparison or an IN of 100 operands alike, makes 301. Captured on a Scan
-/// and a Query FilterExpression on DynamoDB in eu-west-2, 2026-11-29; both
-/// limits are documented for every expression.
+/// one operator, so an IN counts one however many operands it has.
+///
+/// Captured on DynamoDB in eu-west-2, 2026-11-29: a Scan FilterExpression of
+/// `#a = :v` comparisons joined by AND runs with 150 of them (299 operators)
+/// and is refused with 151 (301), and both answers are the same when the last
+/// comparison is an IN of 100 operands instead; and a Query FilterExpression
+/// whose IN has 101 operands is refused. The rest is from DynamoDB's
+/// documentation, which gives both limits for an expression and names what
+/// counts as an operator: that exactly 300 run, what NOT, OR, BETWEEN and
+/// each function count, and both limits on every other operation that reads
+/// a condition.
+///
+/// The documentation gives the 300 for an UpdateExpression too. Dynoxide
+/// doesn't apply it to one: only a condition comes through here.
 fn check_limits(expr: &ConditionExpr) -> Result<(), String> {
     fn count(operators: &mut usize) -> Result<(), String> {
         *operators += 1;
@@ -650,9 +659,11 @@ fn parenthesised_operand_starts_comparison(stream: &mut TokenStream) -> bool {
 
 /// Read one comparison, BETWEEN, IN or function call.
 fn parse_comparison_or_function(stream: &mut TokenStream) -> Result<ConditionExpr, String> {
-    // Check for function calls. A function's name is matched as written:
-    // DynamoDB refuses `Size` and `ATTRIBUTE_EXISTS` as unknown functions
-    // (captured on DynamoDB in eu-west-2, 2026-11-29).
+    // Check for function calls. A function's name is matched as written.
+    // DynamoDB refuses `Size` and `SIZE` as unknown functions (captured on
+    // the left of a comparison in a Scan FilterExpression, eu-west-2,
+    // 2026-11-29); the other functions' names are held to the same rule by
+    // inference.
     if let Some(Token::Identifier(name)) = stream.peek() {
         let name_owned = name.clone();
         let func_name = name_owned.as_str();
@@ -827,8 +838,9 @@ fn expect_function_close(stream: &mut TokenStream) -> Result<(), String> {
 
 /// A function's path argument. DynamoDB reads every argument as an operand,
 /// which may stand in parentheses, so `attribute_exists((` runs out of input
-/// inside the second parenthesis: `token: "<EOF>", near: "("` (captured on
-/// DynamoDB in eu-west-2, 2026-11-29).
+/// inside the second parenthesis: `token: "<EOF>", near: "("` (captured in a
+/// ConditionExpression on PutItem and on a transaction's Put, on DynamoDB in
+/// eu-west-2, 2026-11-29).
 fn parse_path_argument(stream: &mut TokenStream) -> Result<Vec<PathElement>, String> {
     let parens = skip_open_parens(stream);
     let path = parse_raw_path(stream)?;
@@ -1461,12 +1473,17 @@ fn render_operand_name(op: &Operand, names: &Option<HashMap<String, String>>) ->
 /// - Same data type (lower and upper bound must have the same type)
 /// - Correct ordering (lower bound must not be greater than upper bound)
 ///
-/// This validation happens before table lookup, matching DynamoDB behaviour.
+/// PutItem, UpdateItem and DeleteItem make this check before the table is
+/// looked up, as they did. Query and Scan, which didn't make it, make it
+/// where the filter is about to be run, and a transaction once every other
+/// check it makes before it starts has passed.
+///
 /// Returns the raw reason; callers add the `Invalid <X>Expression:` prefix, so
 /// a FilterExpression on Query or Scan names itself rather than a
-/// ConditionExpression (both rules were captured on a Scan filter on DynamoDB
-/// in eu-west-2, 2026-11-29: binary bounds the wrong way round, and a number
-/// with a string).
+/// ConditionExpression. Captured for a filter on DynamoDB in eu-west-2,
+/// 2026-11-29: bounds the wrong way round on a Scan and on a Query, and
+/// bounds of two types on a Scan. Bounds of two types on a Query are
+/// inferred.
 ///
 /// A bound of a type with no order is [`validate_operand_rules`]'s to refuse.
 pub fn validate_static(

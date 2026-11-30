@@ -31,7 +31,10 @@ pub(crate) const MAX_EXPRESSION_BYTES: usize = 4096;
 /// a Scan's FilterExpression and a transaction's ConditionExpression, still
 /// carried one in us-east-1 on 2026-10-09 (`...size; expression size: 4097`)
 /// when eu-west-2 had already dropped it, and Dynoxide sent the figure there
-/// until eu-west-2 answered without it again on 2026-11-29.
+/// until eu-west-2 answered without it again on 2026-11-29. That capture was
+/// a Scan of a table and a transaction's ConditionCheck, Delete and Put; a
+/// Scan of an index and the condition of a transaction's Update follow it by
+/// inference.
 pub(crate) fn check_expression_size(expr: &str) -> Result<(), String> {
     if expr.len() > MAX_EXPRESSION_BYTES {
         return Err("Expression size has exceeded the maximum allowed size;".to_string());

@@ -2,13 +2,22 @@
 //! must look like: its `#` or `:`, then one or more letters, digits or
 //! underscores, in at most 255 bytes.
 //!
-//! Captured on DynamoDB in eu-west-2, 2026-11-29: the keys that are only a
-//! prefix, hold a `-` or run to 256 bytes on GetItem and Scan, and the keys
-//! without a prefix on GetItem, PutItem, UpdateItem and DeleteItem. The map is
-//! checked before the expression is read, so the key is named whatever the
-//! expression says. PutItem, UpdateItem and DeleteItem answer in the
-//! request-validation envelope. Each case is sent over HTTP and through the
-//! typed API, since the two read the values map separately.
+//! Captured on DynamoDB in eu-west-2, 2026-11-29: name keys that are only a
+//! prefix, hold a `-` or run to 256 bytes on GetItem, the same of value keys
+//! on Scan, and keys without a prefix on GetItem, PutItem, UpdateItem and
+//! DeleteItem. Each was a key its expression didn't use, in a request whose
+//! expression had a fault of its own, and the key was the fault reported.
+//! PutItem, UpdateItem and DeleteItem answer in the request-validation
+//! envelope. `refused()` holds those cases and nothing else.
+//!
+//! The tests after it go past the captures and say so: more than one bad key
+//! in a request, a bad key beside a fault in a value, and the six operations
+//! that make the check. A key the expression does use, `#a.b`, `#a b`, `##a`
+//! and `#a#`, and the length counted in bytes for a key outside ASCII are
+//! also inferred and are not tested here.
+//!
+//! Each case is sent over HTTP and through the typed API, since the two read
+//! the values map separately.
 
 #![cfg(feature = "http-server")]
 

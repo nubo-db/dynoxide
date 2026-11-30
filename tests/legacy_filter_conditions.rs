@@ -332,9 +332,9 @@ fn legacy_filtered(db: &Database, filter: Value) -> Vec<String> {
 
 #[test]
 fn not_contains_does_not_match_an_item_without_the_attribute() {
-    // Captured for a ScanFilter on DynamoDB in eu-west-2, 2026-11-29; the
-    // QueryFilter is read by the same rule. Dynoxide matched the item that
-    // lacks the attribute, as `NOT contains()` in an expression does.
+    // Captured for a ScanFilter on DynamoDB in eu-west-2, 2026-11-29. A
+    // QueryFilter is inferred from it. Dynoxide matched the item that lacks
+    // the attribute, as `NOT contains()` in an expression does.
     let db = db();
     db.put_item(request(json!({
         "TableName": "Tbl", "Item": {"pk": {"S": "p"}, "sk": {"S": "bare"}}

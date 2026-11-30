@@ -2134,8 +2134,11 @@ pub fn convert_key_conditions(
         let count = match op {
             "EQ" | "LE" | "LT" | "GE" | "GT" | "BEGINS_WITH" => 1,
             "BETWEEN" => 2,
-            // Captured for NE, CONTAINS and NULL on a sort key on DynamoDB in
-            // eu-west-2, 2026-11-29; the other three are refused the same way.
+            // Captured for NE, CONTAINS and NULL on a table's sort key on
+            // DynamoDB in eu-west-2, 2026-11-29. The other three operators
+            // are refused the same way by inference, and so is any of the
+            // six on a partition key, on an index's keys or on an attribute
+            // that is no key.
             "NE" | "IN" | "NULL" | "NOT_NULL" | "CONTAINS" | "NOT_CONTAINS" => {
                 return Err(DynoxideError::ValidationException(
                     "One or more parameter values were invalid: Attempted conditional \
@@ -2235,8 +2238,10 @@ pub fn convert_filter_conditions(
             &mut values,
         )?;
         // Bounds the wrong way round are refused. Dynoxide ran the filter,
-        // which then matched nothing (captured for a ScanFilter on DynamoDB
-        // in eu-west-2, 2026-11-29).
+        // which then matched nothing. Captured for a ScanFilter of one
+        // condition with binary bounds on DynamoDB in eu-west-2, 2026-11-29;
+        // bounds that are strings or numbers, a QueryFilter and a filter of
+        // several conditions joined by AND or OR are inferred from it.
         if op == "BETWEEN"
             && let Some([lower, upper]) = cond.attribute_value_list.as_deref()
             && crate::expressions::condition::compare_values(
@@ -2328,7 +2333,8 @@ fn legacy_condition_text(op: &str, name: &str, refs: &[String]) -> String {
         "CONTAINS" => format!("contains({name}, {})", refs[0]),
         // An item without the attribute does not match, unlike
         // `NOT contains(...)` written as an expression, which holds for it
-        // (captured for a ScanFilter on DynamoDB in eu-west-2, 2026-11-29).
+        // (captured for a ScanFilter on DynamoDB in eu-west-2, 2026-11-29;
+        // a QueryFilter is read the same way by inference).
         "NOT_CONTAINS" => format!(
             "(attribute_exists({name}) AND NOT contains({name}, {}))",
             refs[0]

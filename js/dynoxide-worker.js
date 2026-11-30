@@ -125,6 +125,7 @@ self.onmessage = async (event) => {
             errors: () => engine["error_fidelity_test"]?.(),
             legacyGsi: () => engine["legacy_multi_attribute_gsi_fixture"]?.(),
             pre19Names: () => engine["pre_19_names_fixture"]?.(),
+            missingTable: () => engine["missing_table_fixture"]?.(),
           };
           if (op in SMOKE_OPS) {
             const run = SMOKE_OPS[op]();

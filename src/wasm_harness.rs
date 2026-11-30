@@ -427,3 +427,42 @@ async fn run_pre_19_names() -> std::result::Result<String, String> {
     be.close().await.map_err(err)?;
     Ok(format!("{{\"items\":{}}}", rows.len()))
 }
+
+/// Leave `Gone` listed in `dynoxide-missing-table.db` under an encoded name,
+/// without the SQLite table that name points to, as a DeleteTable another
+/// tab ran part way through could. A request for it should be answered as
+/// for a table that isn't there, without naming the SQLite table.
+#[wasm_bindgen]
+pub async fn missing_table_fixture() -> Result<JsValue, JsValue> {
+    run_missing_table()
+        .await
+        .map(|s| JsValue::from_str(&s))
+        .map_err(|e| JsValue::from_str(&e))
+}
+
+async fn run_missing_table() -> std::result::Result<String, String> {
+    const TABLE: &str = "Gone";
+    let be = WasmBridgeBackend::open("dynoxide-missing-table.db")
+        .await
+        .map_err(|e| e.to_string())?;
+    let err = |e: crate::storage_backend::BackendError| e.to_string();
+    let encoded = crate::storage_backend::sql_builders::encoded_table_name(TABLE);
+    be.exec(&format!("DROP TABLE IF EXISTS \"{encoded}\""), Vec::new())
+        .await
+        .map_err(err)?;
+    let _ = be.delete_table_metadata(TABLE).await;
+    be.insert_table_metadata(&CreateTableMetadata {
+        table_name: TABLE,
+        key_schema: r#"[{"AttributeName":"pk","KeyType":"HASH"}]"#,
+        attribute_definitions: r#"[{"AttributeName":"pk","AttributeType":"S"}]"#,
+        created_at: 0,
+        ..Default::default()
+    })
+    .await
+    .map_err(err)?;
+    be.set_physical_names(TABLE, Some(&encoded), None)
+        .await
+        .map_err(err)?;
+    be.close().await.map_err(err)?;
+    Ok(format!("{{\"physicalName\":\"{encoded}\"}}"))
+}

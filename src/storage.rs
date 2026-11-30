@@ -2758,21 +2758,20 @@ fn table_exists(conn: &Connection, name: &str) -> Result<bool> {
     Ok(conn.query_row(sql_builders::TABLE_EXISTS, [name], |row| row.get(0))?)
 }
 
+/// Whether `err` is SQLite reporting that a data or index table isn't there.
+#[cfg(any(feature = "native-sqlite", feature = "_has-encryption"))]
+fn is_missing_table(err: &rusqlite::Error) -> bool {
+    let rusqlite::Error::SqliteFailure(_, Some(message)) = err else {
+        return false;
+    };
+    crate::storage_backend::error::missing_table(message).is_some()
+}
+
 /// Refuse a database a newer build wrote, reading it and nothing more: a
 /// version it records must be one this build knows. An open and a restore
 /// check this before they write anything, so a refused file, or a refused
 /// snapshot and the database it would have replaced, is left as it was.
 #[cfg(any(feature = "native-sqlite", feature = "_has-encryption"))]
-/// Whether `err` is SQLite reporting that a data or index table isn't there.
-fn is_missing_table(err: &rusqlite::Error) -> bool {
-    let rusqlite::Error::SqliteFailure(_, Some(message)) = err else {
-        return false;
-    };
-    message
-        .strip_prefix("no such table: ")
-        .is_some_and(|name| !sql_builders::is_own_table(name))
-}
-
 fn refuse_newer_schema(conn: &Connection) -> Result<()> {
     use rusqlite::OptionalExtension;
     if !table_exists(conn, "_config")? {

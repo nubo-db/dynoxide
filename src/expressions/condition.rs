@@ -63,6 +63,21 @@ pub enum CompOp {
     Ge,
 }
 
+impl CompOp {
+    /// The operator as an expression writes it, which is how DynamoDB names
+    /// it in an error.
+    fn symbol(&self) -> &'static str {
+        match self {
+            CompOp::Eq => "=",
+            CompOp::Ne => "<>",
+            CompOp::Lt => "<",
+            CompOp::Le => "<=",
+            CompOp::Gt => ">",
+            CompOp::Ge => ">=",
+        }
+    }
+}
+
 /// An operand in an expression.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Operand {
@@ -309,18 +324,40 @@ fn parse_not(stream: &mut TokenStream) -> Result<ConditionExpr, String> {
 }
 
 fn parse_primary(stream: &mut TokenStream) -> Result<ConditionExpr, String> {
-    // Parenthesized expression
+    // A parenthesis opens either a condition, `(a = :v)`, or an operand,
+    // `(size(a)) = :v`. It is an operand when one closes it and a comparison
+    // follows; anything else is read as a condition, errors included.
     if matches!(stream.peek(), Some(Token::LParen)) {
-        stream.next();
-        let expr = parse_or(stream)?;
-        stream.expect(&Token::RParen)?;
-        return Ok(expr);
+        let saved = stream.pos();
+        let starts_comparison = parse_operand(stream).is_ok()
+            && matches!(
+                stream.peek(),
+                Some(
+                    Token::Eq
+                        | Token::Ne
+                        | Token::Lt
+                        | Token::Le
+                        | Token::Gt
+                        | Token::Ge
+                        | Token::Between
+                        | Token::In
+                )
+            );
+        stream.set_pos(saved);
+        if !starts_comparison {
+            stream.next();
+            let expr = parse_or(stream)?;
+            stream.expect(&Token::RParen)?;
+            return Ok(expr);
+        }
     }
 
-    // Check for function calls
+    // Check for function calls. A function's name is matched as written:
+    // DynamoDB refuses `Size` and `ATTRIBUTE_EXISTS` as unknown functions
+    // (captured on DynamoDB in eu-west-2, 2026-11-29).
     if let Some(Token::Identifier(name)) = stream.peek() {
         let name_owned = name.clone();
-        let func_name = name_owned.to_lowercase();
+        let func_name = name_owned.as_str();
 
         // If the next token after the identifier is '(', this is a function call
         let is_function_call = {
@@ -333,25 +370,25 @@ fn parse_primary(stream: &mut TokenStream) -> Result<ConditionExpr, String> {
 
         if is_function_call {
             // Known condition-level functions (return bool, valid as primary expression)
-            match func_name.as_str() {
+            match func_name {
                 "attribute_exists" => {
                     stream.next();
                     stream.expect(&Token::LParen)?;
-                    let path = parse_raw_path(stream)?;
+                    let path = parse_path_argument(stream)?;
                     expect_function_close(stream)?;
                     return Ok(ConditionExpr::AttributeExists(path));
                 }
                 "attribute_not_exists" => {
                     stream.next();
                     stream.expect(&Token::LParen)?;
-                    let path = parse_raw_path(stream)?;
+                    let path = parse_path_argument(stream)?;
                     expect_function_close(stream)?;
                     return Ok(ConditionExpr::AttributeNotExists(path));
                 }
                 "attribute_type" => {
                     stream.next();
                     stream.expect(&Token::LParen)?;
-                    let path = parse_raw_path(stream)?;
+                    let path = parse_path_argument(stream)?;
                     stream.expect(&Token::Comma)?;
                     let type_val = parse_operand(stream)?;
                     expect_function_close(stream)?;
@@ -490,15 +527,42 @@ fn expect_function_close(stream: &mut TokenStream) -> Result<(), String> {
     stream.expect(&Token::RParen)
 }
 
-/// Parse an operand (path, value ref, or size function).
+/// A function's path argument. DynamoDB reads every argument as an operand,
+/// which may stand in parentheses, so `attribute_exists((` runs out of input
+/// inside the second parenthesis: `token: "<EOF>", near: "("` (captured on
+/// DynamoDB in eu-west-2, 2026-11-29).
+fn parse_path_argument(stream: &mut TokenStream) -> Result<Vec<PathElement>, String> {
+    if matches!(stream.peek(), Some(Token::LParen)) {
+        stream.next();
+        let path = parse_path_argument(stream)?;
+        stream.expect(&Token::RParen)?;
+        return Ok(path);
+    }
+    parse_raw_path(stream)
+}
+
+/// Parse an operand: a path, a value ref, the size function, or any of them
+/// in parentheses, as in `(size(a)) = :n`.
 fn parse_operand(stream: &mut TokenStream) -> Result<Operand, String> {
-    // Check for size() function
+    if matches!(stream.peek(), Some(Token::LParen)) {
+        stream.next();
+        let operand = parse_operand(stream)?;
+        stream.expect(&Token::RParen)?;
+        return Ok(operand);
+    }
+
+    // size() is the one function that stands as an operand. Its name is
+    // matched as written, like every function's: `Size(a)` is not it.
     if let Some(Token::Identifier(name)) = stream.peek()
-        && name.to_lowercase() == "size"
+        && name.eq_ignore_ascii_case("size")
+        && matches!(stream.peek_at(1), Some(Token::LParen))
     {
+        if name != "size" {
+            return Err(format!("Invalid function name; function: {name}"));
+        }
         stream.next();
         stream.expect(&Token::LParen)?;
-        let path = parse_raw_path(stream)?;
+        let path = parse_path_argument(stream)?;
         expect_function_close(stream)?;
         return Ok(Operand::Size(path));
     }
@@ -853,34 +917,79 @@ fn track_cond_path_refs(
     Ok(())
 }
 
-/// Semantic validation that needs resolved names and/or values: rejects
-/// `contains(x, x)` (operands must be distinct) and `begins_with(_, :v)` where
-/// the value operand is not a string or binary. Returns the raw reason; callers
-/// add the `Invalid <X>Expression:` prefix. Runs before execution, so it
-/// rejects on empty tables the way real DynamoDB does.
+/// The type names `attribute_type` accepts, matched as written.
+const ATTRIBUTE_TYPE_NAMES: [&str; 10] =
+    ["S", "SS", "N", "NS", "B", "BS", "BOOL", "NULL", "L", "M"];
+
+/// Semantic validation that needs resolved names and/or values, run before
+/// any item is read so that it refuses on an empty table the way DynamoDB
+/// does. Returns the raw reason; callers add the `Invalid <X>Expression:`
+/// prefix.
+///
+/// - A comparison, `begins_with`, `contains` or `attribute_type` whose
+///   operands are the same document path: the first operand must be distinct
+///   from the rest.
+/// - `<`, `<=`, `>` or `>=` given a value with no order: a BOOL, a NULL, a
+///   set, a list or a map. Dynoxide used to run these, failing a write's
+///   condition and returning nothing from a read.
+/// - `begins_with` given a value that is not a string or binary.
+/// - `attribute_type` given a type name DynamoDB doesn't have.
+///
+/// Every rule but the ones for `contains` and `begins_with`'s value was
+/// captured on DynamoDB in eu-west-2, 2026-11-29.
 pub fn validate_operand_semantics(
     expr: &ConditionExpr,
     names: &Option<HashMap<String, String>>,
     values: &Option<HashMap<String, AttributeValue>>,
 ) -> Result<(), String> {
+    let value_of = |operand: &Operand| match operand {
+        Operand::ValueRef(name) => values.as_ref().and_then(|m| m.get(name.as_str())),
+        Operand::Path(_) | Operand::Size(_) => None,
+    };
     match expr {
-        ConditionExpr::Contains(first, rest) => {
-            if first == rest {
-                return Err(format!(
-                    "The first operand must be distinct from the remaining operands for this operator or function; operator: contains, first operand: [{}]",
-                    render_operand_name(first, names)
-                ));
+        ConditionExpr::Comparison { left, op, right } => {
+            if same_path(left, right, names) {
+                return Err(not_distinct(op.symbol(), left, names));
+            }
+            if matches!(op, CompOp::Lt | CompOp::Le | CompOp::Gt | CompOp::Ge) {
+                for operand in [left, right] {
+                    if let Some(value) = value_of(operand)
+                        && !has_an_order(value)
+                    {
+                        return Err(incorrect_operand_type(op.symbol(), value));
+                    }
+                }
             }
             Ok(())
         }
-        ConditionExpr::BeginsWith(_, prefix) => {
-            if let Operand::ValueRef(vname) = prefix
-                && let Some(v) = values.as_ref().and_then(|m| m.get(vname.as_str()))
-                && !matches!(v, AttributeValue::S(_) | AttributeValue::B(_))
+        ConditionExpr::Contains(first, rest) => {
+            if first == rest || same_path(first, rest, names) {
+                return Err(not_distinct("contains", first, names));
+            }
+            Ok(())
+        }
+        ConditionExpr::BeginsWith(first, prefix) => {
+            if same_path(first, prefix, names) {
+                return Err(not_distinct("begins_with", first, names));
+            }
+            if let Some(value) = value_of(prefix)
+                && !matches!(value, AttributeValue::S(_) | AttributeValue::B(_))
+            {
+                return Err(incorrect_operand_type("begins_with", value));
+            }
+            Ok(())
+        }
+        ConditionExpr::AttributeType(path, type_operand) => {
+            let first = Operand::Path(path.clone());
+            if same_path(&first, type_operand, names) {
+                return Err(not_distinct("attribute_type", &first, names));
+            }
+            if let Some(AttributeValue::S(name)) = value_of(type_operand)
+                && !ATTRIBUTE_TYPE_NAMES.contains(&name.as_str())
             {
                 return Err(format!(
-                    "Incorrect operand type for operator or function; operator or function: begins_with, operand type: {}",
-                    v.type_name()
+                    "Invalid attribute type name found; type: {name}, valid types: {{{}}}",
+                    ATTRIBUTE_TYPE_NAMES.join(",")
                 ));
             }
             Ok(())
@@ -890,34 +999,93 @@ pub fn validate_operand_semantics(
             validate_operand_semantics(b, names, values)
         }
         ConditionExpr::Not(inner) => validate_operand_semantics(inner, names, values),
-        _ => Ok(()),
+        ConditionExpr::Between { .. }
+        | ConditionExpr::In { .. }
+        | ConditionExpr::AttributeExists(_)
+        | ConditionExpr::AttributeNotExists(_) => Ok(()),
     }
 }
 
-/// Render an operand's path for error messages, resolving `#name` aliases.
+/// Whether `<`, `<=`, `>`, `>=` and BETWEEN can take a value of this type.
+fn has_an_order(value: &AttributeValue) -> bool {
+    matches!(
+        value,
+        AttributeValue::S(_) | AttributeValue::N(_) | AttributeValue::B(_)
+    )
+}
+
+fn incorrect_operand_type(operator: &str, value: &AttributeValue) -> String {
+    format!(
+        "Incorrect operand type for operator or function; operator or function: {operator}, \
+         operand type: {}",
+        value.type_name()
+    )
+}
+
+fn not_distinct(
+    operator: &str,
+    first: &Operand,
+    names: &Option<HashMap<String, String>>,
+) -> String {
+    format!(
+        "The first operand must be distinct from the remaining operands for this operator or \
+         function; operator: {operator}, first operand: [{}]",
+        render_operand_name(first, names)
+    )
+}
+
+/// A path's elements with each `#name` replaced by the attribute it stands
+/// for, so `#a.b` and `a.#b` are seen to be the same path.
+fn resolved_path(
+    path: &[PathElement],
+    names: &Option<HashMap<String, String>>,
+) -> Vec<PathElement> {
+    path.iter()
+        .map(|element| match element {
+            PathElement::Attribute(name) if name.starts_with('#') => PathElement::Attribute(
+                names
+                    .as_ref()
+                    .and_then(|m| m.get(name))
+                    .cloned()
+                    .unwrap_or_else(|| name.clone()),
+            ),
+            other => other.clone(),
+        })
+        .collect()
+}
+
+/// Whether two operands are the same document path once their names are
+/// resolved. `size(a)` is a different operand from `a`.
+fn same_path(a: &Operand, b: &Operand, names: &Option<HashMap<String, String>>) -> bool {
+    match (a, b) {
+        (Operand::Path(a), Operand::Path(b)) => resolved_path(a, names) == resolved_path(b, names),
+        _ => false,
+    }
+}
+
+/// Render an operand's path for error messages, resolving `#name` aliases:
+/// the path's parts in order, as DynamoDB lists them (`info.label` is
+/// `info, label`).
 fn render_operand_name(op: &Operand, names: &Option<HashMap<String, String>>) -> String {
     let elems = match op {
         Operand::Path(elems) | Operand::Size(elems) => elems,
         Operand::ValueRef(name) => return name.clone(),
     };
-    elems
+    resolved_path(elems, names)
         .iter()
         .map(|e| match e {
-            PathElement::Attribute(a) if a.starts_with('#') => names
-                .as_ref()
-                .and_then(|m| m.get(a))
-                .cloned()
-                .unwrap_or_else(|| a.clone()),
             PathElement::Attribute(a) => a.clone(),
             PathElement::Index(i) => format!("[{i}]"),
         })
         .collect::<Vec<_>>()
-        .join(".")
+        .join(", ")
 }
 
 /// Statically validate a condition expression against ExpressionAttributeValues.
 ///
 /// Checks BETWEEN operands for:
+/// - A type with an order: a BOOL, a NULL, a set, a list or a map is refused
+///   as an incorrect operand type, ahead of the two checks on the bounds
 /// - Same data type (lower and upper bound must have the same type)
 /// - Correct ordering (lower bound must not be greater than upper bound)
 ///
@@ -931,32 +1099,38 @@ pub fn validate_static(
     values: &Option<HashMap<String, AttributeValue>>,
 ) -> Result<(), String> {
     match expr {
-        ConditionExpr::Between { operand: _, lo, hi } => {
-            // Only validate when both bounds are value refs
-            if let (Operand::ValueRef(lo_name), Operand::ValueRef(hi_name)) = (lo, hi)
-                && let Some(vals) = values
-            {
-                let lo_val = vals.get(lo_name.as_str());
-                let hi_val = vals.get(hi_name.as_str());
-                if let (Some(lo_v), Some(hi_v)) = (lo_val, hi_val) {
-                    // Check same data type
-                    if std::mem::discriminant(lo_v) != std::mem::discriminant(hi_v) {
-                        return Err(format!(
-                            "The BETWEEN operator requires same data type for lower and upper bounds; \
-                                 lower bound operand: AttributeValue: {{{}}}, upper bound operand: AttributeValue: {{{}}}",
-                            format_av_for_error(lo_v),
-                            format_av_for_error(hi_v),
-                        ));
-                    }
-                    // Check ordering
-                    if compare_values(lo_v, &CompOp::Gt, hi_v) {
-                        return Err(format!(
-                            "The BETWEEN operator requires upper bound to be greater than or equal to lower bound; \
-                                 lower bound operand: AttributeValue: {{{}}}, upper bound operand: AttributeValue: {{{}}}",
-                            format_av_for_error(lo_v),
-                            format_av_for_error(hi_v),
-                        ));
-                    }
+        ConditionExpr::Between { operand, lo, hi } => {
+            let Some(vals) = values else {
+                return Ok(());
+            };
+            let value_of = |operand: &Operand| match operand {
+                Operand::ValueRef(name) => vals.get(name.as_str()),
+                Operand::Path(_) | Operand::Size(_) => None,
+            };
+            for value in [operand, lo, hi].into_iter().filter_map(value_of) {
+                if !has_an_order(value) {
+                    return Err(incorrect_operand_type("BETWEEN", value));
+                }
+            }
+            // The bounds are compared only when both are values.
+            if let (Some(lo_v), Some(hi_v)) = (value_of(lo), value_of(hi)) {
+                // Check same data type
+                if std::mem::discriminant(lo_v) != std::mem::discriminant(hi_v) {
+                    return Err(format!(
+                        "The BETWEEN operator requires same data type for lower and upper bounds; \
+                         lower bound operand: AttributeValue: {{{}}}, upper bound operand: AttributeValue: {{{}}}",
+                        format_av_for_error(lo_v),
+                        format_av_for_error(hi_v),
+                    ));
+                }
+                // Check ordering
+                if compare_values(lo_v, &CompOp::Gt, hi_v) {
+                    return Err(format!(
+                        "The BETWEEN operator requires upper bound to be greater than or equal to lower bound; \
+                         lower bound operand: AttributeValue: {{{}}}, upper bound operand: AttributeValue: {{{}}}",
+                        format_av_for_error(lo_v),
+                        format_av_for_error(hi_v),
+                    ));
                 }
             }
             Ok(())

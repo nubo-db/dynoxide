@@ -1056,7 +1056,11 @@ fn validate_action_request(item: &TransactWriteItem) -> Result<()> {
                 "Item size has exceeded the maximum allowed size".to_string(),
             ));
         }
-        validate_condition_syntax(put.condition_expression.as_deref())?;
+        validate_condition_syntax(
+            put.condition_expression.as_deref(),
+            &put.expression_attribute_names,
+            &put.expression_attribute_values,
+        )?;
         validate_expression_references(
             &put.expression_attribute_names,
             &put.expression_attribute_values,
@@ -1084,7 +1088,11 @@ fn validate_action_request(item: &TransactWriteItem) -> Result<()> {
         let update_expression = crate::expressions::update::parse(&update.update_expression)
             .map_err(DynoxideError::ValidationException)?;
         validate_condition_size(update.condition_expression.as_deref())?;
-        validate_condition_syntax(update.condition_expression.as_deref())?;
+        validate_condition_syntax(
+            update.condition_expression.as_deref(),
+            &update.expression_attribute_names,
+            &update.expression_attribute_values,
+        )?;
         validate_expression_references(
             &update.expression_attribute_names,
             &update.expression_attribute_values,
@@ -1094,7 +1102,11 @@ fn validate_action_request(item: &TransactWriteItem) -> Result<()> {
     } else if let Some(ref delete) = item.delete {
         validate_expression_value_depth(&delete.expression_attribute_values)?;
         validate_condition_size(delete.condition_expression.as_deref())?;
-        validate_condition_syntax(delete.condition_expression.as_deref())?;
+        validate_condition_syntax(
+            delete.condition_expression.as_deref(),
+            &delete.expression_attribute_names,
+            &delete.expression_attribute_values,
+        )?;
         validate_expression_references(
             &delete.expression_attribute_names,
             &delete.expression_attribute_values,
@@ -1104,7 +1116,11 @@ fn validate_action_request(item: &TransactWriteItem) -> Result<()> {
     } else if let Some(ref check) = item.condition_check {
         validate_expression_value_depth(&check.expression_attribute_values)?;
         validate_condition_size(Some(&check.condition_expression))?;
-        validate_condition_syntax(Some(&check.condition_expression))?;
+        validate_condition_syntax(
+            Some(&check.condition_expression),
+            &check.expression_attribute_names,
+            &check.expression_attribute_values,
+        )?;
         validate_expression_references(
             &check.expression_attribute_names,
             &check.expression_attribute_values,
@@ -1217,7 +1233,18 @@ fn validate_expression_value_depth(values: &Option<HashMap<String, AttributeValu
 /// used to surface as a cancellation reason. Captured for a ConditionCheck in
 /// us-east-1 and eu-west-2, 2026-10-09; the other actions take the same member
 /// and PutItem, UpdateItem and DeleteItem refuse it the same way.
-fn validate_condition_syntax(expression: Option<&str>) -> Result<()> {
+///
+/// So is a condition whose operands DynamoDB refuses whatever the item holds:
+/// an ordering comparison with a BOOL, or `attribute_type` with a type name
+/// it doesn't have. Those used to cancel the transaction as a failed
+/// condition (captured on DynamoDB in eu-west-2, 2026-11-29, for each of the
+/// four actions). The checks are the ones PutItem makes, in its order, and
+/// the message is PutItem's without the envelope.
+fn validate_condition_syntax(
+    expression: Option<&str>,
+    names: &Option<HashMap<String, String>>,
+    values: &Option<HashMap<String, AttributeValue>>,
+) -> Result<()> {
     let Some(expr) = expression else {
         return Ok(());
     };
@@ -1226,10 +1253,15 @@ fn validate_condition_syntax(expression: Option<&str>) -> Result<()> {
             "Invalid ConditionExpression: The expression can not be empty;".to_string(),
         ));
     }
-    crate::expressions::condition::parse(expr).map_err(|e| {
-        DynoxideError::ValidationException(format!("Invalid ConditionExpression: {e}"))
-    })?;
-    Ok(())
+    use crate::expressions::condition;
+    condition::parse(expr)
+        .and_then(|parsed| {
+            condition::validate_static(&parsed, values)?;
+            condition::validate_operand_semantics(&parsed, names, values)
+        })
+        .map_err(|e| {
+            DynoxideError::ValidationException(format!("Invalid ConditionExpression: {e}"))
+        })
 }
 
 fn validate_condition_size(expression: Option<&str>) -> Result<()> {

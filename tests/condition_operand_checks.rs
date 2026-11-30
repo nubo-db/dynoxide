@@ -227,3 +227,403 @@ fn a_filter_expression_between_with_ordered_bounds_runs() {
         .unwrap();
     assert_eq!(query.count, 1);
 }
+
+/// The refusal of `expr` as the ConditionExpression of each kind of action in
+/// a TransactWriteItems of one action: Put, Update, Delete, ConditionCheck.
+fn transaction_refusals(db: &Database, expr: &str, names: &Value, values: &Value) -> [String; 4] {
+    let key = json!({"pk": {"S": "p"}, "sk": {"S": "1"}});
+    let mut update_values = if values.is_null() {
+        json!({})
+    } else {
+        values.clone()
+    };
+    update_values[":written"] = json!({"S": "w"});
+    let actions = [
+        (
+            "Put",
+            json!({"TableName": "Tbl", "Item": key, "ConditionExpression": expr}),
+            values.clone(),
+        ),
+        (
+            "Update",
+            json!({
+                "TableName": "Tbl", "Key": key,
+                "UpdateExpression": "SET written = :written",
+                "ConditionExpression": expr
+            }),
+            update_values,
+        ),
+        (
+            "Delete",
+            json!({"TableName": "Tbl", "Key": key, "ConditionExpression": expr}),
+            values.clone(),
+        ),
+        (
+            "ConditionCheck",
+            json!({"TableName": "Tbl", "Key": key, "ConditionExpression": expr}),
+            values.clone(),
+        ),
+    ];
+    actions.map(|(kind, body, values)| {
+        let action = with_placeholders(body, names, &values);
+        refusal(
+            db.transact_write_items(request(json!({"TransactItems": [{kind: action}]}))),
+            &format!("TransactWriteItems {kind} {expr:?}"),
+        )
+    })
+}
+
+/// `expr` is refused with `detail` on every surface: enveloped on the three
+/// single-item writes, bare on a Query and a Scan filter and in each kind of
+/// transaction action.
+fn assert_refused_everywhere(
+    db: &Database,
+    expr: &str,
+    names: &Value,
+    values: &Value,
+    detail: &str,
+) {
+    let enveloped = format!("1 validation error detected: Invalid ConditionExpression: {detail}");
+    for got in write_refusals(db, expr, names, values) {
+        assert_eq!(got, enveloped, "{expr:?}");
+    }
+    let filter = format!("Invalid FilterExpression: {detail}");
+    for got in filter_refusals(db, expr, names, values) {
+        assert_eq!(got, filter, "{expr:?}");
+    }
+    let bare = format!("Invalid ConditionExpression: {detail}");
+    for got in transaction_refusals(db, expr, names, values) {
+        assert_eq!(got, bare, "{expr:?}");
+    }
+}
+
+fn operand_type(operator: &str, kind: &str) -> String {
+    format!(
+        "Incorrect operand type for operator or function; operator or function: {operator}, \
+         operand type: {kind}"
+    )
+}
+
+/// (expression, values, operator named, operand type named).
+fn unordered_operand_cases() -> Vec<(&'static str, Value, &'static str, &'static str)> {
+    let boolean = || json!({":v": {"BOOL": true}});
+    let number_and_boolean = || json!({":x": {"N": "1"}, ":v": {"BOOL": true}});
+    vec![
+        ("score < :v", boolean(), "<", "BOOL"),
+        ("score <= :v", json!({":v": {"NULL": true}}), "<=", "NULL"),
+        ("score > :v", json!({":v": {"SS": ["a", "b"]}}), ">", "SS"),
+        ("score >= :v", json!({":v": {"NS": ["1", "2"]}}), ">=", "NS"),
+        (
+            "payload > :v",
+            json!({":v": {"BS": ["eA==", "eQ=="]}}),
+            ">",
+            "BS",
+        ),
+        ("score < :v", json!({":v": {"L": [{"N": "1"}]}}), "<", "L"),
+        (
+            "score > :v",
+            json!({":v": {"M": {"a": {"N": "1"}}}}),
+            ">",
+            "M",
+        ),
+        // On either side, and with no attribute in the comparison at all.
+        (":x > :v", number_and_boolean(), ">", "BOOL"),
+        (":v > :x", number_and_boolean(), ">", "BOOL"),
+        // Wherever the comparison sits, including a branch nothing would
+        // have evaluated, and against an attribute no item has.
+        (
+            "attribute_not_exists(zzz) OR score > :v",
+            boolean(),
+            ">",
+            "BOOL",
+        ),
+        (
+            "attribute_exists(zzz) AND score > :v",
+            boolean(),
+            ">",
+            "BOOL",
+        ),
+        ("NOT (score > :v)", boolean(), ">", "BOOL"),
+        ("nope > :v", boolean(), ">", "BOOL"),
+        ("size(tag) > :v", boolean(), ">", "BOOL"),
+        (
+            "score BETWEEN :lo AND :hi",
+            json!({":lo": {"BOOL": false}, ":hi": {"BOOL": true}}),
+            "BETWEEN",
+            "BOOL",
+        ),
+        (
+            "payload BETWEEN :lo AND :hi",
+            json!({":lo": {"BS": ["eA=="]}, ":hi": {"BS": ["eQ=="]}}),
+            "BETWEEN",
+            "BS",
+        ),
+        (
+            "score BETWEEN :lo AND :hi",
+            json!({":lo": {"NS": ["1"]}, ":hi": {"NS": ["2"]}}),
+            "BETWEEN",
+            "NS",
+        ),
+        // The operand's type is reported ahead of bounds of two types.
+        (
+            "tag BETWEEN :lo AND :hi",
+            json!({":lo": {"BOOL": true}, ":hi": {"S": "z"}}),
+            "BETWEEN",
+            "BOOL",
+        ),
+    ]
+}
+
+#[test]
+fn an_ordering_comparison_with_an_unordered_value_is_refused() {
+    // Dynoxide ran these: the write's condition failed and the read returned
+    // nothing.
+    let db = db();
+    for (expr, values, operator, kind) in unordered_operand_cases() {
+        let detail = operand_type(operator, kind);
+        assert_refused_everywhere(&db, expr, &json!(null), &values, &detail);
+    }
+    assert_item_untouched(&db);
+}
+
+#[test]
+fn equality_takes_a_value_of_any_type() {
+    let db = db();
+    let scan = db
+        .scan(request(json!({
+            "TableName": "Tbl",
+            "FilterExpression": "info = :m AND score <> :b",
+            "ExpressionAttributeValues": {
+                ":m": {"M": {"label": {"S": "x"}}}, ":b": {"BOOL": true}
+            }
+        })))
+        .unwrap();
+    assert_eq!(scan.count, 1);
+}
+
+fn not_distinct(operator: &str, first: &str) -> String {
+    format!(
+        "The first operand must be distinct from the remaining operands for this operator or \
+         function; operator: {operator}, first operand: [{first}]"
+    )
+}
+
+/// (expression, names, values, operator named, first operand named).
+fn repeated_operand_cases() -> Vec<(&'static str, Value, Value, &'static str, &'static str)> {
+    let none = || json!(null);
+    vec![
+        ("score = score", none(), none(), "=", "score"),
+        ("score <> score", none(), none(), "<>", "score"),
+        ("score > score", none(), none(), ">", "score"),
+        // Two names for one attribute are one operand.
+        (
+            "#n = #v",
+            json!({"#n": "score", "#v": "score"}),
+            none(),
+            "=",
+            "score",
+        ),
+        ("#q <> #q", json!({"#q": "score"}), none(), "<>", "score"),
+        (
+            "info.label = info.label",
+            none(),
+            none(),
+            "=",
+            "info, label",
+        ),
+        (
+            "(tag = :c) OR (score > score)",
+            none(),
+            json!({":c": {"S": "t"}}),
+            ">",
+            "score",
+        ),
+        (
+            "begins_with(tag, tag)",
+            none(),
+            none(),
+            "begins_with",
+            "tag",
+        ),
+        (
+            "begins_with(info.label, info.label)",
+            none(),
+            none(),
+            "begins_with",
+            "info, label",
+        ),
+        (
+            "begins_with(#i.#l, #i.#l)",
+            json!({"#i": "info", "#l": "label"}),
+            none(),
+            "begins_with",
+            "info, label",
+        ),
+        (
+            "attribute_type(info.label, info.label)",
+            none(),
+            none(),
+            "attribute_type",
+            "info, label",
+        ),
+        ("contains(tag, tag)", none(), none(), "contains", "tag"),
+    ]
+}
+
+#[test]
+fn an_operator_given_the_same_path_twice_is_refused() {
+    // Only `contains` was checked; the rest ran, and `score = score` held for
+    // every item that has a score.
+    let db = db();
+    for (expr, names, values, operator, first) in repeated_operand_cases() {
+        let detail = not_distinct(operator, first);
+        assert_refused_everywhere(&db, expr, &names, &values, &detail);
+    }
+    assert_item_untouched(&db);
+}
+
+#[test]
+fn a_path_and_its_size_are_different_operands() {
+    let db = db();
+    let scan = db
+        .scan(request(json!({
+            "TableName": "Tbl",
+            "FilterExpression": "score <> size(tag) AND info.label <> info.lbl2"
+        })))
+        .unwrap();
+    assert_eq!(scan.count, 1);
+}
+
+#[test]
+fn attribute_type_refuses_a_type_name_dynamodb_does_not_have() {
+    // The names are matched as written. Dynoxide compared whatever it was
+    // given and found no item of that type.
+    let db = db();
+    for name in ["STRING", "XX", "n", "X", "s"] {
+        let detail = format!(
+            "Invalid attribute type name found; type: {name}, valid types: \
+             {{S,SS,N,NS,B,BS,BOOL,NULL,L,M}}"
+        );
+        assert_refused_everywhere(
+            &db,
+            "attribute_type(tag, :t)",
+            &json!(null),
+            &json!({":t": {"S": name}}),
+            &detail,
+        );
+    }
+    assert_item_untouched(&db);
+}
+
+#[test]
+fn attribute_type_with_a_real_type_name_is_a_condition_like_any_other() {
+    let db = db();
+    let key = json!({"pk": {"S": "p"}, "sk": {"S": "1"}});
+    for (name, holds) in [("S", true), ("N", false)] {
+        let scan = db
+            .scan(request(json!({
+                "TableName": "Tbl",
+                "FilterExpression": "attribute_type(tag, :t)",
+                "ExpressionAttributeValues": {":t": {"S": name}}
+            })))
+            .unwrap();
+        assert_eq!(scan.count == 1, holds, "{name}");
+        let check = db.transact_write_items(request(json!({"TransactItems": [{
+            "ConditionCheck": {
+                "TableName": "Tbl", "Key": key,
+                "ConditionExpression": "attribute_type(tag, :t)",
+                "ExpressionAttributeValues": {":t": {"S": name}}
+            }
+        }]})));
+        match check {
+            Ok(_) => assert!(holds, "{name}"),
+            Err(err) => {
+                assert!(!holds, "{name}: {err:?}");
+                assert!(
+                    err.error_type().ends_with("#TransactionCanceledException"),
+                    "{err:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_function_name_in_another_case_is_not_that_function() {
+    // Captured for `Size` and `SIZE` on the left of a Scan filter's
+    // comparison. The other functions, and `Size` on the right, are inferred
+    // from it; Dynoxide matched all of them in any case.
+    let db = db();
+    let one = || json!({":v": {"N": "1"}});
+    let text = || json!({":v": {"S": "t"}});
+    let cases = [
+        ("Size(tag) = :v", one(), "Size"),
+        ("SIZE(tag) = :v", one(), "SIZE"),
+        (":v = Size(tag)", one(), "Size"),
+        ("ATTRIBUTE_EXISTS(tag)", json!(null), "ATTRIBUTE_EXISTS"),
+        (
+            "Attribute_Not_Exists(tag)",
+            json!(null),
+            "Attribute_Not_Exists",
+        ),
+        ("Attribute_Type(tag, :v)", text(), "Attribute_Type"),
+        ("BEGINS_WITH(tag, :v)", text(), "BEGINS_WITH"),
+        ("Contains(tag, :v)", text(), "Contains"),
+    ];
+    for (expr, values, name) in cases {
+        let detail = format!("Invalid function name; function: {name}");
+        assert_refused_everywhere(&db, expr, &json!(null), &values, &detail);
+    }
+}
+
+#[test]
+fn an_operand_may_stand_in_parentheses() {
+    // `(size(tag)) = :n` was a syntax error at the second `)`. The forms
+    // after it are inferred from that one.
+    let db = db();
+    for (expr, values) in [
+        ("(size(tag)) = :n", json!({":n": {"N": "1"}})),
+        ("(score) > :n", json!({":n": {"N": "10"}})),
+        (
+            "score BETWEEN (:lo) AND (:hi)",
+            json!({":lo": {"N": "10"}, ":hi": {"N": "20"}}),
+        ),
+        (
+            "(tag) IN ((:a), :b)",
+            json!({":a": {"S": "t"}, ":b": {"S": "u"}}),
+        ),
+        ("begins_with((tag), (:p))", json!({":p": {"S": "t"}})),
+        (
+            "(score > :n) AND ((size(tag)) < (size(info)) OR tag = :t)",
+            json!({":n": {"N": "10"}, ":t": {"S": "t"}}),
+        ),
+    ] {
+        let scan = db
+            .scan(request(json!({
+                "TableName": "Tbl", "FilterExpression": expr,
+                "ExpressionAttributeValues": values
+            })))
+            .unwrap_or_else(|err| panic!("{expr:?}: {err:?}"));
+        assert_eq!(scan.count, 1, "{expr:?}");
+    }
+    // size() of a number has no value, so nothing equals it.
+    let scan = db
+        .scan(request(json!({
+            "TableName": "Tbl", "FilterExpression": "(size(score)) = :n",
+            "ExpressionAttributeValues": {":n": {"N": "2"}}
+        })))
+        .unwrap();
+    assert_eq!(scan.count, 0);
+}
+
+#[test]
+fn a_function_argument_left_open_in_a_parenthesis_runs_out_of_input() {
+    let db = db();
+    assert_refused_everywhere(
+        &db,
+        "attribute_exists((",
+        &json!(null),
+        &json!(null),
+        r#"Syntax error; token: "<EOF>", near: "(""#,
+    );
+}

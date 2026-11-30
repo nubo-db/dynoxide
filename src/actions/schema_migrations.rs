@@ -1062,13 +1062,24 @@ mod tests {
 
     /// Open the database named by `DYNOXIDE_TEST_CHILD_OPEN` and say what
     /// happened, for [`open_in_child`]. Without that variable it does nothing.
+    /// With `DYNOXIDE_TEST_CHILD_SCAN` naming a table, it then says how many
+    /// items a Scan of that table returns.
     #[test]
     fn child_open() {
         let Ok(path) = std::env::var("DYNOXIDE_TEST_CHILD_OPEN") else {
             return;
         };
         match Database::new(&path) {
-            Ok(_) => println!("\nCHILD-OPENED"),
+            Ok(db) => {
+                if let Ok(table) = std::env::var("DYNOXIDE_TEST_CHILD_SCAN") {
+                    let count = db
+                        .scan(serde_json::from_value(json!({"TableName": table})).unwrap())
+                        .map(|r| r.count.to_string())
+                        .unwrap_or_else(|e| format!("{e}"));
+                    println!("\nCHILD-SCANNED: {count}");
+                }
+                println!("\nCHILD-OPENED");
+            }
             Err(e) => println!("\nCHILD-REFUSED: {e}"),
         }
     }
@@ -1666,6 +1677,89 @@ mod physical_name_tests {
             assert_eq!(row_count(&path, &physical), 0, "{ghost}");
         }
         assert_eq!(assert_physical_names_hold(&path), 10);
+    }
+
+    /// Two processes open the same schema 12 file at once, in rollback
+    /// journal mode, so one takes the write lock for step 13 while the other
+    /// waits for it or finds the step done. Both opens succeed, and the file
+    /// ends at 13 with every row and name as one open alone leaves them.
+    #[test]
+    fn two_processes_opening_a_schema_12_file_at_once_both_succeed() {
+        const TWINS: usize = 100;
+        for round in 0..10 {
+            let (_dir, path) = temp_path();
+            // Enough case-only twins that step 13 takes long enough for the
+            // second open to read the file before the first commits.
+            let mut tables = vec![
+                gsi_table("Users", "byG"),
+                plain_table("users", 0),
+                plain_table("Orders", 4),
+            ];
+            for i in 0..TWINS {
+                tables.push(plain_table(&format!("Twin{i}"), 1));
+                tables.push(plain_table(&format!("twin{i}"), 0));
+            }
+            write_pre_19_file(&path, 12, &tables);
+            let conn = Connection::open(&path).unwrap();
+            let mode: String = conn
+                .query_row("PRAGMA journal_mode = DELETE", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(mode, "delete");
+            drop(conn);
+            let rows = contents(&path);
+
+            let children: Vec<_> = (0..2)
+                .map(|_| {
+                    std::process::Command::new(std::env::current_exe().unwrap())
+                        .args([
+                            "--exact",
+                            "actions::schema_migrations::tests::child_open",
+                            "--nocapture",
+                            "--test-threads=1",
+                        ])
+                        .env("DYNOXIDE_TEST_CHILD_OPEN", &path)
+                        .env("DYNOXIDE_TEST_CHILD_SCAN", "users")
+                        .stdout(std::process::Stdio::piped())
+                        .stderr(std::process::Stdio::piped())
+                        .spawn()
+                        .unwrap()
+                })
+                .collect();
+            for child in children {
+                let output = child.wait_with_output().unwrap();
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                assert!(
+                    stdout.lines().any(|line| line == "CHILD-OPENED"),
+                    "round {round}: {stdout}\n{}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                // `users` has no items of its own, whichever open ran the step.
+                assert!(
+                    stdout.lines().any(|line| line == "CHILD-SCANNED: 0"),
+                    "round {round}: {stdout}"
+                );
+            }
+
+            assert_eq!(recorded(&path), current(), "round {round}");
+            let conn = Connection::open(&path).unwrap();
+            for table in [
+                "Users",
+                "Orders",
+                pre_19_index_name("Users", IndexKind::Gsi, "byG").as_str(),
+            ] {
+                assert_eq!(table_rows(&conn, table), rows_of(&rows, table), "{table}");
+            }
+            drop(conn);
+            assert_eq!(
+                stored_names(&path, "users").0,
+                Some(encoded_table_name("users"))
+            );
+            assert_eq!(
+                assert_physical_names_hold(&path),
+                4 + 2 * TWINS,
+                "round {round}"
+            );
+        }
     }
 
     fn rows_of(

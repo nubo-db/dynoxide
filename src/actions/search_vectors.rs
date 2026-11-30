@@ -581,11 +581,17 @@ fn invalid_search_vector() -> DynoxideError {
 /// `=` comparisons. DynamoDB gave it for a non-equality comparator on a HASH
 /// or an INLINE_FILTER element when first captured (eu-west-2, 2026-08-11) and
 /// has since replaced it for the two cases [`specific_comparison_error`]
-/// words. The remaining disallowed shapes (OR, NOT, BETWEEN, IN, functions,
-/// operand pairings other than an attribute followed by a value, `<>` away
-/// from the HASH element, and a range operator on a Number INLINE_FILTER
-/// element or on an attribute outside the SearchSchema) are uncaptured and
-/// keep this rejection.
+/// words. The remaining disallowed shapes are uncaptured and keep this
+/// rejection:
+///
+/// - OR, NOT, BETWEEN, IN and functions;
+/// - operand pairings other than an attribute followed by a value;
+/// - `<>` away from the HASH element, and a range operator on a Number
+///   INLINE_FILTER element or on an attribute outside the SearchSchema;
+/// - any of those beside a comparison that would earn a specific message;
+/// - `=` and a second operator on one attribute;
+/// - any comparison that is not `=` in a search whose table or index doesn't
+///   exist.
 fn invalid_comparator() -> DynoxideError {
     DynoxideError::ValidationException(
         "Invalid SearchConditionExpression: Invalid comparator used in SearchConditionExpression"

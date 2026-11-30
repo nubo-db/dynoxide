@@ -787,10 +787,11 @@ fn batch_get_allows_uniform_projection_across_tables() {
 }
 
 #[test]
-fn test_batch_write_empty_request_items_is_a_length_error() {
-    // An empty RequestItems is the length error in the validation envelope,
-    // as BatchGetItem answers it. DynamoDB's regions differed on this when
-    // captured (11 and 12 November 2026), and Dynoxide follows eu-west-2.
+fn test_batch_write_empty_request_items_is_refused_as_a_missing_one() {
+    // An empty RequestItems is refused in the words of a missing one, with no
+    // envelope, where BatchGetItem gives a length error (captured eu-west-2,
+    // 29 November 2026). On 11 and 12 November 2026 eu-west-2 gave
+    // BatchGetItem's answer here and us-east-1 gave this one.
     let db = setup_db();
 
     let req: BatchWriteItemRequest = serde_json::from_value(serde_json::json!({
@@ -798,13 +799,11 @@ fn test_batch_write_empty_request_items_is_a_length_error() {
     }))
     .unwrap();
 
-    let err = db.batch_write_item(req).unwrap_err();
-    let msg = format!("{err:?}");
-    assert!(
-        msg.contains(
-            "1 validation error detected: Value at 'RequestItems' failed to satisfy \
-             constraint: Member must have length greater than or equal to 1"
+    match db.batch_write_item(req).unwrap_err() {
+        dynoxide::DynoxideError::ValidationException(msg) => assert_eq!(
+            msg,
+            "The requestItems parameter is required for BatchWriteItem"
         ),
-        "Got: {msg}"
-    );
+        other => panic!("expected a ValidationException, got {other:?}"),
+    }
 }

@@ -278,24 +278,26 @@ fn accumulate_index_units(
 /// Also run on the request-parsing path for a body nested too deep to decode,
 /// so a member error there is still reported ahead of the nesting error.
 pub(crate) fn check_request(request: &BatchWriteItemRequest) -> Result<()> {
-    // An empty RequestItems is a length error in the standard envelope, as
-    // BatchGetItem answers it. DynamoDB's regions differed on this when
-    // captured (11 and 12 November 2026), and Dynoxide follows eu-west-2.
+    // An empty RequestItems is refused in the words of a missing one, with no
+    // envelope, where BatchGetItem gives a length error in the standard
+    // envelope (captured eu-west-2, 29 November 2026). DynamoDB has given
+    // both answers here: on 11 and 12 November 2026 eu-west-2 gave
+    // BatchGetItem's envelope and us-east-1 gave this sentence. Dynoxide
+    // follows eu-west-2's latest.
     if request.request_items.is_empty() {
         return Err(DynoxideError::ValidationException(
-            "1 validation error detected: Value at 'RequestItems' failed to satisfy constraint: \
-             Member must have length greater than or equal to 1"
-                .to_string(),
+            "The requestItems parameter is required for BatchWriteItem".to_string(),
         ));
     }
 
-    let enum_faults = crate::validation::return_consumed_capacity_rejection(
+    let enum_faults: Vec<String> = crate::validation::return_consumed_capacity_rejection(
         request.return_consumed_capacity.as_deref(),
     )
     .into_iter()
     .chain(crate::validation::return_item_collection_metrics_rejection(
         request.return_item_collection_metrics.as_deref(),
-    ));
+    ))
+    .collect();
 
     // A table's request list that is empty or holds more than 25 is a fault
     // of its own, one for each such table up to ten, with no echo, reported
@@ -340,17 +342,31 @@ pub(crate) fn check_request(request: &BatchWriteItemRequest) -> Result<()> {
 
     // A table name that breaks its constraints is a constraint on the
     // RequestItems map's keys, reported once for the map with the request
-    // echoed as JSON, ahead of the enum faults and listed with them (captured
-    // eu-west-2, 12 and 13 November 2026).
+    // echoed, ahead of the enum faults and listed with them. The echo's form
+    // follows the latest eu-west-2 answer to each shape, and DynamoDB has
+    // given both forms for both:
+    //
+    // - As the only fault, the request is echoed in its Java model's
+    //   `toString` (captured eu-west-2, 29 November 2026, for a put of an
+    //   empty item to a two-character name). eu-west-2 echoed it as JSON on
+    //   12 and 13 November 2026, when us-east-1 gave each form on different
+    //   requests.
+    // - Beside an enum fault, the request is echoed as JSON (captured
+    //   eu-west-2, 13 November 2026). No later answer to this shape has been
+    //   captured.
     let all_names_valid = request
         .request_items
         .keys()
         .all(|name| crate::validation::member_table_name_is_valid(name));
     let member_errors: Vec<String> = (!all_names_valid)
         .then(|| {
+            let echo = if enum_faults.is_empty() {
+                request_items_java_echo(&request.request_items)
+            } else {
+                request_items_json_echo(&request.request_items)
+            };
             format!(
-                "Value '{}' at 'requestItems' failed to satisfy constraint: {}",
-                request_items_json_echo(&request.request_items),
+                "Value '{echo}' at 'requestItems' failed to satisfy constraint: {}",
                 crate::validation::REQUEST_ITEMS_KEY_CONSTRAINT
             )
         })
@@ -364,11 +380,50 @@ pub(crate) fn check_request(request: &BatchWriteItemRequest) -> Result<()> {
     Ok(())
 }
 
-/// The `RequestItems` map echoed as JSON, as eu-west-2 echoes it for a table
-/// name that breaks its constraints (captured 12 and 13 November 2026): each
-/// write request as it is written on the wire, with tables and every map's
-/// members in order of name, as BatchGetItem's echo is. Bounded by
-/// [`ECHO_LIMIT`].
+/// The `RequestItems` map echoed in its Java model's `toString`, as
+/// [`wire_request_items_echo`] prints it, for a request already read: every
+/// list, write request, item and key is present. Tables are in order of name.
+/// Bounded by [`ECHO_LIMIT`].
+fn request_items_java_echo(request_items: &HashMap<String, Vec<WriteRequest>>) -> String {
+    fn write(
+        out: &mut dyn std::fmt::Write,
+        request_items: &HashMap<String, Vec<WriteRequest>>,
+    ) -> std::fmt::Result {
+        let mut tables: Vec<(&String, &Vec<WriteRequest>)> = request_items.iter().collect();
+        tables.sort_by(|a, b| a.0.cmp(b.0));
+        out.write_str("{")?;
+        for (i, (table_name, requests)) in tables.into_iter().enumerate() {
+            if i > 0 {
+                out.write_str(", ")?;
+            }
+            write!(out, "{table_name}=[")?;
+            for (j, request) in requests.iter().enumerate() {
+                if j > 0 {
+                    out.write_str(", ")?;
+                }
+                write_write_request(
+                    out,
+                    request.put_request.as_ref().map(|put| Some(&put.item)),
+                    request
+                        .delete_request
+                        .as_ref()
+                        .map(|delete| Some(&delete.key)),
+                )?;
+            }
+            out.write_str("]")?;
+        }
+        out.write_str("}")
+    }
+    let mut out = BoundedEcho::new();
+    let _ = write(&mut out, request_items);
+    out.finish()
+}
+
+/// The `RequestItems` map echoed as JSON, as eu-west-2 echoed it for a table
+/// name that breaks its constraints on 12 and 13 November 2026, and the echo
+/// still given beside an enum fault (see [`check_request`]): each write
+/// request as it is written on the wire, with tables and every map's members
+/// in order of name, as BatchGetItem's echo is. Bounded by [`ECHO_LIMIT`].
 fn request_items_json_echo(request_items: &HashMap<String, Vec<WriteRequest>>) -> String {
     let echo: serde_json::Map<String, serde_json::Value> = request_items
         .iter()
@@ -891,12 +946,13 @@ pub(crate) fn bound_echo(echo: String) -> String {
 /// this way on 2026-10-09 for a request list that was empty or too long and
 /// for a table name that broke its constraints. On 13 November 2026 eu-west-2
 /// no longer echoed the map for a list's length and echoed it as JSON for a
-/// table name (see [`check_request`]), and us-east-1 still gave this echo for
-/// both. Both regions still give it for a list too long beside a put with no
-/// `Item`, sometimes with each attribute value as an object hash instead, so
-/// no echo matches every answer byte for byte. Tables are in order of name,
-/// where DynamoDB's own order is its map's; attributes follow the Java map's
-/// order. Bounded by [`ECHO_LIMIT`].
+/// table name, and us-east-1 still gave this echo for both. On 29 November
+/// 2026 eu-west-2 gave this echo again for a table name (see
+/// [`check_request`]). Both regions still give it for a list too long beside
+/// a put with no `Item`, sometimes with each attribute value as an object
+/// hash instead, so no echo matches every answer byte for byte. Tables are in
+/// order of name, where DynamoDB's own order is its map's; attributes follow
+/// the Java map's order. Bounded by [`ECHO_LIMIT`].
 fn wire_request_items_echo(
     request_items: &helpers::WrittenTables<Option<Vec<Option<WriteRequestWire>>>>,
 ) -> String {

@@ -3,7 +3,9 @@
 //!
 //! Every expectation was captured against DynamoDB in eu-west-2 and us-east-1
 //! on 9 and 10 October 2026, and the two regions agree on each one, apart from
-//! BatchGetItem's key total across tables, whose test gives its own capture.
+//! BatchGetItem's key total across tables and the two batch operations'
+//! answers to an empty `RequestItems` and to a malformed table name, whose
+//! tests give their own captures.
 //! DynamoDB joins request-member errors into one `N validation errors
 //! detected:` message and checks some members ahead of others.
 
@@ -266,6 +268,83 @@ async fn batch_get_item_over_100_keys_across_tables_names_no_table() {
     .await;
     assert_eq!(status, 200, "{served}");
     assert_eq!(served["UnprocessedKeys"], json!({}), "{served}");
+}
+
+const MAP_KEYS: &str = "Map keys must satisfy constraint: [Member must have length less than or \
+                        equal to 255, Member must have length greater than or equal to 3, Member \
+                        must satisfy regular expression pattern: [a-zA-Z0-9_.-]+]";
+
+/// An empty `RequestItems`: BatchGetItem gives a length error in the standard
+/// envelope and BatchWriteItem the words of a missing member, with none
+/// (captured on DynamoDB in eu-west-2, 2026-11-29).
+#[tokio::test]
+async fn an_empty_request_items_is_worded_differently_by_the_two_batch_operations() {
+    let url = start().await;
+    assert_eq!(
+        refusal(&url, "BatchGetItem", json!({"RequestItems": {}})).await,
+        "1 validation error detected: Value at 'RequestItems' failed to satisfy constraint: \
+         Member must have length greater than or equal to 1"
+    );
+    assert_eq!(
+        refusal(&url, "BatchWriteItem", json!({"RequestItems": {}})).await,
+        "The requestItems parameter is required for BatchWriteItem"
+    );
+}
+
+/// A table name too short, as the request's only fault: BatchGetItem echoes
+/// the request as JSON and BatchWriteItem in its Java model's form (captured
+/// on DynamoDB in eu-west-2, 2026-11-29, for these two requests). Nothing is
+/// written to the table that does exist.
+#[tokio::test]
+async fn a_malformed_table_name_is_echoed_differently_by_the_two_batch_operations() {
+    let url = start().await;
+    assert_eq!(
+        refusal(
+            &url,
+            "BatchGetItem",
+            json!({"RequestItems": {"ab": {"Keys": [{"pk": {"S": "a"}}]}}})
+        )
+        .await,
+        format!(
+            "1 validation error detected: Value '{{\"ab\":{{\"Keys\":[{{\"pk\":{{\"S\":\"a\"}}}}]}}}}' \
+             at 'requestItems' failed to satisfy constraint: {MAP_KEYS}"
+        )
+    );
+    assert_eq!(
+        refusal(
+            &url,
+            "BatchWriteItem",
+            json!({"RequestItems": {"ab": [{"PutRequest": {"Item": {}}}]}})
+        )
+        .await,
+        format!(
+            "1 validation error detected: Value '{{ab=[WriteRequest(putRequest=PutRequest(item={{}}, \
+             workloadProfileName=null), deleteRequest=null)]}}' at 'requestItems' failed to \
+             satisfy constraint: {MAP_KEYS}"
+        )
+    );
+
+    // Beside a bad enum the echo is JSON, as it was when that shape was last
+    // captured (eu-west-2, 2026-11-13).
+    assert_eq!(
+        refusal(
+            &url,
+            "BatchWriteItem",
+            json!({
+                "RequestItems": {"ab": [{"PutRequest": {"Item": {}}}]},
+                "ReturnConsumedCapacity": "BOGUS"
+            })
+        )
+        .await,
+        format!(
+            "2 validation errors detected: Value '{{\"ab\":[{{\"PutRequest\":{{\"Item\":{{}}}}}}]}}' \
+             at 'requestItems' failed to satisfy constraint: {MAP_KEYS}; {RCC_BOGUS}"
+        )
+    );
+
+    let (status, scanned) = send(&url, "Scan", json!({"TableName": "Env"}).to_string()).await;
+    assert_eq!(status, 200, "{scanned}");
+    assert_eq!(scanned["Count"], 0, "{scanned}");
 }
 
 // ---------------------------------------------------------------------------

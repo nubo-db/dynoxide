@@ -301,23 +301,67 @@ fn batch_write_reports_dynamodbs_messages_for_its_request_items() {
         "an empty request list wins over a malformed table name"
     );
 
+    // A table name that breaks its constraints, as the only fault, echoes the
+    // request in its Java model's form, as eu-west-2 answered on 2026-11-29
+    // for a put of an empty item to the name `ab`. That request is the first
+    // below, and the others follow its form with text that wasn't captured
+    // that day. On 2026-11-13 eu-west-2 echoed the request as JSON and
+    // us-east-1 echoed the Java model. Beside a bad enum the echo is still
+    // JSON, see
+    // `a_table_name_follows_the_enums_except_in_a_write_which_lists_them_together`.
+    assert_eq!(
+        write(serde_json::json!({"ab": [{"PutRequest": {"Item": {}}}]})),
+        one(&format!(
+            "Value '{{ab=[WriteRequest(putRequest=PutRequest(item={{}}, \
+             workloadProfileName=null), deleteRequest=null)]}}' at 'requestItems' failed to \
+             satisfy constraint: {MAP_KEYS}"
+        )),
+        "a table name too short, on a put of an empty item"
+    );
+    let x = "AttributeValue(s=x, n=null, b=null, iNT=null, dECIMAL=null, dOUBLE=null, sS=null, \
+             nS=null, bS=null, iNTSET=null, dECIMALSET=null, dOUBLESET=null, m=null, l=null, \
+             nULL=null, bOOL=null)";
     assert_eq!(
         write(serde_json::json!({"bad!name": [{"PutRequest": {"Item": {"pk": {"S": "x"}}}}]})),
-        // The request echoed as JSON, as eu-west-2 answered on 2026-11-13;
-        // us-east-1 still echoed the Java model.
         one(&format!(
-            "Value '{{\"bad!name\":[{{\"PutRequest\":{{\"Item\":{{\"pk\":{{\"S\":\"x\"}}}}}}}}]}}' \
-             at 'requestItems' failed to satisfy constraint: {MAP_KEYS}"
+            "Value '{{bad!name=[WriteRequest(putRequest=PutRequest(item={{pk={x}}}, \
+             workloadProfileName=null), deleteRequest=null)]}}' at 'requestItems' failed to \
+             satisfy constraint: {MAP_KEYS}"
         )),
         "a malformed table name on a put"
     );
     assert_eq!(
         write(serde_json::json!({"ab": [{"DeleteRequest": {"Key": {"pk": {"S": "x"}}}}]})),
         one(&format!(
-            "Value '{{\"ab\":[{{\"DeleteRequest\":{{\"Key\":{{\"pk\":{{\"S\":\"x\"}}}}}}}}]}}' \
-             at 'requestItems' failed to satisfy constraint: {MAP_KEYS}"
+            "Value '{{ab=[WriteRequest(putRequest=null, deleteRequest=DeleteRequest(key={{pk={x}}}, \
+             workloadProfileName=null))]}}' at 'requestItems' failed to satisfy constraint: \
+             {MAP_KEYS}"
         )),
         "a table name too short, on a delete"
+    );
+    // The whole map is echoed, tables in order of name.
+    assert_eq!(
+        write(serde_json::json!({
+            "bad!name": [{"PutRequest": {"Item": {}}}],
+            "TestTable": [{"PutRequest": {"Item": {}}}, {"PutRequest": {"Item": {}}}]
+        })),
+        one(&format!(
+            "Value '{{TestTable=[WriteRequest(putRequest=PutRequest(item={{}}, \
+             workloadProfileName=null), deleteRequest=null), \
+             WriteRequest(putRequest=PutRequest(item={{}}, workloadProfileName=null), \
+             deleteRequest=null)], bad!name=[WriteRequest(putRequest=PutRequest(item={{}}, \
+             workloadProfileName=null), deleteRequest=null)]}}' at 'requestItems' failed to \
+             satisfy constraint: {MAP_KEYS}"
+        )),
+        "two tables, one malformed"
+    );
+
+    // An empty RequestItems is refused in the words of a missing one, with no
+    // envelope (captured eu-west-2, 2026-11-29).
+    assert_eq!(
+        write(serde_json::json!({})),
+        "The requestItems parameter is required for BatchWriteItem",
+        "an empty RequestItems"
     );
 
     assert_eq!(

@@ -207,6 +207,24 @@ The crate moves to `dynoxide-rs` 5.0.0: see Breaking (Rust API).
   a list or a map, or among another action's values, is still matched as it
   is spelt, which is not captured.
 
+- **BatchWriteItem with an empty `RequestItems` is refused as a missing one
+  again.** It answers `The requestItems parameter is required for
+  BatchWriteItem`, as DynamoDB did in eu-west-2 on 29 November 2026. 1.7.0
+  moved it to BatchGetItem's answer, `Value at 'RequestItems' failed to
+  satisfy constraint: Member must have length greater than or equal to 1`,
+  which eu-west-2 gave on 11 and 12 November. DynamoDB has given both, and
+  Dynoxide follows eu-west-2's latest. BatchGetItem is unchanged.
+- **BatchWriteItem echoes the request in its Java form for a table name that
+  breaks its constraints.** When that is the request's only fault the message
+  now reads `Value '{ab=[WriteRequest(putRequest=PutRequest(item={},
+  workloadProfileName=null), deleteRequest=null)]}' at 'requestItems' failed
+  to satisfy constraint: Map keys must satisfy constraint: ...`, as DynamoDB
+  answered in eu-west-2 on 29 November 2026. 1.7.0 echoed the request as
+  JSON, which eu-west-2 did on 12 and 13 November. Beside a
+  `ReturnConsumedCapacity` or `ReturnItemCollectionMetrics` outside its enum
+  the echo is still JSON, the last answer captured for that shape.
+  BatchGetItem's echo is JSON throughout.
+
 ### Changed
 
 #### Breaking (Rust API)

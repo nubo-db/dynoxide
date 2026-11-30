@@ -59,38 +59,52 @@ fn message(err: DynoxideError) -> String {
     }
 }
 
-/// BatchWriteItem echoes the whole RequestItems map as JSON when a table name
-/// breaks its constraints. One item of 200,000 small attributes is about 3 MB
-/// of request and as much echo.
+/// BatchWriteItem echoes the whole RequestItems map when a table name breaks
+/// its constraints: in the Java model's form when that is the only fault, and
+/// as JSON beside an enum fault. One item of 200,000 small attributes is about
+/// 3 MB of request, as much echo as JSON and about 40 MB in the Java form.
 #[test]
 fn a_batch_write_echo_is_bounded() {
     let db = Database::memory().unwrap();
-    let item: HashMap<String, AttributeValue> = (0..200_000)
-        .map(|i| (format!("a{i}"), AttributeValue::N("1".to_string())))
-        .collect();
-    let mut request_items = HashMap::new();
-    request_items.insert(
-        "a!".to_string(),
-        vec![WriteRequest {
-            put_request: Some(PutRequest { item }),
-            delete_request: None,
-        }],
-    );
-    let err = db
-        .batch_write_item(BatchWriteItemRequest {
-            request_items,
-            ..Default::default()
-        })
-        .unwrap_err();
-    let message = message(err);
-    assert!(
-        message.starts_with(
-            "1 validation error detected: Value '{\"a!\":[{\"PutRequest\":{\"Item\":{"
+    let refusal = |return_consumed_capacity: Option<&str>| {
+        let item: HashMap<String, AttributeValue> = (0..200_000)
+            .map(|i| (format!("a{i}"), AttributeValue::N("1".to_string())))
+            .collect();
+        let mut request_items = HashMap::new();
+        request_items.insert(
+            "a!".to_string(),
+            vec![WriteRequest {
+                put_request: Some(PutRequest { item }),
+                delete_request: None,
+            }],
+        );
+        let err = db
+            .batch_write_item(BatchWriteItemRequest {
+                request_items,
+                return_consumed_capacity: return_consumed_capacity.map(str::to_string),
+                ..Default::default()
+            })
+            .unwrap_err();
+        message(err)
+    };
+    for (return_consumed_capacity, start) in [
+        (
+            None,
+            "1 validation error detected: Value '{a!=[WriteRequest(putRequest=PutRequest(item={",
         ),
-        "unexpected message start: {}",
-        &message[..message.len().min(200)]
-    );
-    assert_cut(&message);
+        (
+            Some("BOGUS"),
+            "2 validation errors detected: Value '{\"a!\":[{\"PutRequest\":{\"Item\":{",
+        ),
+    ] {
+        let message = refusal(return_consumed_capacity);
+        assert!(
+            message.starts_with(start),
+            "unexpected message start: {}",
+            &message[..message.len().min(200)]
+        );
+        assert_cut(&message);
+    }
 }
 
 /// BatchExecuteStatement echoes the statement list when it holds more than 25.

@@ -1476,9 +1476,10 @@ async fn update_table_backfill_include_projection_stores_exact_item() {
 }
 
 /// UpdateTable still accepts a new vector index whose projection is INCLUDE
-/// with no NonKeyAttributes, where CreateTable now refuses one. Unpinned:
-/// DynamoDB's answer was captured for CreateTable alone, so this records what
-/// Dynoxide does until UpdateTable's is captured too.
+/// with no NonKeyAttributes, where CreateTable now refuses one. DynamoDB's
+/// answer was captured for CreateTable alone, so UpdateTable's is left as it
+/// was. This guards that: the CreateTable check must not reach UpdateTable
+/// until its own answer is captured.
 #[tokio::test(flavor = "current_thread")]
 async fn update_table_still_accepts_an_include_projection_without_non_key_attributes() {
     let storage = Storage::memory().unwrap();

@@ -5,7 +5,8 @@
 //! The comparator messages were captured in every DynamoDB region that
 //! answered on 21 November 2026, and the rest in eu-west-2 on 29 November
 //! 2026. The one exception is what a search with a comparison answers on a
-//! missing table, which is inferred and says so on its test.
+//! missing table, which was not captured and is kept as it was before the two
+//! comparator messages.
 
 #![cfg(feature = "http-server")]
 
@@ -198,13 +199,12 @@ async fn search_vectors_words_a_comparator_by_the_element_it_is_used_on() {
     );
 }
 
-/// On a table that doesn't exist, a range comparison is held for the index and
-/// the missing table is reported, while `<>` keeps the generic message it
-/// always had. The first is inferred, not captured: the two specific messages
-/// need the index, so DynamoDB can't be refusing `<` before it has looked the
-/// table up. No capture pairs either comparison with a missing table.
+/// On a table that doesn't exist every comparison keeps the generic message,
+/// ahead of the missing table, as it did before the two specific messages.
+/// The specific wording needs an index to read, and nothing was captured for
+/// a search with a comparison on a missing table.
 #[tokio::test]
-async fn search_vectors_on_a_missing_table_holds_a_range_comparison_for_the_index() {
+async fn search_vectors_on_a_missing_table_keeps_the_generic_comparator_message() {
     let url = start().await;
     let search = |expression: &str| {
         json!({
@@ -214,20 +214,16 @@ async fn search_vectors_on_a_missing_table_holds_a_range_comparison_for_the_inde
             "ExpressionAttributeValues": {":v": {"S": "x"}}
         })
     };
-    assert_eq!(
-        refusal(&url, "SearchVectors", search("tenant < :v")).await,
-        (
-            "ResourceNotFoundException".to_string(),
-            "Requested resource not found".to_string()
-        )
-    );
-    assert_eq!(
-        refusal(&url, "SearchVectors", search("category <> :v")).await,
-        validation(
-            "Invalid SearchConditionExpression: Invalid comparator used in \
-             SearchConditionExpression"
-        )
-    );
+    for expression in ["tenant < :v", "category <> :v"] {
+        assert_eq!(
+            refusal(&url, "SearchVectors", search(expression)).await,
+            validation(
+                "Invalid SearchConditionExpression: Invalid comparator used in \
+                 SearchConditionExpression"
+            ),
+            "{expression}"
+        );
+    }
 }
 
 #[tokio::test]

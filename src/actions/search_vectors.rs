@@ -582,10 +582,10 @@ fn invalid_search_vector() -> DynoxideError {
 /// or an INLINE_FILTER element when first captured (eu-west-2, 2026-08-11) and
 /// has since replaced it for the two cases [`specific_comparison_error`]
 /// words. The remaining disallowed shapes (OR, NOT, BETWEEN, IN, functions,
-/// operand pairings without a path and a value, `<>` away from the HASH
-/// element, and a range operator on a Number INLINE_FILTER element or on an
-/// attribute outside the SearchSchema) are uncaptured and keep this
-/// rejection.
+/// operand pairings other than an attribute followed by a value, `<>` away
+/// from the HASH element, and a range operator on a Number INLINE_FILTER
+/// element or on an attribute outside the SearchSchema) are uncaptured and
+/// keep this rejection.
 fn invalid_comparator() -> DynoxideError {
     DynoxideError::ValidationException(
         "Invalid SearchConditionExpression: Invalid comparator used in SearchConditionExpression"
@@ -602,9 +602,11 @@ struct OtherComparison {
     op: CompOp,
 }
 
-/// `left <op> right` as an [`OtherComparison`]: the operator is not `=`, one
-/// side is a top-level attribute and the other a value, and both resolve.
-/// `None` for every other comparison.
+/// `left <op> right` as an [`OtherComparison`]: the operator is not `=`, the
+/// left side is a top-level attribute and the right a value, and both
+/// resolve. `None` for every other comparison, one written value first
+/// (`:t < tenant`) included: both captures had the attribute on the left, and
+/// nothing says how DynamoDB words the operator of one written the other way.
 fn other_comparison(
     left: &Operand,
     op: &CompOp,
@@ -614,11 +616,8 @@ fn other_comparison(
     if *op == CompOp::Eq {
         return None;
     }
-    let (path, value_ref) = match (left, right) {
-        (Operand::Path(p), Operand::ValueRef(v)) | (Operand::ValueRef(v), Operand::Path(p)) => {
-            (p, v)
-        }
-        _ => return None,
+    let (Operand::Path(path), Operand::ValueRef(value_ref)) = (left, right) else {
+        return None;
     };
     let [PathElement::Attribute(name)] = path.as_slice() else {
         return None;
@@ -631,22 +630,78 @@ fn other_comparison(
     })
 }
 
-/// Every [`OtherComparison`] among the conjuncts of `expr`, in the order they
-/// are written. It refuses nothing: [`collect_equalities`] does that.
-fn collect_other_comparisons(
-    expr: &ConditionExpr,
-    tracker: &expressions::TrackedExpressionAttributes,
-    others: &mut Vec<OtherComparison>,
-) {
-    match expr {
-        ConditionExpr::And(left, right) => {
-            collect_other_comparisons(left, tracker, others);
-            collect_other_comparisons(right, tracker, others);
+/// What a SearchConditionExpression's comparisons are, read before any of
+/// them is refused, to decide whether those that are not `=` can be held for
+/// the index. See [`ComparisonSurvey::may_hold`].
+struct ComparisonSurvey {
+    /// The comparisons that are not `=`, in the order they are written.
+    others: Vec<OtherComparison>,
+    /// The top-level attribute of every `=` comparison that names one, with
+    /// its operands either way round and whatever the path below it.
+    equality_attrs: Vec<String>,
+    /// Whether the expression is comparisons joined by AND and nothing else,
+    /// each one that is not `=` being an [`OtherComparison`].
+    plain: bool,
+}
+
+impl ComparisonSurvey {
+    fn of(expr: &ConditionExpr, tracker: &expressions::TrackedExpressionAttributes) -> Self {
+        let mut survey = Self {
+            others: Vec::new(),
+            equality_attrs: Vec::new(),
+            plain: true,
+        };
+        survey.read(expr, tracker);
+        survey
+    }
+
+    fn read(&mut self, expr: &ConditionExpr, tracker: &expressions::TrackedExpressionAttributes) {
+        match expr {
+            ConditionExpr::And(left, right) => {
+                self.read(left, tracker);
+                self.read(right, tracker);
+            }
+            ConditionExpr::Comparison {
+                left,
+                op: CompOp::Eq,
+                right,
+            } => {
+                for operand in [left, right] {
+                    if let Operand::Path(path) = operand
+                        && let Some(PathElement::Attribute(name)) = path.first()
+                        && let Ok(attr) = tracker.resolve_name(name)
+                    {
+                        self.equality_attrs.push(attr);
+                    }
+                }
+            }
+            ConditionExpr::Comparison { left, op, right } => {
+                match other_comparison(left, op, right, tracker) {
+                    Some(other) => self.others.push(other),
+                    None => self.plain = false,
+                }
+            }
+            _ => self.plain = false,
         }
-        ConditionExpr::Comparison { left, op, right } => {
-            others.extend(other_comparison(left, op, right, tracker));
-        }
-        _ => {}
+    }
+
+    /// Whether the expression is one of the shapes the two specific messages
+    /// are extended to, whatever the index: it has a comparison that is not
+    /// `=`, it is otherwise plain, and no attribute carries both `=` and
+    /// another operator. Any other expression is refused as it always was.
+    ///
+    /// The captured requests were `tenant < :t` and `tenant = :t AND
+    /// category < :c`. Nothing was captured for an expression that also holds
+    /// an OR, a NOT, a function or a comparison written value first, nor for
+    /// one that puts `=` and a second operator on one attribute, so none of
+    /// those is taken to earn a specific message.
+    fn may_hold(&self) -> bool {
+        self.plain
+            && !self.others.is_empty()
+            && !self
+                .others
+                .iter()
+                .any(|other| self.equality_attrs.contains(&other.attr))
     }
 }
 
@@ -667,24 +722,30 @@ fn range_operator(op: &CompOp) -> Option<&'static str> {
 ///
 /// Two requests were captured, in every region that answered on 2026-11-21:
 ///
-/// - `tenant < :t`, `tenant` being the HASH element: the HASH attribute must
-///   use `=`. It was reported ahead of the missing-HASH-condition message.
+/// - `tenant < :t`, `tenant` being the HASH element, declared S: the HASH
+///   attribute must use `=`. It was reported ahead of the
+///   missing-HASH-condition message.
 /// - `tenant = :t AND category < :c`, `category` being an INLINE_FILTER
 ///   element declared S and `:c` a string: the operator is allowed only on
 ///   Number attributes, with the operator, the attribute and its type.
 ///
-/// Everything wider is extended from those two and uncaptured:
+/// Everything wider is inferred from those two, not captured:
 ///
-/// - The HASH wording for the other operators (`<=`, `>`, `>=`, `<>`). The
-///   message itself says the attribute must use `=`.
+/// - The HASH wording for the other operators (`<=`, `>`, `>=`, `<>`), and
+///   for a HASH element declared N. The message itself says the attribute
+///   must use `=`.
 /// - The Number wording for the other range operators, for an element
 ///   declared B, and for an operand that is not a string. The type it reports
 ///   is the declared one. The capture had a string on both sides, so it can't
 ///   tell the declared type from the operand's.
+/// - The Number wording with no `=` on the HASH element beside it (a bare
+///   `category < :c`), where it is reported ahead of the
+///   missing-HASH-condition message, and on an index with no HASH element.
+/// - The same comparison beside further `=` conditions.
 /// - Which comparison is worded when there are several. One on the HASH
-///   element comes first, then the first written that earns the Number
-///   wording, so the answer doesn't depend on where a comparison that earns
-///   neither sits among the conjuncts.
+///   element comes first. Failing that it is the first written that earns the
+///   Number wording, so of two that both earn it, swapping them changes which
+///   is named.
 fn specific_comparison_error(
     others: &[OtherComparison],
     vix: &crate::types::VectorIndex,
@@ -722,37 +783,29 @@ fn specific_comparison_error(
 
 /// Whether the comparisons that are not `=` are held until the index has been
 /// resolved, instead of being refused with [`invalid_comparator`] during the
-/// restriction pass, ahead of the table lookup.
+/// restriction pass, ahead of the table lookup. `vix` is the index the search
+/// names, read early for this decision.
 ///
 /// The two specific messages name the index's HASH attribute or an attribute's
 /// declared type, so DynamoDB can't raise them before it has the index. An
-/// expression that earns one is therefore held, and the checks made on the way
-/// to the index (a nested or repeated `=` condition, an unused name or value,
-/// the table, the index, its build window, the vector's dimension) are
-/// reported first. That order is inferred from what the messages need. No
+/// expression that earns one is therefore held, and a fault the handler checks
+/// on its way to the index is reported first: a fault in an `=` condition
+/// written after it, a nested or repeated `=` condition, an unused name or
+/// value, a faulty ProjectionExpression, the index's build window and the
+/// vector's dimension. That order is inferred from what the messages need. No
 /// capture pairs one of these comparisons with a second fault.
 ///
-/// An expression that earns neither message is not held: it is refused where
-/// it always was, so what it answers beside a second fault is unchanged.
-///
-/// With no index to read, because the table or the index is missing, nothing
-/// says which message a comparison would have earned. A range operator is
-/// held then, and the missing table or index reported, since both captures
-/// show DynamoDB no longer refusing `<` before it knows the index. `<>` has no
-/// such capture and keeps the earlier refusal.
+/// Everything else is refused where it always was, so its answer is
+/// unchanged: an expression that earns neither message, one
+/// [`ComparisonSurvey::may_hold`] rules out, and any search whose table or
+/// index can't be read, since with no index nothing says which message a
+/// comparison would have earned.
 fn holds_other_comparisons(
-    others: &[OtherComparison],
-    index: Option<(
-        &crate::types::VectorIndex,
-        &[crate::types::AttributeDefinition],
-    )>,
+    survey: &ComparisonSurvey,
+    vix: &crate::types::VectorIndex,
+    attr_defs: &[crate::types::AttributeDefinition],
 ) -> bool {
-    match index {
-        Some((vix, attr_defs)) => specific_comparison_error(others, vix, attr_defs).is_some(),
-        None => others
-            .iter()
-            .any(|other| range_operator(&other.op).is_some()),
-    }
+    survey.may_hold() && specific_comparison_error(&survey.others, vix, attr_defs).is_some()
 }
 
 /// One `attribute = :value` conjunct of a SearchConditionExpression.
@@ -772,10 +825,11 @@ struct EqualityPair {
 /// reference. Collects the equality pairs and every referenced top-level
 /// attribute name.
 ///
-/// With `hold_others` set, an [`OtherComparison`] is passed over here and
-/// left for [`specific_comparison_error`] to word once the index is resolved
-/// (see [`holds_other_comparisons`]). Without it, and for every other
-/// disallowed shape either way, the refusal is made here.
+/// With `hold_others` set, a comparison that is not `=` is passed over here
+/// and left for [`specific_comparison_error`] to word once the index is
+/// resolved (see [`holds_other_comparisons`], which holds only an expression
+/// whose every such comparison is an [`OtherComparison`]). Without it, and
+/// for every other disallowed shape either way, the refusal is made here.
 fn collect_equalities(
     expr: &ConditionExpr,
     tracker: &expressions::TrackedExpressionAttributes,
@@ -791,7 +845,7 @@ fn collect_equalities(
         }
         ConditionExpr::Comparison { left, op, right } => {
             if *op != CompOp::Eq {
-                return if hold_others && other_comparison(left, op, right, tracker).is_some() {
+                return if hold_others {
                     Ok(())
                 } else {
                     Err(invalid_comparator())
@@ -1066,11 +1120,11 @@ pub async fn execute<S: StorageBackend>(
 
     let mut pairs: Vec<EqualityPair> = Vec::new();
     let mut referenced_attrs: Vec<String> = Vec::new();
-    let mut other_comparisons: Vec<OtherComparison> = Vec::new();
-    // Whether those comparisons are held for the index, and the table's
-    // metadata when deciding it meant reading it. The read refuses nothing: a
-    // missing table is still reported by the lookup below, in its own place.
-    let mut hold_others = false;
+    // The comparisons that are not `=`, when they are held for the index, and
+    // the table's metadata when deciding that meant reading it. The read
+    // refuses nothing: a missing table is still reported by the lookup below,
+    // in its own place.
+    let mut held_comparisons: Vec<OtherComparison> = Vec::new();
     let mut early_meta: Option<crate::storage::TableMetadata> = None;
     let condition = match request.search_condition_expression.as_deref() {
         Some("") => {
@@ -1098,18 +1152,17 @@ pub async fn execute<S: StorageBackend>(
                     "Invalid SearchConditionExpression: {e}"
                 ))
             })?;
-            collect_other_comparisons(&parsed, &tracker, &mut other_comparisons);
-            if !other_comparisons.is_empty() {
+            let survey = ComparisonSurvey::of(&parsed, &tracker);
+            let mut hold_others = false;
+            if survey.may_hold() {
                 early_meta = storage.get_table_metadata(&request.table_name).await?;
-                let (vixs, attr_defs) = match &early_meta {
-                    Some(meta) => (parse_vector_defs(meta)?, parse_attr_defs(meta)?),
-                    None => (Vec::new(), Vec::new()),
-                };
-                let index = vixs
-                    .iter()
-                    .find(|v| v.index_name == request.index_name)
-                    .map(|vix| (vix, attr_defs.as_slice()));
-                hold_others = holds_other_comparisons(&other_comparisons, index);
+                if let Some(meta) = &early_meta {
+                    let vixs = parse_vector_defs(meta)?;
+                    if let Some(vix) = vixs.iter().find(|v| v.index_name == request.index_name) {
+                        hold_others =
+                            holds_other_comparisons(&survey, vix, &parse_attr_defs(meta)?);
+                    }
+                }
             }
             collect_equalities(
                 &parsed,
@@ -1118,6 +1171,9 @@ pub async fn execute<S: StorageBackend>(
                 &mut referenced_attrs,
                 hold_others,
             )?;
+            if hold_others {
+                held_comparisons = survey.others;
+            }
             Some(parsed)
         }
         None => None,
@@ -1221,15 +1277,22 @@ pub async fn execute<S: StorageBackend>(
     }
 
     // The comparisons held by the restriction pass, worded by the attribute's
-    // place in the SearchSchema, ahead of the other SearchSchema checks. The
-    // order against the checks above is inferred, not captured: see
-    // `holds_other_comparisons`. A held comparison always ends the request
-    // here. The generic message is for one held with no index to read that
-    // then earns neither specific message.
-    if hold_others {
+    // place in the SearchSchema. The order against the checks above is
+    // inferred, not captured: see `holds_other_comparisons`. So is most of the
+    // order against the SearchSchema checks below. One thing was captured: the
+    // HASH wording is reported ahead of the missing-HASH-condition message.
+    // That the Number wording also comes ahead of it, and that either comes
+    // ahead of an attribute outside the SearchSchema, a HASH value of the
+    // wrong type and an empty HASH value, is inferred. The comparator message
+    // these requests used to get was refused ahead of all of those too.
+    //
+    // A held comparison always ends the request here. It was held because it
+    // earns a specific message under this same index, so the generic message
+    // is a fallback that isn't expected to be reached.
+    if !held_comparisons.is_empty() {
         let attr_defs = parse_attr_defs(&meta)?;
         return Err(
-            specific_comparison_error(&other_comparisons, vix, &attr_defs)
+            specific_comparison_error(&held_comparisons, vix, &attr_defs)
                 .unwrap_or_else(invalid_comparator),
         );
     }

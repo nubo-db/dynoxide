@@ -192,13 +192,13 @@ fn a_table_with_a_vector_index_is_described_without_it() {
     assert_eq!(delete(&db, "Vectored"), as_captured("Vectored", &before));
 }
 
-/// Not observed: a table that is not one of the captured shapes. The six
-/// members are left out of its description too, as an extension of the
-/// captures, and the members no capture covers (a provisioned table's
-/// throughput, the stream, the encryption, the table class) are answered as
-/// they were before.
+/// A provisioned table with a stream and the infrequent access class: the
+/// six members are left out, and its throughput, stream and class are
+/// answered as DescribeTable gives them (eu-west-2 and us-west-2, 30 November
+/// 2026, for a provisioned table and for an on-demand one with a stream and
+/// the class). Keeping the encryption member is by extension.
 #[test]
-fn a_provisioned_table_with_a_stream_keeps_the_members_no_capture_covers() {
+fn a_provisioned_table_with_a_stream_keeps_its_throughput_stream_and_class() {
     let db = Database::memory().unwrap();
     create(
         &db,

@@ -60,8 +60,12 @@ Conformance fixes ship as patch releases (minor releases up to 1.8.0), so behavi
     the table past 100 projected attributes across its indexes;
   - UpdateTable naming the same attribute twice in `AttributeDefinitions`;
   - CreateTable with more than 100 projected attributes across its indexes,
-    or with a key attribute name longer than 255 characters;
-  - TagResource with a key that starts `aws:`;
+    with a key attribute name longer than 255 characters, with a
+    `StreamViewType` or an `SSEType` outside its enum, with `SSEType`
+    `AES256` or with an `SSEType` and `Enabled` false, or with `Tags`
+    TagResource would refuse;
+  - TagResource with a key that starts `aws:` in any case, or with a key sent
+    twice;
   - UpdateTimeToLive with an attribute name longer than 255 characters;
   - UpdateTimeToLive that would change nothing (`TimeToLive is already
     enabled` or `TimeToLive is already disabled`), or that disables time to
@@ -69,14 +73,20 @@ Conformance fixes ship as patch releases (minor releases up to 1.8.0), so behavi
 - **Error codes and messages change.** UpdateTable deleting or updating a
   global secondary index the table doesn't have answers
   `ResourceNotFoundException` naming the index and the table. The Update used
-  to answer `ValidationException`. Four `ValidationException` messages are
-  reworded: CreateTable's for a table class DynamoDB doesn't have, CreateTable's
-  for a request with no billing mode, no throughput and a fault checked after
-  the throughput, such as a key the definitions don't have, which now reports
-  the missing throughput, UpdateTimeToLive's for a second attribute, and
-  TagResource's for a request naming more than 50 keys. UpdateTimeToLive
-  names a member left out of `TimeToLiveSpecification`, and reports an
-  over-long attribute name ahead of a missing table or a second attribute.
+  to answer `ValidationException`. Five `ValidationException` messages are
+  reworded: CreateTable's and UpdateTable's for a table class DynamoDB
+  doesn't have, CreateTable's for a request with no billing mode, no
+  throughput and a fault checked after the throughput, such as a key the
+  definitions don't have, which now reports the missing throughput,
+  UpdateTimeToLive's for a second attribute, and the one TagResource and
+  CreateTable give for more than 50 tags, on a request or on the table.
+  TagResource checks a request's tags before it looks the table up, and its
+  `ResourceNotFoundException` says `ResourceArn` where it said `ResourcArn`.
+  UpdateTable's table class is checked before the table is looked up.
+  UpdateTimeToLive names a member left out of `TimeToLiveSpecification`, and
+  reports an over-long attribute name ahead of a missing table or a second
+  attribute. CreateTable reports a disabled stream's `StreamViewType` outside
+  its enum as such.
 - **Answers change shape.** DeleteTable's `TableDescription` has no
   `AttributeDefinitions`, `KeySchema`, `CreationDateTime`,
   `GlobalSecondaryIndexes`, `LocalSecondaryIndexes` or `VectorIndexes` member.

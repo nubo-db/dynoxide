@@ -1424,29 +1424,34 @@ The crate moves to `dynoxide-rs` 5.0.0: see Breaking (Rust API).
   Not built yet: real delays in seconds for the states above, a time limit
   that ends a state nobody asks about, and index reads that lag behind
   writes.
-- **TagResource refuses a key that starts `aws:`, and words its refusal of
-  more than 50 tags in a request as DynamoDB does.** A key with the reserved
-  prefix used to be accepted. It now gets `ValidationException` with `Tag Key
-  cannot be prefixed with aws:, Key: <key>`. A request naming 51 keys was
-  already refused, with `One or more parameter values were invalid: Too many
-  tags: tag limit is 50`. It now gets `Number of Tags exceed the current limit
-  for the provided ResourceArn`. Neither request applies any of its tags.
-  eu-west-2 answered both ways on 29 November 2026, to a request of 51
-  different keys and to one whose first key was `aws:owner`, each sent to a
-  table that exists. Beyond those two captures:
-  - The 50 are counted in distinct keys, by inference. A request that repeats
-    a key and names 50 different ones is accepted, as it was before.
-  - The prefix is matched in lower case, which is the only case that was sent.
-  - A request with a fault that was already reported still reports that
-    fault: a key or value of the wrong length, a table that doesn't exist, or
-    a table that would hold more than 50 tags once the request's were merged
-    into it, which keeps the old message. DynamoDB's choice between each of
-    those and the two refusals above wasn't captured.
-  - A request with more than 50 keys and a reserved one among them reports
-    the count, and one with two reserved keys names the first. Neither order
-    was captured.
-  - Tags sent with CreateTable aren't checked for either rule, which wasn't
-    captured.
+- **TagResource refuses a reserved or repeated key, and words its refusal of
+  more than 50 tags as DynamoDB does.** These used to be accepted, and none of
+  the refused requests applies any of its tags:
+  - A key that starts `aws:`, in any case, gets `ValidationException` with
+    `Tag Key cannot be prefixed with aws:, Key: <key>`, the key as it was
+    sent.
+  - A key sent twice, with the same value or another, gets `Duplicate Tag
+    Keys provided as input: Duplicate Tag Key found <key>`.
+
+  The tags are read in the order they were sent, and the first that is
+  reserved or repeats an earlier key is the one reported. Either comes ahead
+  of the count, so 51 keys with one of them sent again get the repeat.
+
+  A request naming 51 keys, and one that would take the table past 50 tags,
+  were already refused, with `One or more parameter values were invalid: Too
+  many tags: tag limit is 50`. Both now get `Number of Tags exceed the current
+  limit for the provided ResourceArn`. A key the table already holds counts
+  once, so a table holding 30 takes 30 of which 10 it holds, and a table
+  holding 50 takes an overwrite. The reserved key, the repeat and the count of
+  the request are checked before the table is looked up, and a table that
+  doesn't exist is reported after them, as `Requested resource not found:
+  ResourceArn: <arn> not found`. It used to say `ResourcArn`.
+
+  All as eu-west-2 and us-west-2 answered on 30 November 2026, after
+  eu-west-2 had answered the reserved key and the 51 keys on 29 November.
+  Not captured: a key or value of the wrong length is still reported ahead of
+  all of these, and a reserved key ahead of a table that would hold more than
+  50.
 - **UpdateTimeToLive refuses an attribute name longer than 255 characters.**
   A name of any length used to be accepted. One of 256 characters now gets
   `1 validation error detected: Value '<name>' at
@@ -1493,16 +1498,42 @@ The crate moves to `dynoxide-rs` 5.0.0: see Breaking (Rust API).
   the capture, which was of 256 ASCII characters in a request with no other
   fault:
   - The length is counted in UTF-16 units, as a table name's is.
-  - The length faults are listed with the request's other faults of the `N
-    validation errors detected` kind, such as a `KeyType` DynamoDB doesn't
-    have. That puts them ahead of the faults Dynoxide checks afterwards: a
-    key with no definition, a definition no key uses, a throughput the
-    billing mode can't have, and a `TableClass` DynamoDB doesn't have. A
-    request with an over-long name and one of those reported the other fault
-    before, and reports the length now. DynamoDB's choice wasn't captured.
+  - The length is checked after every other check, a table that already
+    exists included, so a request with an over-long name and another fault
+    reports the other fault, as it did before.
   - A name of 256 characters in an UpdateTable `AttributeDefinitions` list,
     or among an index's `NonKeyAttributes`, is still accepted. Neither was
     captured.
+- **CreateTable refuses a stream view type or an encryption type it doesn't
+  have or doesn't take, and tags TagResource would refuse.** Each of these
+  used to create the table, and is now refused as eu-west-2 and us-west-2
+  answered on 30 November 2026, with no table made:
+  - A `StreamViewType` outside its enum, on an enabled stream or a disabled
+    one, gets `1 validation error detected: Value '<type>' at
+    'streamSpecification.streamViewType' failed to satisfy constraint: Member
+    must satisfy enum value set: [OLD_IMAGE, KEYS_ONLY, NEW_AND_OLD_IMAGES,
+    NEW_IMAGE]`. On a disabled stream it used to get `Table is being created
+    with a stream disabled, UpdateViewType should not be specified`, which a
+    view type in the enum still gets.
+  - An `SSEType` outside its enum, whatever `Enabled` says, gets the same
+    kind of message at `sSESpecification.sSEType`, with `[AES256, KMS]`. With
+    both, the two are listed in one `2 validation errors detected` message,
+    the `SSEType` first.
+  - `SSEType` `AES256` gets `One or more parameter values were invalid:
+    SSEType AES256 is not supported`, and an `SSEType` with `Enabled` false
+    gets `One or more parameter values were invalid: SSEType can not be
+    specified if Enabled is false`.
+  - `Tags` with a reserved key, a repeated key or more than 50 keys get the
+    TagResource refusals above. 51 tags used to get `Too many tags: tag limit
+    is 50`.
+
+  These are checked after the table name is looked up, so a request that
+  also names a table that exists, or has a fault an earlier release
+  reported, still reports that: no capture orders them. A stream view type
+  outside the enum is reported ahead of a missing throughput, as it was in
+  the capture. An enabled stream with no view type is still created with
+  `NEW_AND_OLD_IMAGES`, where DynamoDB refuses it with `Table is being
+  created with a stream enabled, UpdateViewType is required`.
 
 ### Changed
 
@@ -1946,12 +1977,13 @@ The next crate release is `dynoxide-rs` 5.0.0.
   and `DeletionProtectionEnabled`. That is what DynamoDB answered for an
   on-demand table with a global and a local secondary index in eu-west-2 and
   us-east-1 on 9 October 2026 and for one with a vector index as well in
-  eu-west-2, and what eu-west-2 answered about the global secondary indexes
-  on 29 November 2026. Leaving the six members out for every other table is
-  an extension of those captures. What DynamoDB answers for a provisioned
-  table, and whether it keeps the stream, encryption, table class and
-  on-demand throughput members, wasn't captured: those are answered as
-  before.
+  eu-west-2. In eu-west-2 and us-west-2 on 30 November 2026 it left the six
+  out for tables with a hash key alone or with a range key, with a local
+  index, a global one or both, on demand and provisioned. A provisioned table
+  keeps its throughput and has no billing summary, and a table with a stream
+  and a table class keeps `LatestStreamArn`, `LatestStreamLabel`,
+  `StreamSpecification` and `TableClassSummary`, as they are answered.
+  Keeping the encryption and on-demand throughput members is by extension.
 - **A DeleteTable that fails part way leaves the table whole.** The table's
   SQLite tables were dropped one statement at a time and its metadata row
   deleted afterwards, so a failure in between left a table that was still
@@ -1969,8 +2001,9 @@ The next crate release is `dynoxide-rs` 5.0.0.
   - A `TableClass` DynamoDB doesn't have answers `Invalid table-class
     parameter provided. Please try again with a valid table-class value:
     [STANDARD, STANDARD_INFREQUENT_ACCESS].` It used to answer with the `1
-    validation error detected` message for an enum, which UpdateTable still
-    gives: DynamoDB's answer there wasn't captured.
+    validation error detected` message for an enum. UpdateTable now answers
+    the same, `standard` and an empty string included, and ahead of a table
+    that doesn't exist, as eu-west-2 and us-west-2 did on 30 November 2026.
   - A request with no `BillingMode` and no `ProvisionedThroughput` that is
     refused for a fault checked after the throughput answers `One or more
     parameter values were invalid: ReadCapacityUnits and WriteCapacityUnits
@@ -1982,11 +2015,11 @@ The next crate release is `dynoxide-rs` 5.0.0.
     which are checked after the throughput when `BillingMode` is
     `PROVISIONED` too. The missing throughput is not reported ahead of a
     `TableClass` DynamoDB doesn't have, a fault in `OnDemandThroughput`, a
-    table that already exists or more than 50 tags: those are checked
-    elsewhere, no capture orders them against it, and each is still the fault
-    reported. Dynoxide still creates the table when the missing throughput is
-    the request's only fault. DynamoDB's answer to such a request wasn't
-    captured: the one request captured had the key schema fault as well.
+    table that already exists or the faults CreateTable now checks after the
+    table lookup. More than 50 tags and a stream view type outside its enum
+    were each reported ahead of it in eu-west-2 and us-west-2 on 30 November
+    2026. Dynoxide still creates the table when the missing throughput is the
+    request's only fault, though DynamoDB refused such a request that day.
 - **`TableClassSummary` carries `LastUpdateDateTime` after a class change.**
   DescribeTable gave `TableClass` alone. Once UpdateTable has changed the
   class it gives the time of the last change as well, as eu-west-2 did on 29

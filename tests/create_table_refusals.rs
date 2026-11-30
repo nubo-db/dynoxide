@@ -417,11 +417,10 @@ fn a_request_built_in_code_reports_the_throughput_fault_first_too() {
     assert!(!exists(&db, "Faulty"));
 }
 
-/// Not observed: a request whose only fault is that it has no billing mode
-/// and no throughput. The one request DynamoDB was sent with neither had a
-/// key schema fault as well, so its refusal doesn't say what DynamoDB does
-/// with this one. Dynoxide takes it, as it did before, and stores the table
-/// as provisioned with no throughput.
+/// A request whose only fault is that it has no billing mode and no
+/// throughput. DynamoDB refuses it with the missing throughput (eu-west-2 and
+/// us-west-2, 30 November 2026). Dynoxide still takes it, as it did before,
+/// and stores the table as provisioned with no throughput.
 #[test]
 fn a_request_in_order_apart_from_its_missing_throughput_is_still_taken() {
     let db = Database::memory().unwrap();

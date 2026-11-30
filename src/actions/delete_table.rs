@@ -272,16 +272,20 @@ pub async fn execute<S: StorageBackend>(
     // without those members.
     let described = super::pending_changes::strict_timing().then(|| desc.clone());
     // DynamoDB describes the table it is deleting with its name, id, ARN and
-    // status, zero counts, its throughput, both billing summaries and
+    // status, zero counts, its throughput, its billing summary and
     // `DeletionProtectionEnabled`, and with none of the members cleared here.
     // That is what it answered for an on-demand table with a global and a
     // local secondary index (eu-west-2 and us-east-1, 9 October 2026), for
-    // one that had a vector index as well (eu-west-2, filed 10 October 2026)
-    // and, for the global secondary indexes, on 29 November 2026 in
-    // eu-west-2. Leaving them out for every other table is an extension of
-    // that. What it answers for a provisioned table, and whether it keeps the
-    // stream, encryption, table class and on-demand throughput members,
-    // wasn't captured: those are answered as they were.
+    // one that had a vector index as well (eu-west-2, filed 10 October 2026),
+    // and for tables keyed on a hash key alone or with a range key, with a
+    // local index, a global one or both, on demand and provisioned
+    // (eu-west-2 and us-west-2, 30 November 2026). A provisioned table has
+    // its own throughput and no billing summary, and a table with a stream
+    // and the infrequent access class keeps `LatestStreamArn`,
+    // `LatestStreamLabel`, `StreamSpecification` and `TableClassSummary`, as
+    // DescribeTable reports them. Leaving the members out of a vector index's
+    // table without the other indexes, and keeping the encryption and
+    // on-demand throughput members, are extensions of those captures.
     desc.key_schema = Vec::new();
     desc.attribute_definitions = Vec::new();
     desc.creation_date_time = None;

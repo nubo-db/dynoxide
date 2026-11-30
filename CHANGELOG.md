@@ -1388,6 +1388,12 @@ The crate moves to `dynoxide-rs` 5.0.0: see Breaking (Rust API).
   matched in lower case, which is the only case that was sent. A request that
   takes a table past 50 tags in total keeps its old message, and tags sent
   with CreateTable aren't checked for either rule: neither was captured.
+- **UpdateTimeToLive refuses an attribute name longer than 255 characters.**
+  A name of any length used to be accepted. One of 256 characters now gets
+  `1 validation error detected: Value '<name>' at
+  'timeToLiveSpecification.attributeName' failed to satisfy constraint: Member
+  must have length less than or equal to 255` and leaves time to live as it
+  was, as eu-west-2 answered on 29 November 2026. A name of 255 is accepted.
 
 ### Changed
 
@@ -1807,6 +1813,12 @@ The next crate release is `dynoxide-rs` 5.0.0.
   It listed them, each still `ACTIVE`, beside a `TableStatus` of `DELETING`.
   `TableDescription` now has no `GlobalSecondaryIndexes` member, as eu-west-2
   answered on 29 November 2026. The rest of the description is unchanged.
+- **UpdateTimeToLive names the attribute time to live is already on.**
+  Enabling it on a second attribute answered `TimeToLive is already enabled
+  with a different attribute name`. It now answers `TimeToLive is active on a
+  different AttributeName: current AttributeName is <attribute>`, as eu-west-2
+  did on 29 November 2026. It is still a `ValidationException`, and time to
+  live stays on the first attribute.
 - **An `EXISTS(SELECT ...)` statement works in ExecuteTransaction.** Every one
   was refused with `EXISTS can only be used in ExecuteTransaction write
   requests.` A statement such as `EXISTS(SELECT * FROM "t" WHERE pk = ? AND sk

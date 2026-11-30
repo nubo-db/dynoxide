@@ -61,7 +61,8 @@ Conformance fixes ship as patch releases (minor releases up to 1.8.0), so behavi
   - UpdateTable naming the same attribute twice in `AttributeDefinitions`;
   - CreateTable with more than 100 projected attributes across its indexes;
   - TagResource with more than 50 tags in one request, or with a key that
-    starts `aws:`.
+    starts `aws:`;
+  - UpdateTimeToLive with an attribute name longer than 255 characters.
 - **Error codes and messages change.** UpdateTable deleting or updating a
   global secondary index the table doesn't have answers
   `ResourceNotFoundException` naming the index and the table. The Update used

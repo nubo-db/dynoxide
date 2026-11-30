@@ -24,6 +24,9 @@ pub struct UpdateTimeToLiveResponse {
     pub time_to_live_specification: TimeToLiveSpecification,
 }
 
+/// The longest attribute name time to live can be enabled on.
+const MAX_ATTRIBUTE_NAME_LENGTH: usize = 255;
+
 pub async fn execute<S: StorageBackend>(
     storage: &S,
     request: UpdateTimeToLiveRequest,
@@ -42,6 +45,17 @@ pub async fn execute<S: StorageBackend>(
         ));
     }
 
+    // Nor can it be longer than 255, counted as a table name's length is, and
+    // the refusal echoes it (eu-west-2, 29 November 2026).
+    let attribute_name = &request.time_to_live_specification.attribute_name;
+    if crate::validation::length_in_utf16_units(attribute_name) > MAX_ATTRIBUTE_NAME_LENGTH {
+        return Err(DynoxideError::ValidationException(format!(
+            "1 validation error detected: Value '{attribute_name}' at \
+             'timeToLiveSpecification.attributeName' failed to satisfy constraint: Member must \
+             have length less than or equal to {MAX_ATTRIBUTE_NAME_LENGTH}"
+        )));
+    }
+
     // Verify table exists. With strict timing on, the request is served as on
     // an active table, so a table still being created is not reported
     // CREATING again.
@@ -56,15 +70,18 @@ pub async fn execute<S: StorageBackend>(
             ))
         })?;
 
-    // Validate: cannot enable TTL if it's already enabled with a different attribute
+    // Time to live can't be enabled on a second attribute while it is enabled
+    // on another, and the refusal names the one it is on (eu-west-2,
+    // 29 November 2026).
     if request.time_to_live_specification.enabled
         && meta.ttl_enabled
         && let Some(ref existing_attr) = meta.ttl_attribute
         && existing_attr != &request.time_to_live_specification.attribute_name
     {
-        return Err(DynoxideError::ValidationException(
-            "TimeToLive is already enabled with a different attribute name".to_string(),
-        ));
+        return Err(DynoxideError::ValidationException(format!(
+            "TimeToLive is active on a different AttributeName: current AttributeName is \
+             {existing_attr}"
+        )));
     }
 
     let attr_name = if request.time_to_live_specification.enabled {

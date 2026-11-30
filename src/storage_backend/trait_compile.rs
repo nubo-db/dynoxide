@@ -168,6 +168,15 @@ impl StorageBackend for TestBackend {
         unimplemented!()
     }
 
+    async fn set_index_tables(
+        &self,
+        _table_name: &str,
+        _table_id: Option<&str>,
+        _index_tables: Option<&str>,
+    ) -> Result<bool, BackendError> {
+        unimplemented!()
+    }
+
     async fn reload_metadata_columns(&self) -> Result<(), BackendError> {
         unimplemented!()
     }

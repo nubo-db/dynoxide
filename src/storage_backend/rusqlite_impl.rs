@@ -87,6 +87,14 @@ impl StorageBackend for Storage {
         Storage::get_table_metadata(self, table_name).map_err(|e| self.backend_error(e))
     }
 
+    async fn fresh_table_metadata(
+        &self,
+        table_name: &str,
+    ) -> Result<Option<TableMetadata>, BackendError> {
+        self.invalidate_metadata_cache(table_name);
+        Storage::get_table_metadata(self, table_name).map_err(|e| self.backend_error(e))
+    }
+
     async fn delete_table_metadata(&self, table_name: &str) -> Result<bool, BackendError> {
         Storage::delete_table_metadata(self, table_name).map_err(|e| self.backend_error(e))
     }
@@ -202,6 +210,16 @@ impl StorageBackend for Storage {
         index_tables: Option<&str>,
     ) -> Result<(), BackendError> {
         Storage::set_physical_names(self, table_name, physical_name, index_tables)
+            .map_err(|e| self.backend_error(e))
+    }
+
+    async fn set_index_tables(
+        &self,
+        table_name: &str,
+        table_id: Option<&str>,
+        index_tables: Option<&str>,
+    ) -> Result<bool, BackendError> {
+        Storage::set_index_tables(self, table_name, table_id, index_tables)
             .map_err(|e| self.backend_error(e))
     }
 

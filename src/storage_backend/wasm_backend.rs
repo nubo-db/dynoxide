@@ -822,6 +822,19 @@ impl StorageBackend for WasmBridgeBackend {
         self.exec(&sql, params).await
     }
 
+    async fn set_index_tables(
+        &self,
+        table_name: &str,
+        table_id: Option<&str>,
+        index_tables: Option<&str>,
+    ) -> Result<bool, BackendError> {
+        let (sql, params) = sql_builders::set_index_tables(table_name, table_id, index_tables);
+        self.exec(&sql, params).await?;
+        let rows = self.query("SELECT changes()", Vec::new()).await?;
+        let row: js_sys::Array = rows.get(0).unchecked_into();
+        Ok(col_i64(&row, 0) > 0)
+    }
+
     async fn reload_metadata_columns(&self) -> Result<(), BackendError> {
         let present = self.physical_name_columns_exist().await?;
         self.physical_name_columns.set(present);

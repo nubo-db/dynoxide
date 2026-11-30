@@ -392,6 +392,23 @@ pub fn get_table_metadata(table_name: &str, physical_names: bool) -> (String, Ve
 /// Record where a table's data and index tables are stored: `physical_name`
 /// for its data table, NULL for its own name, and `index_tables` as a JSON
 /// object from [`index_tables_key`] to an index table's name, NULL for none.
+/// Record `index_tables` for `table_name` while its row has the id
+/// `table_id` (`IS`, so a row from before table ids matches `None`).
+pub fn set_index_tables<'a>(
+    table_name: &'a str,
+    table_id: Option<&'a str>,
+    index_tables: Option<&'a str>,
+) -> (String, Vec<SqlParam<'a>>) {
+    (
+        "UPDATE _tables SET index_tables = ?1 WHERE table_name = ?2 AND table_id IS ?3".to_string(),
+        vec![
+            SqlParam::opt_text(index_tables),
+            SqlParam::text(table_name),
+            SqlParam::opt_text(table_id),
+        ],
+    )
+}
+
 pub fn set_physical_names<'a>(
     table_name: &'a str,
     physical_name: Option<&'a str>,

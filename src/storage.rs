@@ -806,6 +806,20 @@ impl Storage {
 
     /// Record where a table's data and index tables are stored (see
     /// `StorageBackend::set_physical_names`).
+    pub(crate) fn set_index_tables(
+        &self,
+        table_name: &str,
+        table_id: Option<&str>,
+        index_tables: Option<&str>,
+    ) -> Result<bool> {
+        let (sql, params) = sql_builders::set_index_tables(table_name, table_id, index_tables);
+        let changed = self
+            .conn
+            .execute(&sql, rusqlite::params_from_iter(params.iter()))?;
+        self.metadata_cache.borrow_mut().remove(table_name);
+        Ok(changed > 0)
+    }
+
     pub(crate) fn set_physical_names(
         &self,
         table_name: &str,
@@ -1273,7 +1287,6 @@ impl Storage {
     }
 
     /// Invalidate the cached metadata for a specific table.
-    #[allow(dead_code)]
     pub(crate) fn invalidate_metadata_cache(&self, table_name: &str) {
         self.metadata_cache.borrow_mut().remove(table_name);
     }

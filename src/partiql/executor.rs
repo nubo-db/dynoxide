@@ -2048,6 +2048,7 @@ pub(crate) async fn execute_written_page<S: StorageBackend>(
                 limit,
                 next_token,
                 consistent_read,
+                crate::types::capacity_wanted(capacity_mode),
                 resolved,
             )
             .await?;
@@ -2243,6 +2244,7 @@ async fn execute_select<S: StorageBackend>(
     limit: Option<usize>,
     next_token: Option<&str>,
     consistent_read: bool,
+    capacity_wanted: bool,
     resolved: Option<&ResolvedTable>,
 ) -> Result<SelectOutcome> {
     // The table is resolved before the index: a qualified SELECT against a
@@ -2437,7 +2439,6 @@ async fn execute_select<S: StorageBackend>(
         consistent_read,
         order.as_ref(),
         &vector_defs,
-        declared(read_pk).as_ref(),
     )
     .await?;
 
@@ -2447,15 +2448,31 @@ async fn execute_select<S: StorageBackend>(
     };
 
     let base_read_units = window.base_read_units;
-    // A read that covered the whole table in one page costs at least what
-    // each of its partitions does. A page of a longer walk is charged on what
-    // it read, as any other scan's page is.
-    let read_units = if window.covers_table && cursor.is_none() && !window.continues {
-        window
-            .read_units
-            .max(whole_read_floor(meta, index.as_ref()))
-    } else {
-        window.read_units
+    // Two kinds of statement are charged for more than the rows this read
+    // walked, and only when the statement is answered in one page and the
+    // caller asked what it cost: nothing captured shows what a page of a
+    // longer walk of either costs, and that page is charged on what it read.
+    let whole_statement =
+        capacity_wanted && order.is_none() && cursor.is_none() && !window.continues;
+    let read_units = match where_clause {
+        // DynamoDB answers the statement with a scan of the whole table.
+        Some(wc) if whole_statement && scanned_by_dynamodb(wc, read_pk, read_sk) => {
+            whole_read_units(storage, index.as_ref(), meta, read_pk, &vector_defs).await?
+        }
+        // A clause whose key conditions are too many to flatten is read as
+        // the whole partition. Flattened, each of its branches would cost at
+        // least one read, and a clause one condition narrower, which can be
+        // flattened, costs at most `MAX_OR_GROUPS` of those and the rows it
+        // read. The wide clause is charged that much, so widening a clause
+        // never makes it cheaper. Not captured.
+        Some(wc)
+            if whole_statement
+                && !wc.fully_expanded
+                && key_groups(wc, read_pk, read_sk).is_err() =>
+        {
+            window.read_units + crate::partiql::parser::MAX_OR_GROUPS as f64
+        }
+        _ => window.read_units,
     };
 
     // Projections run last, so one that drops the key cannot break the
@@ -2524,23 +2541,190 @@ struct Window {
     /// What an LSI reach-back cost on the base table, in read units, summed over
     /// every row walked rather than every row kept.
     base_read_units: f64,
-    /// Whether the clause names the partition key with a value that can't be
-    /// the key, so the read covers the whole table or index.
-    covers_table: bool,
 }
 
-/// The fewest strongly consistent read units a read of a whole table or index
-/// costs: one for each partition DynamoDB keeps it in, however little it
-/// holds. An on-demand table is kept in four, so a small one costs 4 under
-/// ConsistentRead and 2 without (captured eu-west-2 and us-east-1, 4 and 5
-/// November 2026, for a PartiQL SELECT whose partition key value can't be the
-/// key). A provisioned table is kept in `ceil(RCU / 3000 + WCU / 1000)`, and a
-/// provisioned global index in as many as its own capacity gives (captured
-/// for Scan in eu-west-2 and us-east-1, 6 November 2026). A table that has
-/// grown past what it was created with is not modelled.
-fn whole_read_floor(meta: &crate::storage::TableMetadata, index: Option<&ResolvedIndex>) -> f64 {
+/// Whether DynamoDB answers a SELECT with a scan of the whole table, with the
+/// clause as the scan's filter, though the clause pins the partition key. It
+/// then costs what a scan of the table costs, whatever it returns.
+///
+/// Two shapes are captured, each a partition key equality ANDed with:
+///
+/// - a sort-key range written as two comparisons, `sk >= 'a' AND sk <= 'b'`,
+///   or an OR of two or three of them. It costs a scan for a partition key
+///   with rows in the range, with none, one that doesn't exist, and `true` or
+///   `1` on a string key (eu-west-2 and us-east-1, 5 November 2026), on
+///   tables of 4, 100 and 1,000 rows (6 November) and on a provisioned one
+///   (13 November). `BETWEEN`, and a single bound beside a filter, are read
+///   by key.
+/// - two or nine pairs that each OR an equality on the sort key with a
+///   condition on another attribute, `(sk = 's0' OR x = 0) AND (sk = 's1' OR
+///   x = 1)` (5 and 13 November 2026).
+///
+/// Taken to be the same and not captured: a strict bound in the range, any
+/// other number of ranges or pairs, a further condition on other attributes
+/// beside one range, and the pairs beside a partition key value that can't
+/// be the key. Other clauses DynamoDB scans (the 13 November captures name
+/// `contains(sk, ...)` and `size(sk) = 5` beside the partition key) are still
+/// charged by key here.
+fn scanned_by_dynamodb(wc: &WhereClause, read_pk: &str, read_sk: Option<&str>) -> bool {
+    use crate::partiql::parser::ConditionTree;
+    let Some(read_sk) = read_sk else {
+        return false;
+    };
+    fn terms<'a>(tree: &'a ConditionTree, out: &mut Vec<&'a ConditionTree>) {
+        match tree {
+            ConditionTree::And(inner) => inner.iter().for_each(|t| terms(t, out)),
+            other => out.push(other),
+        }
+    }
+    let leaf = |tree: &'_ ConditionTree| match tree {
+        ConditionTree::Leaf(cond) => Some(Arc::clone(cond)),
+        _ => None,
+    };
+    let pins = |cond: &WhereCondition| {
+        matches!(cond, WhereCondition::Comparison(c)
+            if c.op == CompOp::Eq && names_attribute(&c.path, read_pk))
+    };
+    let off_key = |cond: &WhereCondition| {
+        let paths = condition_paths(cond);
+        !paths.is_empty()
+            && paths.iter().all(|path| {
+                let root = root_attribute(path);
+                root != read_pk && root != read_sk
+            })
+    };
+    // Whether a sort-key comparison bounds it from below, when it is one.
+    let bound = |cond: &WhereCondition| match cond {
+        WhereCondition::Comparison(c) if names_attribute(&c.path, read_sk) => match c.op {
+            CompOp::Gt | CompOp::Ge => Some(true),
+            CompOp::Lt | CompOp::Le => Some(false),
+            _ => None,
+        },
+        _ => None,
+    };
+    // A lower and an upper bound on the sort key, and nothing else.
+    let closed_range = |tree: &ConditionTree| {
+        let mut parts = Vec::new();
+        terms(tree, &mut parts);
+        let bounds: Option<Vec<bool>> = parts
+            .iter()
+            .map(|part| leaf(part).and_then(|cond| bound(&cond)))
+            .collect();
+        matches!(bounds.as_deref(), Some([true, false] | [false, true]))
+    };
+    // An equality on the sort key ORed with a condition on another attribute.
+    let pair = |tree: &ConditionTree| {
+        let ConditionTree::Or(arms) = tree else {
+            return false;
+        };
+        let [Some(a), Some(b)] = [arms.first().and_then(leaf), arms.get(1).and_then(leaf)] else {
+            return false;
+        };
+        let equals_sort_key = |cond: &WhereCondition| {
+            matches!(cond, WhereCondition::Comparison(c)
+                if c.op == CompOp::Eq && names_attribute(&c.path, read_sk))
+        };
+        arms.len() == 2
+            && ((equals_sort_key(&a) && off_key(&b)) || (equals_sort_key(&b) && off_key(&a)))
+    };
+
+    let mut all = Vec::new();
+    terms(&wc.tree, &mut all);
+    let (pinning, rest): (Vec<_>, Vec<_>) = all
+        .into_iter()
+        .partition(|term| leaf(term).is_some_and(|cond| pins(&cond)));
+    if pinning.len() != 1 || rest.is_empty() {
+        return false;
+    }
+    // One range, with or without conditions on other attributes beside it.
+    let bounds: Vec<bool> = rest
+        .iter()
+        .filter_map(|term| leaf(term).and_then(|cond| bound(&cond)))
+        .collect();
+    if matches!(bounds.as_slice(), [true, false] | [false, true])
+        && rest
+            .iter()
+            .all(|term| leaf(term).is_some_and(|cond| bound(&cond).is_some() || off_key(&cond)))
+    {
+        return true;
+    }
+    // An OR of ranges.
+    if let [ConditionTree::Or(arms)] = rest.as_slice()
+        && arms.len() >= 2
+        && arms.iter().all(closed_range)
+    {
+        return true;
+    }
+    // Pairs.
+    rest.len() >= 2 && rest.iter().all(|term| pair(term))
+}
+
+/// What a scan of a whole table or index costs, in strongly consistent read
+/// units: each partition DynamoDB keeps it in rounds what it holds up to 4 KB
+/// by itself, and costs one unit when it holds nothing.
+///
+/// That gives every whole-table charge captured in eu-west-2 and us-east-1,
+/// for Scan, for `SELECT * FROM T` and for the statements
+/// `scanned_by_dynamodb` names: 4 for on-demand tables of 3 to 100 small
+/// rows, 1 for a provisioned 5/5 table of 6, 27 for 100 rows of 1 KB
+/// under ten partition keys, where one rounding of the whole table gives 25,
+/// and 251 for 1,000 rows of 1 KB, where it gives 249 (5, 6 and 13 November
+/// 2026). The partitions, and which one a key falls in, are as the 6 November
+/// capture of parallel scans found them: an on-demand table has four and a
+/// provisioned one `ceil(RCU / 3000 + WCU / 1000)`, a provisioned global
+/// index as many as its own capacity gives, and partition `j` of `P` starts
+/// at `j * floor(H / P)` of the key hash a parallel scan's segments use. A
+/// table that has grown past the partitions it was created with is not
+/// modelled, and the whole table is read in one go however large it is.
+async fn whole_read_units<S: StorageBackend>(
+    storage: &S,
+    index: Option<&ResolvedIndex>,
+    meta: &crate::storage::TableMetadata,
+    read_pk: &str,
+    vector_defs: &[crate::types::VectorIndex],
+) -> Result<f64> {
+    // The hash a segment is placed by, as far as it is stored: 24 bits.
+    const HASH_SPACE: u32 = (1 << 24) - 1;
+    let partitions = partition_count(meta, index);
+    let width = (HASH_SPACE / partitions).max(1);
+    // What each partition that holds anything holds.
+    let mut held: HashMap<u32, usize> = HashMap::new();
+    let params = crate::storage::ScanParams::default();
+    let rows = match index {
+        Some(idx) if idx.is_lsi => storage.scan_lsi_items(&idx.table, &params).await?,
+        Some(idx) => storage.scan_gsi_items(&idx.table, &params).await?,
+        None => storage.scan_items(meta.data_table(), &params).await?,
+    };
+    for (_, _, json) in rows {
+        let item: Item = serde_json::from_str(&json).map_err(|e| {
+            DynoxideError::InternalServerError(format!("Bad item JSON in storage: {e}"))
+        })?;
+        let bytes = if index.is_none() {
+            crate::types::billed_item_size(&item, vector_defs)
+        } else {
+            crate::types::item_size(&item)
+        };
+        let hash = item
+            .get(read_pk)
+            .map(crate::storage::compute_hash_prefix)
+            .and_then(|prefix| u32::from_str_radix(&prefix, 16).ok())
+            .unwrap_or(0);
+        let partition = (hash / width).min(partitions - 1);
+        *held.entry(partition).or_default() += bytes;
+    }
+    let empty = f64::from(partitions) - held.len() as f64;
+    Ok(empty
+        + held
+            .into_values()
+            .map(crate::types::read_capacity_units)
+            .sum::<f64>())
+}
+
+/// How many partitions DynamoDB keeps a table or index in when it is created
+/// (see `whole_read_units`).
+fn partition_count(meta: &crate::storage::TableMetadata, index: Option<&ResolvedIndex>) -> u32 {
     if meta.billing_mode.as_deref() == Some("PAY_PER_REQUEST") {
-        return 4.0;
+        return 4;
     }
     let units = |throughput: &serde_json::Value, name: &str| {
         throughput.get(name).and_then(|v| v.as_u64()).unwrap_or(0)
@@ -2562,12 +2746,12 @@ fn whole_read_floor(meta: &crate::storage::TableMetadata, index: Option<&Resolve
             .and_then(|json| serde_json::from_str(json).ok()),
     };
     let Some(throughput) = throughput else {
-        return 1.0;
+        return 1;
     };
     // ceil(RCU / 3000 + WCU / 1000), in whole numbers.
     let thousandths = units(&throughput, "ReadCapacityUnits")
         .saturating_add(units(&throughput, "WriteCapacityUnits").saturating_mul(3));
-    thousandths.div_ceil(3000).max(1) as f64
+    u32::try_from(thousandths.div_ceil(3000).max(1)).unwrap_or(u32::MAX)
 }
 
 /// Read up to `limit` rows starting after `cursor`, and keep the ones the WHERE
@@ -2593,7 +2777,6 @@ async fn evaluate_window<S: StorageBackend>(
     consistent_read: bool,
     order: Option<&OrderPlan>,
     vector_defs: &[crate::types::VectorIndex],
-    read_pk_type: Option<&ScalarAttributeType>,
 ) -> Result<Window> {
     // A keyed read needs an equality on the partition key. An index whose key
     // has more than one attribute never gets here: its reads are refused first
@@ -2607,12 +2790,9 @@ async fn evaluate_window<S: StorageBackend>(
     // eu-west-2 and us-east-1, 2026-10-10: `pk = <2,049 bytes> AND
     // (x = 1 OR x = 2)` on a table).
     let pk_condition = where_clause.and_then(|wc| pk_in_every_group(wc, read_pk, parameters));
-    // A partition key value that can't be the key, a boolean or a number on a
-    // string key, only gets this far when the clause isn't read by key (see
-    // `check_read_key_types`). It names no partition and matches no row, so
-    // the read covers the whole table with the clause as its filter, as
-    // DynamoDB's does: it costs what reading the whole table costs (captured
-    // eu-west-2 and us-east-1, 4 and 5 November 2026, see `whole_read_floor`).
+    // A partition key value no key can have only gets this far when the clause
+    // isn't read by key (see `check_read_key_types`), and it matches no row.
+    // What the statement is charged is settled by `scanned_by_dynamodb`.
     let pk_key = match pk_condition {
         Some(value) => {
             let value = resolve_value(value, parameters)?;
@@ -2639,16 +2819,10 @@ async fn evaluate_window<S: StorageBackend>(
                     }
                 }
             }
-            // An ordered read is read as it was.
-            if order.is_none() && typed_key(&value, read_pk, read_pk_type).is_err() {
-                Some(None)
-            } else {
-                Some(value.to_key_string())
-            }
+            Some(value.to_key_string())
         }
         None => None,
     };
-    let covers_table = order.is_none() && matches!(pk_key, Some(None));
 
     // A read of one partition that bounds its sort key reads one row past its
     // limit, so it knows whether a page ending where no branch can hold a
@@ -2674,6 +2848,8 @@ async fn evaluate_window<S: StorageBackend>(
 
     let mut rows: Vec<(String, String, String)> = if let Some(plan) = order {
         read_in_order(storage, table, index, &sort_keys, cursor, read_limit, plan).await?
+    } else if let Some(None) = pk_key {
+        Vec::new()
     } else if let Some(Some(pk_str)) = pk_key {
         let sk_params_refs: Vec<&str> = sort_keys.params.iter().map(|s| s.as_str()).collect();
 
@@ -2866,7 +3042,6 @@ async fn evaluate_window<S: StorageBackend>(
         evaluated_bytes,
         read_units,
         base_read_units,
-        covers_table,
     })
 }
 

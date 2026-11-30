@@ -430,8 +430,12 @@ pub(crate) async fn execute_cached<S: StorageBackend>(
         // An index-qualified read is rejected outright inside a transaction, so
         // there is no arm for it to be charged to. Rejected up front like the
         // RETURNING case, not as a cancellation. Captured eu-west-2 2026-08-15.
-        if matches!(ast, partiql::parser::Statement::Select { .. })
-            && partiql::parser::index_name(&ast).is_some()
+        // An EXISTS reading an index is taken to be refused the same way; that
+        // is not captured.
+        if matches!(
+            ast,
+            partiql::parser::Statement::Select { .. } | partiql::parser::Statement::Exists { .. }
+        ) && partiql::parser::index_name(&ast).is_some()
         {
             return Err(DynoxideError::ValidationException(format!(
                 "Validation failed in TransactStatements[{index}]: Reads on indices are not supported within transactions."
@@ -442,7 +446,10 @@ pub(crate) async fn execute_cached<S: StorageBackend>(
     }
 
     // A transaction is all-read or all-write, and may not touch one item twice.
-    // AWS rejects both up front, before any statement runs.
+    // AWS rejects both up front, before any statement runs. An EXISTS is a
+    // check among writes, as DynamoDB's own refusal of one elsewhere says
+    // (`EXISTS can only be used in ExecuteTransaction write requests.`), so it
+    // counts as a write here and as an operation on its item below.
     let reads = parsed
         .iter()
         .filter(|(stmt, _)| matches!(stmt, partiql::parser::Statement::Select { .. }))
@@ -504,6 +511,17 @@ pub(crate) async fn execute_cached<S: StorageBackend>(
             return Err(DynoxideError::ValidationException(format!(
                 "Validation failed in TransactStatements[{index}]: Select statements within \
                  ExecuteTransaction must specify the primary key in the where clause."
+            )));
+        }
+        // An EXISTS has to be a check of one item: its whole key and a further
+        // condition (captured eu-west-2, us-east-1, eu-west-1 and us-west-2,
+        // October 2026, for one naming the key alone).
+        if matches!(stmt, partiql::parser::Statement::Exists { .. })
+            && !partiql::executor::exists_checks_one_item(stmt, params, resolved)
+        {
+            return Err(DynoxideError::ValidationException(format!(
+                "Validation failed in TransactStatements[{index}]: {}",
+                partiql::executor::EXISTS_NOT_ONE_ITEM
             )));
         }
         if let Some(target) = partiql::executor::statement_target_in(stmt, params, resolved)
@@ -638,11 +656,8 @@ fn replay_sizes(charges: &[StatementCharge]) -> Vec<(String, usize)> {
 }
 
 /// A transaction is a read set only when every statement is a `SELECT`; any
-/// `INSERT`/`UPDATE`/`DELETE` makes it a write set. AWS requires a transaction
-/// to be all-read or all-write and rejects a mixed set before capacity is
-/// computed, but dynoxide does not enforce that, so a mixed set is classified
-/// here as a write set. Revisit the predicate if condition-only checks (which
-/// AWS counts in the write set) are ever parsed.
+/// `INSERT`, `UPDATE`, `DELETE` or `EXISTS` makes it a write set. A mixed set
+/// is refused before anything runs, so it never reaches here.
 fn is_read_set(parsed: &[(partiql::parser::Statement, Vec<AttributeValue>)]) -> bool {
     parsed
         .iter()

@@ -68,7 +68,8 @@ fn statement_where_clause(stmt: &Statement) -> Option<&WhereClause> {
     match stmt {
         Statement::Select { where_clause, .. }
         | Statement::Update { where_clause, .. }
-        | Statement::Delete { where_clause, .. } => where_clause.as_ref(),
+        | Statement::Delete { where_clause, .. }
+        | Statement::Exists { where_clause, .. } => where_clause.as_ref(),
         Statement::Insert { .. } => None,
     }
 }
@@ -724,7 +725,8 @@ pub(crate) fn reject_overlapping_select(
 
 /// Refuse the key value of an UPDATE or DELETE that DynamoDB refuses, as
 /// [`typed_key`] words it: what a transaction checks of a write's key before
-/// it runs anything.
+/// it runs anything. An EXISTS names its item the same way and is taken to
+/// be checked the same way; that is not captured.
 pub(crate) fn write_key_fault(
     stmt: &Statement,
     parameters: &[AttributeValue],
@@ -735,6 +737,10 @@ pub(crate) fn write_key_fault(
         ..
     }
     | Statement::Delete {
+        where_clause: Some(wc),
+        ..
+    }
+    | Statement::Exists {
         where_clause: Some(wc),
         ..
     }) = stmt
@@ -795,6 +801,38 @@ pub(crate) fn delete_has_condition(stmt: &Statement, resolved: &ResolvedTable) -
     else {
         return false;
     };
+    asks_more_than_the_key(wc, resolved)
+}
+
+/// DynamoDB's refusal of an `EXISTS(SELECT ...)` that is not a check of one
+/// item: one naming the key and nothing more (captured eu-west-2, us-east-1,
+/// eu-west-1 and us-west-2, October 2026).
+pub(crate) const EXISTS_NOT_ONE_ITEM: &str =
+    "EXISTS() must contain a single item read with additional condition";
+
+/// Whether an EXISTS is the check DynamoDB accepts: a read of one item, named
+/// by an equality on each key attribute as an UPDATE or DELETE names its
+/// item, with a further condition on it. One that names less than the whole
+/// key, or has no WHERE clause, is taken to be refused as the key-only one
+/// is: only that one is captured.
+pub(crate) fn exists_checks_one_item(
+    stmt: &Statement,
+    parameters: &[AttributeValue],
+    resolved: &ResolvedTable,
+) -> bool {
+    let Statement::Exists {
+        where_clause: Some(wc),
+        ..
+    } = stmt
+    else {
+        return false;
+    };
+    statement_key(stmt, parameters, &resolved.key_schema).is_some()
+        && asks_more_than_the_key(wc, resolved)
+}
+
+/// Whether a WHERE clause asks anything of an item beyond naming its key.
+fn asks_more_than_the_key(wc: &WhereClause, resolved: &ResolvedTable) -> bool {
     let schema = &resolved.key_schema;
     let is_key = |path: &str| {
         names_attribute(path, &schema.partition_key)
@@ -1796,13 +1834,19 @@ pub(crate) async fn checked_statement<S: StorageBackend>(
     let refuse = |message: String| {
         CheckFailure::Refused(ParseFailure::Statement(ParseError::Validation(message)))
     };
-    let parsed = crate::partiql::parser::parse_statement(input).map_err(CheckFailure::Refused)?;
+    // Only a transaction reads `EXISTS(SELECT ...)` as a statement.
+    let parsed = if source == StatementSource::TransactionMember {
+        crate::partiql::parser::parse_transaction_statement(input)
+    } else {
+        crate::partiql::parser::parse_statement(input)
+    }
+    .map_err(CheckFailure::Refused)?;
     let stmt = parsed.statement;
     // A write naming an index is refused before its table is resolved, so a
     // qualified UPDATE against a table that does not exist reports the index
     // (captured eu-west-2 2026-08-15), and ahead of its WHERE clause's
     // operands (captured eu-west-2, 2026-11-11).
-    if !matches!(stmt, Statement::Select { .. })
+    if !matches!(stmt, Statement::Select { .. } | Statement::Exists { .. })
         && crate::partiql::parser::index_name(&stmt).is_some()
     {
         return Err(refuse(WRITE_ON_INDEX_REFUSAL.to_string()));
@@ -1913,7 +1957,7 @@ pub(crate) async fn execute_written_page<S: StorageBackend>(
     // checked again here.
     debug_assert!(validate_operand_types(statement_where_clause(stmt), parameters).is_ok());
     debug_assert!(
-        matches!(stmt, Statement::Select { .. })
+        matches!(stmt, Statement::Select { .. } | Statement::Exists { .. })
             || crate::partiql::parser::index_name(stmt).is_none()
     );
 
@@ -2068,6 +2112,28 @@ pub(crate) async fn execute_written_page<S: StorageBackend>(
                 items,
                 // A delete is measured on the item it removed, which is 0 when
                 // the target was missing.
+                size: capacity.old_size.unwrap_or(0),
+                capacity: Some(capacity),
+                ..Default::default()
+            })
+        }
+        Statement::Exists {
+            table_name,
+            where_clause,
+            ..
+        } => {
+            let capacity = execute_exists(
+                storage,
+                table_name,
+                where_clause.as_ref(),
+                parameters,
+                resolved,
+                old_on_condition_failure,
+            )
+            .await?;
+            Ok(StatementPage {
+                items: None,
+                // A check is measured on the item it read.
                 size: capacity.old_size.unwrap_or(0),
                 capacity: Some(capacity),
                 ..Default::default()
@@ -3731,9 +3797,11 @@ fn statement_key(
             item.get(name)
                 .and_then(|v| resolve_value(v, parameters).ok())
         }),
-        Statement::Update { where_clause, .. } | Statement::Delete { where_clause, .. } => {
-            from_top_level(where_clause)
-        }
+        // An EXISTS checks one item, named as a write names the item it
+        // writes.
+        Statement::Update { where_clause, .. }
+        | Statement::Delete { where_clause, .. }
+        | Statement::Exists { where_clause, .. } => from_top_level(where_clause),
         // A SELECT resolves only when its WHERE pins every key attribute; one
         // spanning a partition yields nothing and takes no part in the check.
         Statement::Select { where_clause, .. } => from_where(where_clause),
@@ -4382,6 +4450,56 @@ async fn execute_delete<S: StorageBackend>(
     )
     .with_vector_bytes(vector_bytes);
     Ok((old_item, capacity))
+}
+
+/// Run an `EXISTS(SELECT ...)`: read the one item its key names and hold it
+/// to the WHERE clause. It fails as a condition does when the item does not
+/// meet the clause (run on DynamoDB in eu-west-2, 2026-11-29) and, taken from
+/// what the statement asks, when there is no such item. It writes nothing, so
+/// it leaves no index entry and no stream record, and is charged as a
+/// TransactWriteItems ConditionCheck is, on the item it read; DynamoDB's
+/// charge for one is not captured.
+async fn execute_exists<S: StorageBackend>(
+    storage: &S,
+    table_name: &str,
+    where_clause: Option<&WhereClause>,
+    parameters: &[AttributeValue],
+    resolved: Option<&ResolvedTable>,
+    old_on_condition_failure: bool,
+) -> Result<WriteCapacity> {
+    let owned;
+    let resolved = match resolved {
+        Some(r) => r,
+        None => {
+            owned = ResolvedTable::load(storage, table_name).await?;
+            &owned
+        }
+    };
+    let wc = where_clause
+        .ok_or_else(|| DynoxideError::ValidationException(EXISTS_NOT_ONE_ITEM.to_string()))?;
+    let (pk_str, sk_str) = single_item_key(wc, &resolved.key_schema, parameters)?;
+    let failed = |item: Option<Item>| {
+        DynoxideError::ConditionalCheckFailedException(
+            "The conditional request failed".to_string(),
+            item,
+        )
+    };
+    let Some(json) = storage
+        .get_item(resolved.meta.data_table(), &pk_str, &sk_str)
+        .await?
+    else {
+        return Err(failed(None));
+    };
+    let existing: Item = serde_json::from_str(&json)
+        .map_err(|e| DynoxideError::InternalServerError(format!("Bad item JSON: {e}")))?;
+    if !matches_where(&existing, where_clause, parameters) {
+        return Err(failed(old_on_condition_failure.then_some(existing)));
+    }
+    Ok(WriteCapacity::condition_check(
+        table_name,
+        Some(&existing),
+        &crate::actions::vector_index::parse_vector_defs(&resolved.meta)?,
+    ))
 }
 
 // ---------------------------------------------------------------------------

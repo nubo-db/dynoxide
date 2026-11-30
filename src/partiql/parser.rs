@@ -96,6 +96,17 @@ pub enum Statement {
         /// rejects the other variants. `None` when there is no clause.
         returning: Option<ReturningVariant>,
     },
+    /// `EXISTS(SELECT ... FROM table WHERE ...)`: a check of one item, which
+    /// only a transaction's statements are read as (see
+    /// [`parse_transaction_statement`]). It writes nothing, and the
+    /// transaction is cancelled when no item meets the WHERE clause.
+    Exists {
+        table_name: String,
+        /// The index named by a `"table"."index"` qualifier, if any, carried
+        /// for the executor to refuse.
+        index_name: Option<String>,
+        where_clause: Option<WhereClause>,
+    },
 }
 
 /// One term of a SELECT's `ORDER BY` clause.
@@ -147,7 +158,8 @@ pub fn table_name(stmt: &Statement) -> Option<&str> {
         Statement::Select { table_name, .. }
         | Statement::Insert { table_name, .. }
         | Statement::Update { table_name, .. }
-        | Statement::Delete { table_name, .. } => Some(table_name),
+        | Statement::Delete { table_name, .. }
+        | Statement::Exists { table_name, .. } => Some(table_name),
     }
 }
 
@@ -162,7 +174,8 @@ pub fn index_name(stmt: &Statement) -> Option<&str> {
     match stmt {
         Statement::Select { index_name, .. }
         | Statement::Update { index_name, .. }
-        | Statement::Delete { index_name, .. } => index_name.as_deref(),
+        | Statement::Delete { index_name, .. }
+        | Statement::Exists { index_name, .. } => index_name.as_deref(),
         // An INSERT never carries one: DynamoDB rejects a qualified name there
         // at parse time, so the statement does not survive to be executed.
         Statement::Insert { .. } => None,
@@ -826,6 +839,68 @@ pub(crate) fn parse_statement(input: &str) -> Result<ParsedStatement, ParseFailu
         placeholders: tokenizer.param_counter,
         set_refusal: tokenizer.set_refusal,
     })
+}
+
+/// Parse a statement of an ExecuteTransaction request, which may also be
+/// `EXISTS(SELECT ...)`: a check of one item (run on DynamoDB in eu-west-2,
+/// 2026-11-29, where a true one let the UPDATE beside it commit and a false
+/// one cancelled the transaction).
+///
+/// Only that whole form is read as a check. Anything else beginning with
+/// `EXISTS` is read by [`parse_statement`] as it always was, so what a
+/// malformed one is told does not change, and neither does anything outside a
+/// transaction, where DynamoDB refuses the statement (captured eu-west-2 and
+/// us-east-1, 2026-10-09).
+pub(crate) fn parse_transaction_statement(input: &str) -> Result<ParsedStatement, ParseFailure> {
+    match parse_exists(input) {
+        Some(parsed) => parsed,
+        None => parse_statement(input),
+    }
+}
+
+/// Read `EXISTS ( SELECT ... )` and nothing else, or `None` when the
+/// statement is not that.
+fn parse_exists(input: &str) -> Option<Result<ParsedStatement, ParseFailure>> {
+    let mut t = Tokenizer::new(input).ok()?;
+    let opens = |t: &mut Tokenizer, expected: &[&str]| {
+        expected.iter().all(|word| {
+            t.next_token()
+                .ok()
+                .flatten()
+                .is_some_and(|tok| is_keyword(&tok, word))
+        })
+    };
+    if !opens(&mut t, &["EXISTS", "(", "SELECT"]) {
+        return None;
+    }
+    let Ok(Statement::Select {
+        table_name,
+        index_name,
+        where_clause,
+        order_by,
+        ..
+    }) = parse_select(&mut t)
+    else {
+        return None;
+    };
+    // An ORDER BY has nothing to order in a check of one item; what DynamoDB
+    // says of one is not captured, so it keeps the answer it had.
+    if !order_by.is_empty() || !opens(&mut t, &[")"]) || end_of_statement(&mut t).is_err() {
+        return None;
+    }
+    // A term or literal DynamoDB refuses is refused as a SELECT's is.
+    if let Some(failure) = t.first_refusal() {
+        return Some(Err(failure));
+    }
+    Some(Ok(ParsedStatement {
+        statement: Statement::Exists {
+            table_name,
+            index_name,
+            where_clause,
+        },
+        placeholders: t.param_counter,
+        set_refusal: None,
+    }))
 }
 
 /// Check that the statement has ended: nothing left, or one semicolon and

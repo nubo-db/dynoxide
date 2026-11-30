@@ -1317,3 +1317,248 @@ fn a_cancelled_transaction_leaves_indexes_streams_and_sizes_as_they_were() {
     assert_eq!(reasons(db.execute_transaction(request())), expected);
     assert_eq!(indexed_state(&db), before);
 }
+
+// -----------------------------------------------------------------------
+// An EXISTS(SELECT ...) statement is a condition check
+// -----------------------------------------------------------------------
+
+/// A table keyed on a string `pk` and `sk`, holding a `sentinel` item whose
+/// `flag` is `yes` and a `target` item whose `v` is 0.
+fn exists_fixture() -> Database {
+    use serde_json::json;
+    let db = Database::memory().unwrap();
+    db.create_table(from_json(json!({
+        "TableName": "Gate",
+        "KeySchema": [
+            {"AttributeName": "pk", "KeyType": "HASH"},
+            {"AttributeName": "sk", "KeyType": "RANGE"}
+        ],
+        "AttributeDefinitions": [
+            {"AttributeName": "pk", "AttributeType": "S"},
+            {"AttributeName": "sk", "AttributeType": "S"}
+        ],
+        "BillingMode": "PAY_PER_REQUEST"
+    })))
+    .unwrap();
+    for item in [
+        json!({"pk": {"S": "sentinel"}, "sk": {"S": "s1"}, "flag": {"S": "yes"}}),
+        json!({"pk": {"S": "target"}, "sk": {"S": "s1"}, "v": {"N": "0"}}),
+    ] {
+        db.put_item(from_json(json!({"TableName": "Gate", "Item": item})))
+            .unwrap();
+    }
+    db
+}
+
+/// A statement with its parameters: a number where the text is one, a string
+/// otherwise.
+fn with_parameters(statement: &str, parameters: &[&str]) -> ParameterizedStatement {
+    ParameterizedStatement {
+        statement: statement.to_string(),
+        parameters: Some(
+            parameters
+                .iter()
+                .map(|value| match value.parse::<i64>() {
+                    Ok(_) => AttributeValue::N(value.to_string()),
+                    Err(_) => AttributeValue::S(value.to_string()),
+                })
+                .collect(),
+        ),
+        ..Default::default()
+    }
+}
+
+fn transaction(
+    db: &Database,
+    statements: Vec<ParameterizedStatement>,
+) -> Result<dynoxide::actions::execute_transaction::ExecuteTransactionResponse, DynoxideError> {
+    db.execute_transaction(ExecuteTransactionRequest {
+        transact_statements: statements,
+        client_request_token: None,
+        return_consumed_capacity: None,
+    })
+}
+
+fn target_v(db: &Database) -> String {
+    use serde_json::json;
+    let resp = db
+        .get_item(from_json(json!({
+            "TableName": "Gate",
+            "Key": {"pk": {"S": "target"}, "sk": {"S": "s1"}}
+        })))
+        .unwrap();
+    match resp.item.unwrap().get("v") {
+        Some(AttributeValue::N(n)) => n.clone(),
+        other => panic!("no v: {other:?}"),
+    }
+}
+
+/// A cancelled transaction's own message, and each reason's code and message.
+fn cancellation(err: DynoxideError) -> (String, Vec<(String, Option<String>)>) {
+    match err {
+        DynoxideError::TransactionCanceledException(message, reasons) => (
+            message,
+            reasons.into_iter().map(|r| (r.code, r.message)).collect(),
+        ),
+        other => panic!("expected TransactionCanceledException, got {other:?}"),
+    }
+}
+
+const EXISTS_CHECK: &str = "EXISTS(SELECT * FROM \"Gate\" WHERE pk = ? AND sk = ? AND flag = ?)";
+const TARGET_UPDATE: &str = "UPDATE \"Gate\" SET v = ? WHERE pk = ? AND sk = ?";
+const CHECK_FAILED: &str = "Transaction cancelled, please refer cancellation reasons for specific reasons [ConditionalCheckFailed, None]";
+const NOT_ONE_ITEM: &str = "Validation failed in TransactStatements[0]: EXISTS() must contain a single item read with additional condition";
+
+/// Run on DynamoDB in eu-west-2, 2026-11-29: an `EXISTS(SELECT ...)` naming
+/// one item by its whole key and a further condition is a condition check.
+/// When the condition holds the UPDATE beside it commits; when it does not the
+/// transaction is cancelled, the EXISTS reported `ConditionalCheckFailed` and
+/// the UPDATE `None`, and nothing is written.
+#[test]
+fn an_exists_statement_lets_the_transaction_commit_or_cancels_it() {
+    let db = exists_fixture();
+
+    let resp = transaction(
+        &db,
+        vec![
+            with_parameters(EXISTS_CHECK, &["sentinel", "s1", "yes"]),
+            with_parameters(TARGET_UPDATE, &["1", "target", "s1"]),
+        ],
+    )
+    .unwrap();
+    assert_eq!(resp.responses.map(|r| r.len()), Some(0));
+    assert_eq!(target_v(&db), "1");
+
+    let err = transaction(
+        &db,
+        vec![
+            with_parameters(EXISTS_CHECK, &["sentinel", "s1", "no"]),
+            with_parameters(TARGET_UPDATE, &["2", "target", "s1"]),
+        ],
+    )
+    .unwrap_err();
+    let (message, reasons) = cancellation(err);
+    assert_eq!(message, CHECK_FAILED);
+    assert_eq!(
+        reasons,
+        [
+            (
+                "ConditionalCheckFailed".to_string(),
+                Some("The conditional request failed".to_string())
+            ),
+            ("None".to_string(), None)
+        ]
+    );
+    assert_eq!(target_v(&db), "1");
+}
+
+/// An `EXISTS(SELECT ...)` naming the key and nothing more is refused, with
+/// the statement's index, and nothing beside it is written (captured
+/// eu-west-2, us-east-1, eu-west-1 and us-west-2, October 2026, on a table
+/// keyed on a partition key alone).
+#[test]
+fn an_exists_statement_naming_only_the_key_is_refused() {
+    let db = exists_fixture();
+    let err = transaction(
+        &db,
+        vec![
+            stmt("EXISTS(SELECT * FROM \"Gate\" WHERE pk = 'sentinel' AND sk = 's1')"),
+            stmt("UPDATE \"Gate\" SET v = 9 WHERE pk = 'target' AND sk = 's1'"),
+        ],
+    )
+    .unwrap_err();
+    match err {
+        DynoxideError::ValidationException(message) => assert_eq!(message, NOT_ONE_ITEM),
+        other => panic!("expected ValidationException, got {other:?}"),
+    }
+    assert_eq!(target_v(&db), "0");
+}
+
+/// What the captures do not cover is taken from what an EXISTS is: a check of
+/// one item that writes nothing. One naming part of the key, or with no WHERE
+/// clause, is not a read of a single item; an item that is not there fails the
+/// check; and it counts as a write beside a SELECT, and as an operation on its
+/// item.
+#[test]
+fn an_exists_statement_is_a_check_of_one_item() {
+    let db = exists_fixture();
+    let refused = |statements: Vec<ParameterizedStatement>| match transaction(&db, statements) {
+        Err(DynoxideError::ValidationException(message)) => message,
+        other => panic!("expected ValidationException, got {other:?}"),
+    };
+    for statement in [
+        "EXISTS(SELECT * FROM \"Gate\")",
+        "EXISTS(SELECT * FROM \"Gate\" WHERE pk = 'sentinel' AND flag = 'yes')",
+        "EXISTS(SELECT * FROM \"Gate\" WHERE flag = 'yes')",
+        "EXISTS(SELECT * FROM \"Gate\" WHERE pk = 'sentinel' OR sk = 's1' AND flag = 'yes')",
+    ] {
+        assert_eq!(refused(vec![stmt(statement)]), NOT_ONE_ITEM, "{statement}");
+    }
+
+    // Alone, and true: nothing to answer with and nothing written.
+    let resp = transaction(
+        &db,
+        vec![with_parameters(EXISTS_CHECK, &["sentinel", "s1", "yes"])],
+    )
+    .unwrap();
+    assert_eq!(resp.responses.map(|r| r.len()), Some(0));
+
+    // An item that is not there.
+    let (message, reasons) = cancellation(
+        transaction(
+            &db,
+            vec![
+                with_parameters(EXISTS_CHECK, &["absent", "s1", "yes"]),
+                with_parameters(TARGET_UPDATE, &["5", "target", "s1"]),
+            ],
+        )
+        .unwrap_err(),
+    );
+    assert_eq!(message, CHECK_FAILED);
+    assert_eq!(reasons[0].0, "ConditionalCheckFailed");
+    assert_eq!(reasons[1].0, "None");
+    assert_eq!(target_v(&db), "0");
+
+    assert_eq!(
+        refused(vec![
+            with_parameters(EXISTS_CHECK, &["sentinel", "s1", "yes"]),
+            stmt("SELECT * FROM \"Gate\" WHERE pk = 'target' AND sk = 's1'"),
+        ]),
+        "ExecuteTransaction API does not support both read and write operations in the same request."
+    );
+    assert_eq!(
+        refused(vec![
+            with_parameters(EXISTS_CHECK, &["target", "s1", "yes"]),
+            with_parameters(TARGET_UPDATE, &["5", "target", "s1"]),
+        ]),
+        "Transaction request cannot include multiple operations on one item"
+    );
+    assert_eq!(target_v(&db), "0");
+}
+
+/// Outside a transaction the statement is refused as it was (captured
+/// eu-west-2 and us-east-1, 2026-10-09, on ExecuteStatement).
+#[test]
+fn an_exists_statement_is_still_refused_outside_a_transaction() {
+    let db = exists_fixture();
+    let statement =
+        "EXISTS(SELECT * FROM \"Gate\" WHERE pk = 'sentinel' AND sk = 's1' AND flag = 'yes')";
+    let expected = "EXISTS can only be used in ExecuteTransaction write requests.";
+    match db.execute_statement(ExecuteStatementRequest {
+        statement: statement.to_string(),
+        parameters: None,
+        ..Default::default()
+    }) {
+        Err(DynoxideError::ValidationException(message)) => assert_eq!(message, expected),
+        other => panic!("expected ValidationException, got {other:?}"),
+    }
+    let resp = db
+        .batch_execute_statement(from_json(serde_json::json!({
+            "Statements": [{"Statement": statement}]
+        })))
+        .unwrap();
+    assert_eq!(
+        resp.responses[0].error.as_ref().map(|e| e.message.as_str()),
+        Some(expected)
+    );
+}

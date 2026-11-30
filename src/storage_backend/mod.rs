@@ -310,6 +310,17 @@ pub trait StorageBackend: private::Sealed {
         table_name: &str,
     ) -> Result<Option<TableMetadata>, BackendError>;
 
+    /// [`get_table_metadata`](Self::get_table_metadata), read from `_tables`
+    /// rather than from any cache, for a write that changes the row or drops
+    /// the tables it names. Another process sharing the file can have changed
+    /// the row since this one cached it.
+    async fn fresh_table_metadata(
+        &self,
+        table_name: &str,
+    ) -> Result<Option<TableMetadata>, BackendError> {
+        self.get_table_metadata(table_name).await
+    }
+
     async fn delete_table_metadata(&self, table_name: &str) -> Result<bool, BackendError>;
 
     async fn update_table_metadata(
@@ -412,6 +423,16 @@ pub trait StorageBackend: private::Sealed {
         physical_name: Option<&str>,
         index_tables: Option<&str>,
     ) -> Result<(), BackendError>;
+
+    /// Record `index_tables` for `table_name`, only while its row still has
+    /// the id `table_id`. Returns whether a row was changed.
+    #[doc(hidden)]
+    async fn set_index_tables(
+        &self,
+        table_name: &str,
+        table_id: Option<&str>,
+        index_tables: Option<&str>,
+    ) -> Result<bool, BackendError>;
 
     /// Ask again whether `_tables` has the physical name columns, so metadata
     /// reads select them once the step adding them has committed, and forget

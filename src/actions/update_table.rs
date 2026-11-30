@@ -869,10 +869,12 @@ pub async fn execute<S: StorageBackend>(
 
     // All validation passed; perform mutations inside a single transaction.
     helpers::with_write_transaction(storage, async {
-        // The SQLite tables the table's indexes are stored in, read again under
-        // the write lock and edited as indexes are added and dropped, then
-        // recorded with the rest of the row.
-        let mut names = IndexNames::read(storage, &request.table_name).await?;
+        // The SQLite tables the table's indexes are stored in, read again from
+        // `_tables` under the write lock and edited as indexes are added and
+        // dropped, then recorded with the rest of the row. The update is
+        // refused unless the row is still the one it was checked against (see
+        // `require_unchanged_table`).
+        let mut names = IndexNames::read(storage, &meta).await?;
         if let Some(ref updates) = request.global_secondary_index_updates {
             for update in updates {
                 if let Some(ref create) = update.create {
@@ -1528,8 +1530,11 @@ struct IndexNames {
 }
 
 impl IndexNames {
-    async fn read<S: StorageBackend>(storage: &S, table_name: &str) -> Result<Self> {
-        let meta = helpers::require_table(storage, table_name).await?;
+    async fn read<S: StorageBackend>(
+        storage: &S,
+        validated: &crate::storage::TableMetadata,
+    ) -> Result<Self> {
+        let meta = helpers::require_unchanged_table(storage, validated).await?;
         let tables = match meta.index_tables.as_deref() {
             Some(json) => serde_json::from_str(json).map_err(|e| {
                 DynoxideError::InternalServerError(format!("Bad index_tables JSON: {e}"))
@@ -1580,16 +1585,23 @@ impl IndexNames {
         Ok(())
     }
 
-    /// Record the names in `_tables`, when an index was added or dropped.
+    /// Record the index names in `_tables`, when an index was added or
+    /// dropped. Only `index_tables` is written, and only to the row with the
+    /// table id read under the lock.
     async fn record<S: StorageBackend>(&self, storage: &S) -> Result<()> {
-        if self.changed {
-            storage
-                .set_physical_names(
+        if self.changed
+            && !storage
+                .set_index_tables(
                     &self.meta.table_name,
-                    self.meta.physical_name.as_deref(),
+                    self.meta.table_id.as_deref(),
                     self.meta.index_tables.as_deref(),
                 )
-                .await?;
+                .await?
+        {
+            return Err(DynoxideError::InternalServerError(format!(
+                "table {} changed while it was being updated",
+                self.meta.table_name
+            )));
         }
         Ok(())
     }

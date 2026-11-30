@@ -111,15 +111,17 @@ pub async fn execute<S: StorageBackend>(
     lifecycle.forget_table(&request.table_name);
 
     // Drop every table the row records, then the row, in one transaction so a
-    // failure part way leaves the table as it was. The row is read again under
-    // the write lock, so the names dropped are the ones it holds now. Each
+    // failure part way leaves the table as it was. The row is read again from
+    // `_tables` under the write lock, and the delete is refused unless it is
+    // still the row checked above (see `require_unchanged_table`), so the
+    // names dropped are the ones it holds now. Each
     // drop allows for a table that isn't there, as one an interrupted create
     // in an earlier release can have left without its tables. An index whose
     // definition can't be read, or whose stored name is missing, is skipped
     // rather than dropped under the name an earlier release gave it, which may
     // belong to another table; skipping it keeps a damaged row deletable.
     super::helpers::with_write_transaction(storage, async {
-        let current = super::helpers::require_table(storage, &request.table_name).await?;
+        let current = super::helpers::require_unchanged_table(storage, &meta).await?;
         let gsis = super::gsi::parse_gsi_defs(&current).unwrap_or_default();
         for gsi in gsis {
             if let Ok(index) = current.index_table(IndexKind::Gsi, &gsi.index_name) {

@@ -344,9 +344,9 @@ fn writes_reach_both_case_only_gsis_that_once_shared_a_table() {
     assert_eq!(query_index(&db, "Tbl", "BYG", "h", "h0").len(), 2);
 }
 
-/// Delete and recreate the table named by `DYNOXIDE_TEST_CHILD_TABLE` in the
-/// database named by `DYNOXIDE_TEST_CHILD_RECREATE`, for
-/// [`recreate_in_child`]. Without those variables it does nothing.
+/// Change the table named by `DYNOXIDE_TEST_CHILD_TABLE` in the database
+/// named by `DYNOXIDE_TEST_CHILD_RECREATE`, as `DYNOXIDE_TEST_CHILD_ACTION`
+/// says, for [`in_child`]. Without those variables it does nothing.
 #[test]
 fn child_recreate() {
     let (Ok(path), Ok(table)) = (
@@ -356,14 +356,21 @@ fn child_recreate() {
         return;
     };
     let db = Database::new(&path).unwrap();
-    delete(&db, &table);
-    create(&db, &table);
-    println!("\nCHILD-RECREATED");
+    match std::env::var("DYNOXIDE_TEST_CHILD_ACTION").as_deref() {
+        Ok("add-gsi") => add_gsi(&db, &table, "byV").unwrap(),
+        _ => {
+            delete(&db, &table);
+            create(&db, &table);
+            put(&db, &table, "b0", "from the other process").unwrap();
+        }
+    }
+    println!("\nCHILD-DONE");
 }
 
-/// Delete and recreate `table` in the file at `path` from another process
-/// running this test binary.
-fn recreate_in_child(path: &str, table: &str) {
+/// Run `action` on `table` in the file at `path` from another process running
+/// this test binary: `recreate` deletes the table, creates it again and puts
+/// one item (`b0`); `add-gsi` adds the GSI `byV` on `v`.
+fn in_child(path: &str, table: &str, action: &str) {
     let output = std::process::Command::new(std::env::current_exe().unwrap())
         .args([
             "--exact",
@@ -373,14 +380,136 @@ fn recreate_in_child(path: &str, table: &str) {
         ])
         .env("DYNOXIDE_TEST_CHILD_RECREATE", path)
         .env("DYNOXIDE_TEST_CHILD_TABLE", table)
+        .env("DYNOXIDE_TEST_CHILD_ACTION", action)
         .output()
         .unwrap();
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
-        stdout.lines().any(|line| line == "CHILD-RECREATED"),
+        stdout.lines().any(|line| line == "CHILD-DONE"),
         "{stdout}\n{}",
         String::from_utf8_lossy(&output.stderr)
     );
+}
+
+fn recreate_in_child(path: &str, table: &str) {
+    in_child(path, table, "recreate");
+}
+
+/// Add a GSI `index` on `v`, keys only, to `table`.
+fn add_gsi(db: &Database, table: &str, index: &str) -> crate::Result<()> {
+    db.update_table(from(json!({
+        "TableName": table,
+        "AttributeDefinitions": [{"AttributeName": "v", "AttributeType": "S"}],
+        "GlobalSecondaryIndexUpdates": [{"Create": {
+            "IndexName": index,
+            "KeySchema": [{"AttributeName": "v", "KeyType": "HASH"}],
+            "Projection": {"ProjectionType": "KEYS_ONLY"}
+        }}]
+    })))
+    .map(|_| ())
+}
+
+fn is_not_found(result: crate::Result<()>) -> bool {
+    matches!(
+        result,
+        Err(crate::DynoxideError::ResourceNotFoundException(_))
+    )
+}
+
+/// UpdateTable deleting a GSI through a row cached before another process
+/// recreated the table is refused, and leaves the new table, its names and
+/// its items as they were. The request after it reaches the new table.
+#[test]
+fn a_stale_update_table_deleting_a_gsi_leaves_the_recreated_table_alone() {
+    let (_dir, path) = temp_path();
+    write_pre_19_file(&path, 12, &[gsi_table("Users", 3)]);
+    let db = Database::new(&path).unwrap();
+    assert_eq!(query_g(&db, "Users").len(), 3);
+    recreate_in_child(&path, "Users");
+    let before = stored_names(&path, "Users");
+
+    let drop_by_g = || {
+        db.update_table(from(json!({
+            "TableName": "Users",
+            "GlobalSecondaryIndexUpdates": [{"Delete": {"IndexName": "byG"}}]
+        })))
+        .map(|_| ())
+    };
+    assert!(is_not_found(drop_by_g()));
+    assert_eq!(stored_names(&path, "Users"), before);
+    let other = Database::new(&path).unwrap();
+    assert_eq!(scan_v(&other, "Users"), ["from the other process"]);
+    assert_eq!(query_g(&other, "Users"), ["from the other process"]);
+
+    drop_by_g().unwrap();
+    assert!(index_tables(&path, "Users").is_empty());
+    assert_eq!(scan_v(&other, "Users"), ["from the other process"]);
+    drop(db);
+    drop(other);
+    assert_eq!(assert_physical_names_hold(&path), 1);
+}
+
+/// UpdateTable adding a GSI through a row cached before another process added
+/// one is refused rather than writing definitions and names that leave the
+/// other index out. The request after it keeps both.
+#[test]
+fn a_stale_update_table_adding_a_gsi_keeps_the_one_another_process_added() {
+    let (_dir, path) = temp_path();
+    write_pre_19_file(&path, 12, &[gsi_table("Users", 3)]);
+    let db = Database::new(&path).unwrap();
+    assert_eq!(scan_v(&db, "Users").len(), 3);
+    in_child(&path, "Users", "add-gsi");
+
+    assert!(is_not_found(add_gsi(&db, "Users", "byV2")));
+    assert_eq!(index_tables(&path, "Users").len(), 1);
+    add_gsi(&db, "Users", "byV2").unwrap();
+
+    let mut indexes: Vec<String> = db
+        .describe_table(from(json!({"TableName": "Users"})))
+        .unwrap()
+        .table
+        .global_secondary_indexes
+        .unwrap()
+        .into_iter()
+        .map(|g| g.index_name)
+        .collect();
+    indexes.sort();
+    assert_eq!(indexes, ["byG", "byV", "byV2"]);
+    assert_eq!(index_tables(&path, "Users").len(), 2);
+    for index in ["byV", "byV2"] {
+        assert_eq!(query_index(&db, "Users", index, "v", "Users 1").len(), 1);
+    }
+    assert_eq!(query_g(&db, "Users").len(), 3);
+    drop(db);
+    assert_eq!(assert_physical_names_hold(&path), 4);
+}
+
+/// DeleteTable through a row cached before another process recreated the
+/// table is refused and leaves the new table and its items. A DeleteTable
+/// after that drops every table the new row records, so the name can be
+/// created again.
+#[test]
+fn a_stale_delete_table_leaves_the_recreated_table_and_its_name_reusable() {
+    let (_dir, path) = temp_path();
+    write_pre_19_file(&path, 12, &[gsi_table("Users", 3)]);
+    let db = Database::new(&path).unwrap();
+    assert_eq!(scan_v(&db, "Users").len(), 3);
+    recreate_in_child(&path, "Users");
+
+    let delete_users = || {
+        db.delete_table(from(json!({"TableName": "Users"})))
+            .map(|_| ())
+    };
+    assert!(is_not_found(delete_users()));
+    let other = Database::new(&path).unwrap();
+    assert_eq!(scan_v(&other, "Users"), ["from the other process"]);
+    assert_eq!(query_g(&other, "Users"), ["from the other process"]);
+
+    delete_users().unwrap();
+    assert!(sqlite_tables(&path).iter().all(|t| !t.starts_with("t::")));
+    create(&db, "Users");
+    put(&db, "Users", "k0", "new").unwrap();
+    assert_eq!(scan_v(&other, "Users"), ["new"]);
 }
 
 /// Another process deletes and recreates pre-1.9 tables this process has
@@ -411,12 +540,16 @@ fn a_table_recreated_by_another_process_is_missed_once_then_found() {
         "{error:?}"
     );
     let other = Database::new(&path).unwrap();
-    assert!(scan_v(&other, "Users").is_empty());
+    let theirs = "from the other process".to_string();
+    assert_eq!(scan_v(&other, "Users"), std::slice::from_ref(&theirs));
     assert!(!sqlite_tables(&path).contains("Users"));
 
     put(&db, "Users", "k0", "fresh").unwrap();
-    assert_eq!(scan_v(&other, "Users"), ["fresh"]);
-    assert_eq!(query_g(&other, "Users"), ["fresh"]);
+    assert_eq!(
+        scan_v(&other, "Users"),
+        ["fresh".to_string(), theirs.clone()]
+    );
+    assert_eq!(query_g(&other, "Users"), ["fresh".to_string(), theirs]);
 
     // The miss above forgot every cached row, so read `Reads` into the cache
     // again before it too is recreated.

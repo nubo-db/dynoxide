@@ -2437,6 +2437,7 @@ async fn execute_select<S: StorageBackend>(
         consistent_read,
         order.as_ref(),
         &vector_defs,
+        declared(read_pk).as_ref(),
     )
     .await?;
 
@@ -2446,6 +2447,16 @@ async fn execute_select<S: StorageBackend>(
     };
 
     let base_read_units = window.base_read_units;
+    // A read that covered the whole table in one page costs at least what
+    // each of its partitions does. A page of a longer walk is charged on what
+    // it read, as any other scan's page is.
+    let read_units = if window.covers_table && cursor.is_none() && !window.continues {
+        window
+            .read_units
+            .max(whole_read_floor(meta, index.as_ref()))
+    } else {
+        window.read_units
+    };
 
     // Projections run last, so one that drops the key cannot break the
     // continuation: the cursor comes from the row as it was read.
@@ -2470,7 +2481,7 @@ async fn execute_select<S: StorageBackend>(
     Ok(SelectOutcome {
         items,
         evaluated_bytes: window.evaluated_bytes,
-        read_units: window.read_units,
+        read_units,
         next_token: token,
         index,
         base_read_units,
@@ -2513,6 +2524,50 @@ struct Window {
     /// What an LSI reach-back cost on the base table, in read units, summed over
     /// every row walked rather than every row kept.
     base_read_units: f64,
+    /// Whether the clause names the partition key with a value that can't be
+    /// the key, so the read covers the whole table or index.
+    covers_table: bool,
+}
+
+/// The fewest strongly consistent read units a read of a whole table or index
+/// costs: one for each partition DynamoDB keeps it in, however little it
+/// holds. An on-demand table is kept in four, so a small one costs 4 under
+/// ConsistentRead and 2 without (captured eu-west-2 and us-east-1, 4 and 5
+/// November 2026, for a PartiQL SELECT whose partition key value can't be the
+/// key). A provisioned table is kept in `ceil(RCU / 3000 + WCU / 1000)`, and a
+/// provisioned global index in as many as its own capacity gives (captured
+/// for Scan in eu-west-2 and us-east-1, 6 November 2026). A table that has
+/// grown past what it was created with is not modelled.
+fn whole_read_floor(meta: &crate::storage::TableMetadata, index: Option<&ResolvedIndex>) -> f64 {
+    if meta.billing_mode.as_deref() == Some("PAY_PER_REQUEST") {
+        return 4.0;
+    }
+    let units = |throughput: &serde_json::Value, name: &str| {
+        throughput.get(name).and_then(|v| v.as_u64()).unwrap_or(0)
+    };
+    let throughput: Option<serde_json::Value> = match index {
+        Some(idx) if !idx.is_lsi => meta
+            .gsi_definitions
+            .as_deref()
+            .and_then(|json| serde_json::from_str::<Vec<serde_json::Value>>(json).ok())
+            .and_then(|indexes| {
+                indexes
+                    .into_iter()
+                    .find(|gsi| gsi["IndexName"].as_str() == Some(idx.name()))
+            })
+            .map(|gsi| gsi["ProvisionedThroughput"].clone()),
+        _ => meta
+            .provisioned_throughput
+            .as_deref()
+            .and_then(|json| serde_json::from_str(json).ok()),
+    };
+    let Some(throughput) = throughput else {
+        return 1.0;
+    };
+    // ceil(RCU / 3000 + WCU / 1000), in whole numbers.
+    let thousandths = units(&throughput, "ReadCapacityUnits")
+        .saturating_add(units(&throughput, "WriteCapacityUnits").saturating_mul(3));
+    thousandths.div_ceil(3000).max(1) as f64
 }
 
 /// Read up to `limit` rows starting after `cursor`, and keep the ones the WHERE
@@ -2538,6 +2593,7 @@ async fn evaluate_window<S: StorageBackend>(
     consistent_read: bool,
     order: Option<&OrderPlan>,
     vector_defs: &[crate::types::VectorIndex],
+    read_pk_type: Option<&ScalarAttributeType>,
 ) -> Result<Window> {
     // A keyed read needs an equality on the partition key. An index whose key
     // has more than one attribute never gets here: its reads are refused first
@@ -2551,8 +2607,12 @@ async fn evaluate_window<S: StorageBackend>(
     // eu-west-2 and us-east-1, 2026-10-10: `pk = <2,049 bytes> AND
     // (x = 1 OR x = 2)` on a table).
     let pk_condition = where_clause.and_then(|wc| pk_in_every_group(wc, read_pk, parameters));
-    // A partition key value no key can have only gets this far when the clause
-    // isn't read by key (see `check_read_key_types`), and it matches no row.
+    // A partition key value that can't be the key, a boolean or a number on a
+    // string key, only gets this far when the clause isn't read by key (see
+    // `check_read_key_types`). It names no partition and matches no row, so
+    // the read covers the whole table with the clause as its filter, as
+    // DynamoDB's does: it costs what reading the whole table costs (captured
+    // eu-west-2 and us-east-1, 4 and 5 November 2026, see `whole_read_floor`).
     let pk_key = match pk_condition {
         Some(value) => {
             let value = resolve_value(value, parameters)?;
@@ -2579,10 +2639,16 @@ async fn evaluate_window<S: StorageBackend>(
                     }
                 }
             }
-            Some(value.to_key_string())
+            // An ordered read keeps the plan it had.
+            if order.is_none() && typed_key(&value, read_pk, read_pk_type).is_err() {
+                Some(None)
+            } else {
+                Some(value.to_key_string())
+            }
         }
         None => None,
     };
+    let covers_table = order.is_none() && matches!(pk_key, Some(None));
 
     // A read of one partition that bounds its sort key reads one row past its
     // limit, so it knows whether a page ending where no branch can hold a
@@ -2608,8 +2674,6 @@ async fn evaluate_window<S: StorageBackend>(
 
     let mut rows: Vec<(String, String, String)> = if let Some(plan) = order {
         read_in_order(storage, table, index, &sort_keys, cursor, read_limit, plan).await?
-    } else if let Some(None) = pk_key {
-        Vec::new()
     } else if let Some(Some(pk_str)) = pk_key {
         let sk_params_refs: Vec<&str> = sort_keys.params.iter().map(|s| s.as_str()).collect();
 
@@ -2802,6 +2866,7 @@ async fn evaluate_window<S: StorageBackend>(
         evaluated_bytes,
         read_units,
         base_read_units,
+        covers_table,
     })
 }
 

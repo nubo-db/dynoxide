@@ -842,8 +842,8 @@ fn a_stream_table_in_another_shape_is_replaced() {
         (rows[0].1.as_str(), rows[0].2, rows[0].3),
         ("NEW_IMAGE", 0, None)
     );
-    assert_eq!(stream_arns(&db, "Evt"), [arn.clone()]);
     assert_eq!(read(&db, &arn), (keys(&["a"]), false));
+    assert_eq!(stream_arns(&db, "Evt"), [arn]);
 }
 
 /// A release before this one forgot a deleted table's stream, and its

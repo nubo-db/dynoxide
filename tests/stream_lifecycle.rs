@@ -635,7 +635,7 @@ async fn every_stream_a_table_has_had_is_listed_with_the_other_tables(route: Rou
             json!({"TableName": "Baker", "ExclusiveStartStreamArn": b2, "Limit": 1}),
         )
         .await;
-    assert_eq!(arns(&last), [b1.clone()]);
+    assert_eq!(arns(&last), std::slice::from_ref(&b1));
     assert!(last.get("LastEvaluatedStreamArn").is_none(), "{last}");
 
     assert_eq!(route.stream_arns("Baker").await, [b3, b2, b1]);

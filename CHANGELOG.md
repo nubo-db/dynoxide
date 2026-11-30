@@ -1133,8 +1133,11 @@ The crate moves to `dynoxide-rs` 5.0.0: see Breaking (Rust API).
   these refusals and sends the request again gets through in the end. Here it
   never does, however often it retries, and `LimitExceededException` is one
   the SDKs retry themselves before your code sees it. An SDK waiter for the
-  table describes it until the index is `ACTIVE`, so code that waits needs no
-  change. Code written against 1.8.x that doesn't wait needs the waiter, or
+  table describes it until the table is `ACTIVE`, so code that waits needs no
+  change. The waiter now polls twice where one poll used to do, and it sleeps
+  in between: 20 seconds by default in boto3 and the AWS SDK for JavaScript,
+  so give it a shorter delay in tests. Code written against 1.8.x that doesn't
+  wait needs the waiter, or
   two DescribeTable calls, in three places: before it reads an index it has
   just added, between one index change and the next when it adds several
   indexes in a row, and before a DeleteTable that follows an index create,
@@ -1190,9 +1193,8 @@ The crate moves to `dynoxide-rs` 5.0.0: see Breaking (Rust API).
   `UPDATE` all get the same refusal; and an update that writes the attribute
   itself, even to the wrong-typed value it already holds, gets the `Type
   mismatch for Index Key` message any write of that value gets. A database
-  written by an earlier release can hold
-  such an item with an entry in the index, because the backfill used to index
-  it. The entry stays where it is and stays readable, and the item is refused
+  written by an earlier release can hold such an item with an entry in the
+  index, because the backfill used to index it. The entry stays where it is and stays readable, and the item is refused
   the same updates until its key is fixed.
 - **A second throughput change is refused until the table is described.**
   UpdateTable with `ProvisionedThroughput` already answered with the table

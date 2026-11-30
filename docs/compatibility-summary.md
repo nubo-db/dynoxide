@@ -72,9 +72,12 @@ Conformance fixes ship as patch releases (minor releases up to 1.8.0), so behavi
   index and DeleteTable. Only DescribeTable ends the wait: a request that is
   retried without one is refused every time, where on DynamoDB it gets
   through once the build finishes. Code that waits for the table with an SDK
-  waiter is unaffected. Code that reads the index straight after UpdateTable,
-  adds several indexes in a row, or deletes the table in teardown after
-  adding an index needs the waiter or two DescribeTable calls first.
+  waiter needs no change, but the waiter now polls twice and sleeps in
+  between: 20 seconds by default in boto3 and the AWS SDK for JavaScript, so
+  give it a shorter delay in tests. Code that reads the index straight after
+  UpdateTable, adds several indexes in a row, or deletes the table in
+  teardown after adding an index needs the waiter or two DescribeTable calls
+  first.
 - **A second change to a table's provisioned throughput is refused until the
   table is described.** UpdateTable answers the first with the table
   `UPDATING`, and a second sent before a DescribeTable gets
@@ -453,7 +456,9 @@ measured in seconds. `UpdateTable` builds the index inside the request and
 answers with the table `UPDATING` and the index `CREATING`, with `Backfilling`
 false. The first `DescribeTable` of the table shows the same, and the second
 reports the index `ACTIVE`. It is active from then on, so an SDK waiter returns
-on its second poll. Until that second `DescribeTable`:
+on its second poll. The waiter sleeps between the two, 20 seconds by default in
+boto3 and the AWS SDK for JavaScript, so a test that waits after adding an index
+wants a shorter delay. Until that second `DescribeTable`:
 
 | Request | Answer | Seen on DynamoDB |
 |---|---|---|

@@ -204,6 +204,48 @@ fn a_gsi_added_to_a_pre_19_table_gets_an_encoded_name() {
     assert_eq!(assert_physical_names_hold(&path), 2);
 }
 
+/// `BYG` added beside the pre-1.9 `byG`, whose table is `Users::gsi::byG`,
+/// gets a table of its own, and each index keeps its own entries.
+#[test]
+fn a_gsi_whose_name_differs_only_in_case_from_a_pre_19_gsi_keeps_its_own_entries() {
+    let (_dir, path) = temp_path();
+    write_pre_19_file(&path, 12, &[gsi_table("Users", 3)]);
+    let db = Database::new(&path).unwrap();
+    db.update_table(from(json!({
+        "TableName": "Users",
+        "AttributeDefinitions": [{"AttributeName": "v", "AttributeType": "S"}],
+        "GlobalSecondaryIndexUpdates": [{"Create": {
+            "IndexName": "BYG",
+            "KeySchema": [{"AttributeName": "v", "KeyType": "HASH"}],
+            "Projection": {"ProjectionType": "KEYS_ONLY"}
+        }}]
+    })))
+    .unwrap();
+    let added = encoded_index_name("Users", IndexKind::Gsi, "BYG");
+    assert_eq!(
+        index_tables(&path, "Users"),
+        [("gsi:BYG".to_string(), added.clone())].into()
+    );
+    assert_eq!(
+        query_index(&db, "Users", "BYG", "v", "Users 1"),
+        [json!({"pk": {"S": "k1"}, "v": {"S": "Users 1"}})]
+    );
+    assert_eq!(query_g(&db, "Users"), ["Users 0", "Users 1", "Users 2"]);
+    put(&db, "Users", "k9", "new").unwrap();
+    assert_eq!(query_g(&db, "Users").len(), 4);
+    assert_eq!(
+        query_index(&db, "Users", "BYG", "v", "new"),
+        [json!({"pk": {"S": "k9"}, "v": {"S": "new"}})]
+    );
+    drop(db);
+    let tables = sqlite_tables(&path);
+    assert!(
+        tables.contains("Users::gsi::byG") && tables.contains(&added),
+        "{tables:?}"
+    );
+    assert_eq!(assert_physical_names_hold(&path), 3);
+}
+
 /// A `users` a CreateTable before 1.8.1 left half made beside `Users`: its
 /// writes went to `Users`. Once the open gives it tables of its own, it reads
 /// empty, and nothing done to it reaches `Users`.

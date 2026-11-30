@@ -654,13 +654,12 @@ fn validate_vector_index_list(
         )?;
     }
 
-    // Duplicate index names within the vector list,
-    // ignoring case. Each index has an SQLite table of its own, so `byG` and
-    // `BYG` could both be stored, but whether DynamoDB accepts both is not yet
-    // captured, so they are refused as before.
+    // Duplicate index names within the vector list. Names that differ only in
+    // case are different indexes, as they are for GSIs (see
+    // `validate_gsi_list`).
     let mut seen = std::collections::HashSet::new();
     for vix in vixs {
-        if !seen.insert(vix.index_name.to_ascii_lowercase()) {
+        if !seen.insert(vix.index_name.as_str()) {
             return Err(ve(format!(
                 "One or more parameter values were invalid: Duplicate index name: {}",
                 vix.index_name
@@ -1572,10 +1571,10 @@ fn validate_lsi_list(
         validate_lsi_structure(lsi, ks)?;
     }
 
-    // Duplicate index names, ignoring case (see `validate_gsi_list`)
+    // Duplicate index names, compared exactly (see `validate_gsi_list`)
     let mut seen = std::collections::HashSet::new();
     for lsi in lsis {
-        if !seen.insert(lsi.index_name.to_ascii_lowercase()) {
+        if !seen.insert(lsi.index_name.as_str()) {
             return Err(format!(
                 "One or more parameter values were invalid: Duplicate index name: {}",
                 lsi.index_name
@@ -1610,13 +1609,12 @@ fn validate_gsi_list(
         validate_gsi_structure(gsi)?;
     }
 
-    // Duplicate index names,
-    // ignoring case. Each index has an SQLite table of its own, so `byG` and
-    // `BYG` could both be stored, but whether DynamoDB accepts both is not yet
-    // captured, so they are refused as before.
+    // Duplicate index names, compared exactly: DynamoDB accepts `byG` and
+    // `BYG` on one table as two indexes (captured against eu-west-2 on
+    // 29 November 2026), and each has an SQLite table of its own.
     let mut seen = std::collections::HashSet::new();
     for gsi in gsis {
-        if !seen.insert(gsi.index_name.to_ascii_lowercase()) {
+        if !seen.insert(gsi.index_name.as_str()) {
             return Err(format!(
                 "One or more parameter values were invalid: Duplicate index name: {}",
                 gsi.index_name

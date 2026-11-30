@@ -1989,10 +1989,24 @@ impl Storage {
             let Some(meta) = self.get_table_metadata(&name)? else {
                 continue;
             };
-            let (sql, _) = sql_builders::item_count_and_size(meta.data_table());
-            let (item_count, size_bytes): (i64, i64) = self
-                .conn
-                .query_row(&sql, [], |row| Ok((row.get(0)?, row.get(1)?)))?;
+            let (item_count, size_bytes) = match self.data_count_and_size(&meta) {
+                Ok(counts) => counts,
+                // The cached row names a table another process has since
+                // deleted, or deleted and created again under other names:
+                // read the row afresh, once, and skip a table that has gone.
+                Err(e) if is_missing_table(&e) => {
+                    self.invalidate_metadata_cache(&name);
+                    let Some(meta) = self.get_table_metadata(&name)? else {
+                        continue;
+                    };
+                    match self.data_count_and_size(&meta) {
+                        Ok(counts) => counts,
+                        Err(e) if is_missing_table(&e) => continue,
+                        Err(e) => return Err(e.into()),
+                    }
+                }
+                Err(e) => return Err(e.into()),
+            };
             stats.push(TableStats {
                 table_name: name,
                 item_count,
@@ -2000,6 +2014,13 @@ impl Storage {
             });
         }
         Ok(stats)
+    }
+
+    /// The item count and total item size of `meta`'s data table.
+    fn data_count_and_size(&self, meta: &TableMetadata) -> rusqlite::Result<(i64, i64)> {
+        let (sql, _) = sql_builders::item_count_and_size(meta.data_table());
+        self.conn
+            .query_row(&sql, [], |row| Ok((row.get(0)?, row.get(1)?)))
     }
 
     /// Get combined database info in a single call for atomic consistency.
@@ -2731,6 +2752,16 @@ fn table_exists(conn: &Connection, name: &str) -> Result<bool> {
 /// check this before they write anything, so a refused file, or a refused
 /// snapshot and the database it would have replaced, is left as it was.
 #[cfg(any(feature = "native-sqlite", feature = "_has-encryption"))]
+/// Whether `err` is SQLite reporting that a data or index table isn't there.
+fn is_missing_table(err: &rusqlite::Error) -> bool {
+    let rusqlite::Error::SqliteFailure(_, Some(message)) = err else {
+        return false;
+    };
+    message
+        .strip_prefix("no such table: ")
+        .is_some_and(|name| !sql_builders::is_own_table(name))
+}
+
 fn refuse_newer_schema(conn: &Connection) -> Result<()> {
     use rusqlite::OptionalExtension;
     if !table_exists(conn, "_config")? {

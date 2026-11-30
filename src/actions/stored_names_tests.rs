@@ -721,3 +721,27 @@ fn a_restored_pre_19_snapshot_is_brought_up_to_date_on_the_copy() {
         Some("12")
     );
 }
+
+/// Table statistics and database info, read through a row cached before
+/// another process recreated the table, report the new table rather than
+/// failing on the old table's name.
+#[test]
+fn table_stats_follow_a_table_another_process_recreated() {
+    let (_dir, path) = temp_path();
+    write_pre_19_file(&path, 12, &[gsi_table("Users", 3)]);
+    let db = Database::new(&path).unwrap();
+    assert_eq!(scan_v(&db, "Users").len(), 3);
+    recreate_in_child(&path, "Users");
+
+    let counts = |db: &Database| -> Vec<(String, i64)> {
+        db.table_stats()
+            .unwrap()
+            .into_iter()
+            .map(|s| (s.table_name, s.item_count))
+            .collect()
+    };
+    assert_eq!(counts(&db), [("Users".to_string(), 1)]);
+    let info = db.database_info().unwrap();
+    assert_eq!(info.tables.len(), 1);
+    assert_eq!(info.tables[0].stats.item_count, 1);
+}

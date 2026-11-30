@@ -811,15 +811,35 @@ const MAX_PLACEHOLDER_BYTES: usize = 255;
 ///   was captured on UpdateItem in eu-west-2 and us-east-1, 2026-10-09, inside
 ///   the request-validation envelope.
 /// - A key that is only its prefix, one holding `-`, and one of 256 bytes were
-///   captured on GetItem and Scan on DynamoDB in eu-west-2, 2026-11-29. The
-///   length comes first: a 258-byte key holding `-` is too long. Dynoxide read
-///   these keys as it found them, so `#` alone surfaced as a syntax error in
-///   the expression and a 256-byte key was accepted.
+///   captured on DynamoDB in eu-west-2, 2026-11-29: name keys on GetItem and
+///   value keys on Scan, each in a request whose expression didn't use the
+///   key and had a fault of its own that the key came ahead of. The length
+///   comes first: a 258-byte key holding `-` is too long. Dynoxide read these
+///   keys as it found them, so `#` alone surfaced as a syntax error in the
+///   expression and a 256-byte key was accepted.
 /// - A key without its prefix was captured the same day on PutItem, UpdateItem
 ///   and DeleteItem inside the envelope, and on GetItem bare. Dynoxide gave it
 ///   bare on all four. On the older layer it stays bare (PutItem, eu-west-2
 ///   and us-east-1, 2026-11-11), which the operation sees to when it resolves
 ///   the envelope for its layer.
+///
+/// The rest is inferred from those and was not captured: the syntax and
+/// length messages on the other operations, and inside the envelope on the
+/// three writes; a key the expression does use; the other characters a key
+/// may not hold (`#a.b`, `#a b`, `##a`, `#a#`); and bytes as the unit of the
+/// length, which matters only to a key outside ASCII. Such a key of more than
+/// 255 bytes is now too long where it was a syntax error.
+///
+/// Nor was the key DynamoDB names when a request has more than one bad key,
+/// or what it reports when a bad key sits beside another fault in either
+/// map. [`validate_expression_params`] takes keys in byte order, and applies
+/// what is new here only once both maps have passed the checks it already
+/// made, so those requests are answered as they were.
+///
+/// Only GetItem, PutItem, UpdateItem, DeleteItem, Query and Scan check their
+/// keys here. BatchGetItem and SearchVectors still make the older check alone
+/// (a missing prefix, a character outside ASCII), and TransactWriteItems and
+/// TransactGetItems check nothing about a key.
 ///
 /// The family is enveloped like the others here, so operations that don't wrap
 /// it propagate the plain message.
@@ -847,6 +867,12 @@ fn check_placeholder_key(
     Err(ClassifiedValidationError::enveloped(format!(
         "{map} contains invalid key: Syntax error; key: \"{key}\""
     )))
+}
+
+/// Whether `key` breaks the rules Dynoxide has long applied to a placeholder:
+/// it lacks its prefix, or holds a character outside ASCII.
+fn long_refused_key(prefix: char, key: &str) -> bool {
+    !key.starts_with(prefix) || !key.is_ascii()
 }
 
 /// DynamoDB's refusal of a request that holds both expression and
@@ -947,6 +973,17 @@ fn validate_expression_params_wording(
         ));
     }
 
+    // Every key is taken in byte order, so a request with more than one fault
+    // gets the same answer each time. Which key DynamoDB names was not
+    // captured.
+    fn in_byte_order<'k>(keys: impl Iterator<Item = &'k String>) -> Vec<&'k String> {
+        let mut keys: Vec<&String> = keys.collect();
+        keys.sort_unstable();
+        keys
+    }
+    let mut name_keys = Vec::new();
+    let mut value_keys = Vec::new();
+
     // Empty ExpressionAttributeNames
     if let Some(names) = ctx.expression_attribute_names {
         if names.is_empty() {
@@ -954,8 +991,11 @@ fn validate_expression_params_wording(
                 "ExpressionAttributeNames must not be empty",
             ));
         }
-        for key in names.keys() {
-            check_placeholder_key("ExpressionAttributeNames", '#', key)?;
+        name_keys = in_byte_order(names.keys());
+        for key in &name_keys {
+            if long_refused_key('#', key) {
+                check_placeholder_key("ExpressionAttributeNames", '#', key)?;
+            }
         }
         // An empty name, or one given as null, is refused here on the older
         // layer, which doesn't check it ahead of everything else (see
@@ -968,6 +1008,7 @@ fn validate_expression_params_wording(
     }
 
     // ExpressionAttributeValues: prefer raw JSON if available (for key-specific errors)
+    let mut parsed_values = None;
     if let Some(raw_val) = ctx.expression_attribute_values_raw {
         if let Some(obj) = raw_val.as_object() {
             if obj.is_empty() {
@@ -975,8 +1016,11 @@ fn validate_expression_params_wording(
                     "ExpressionAttributeValues must not be empty",
                 ));
             }
-            for key in obj.keys() {
-                check_placeholder_key("ExpressionAttributeValues", ':', key)?;
+            value_keys = in_byte_order(obj.keys());
+            for key in &value_keys {
+                if long_refused_key(':', key) {
+                    check_placeholder_key("ExpressionAttributeValues", ':', key)?;
+                }
             }
             // Parse and validate values with key context
             let parsed =
@@ -987,10 +1031,12 @@ fn validate_expression_params_wording(
                     other => other.into(),
                 })?;
             // Validate parsed values (NULL:false, empty sets, duplicates, numbers)
-            for (key, value) in &parsed {
-                validate_expression_attribute_value(key, value, ctx.layer, empty_set)?;
+            for key in &value_keys {
+                if let Some(value) = parsed.get(key.as_str()) {
+                    validate_expression_attribute_value(key, value, ctx.layer, empty_set)?;
+                }
             }
-            return Ok(Some(parsed));
+            parsed_values = Some(parsed);
         }
     } else if let Some(values) = ctx.expression_attribute_values {
         // Pre-parsed EAV (e.g. from MCP/library usage)
@@ -999,15 +1045,32 @@ fn validate_expression_params_wording(
                 "ExpressionAttributeValues must not be empty",
             ));
         }
-        for key in values.keys() {
-            check_placeholder_key("ExpressionAttributeValues", ':', key)?;
+        value_keys = in_byte_order(values.keys());
+        for key in &value_keys {
+            if long_refused_key(':', key) {
+                check_placeholder_key("ExpressionAttributeValues", ':', key)?;
+            }
         }
-        for (key, value) in values {
-            validate_expression_attribute_value(key, value, ctx.layer, empty_set)?;
+        for key in &value_keys {
+            validate_expression_attribute_value(
+                key,
+                &values[key.as_str()],
+                ctx.layer,
+                empty_set,
+            )?;
         }
     }
 
-    Ok(None)
+    // The rest of what a key must be (see `check_placeholder_key`), once both
+    // maps have passed every older check.
+    for key in &name_keys {
+        check_placeholder_key("ExpressionAttributeNames", '#', key)?;
+    }
+    for key in &value_keys {
+        check_placeholder_key("ExpressionAttributeValues", ':', key)?;
+    }
+
+    Ok(parsed_values)
 }
 
 /// Validate a single ExpressionAttributeValues entry.

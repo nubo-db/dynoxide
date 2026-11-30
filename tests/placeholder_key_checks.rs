@@ -208,6 +208,7 @@ fn typed(db: &Database, operation: &str, body: Value) -> Result<Value, String> {
     match operation {
         "GetItem" => settle(db.get_item(request(body))),
         "Scan" => settle(db.scan(request(body))),
+        "Query" => settle(db.query(request(body))),
         "PutItem" => settle(db.put_item(request(body))),
         "UpdateItem" => settle(db.update_item(request(body))),
         "DeleteItem" => settle(db.delete_item(request(body))),
@@ -249,6 +250,224 @@ fn a_well_formed_placeholder_key_is_accepted_by_the_typed_api() {
             _ => assert_eq!(response["Count"], 1),
         }
     }
+}
+
+/// The six operations that check their keys, each with an expression that
+/// uses none of the keys it is sent with.
+const CHECKING: [&str; 6] = [
+    "GetItem",
+    "PutItem",
+    "UpdateItem",
+    "DeleteItem",
+    "Scan",
+    "Query",
+];
+
+fn with_maps(operation: &str, names: Option<&Value>, values: Option<&Value>) -> Value {
+    let key = json!({"pk": {"S": "k1"}});
+    let mut values = values.cloned();
+    let mut body = match operation {
+        "GetItem" => json!({"TableName": "Tbl", "Key": key, "ProjectionExpression": "foo"}),
+        "PutItem" => json!({
+            "TableName": "Tbl", "Item": {"pk": {"S": "new"}},
+            "ConditionExpression": "attribute_not_exists(pk)"
+        }),
+        "UpdateItem" => json!({
+            "TableName": "Tbl", "Key": key, "UpdateExpression": "SET written = foo",
+            "ConditionExpression": "attribute_exists(foo)"
+        }),
+        "DeleteItem" => json!({
+            "TableName": "Tbl", "Key": key, "ConditionExpression": "attribute_exists(foo)"
+        }),
+        "Scan" => json!({"TableName": "Tbl", "FilterExpression": "attribute_exists(foo)"}),
+        "Query" => {
+            values.get_or_insert_with(|| json!({}))[":partition"] = json!({"S": "k1"});
+            json!({
+                "TableName": "Tbl", "KeyConditionExpression": "pk = :partition",
+                "FilterExpression": "attribute_exists(foo)"
+            })
+        }
+        other => panic!("no such operation: {other}"),
+    };
+    if let Some(names) = names {
+        body["ExpressionAttributeNames"] = names.clone();
+    }
+    if let Some(values) = values {
+        body["ExpressionAttributeValues"] = values;
+    }
+    body
+}
+
+/// `message` as `operation` words it: the three writes answer in the
+/// request-validation envelope.
+fn worded(operation: &str, message: &str) -> String {
+    match operation {
+        "PutItem" | "UpdateItem" | "DeleteItem" => format!("{ENVELOPE}{message}"),
+        _ => message.to_string(),
+    }
+}
+
+/// How often a request with more than one bad key is sent. A map's keys come
+/// out in an order that changes from one request to the next, so naming
+/// whichever came first would give two bad keys' answers about evenly, and
+/// the same one 40 times running about once in 2^39 runs.
+const REPEATS: usize = 40;
+
+/// Sets of name keys with more than one at fault, and the fault reported:
+/// the first bad key in byte order, by its length before its spelling.
+fn several_bad_name_keys() -> Vec<(Value, String)> {
+    let long_first = format!("#{}", "a".repeat(255));
+    let long_last = format!("#{}", "z".repeat(255));
+    vec![
+        (json!({"#c-d": "x", "#a-b": "y"}), names_syntax("#a-b")),
+        (
+            json!({"#d-1": "w", "#b-1": "x", "#a-1": "y", "#c-1": "z"}),
+            names_syntax("#a-1"),
+        ),
+        (
+            json!({long_first.as_str(): "x", "#b-c": "y"}),
+            too_long("ExpressionAttributeNames", 256),
+        ),
+        (
+            json!({"#a-b": "x", long_last.as_str(): "y"}),
+            names_syntax("#a-b"),
+        ),
+        // A key with no prefix was refused before the rest was, and still is
+        // ahead of a key that breaks a newer rule, wherever it sorts.
+        (json!({"zz": "x", "#a-b": "y"}), names_syntax("zz")),
+        (json!({"zz": "x", "aa": "y"}), names_syntax("aa")),
+    ]
+}
+
+fn several_bad_value_keys() -> Vec<(Value, String)> {
+    let text = |s: &str| json!({"S": s});
+    let long_first = format!(":{}", "a".repeat(255));
+    let long_last = format!(":{}", "z".repeat(255));
+    vec![
+        (
+            json!({":c-d": text("x"), ":a-b": text("y")}),
+            values_syntax(":a-b"),
+        ),
+        (
+            json!({":d-1": text("w"), ":b-1": text("x"), ":a-1": text("y"), ":c-1": text("z")}),
+            values_syntax(":a-1"),
+        ),
+        (
+            json!({long_first.as_str(): text("x"), ":b-c": text("y")}),
+            too_long("ExpressionAttributeValues", 256),
+        ),
+        (
+            json!({":a-b": text("x"), long_last.as_str(): text("y")}),
+            values_syntax(":a-b"),
+        ),
+        (
+            json!({"zz": text("x"), ":a-b": text("y")}),
+            values_syntax("zz"),
+        ),
+        (
+            json!({"zz": text("x"), "aa": text("y")}),
+            values_syntax("aa"),
+        ),
+    ]
+}
+
+/// Which key DynamoDB names when more than one is at fault was not captured.
+/// Dynoxide named whichever its map gave it first, so the same request got
+/// different answers. It now takes the keys in byte order.
+#[test]
+fn the_same_bad_key_is_named_every_time_a_request_has_several() {
+    let db = db();
+    let mut sent = 0;
+    for operation in CHECKING {
+        for (names, message) in several_bad_name_keys() {
+            let body = with_maps(operation, Some(&names), None);
+            for _ in 0..REPEATS {
+                assert_eq!(
+                    typed(&db, operation, body.clone()),
+                    Err(worded(operation, &message)),
+                    "{operation} {names}"
+                );
+                sent += 1;
+            }
+        }
+        // GetItem takes no values.
+        if operation == "GetItem" {
+            continue;
+        }
+        for (values, message) in several_bad_value_keys() {
+            let body = with_maps(operation, None, Some(&values));
+            for _ in 0..REPEATS {
+                assert_eq!(
+                    typed(&db, operation, body.clone()),
+                    Err(worded(operation, &message)),
+                    "{operation} {values}"
+                );
+                sent += 1;
+            }
+        }
+    }
+    assert_eq!(sent, (6 * 6 + 5 * 6) * REPEATS);
+    assert_table_untouched(&db);
+}
+
+/// Not captured either: a key that breaks one of the newer rules beside
+/// another fault in the same maps. The other fault was reported before those
+/// rules existed and still is, on every operation alike. Sent over HTTP, since
+/// the typed API can't hold some of these values.
+#[tokio::test]
+async fn a_fault_in_a_value_is_reported_ahead_of_a_key_that_breaks_a_newer_rule() {
+    let url = start_server().await;
+    let null_false = "One or more parameter values were invalid: Null attribute value types must \
+                      have the value of true";
+    let empty_set = "ExpressionAttributeValues contains invalid value: One or more parameter \
+                     values were invalid: An string set  may not be empty for key :e";
+    let cases = [
+        (
+            None,
+            json!({":a-b": {"S": "x"}, ":n": {"NULL": false}}),
+            null_false.to_string(),
+        ),
+        (
+            None,
+            json!({":a-b": {"NULL": false}}),
+            null_false.to_string(),
+        ),
+        (
+            None,
+            json!({":z-b": {"S": "x"}, ":e": {"SS": []}}),
+            empty_set.to_string(),
+        ),
+        (
+            Some(json!({"#a-b": "x"})),
+            json!({":n": {"NULL": false}}),
+            null_false.to_string(),
+        ),
+        // A value key with no prefix, beside a name key that has one.
+        (
+            Some(json!({"#a-b": "x"})),
+            json!({"zz": {"S": "y"}}),
+            values_syntax("zz"),
+        ),
+    ];
+    let mut sent = 0;
+    for operation in ["PutItem", "UpdateItem", "DeleteItem", "Scan", "Query"] {
+        for (names, values, message) in &cases {
+            let body = with_maps(operation, names.as_ref(), Some(values));
+            for _ in 0..REPEATS {
+                let (status, answer) = send(&url, operation, &body).await;
+                assert_eq!(status, 400, "{operation} {body}: {answer}");
+                assert_eq!(
+                    answer["message"],
+                    worded(operation, message),
+                    "{operation} {body}"
+                );
+                sent += 1;
+            }
+        }
+    }
+    assert_eq!(sent, 5 * 5 * REPEATS);
+    let (_, all) = send(&url, "Scan", &json!({"TableName": "Tbl"})).await;
+    assert_eq!(all["Count"], 1);
 }
 
 async fn start_server() -> String {
@@ -299,6 +518,34 @@ async fn a_malformed_or_overlong_placeholder_key_is_refused_over_http() {
         all["Items"],
         json!([{"pk": {"S": "k1"}, "foo": {"S": "a"}, "bar": {"S": "b"}}])
     );
+}
+
+#[tokio::test]
+async fn the_same_bad_key_is_named_every_time_over_http() {
+    let url = start_server().await;
+    let mut sent = 0;
+    for operation in CHECKING {
+        let names = several_bad_name_keys()
+            .into_iter()
+            .map(|(names, message)| (with_maps(operation, Some(&names), None), message));
+        let values = several_bad_value_keys()
+            .into_iter()
+            .filter(|_| operation != "GetItem")
+            .map(|(values, message)| (with_maps(operation, None, Some(&values)), message));
+        for (body, message) in names.chain(values) {
+            for _ in 0..REPEATS {
+                let (status, answer) = send(&url, operation, &body).await;
+                assert_eq!(status, 400, "{operation} {body}: {answer}");
+                assert_eq!(
+                    answer["message"],
+                    worded(operation, &message),
+                    "{operation} {body}"
+                );
+                sent += 1;
+            }
+        }
+    }
+    assert_eq!(sent, (6 * 6 + 5 * 6) * REPEATS);
 }
 
 #[tokio::test]

@@ -882,6 +882,10 @@ fn rows_with_one_digest_fall_back_to_table_key_order() {
 /// The index with no sort key leaves both table key attributes out of its
 /// key, so its digest covers the partition key and then the sort key. The
 /// one on the table's sort key leaves out the partition key alone.
+///
+/// The second group's rows are in both indexes, so one PutItem writes each
+/// to two indexes whose digests cover different attributes, and each index
+/// has to get its own.
 #[test]
 fn shapes_recorded_only_in_key_order_follow_the_digest_where_the_two_differ() {
     let db = setup();
@@ -910,10 +914,16 @@ fn shapes_recorded_only_in_key_order_follow_the_digest_where_the_two_differ() {
     for ((pk, sk), _) in &on_sort_key {
         db.put_item(request(json!({
             "TableName": TABLE,
-            "Item": {"pk": s(pk), "sk": s(sk), "gs": s("more")}
+            "Item": {"pk": s(pk), "sk": s(sk), "gs": s("more"), "gh": s("z")}
         })))
         .unwrap();
     }
+    // The same rows as the index with no sort key holds them.
+    let in_both: Vec<(Row, Vec<u8>)> = on_sort_key
+        .iter()
+        .map(|((pk, sk), _)| ((pk.clone(), sk.clone()), format!("{pk}{sk}").into_bytes()))
+        .collect();
+    assert_ne!(by_digest(&in_both), by_digest(&on_sort_key));
 
     for (read, group) in [
         (
@@ -931,6 +941,14 @@ fn shapes_recorded_only_in_key_order_follow_the_digest_where_the_two_differ() {
                 values: json!({":g": s("more"), ":s": s("row-9")}),
             },
             &on_sort_key,
+        ),
+        (
+            Read {
+                index: "hash-only",
+                condition: "gh = :g",
+                values: json!({":g": s("z")}),
+            },
+            &in_both,
         ),
     ] {
         let index = read.index;

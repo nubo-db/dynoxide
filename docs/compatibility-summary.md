@@ -61,23 +61,24 @@ Conformance fixes ship as patch releases (minor releases up to 1.8.0), so behavi
   - UpdateTable naming the same attribute twice in `AttributeDefinitions`;
   - CreateTable with more than 100 projected attributes across its indexes,
     or with a key attribute name longer than 255 characters;
-  - TagResource with more than 50 tags in one request, or with a key that
-    starts `aws:`;
+  - TagResource with a key that starts `aws:`;
   - UpdateTimeToLive with an attribute name longer than 255 characters;
   - UpdateTable changing a table's class for the third time in 30 days
     (`LimitExceededException`). The changes are stored with the table, so a
     restart doesn't clear them;
   - UpdateTimeToLive within an hour of the last change to the table's time to
-    live, so a disable straight after an enable is refused. The hour runs on
-    the database's clock and survives a restart.
+    live, so a disable straight after an enable is refused, and so is a repeat
+    of the enable. The hour runs on the database's clock and survives a
+    restart.
 - **Error codes and messages change.** UpdateTable deleting or updating a
   global secondary index the table doesn't have answers
   `ResourceNotFoundException` naming the index and the table. The Update used
-  to answer `ValidationException`. Three `ValidationException` messages are
+  to answer `ValidationException`. Four `ValidationException` messages are
   reworded: CreateTable's for a table class DynamoDB doesn't have, CreateTable's
   for a request with no billing mode, no throughput and a fault checked after
   the throughput, such as a key the definitions don't have, which now reports
-  the missing throughput, and UpdateTimeToLive's for a second attribute.
+  the missing throughput, UpdateTimeToLive's for a second attribute, and
+  TagResource's for a request naming more than 50 keys.
 - **Answers change shape.** DeleteTable's `TableDescription` has no
   `AttributeDefinitions`, `KeySchema`, `CreationDateTime`,
   `GlobalSecondaryIndexes`, `LocalSecondaryIndexes` or `VectorIndexes` member.

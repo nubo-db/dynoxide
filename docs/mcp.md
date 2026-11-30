@@ -130,7 +130,7 @@ A change to a table's provisioned throughput is held in a similar way: a second 
 
 Each wait also ends at the eighth other call about the table, so a refused call sent again gets through in the end, and a table that an item tool has been told is gone after `delete_table` is not found by `describe_table` either. Calling `describe_table` twice is the quickest way through. [Strict timing](compatibility-summary.md#strict-timing) in the compatibility summary lists every answer.
 
-Two settings are limited by the clock, and no call lifts either limit. `update_table` changes a table's class twice in 30 days and answers the third change with `Updates to TableClass are limited to 2 times in 30 day(s).` `update_time_to_live` turns time to live on or off once an hour, and answers a second change inside the hour with `Time to live has been modified multiple times within a fixed interval`. The times are stored with the table, so restarting the server doesn't clear them. A new table starts with none.
+Two settings are limited by the clock, and no call lifts either limit. `update_table` changes a table's class twice in 30 days and answers the third change with `Updates to TableClass are limited to 2 times in 30 day(s).` `update_time_to_live` turns time to live on or off once an hour, and answers every call inside the hour after a change, one that would change nothing included, with `Time to live has been modified multiple times within a fixed interval`. The times are stored with the table, so restarting the server doesn't clear them. A new table starts with none.
 
 ## Vector indexes
 

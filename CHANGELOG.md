@@ -1378,22 +1378,41 @@ The crate moves to `dynoxide-rs` 5.0.0: see Breaking (Rust API).
 
   Not built yet: real delays in seconds, a time limit that ends a state
   nobody asks about, and index reads that lag behind writes.
-- **TagResource refuses more than 50 tags in a request, and a key that starts
-  `aws:`.** Both used to be accepted when the table ended up with 50 tags or
-  fewer. A request carrying 51 tags now gets `ValidationException` with
-  `Number of Tags exceed the current limit for the provided ResourceArn`,
-  whatever the table already holds. A key with the reserved prefix gets `Tag
-  Key cannot be prefixed with aws:, Key: <key>`. Neither request applies any
-  of its tags, as eu-west-2 answered on 29 November 2026. The prefix is
-  matched in lower case, which is the only case that was sent. A request that
-  takes a table past 50 tags in total keeps its old message, and tags sent
-  with CreateTable aren't checked for either rule: neither was captured.
+- **TagResource refuses a key that starts `aws:`, and words its refusal of
+  more than 50 tags in a request as DynamoDB does.** A key with the reserved
+  prefix used to be accepted. It now gets `ValidationException` with `Tag Key
+  cannot be prefixed with aws:, Key: <key>`. A request naming 51 keys was
+  already refused, with `One or more parameter values were invalid: Too many
+  tags: tag limit is 50`. It now gets `Number of Tags exceed the current limit
+  for the provided ResourceArn`. Neither request applies any of its tags.
+  eu-west-2 answered both ways on 29 November 2026, to a request of 51
+  different keys and to one whose first key was `aws:owner`, each sent to a
+  table that exists. Beyond those two captures:
+  - The 50 are counted in distinct keys, by inference. A request that repeats
+    a key and names 50 different ones is accepted, as it was before.
+  - The prefix is matched in lower case, which is the only case that was sent.
+  - A request with a fault that was already reported still reports that
+    fault: a key or value of the wrong length, a table that doesn't exist, or
+    a table that would hold more than 50 tags once the request's were merged
+    into it, which keeps the old message. DynamoDB's choice between each of
+    those and the two refusals above wasn't captured.
+  - A request with more than 50 keys and a reserved one among them reports
+    the count, and one with two reserved keys names the first. Neither order
+    was captured.
+  - Tags sent with CreateTable aren't checked for either rule, which wasn't
+    captured.
 - **UpdateTimeToLive refuses an attribute name longer than 255 characters.**
   A name of any length used to be accepted. One of 256 characters now gets
   `1 validation error detected: Value '<name>' at
   'timeToLiveSpecification.attributeName' failed to satisfy constraint: Member
   must have length less than or equal to 255` and leaves time to live as it
   was, as eu-west-2 answered on 29 November 2026. A name of 255 is accepted.
+  The capture was of 256 ASCII characters sent with `Enabled: true`. By
+  extension, the length is counted in UTF-16 units, as a table name's is, and
+  a disable naming such an attribute is refused too. Where the request has
+  another fault that was already reported, a table that doesn't exist or time
+  to live enabled on a different attribute, that fault is still the one
+  reported: DynamoDB's choice between it and the length wasn't captured.
 - **CreateTable refuses a key attribute name longer than 255 characters.** It
   used to create the table. A 256-character name is now listed once for the
   key schema and once for its definition: `2 validation errors detected: Value
@@ -1403,7 +1422,20 @@ The crate moves to `dynoxide-rs` 5.0.0: see Breaking (Rust API).
   Member must have length less than or equal to 255`, as eu-west-2 answered on
   29 November 2026. A name of 255 is accepted. The names in an index's key
   schema aren't checked on their own account, because that wasn't captured,
-  but an index key has to be defined, and its definition is checked.
+  but an index key has to be defined, and its definition is checked. Beyond
+  the capture, which was of 256 ASCII characters in a request with no other
+  fault:
+  - The length is counted in UTF-16 units, as a table name's is.
+  - The length faults are listed with the request's other faults of the `N
+    validation errors detected` kind, such as a `KeyType` DynamoDB doesn't
+    have. That puts them ahead of the faults Dynoxide checks afterwards: a
+    key with no definition, a definition no key uses, a throughput the
+    billing mode can't have, and a `TableClass` DynamoDB doesn't have. A
+    request with an over-long name and one of those reported the other fault
+    before, and reports the length now. DynamoDB's choice wasn't captured.
+  - A name of 256 characters in an UpdateTable `AttributeDefinitions` list,
+    or among an index's `NonKeyAttributes`, is still accepted. Neither was
+    captured.
 - **UpdateTable refuses a third change of table class in 30 days.** Any
   number of changes used to be accepted. The third now gets
   `LimitExceededException` with `Subscriber limit exceeded: Updates to
@@ -1413,24 +1445,44 @@ The crate moves to `dynoxide-rs` 5.0.0: see Breaking (Rust API).
   database, so restarting Dynoxide doesn't clear them, and deleting the table
   does. A request naming the class the table already has isn't counted or
   refused. How DynamoDB counts the 30 days, and its answer to such a request,
-  weren't captured.
-- **UpdateTimeToLive refuses a second change within an hour of the first.**
-  Enabling time to live and then disabling it used to work straight away. The
-  second call now gets `ValidationException` with `Time to live has been
-  modified multiple times within a fixed interval` and leaves time to live as
-  it was. DynamoDB answered a disable that way in eu-west-2 on 29 November
-  2026, after DescribeTimeToLive had reported the enable as `ENABLED`, so
-  describing the table doesn't end the wait. The capture doesn't show how long
-  the wait is. The hour comes from DynamoDB's API reference for
-  UpdateTimeToLive, which also says any further call for the table inside it
-  is refused, so a repeat of the same enable is refused too. The time comes
-  from the database's clock and is stored in the database, so a restart
-  doesn't end the wait. A test that changes time to live twice on one table
-  can open it with `Database::memory_with_clock` and move a `ManualClock`
-  forward an hour, and over HTTP a new table has no wait. A call that leaves
-  time to live as it is, such as a disable where it is already off, is still
-  accepted and starts no wait. Enabling a second attribute still gets
-  `TimeToLive is active on a different AttributeName`, inside the hour too.
+  weren't captured. Nor was a request that asks for a refused class change
+  and something else: the limit is checked before anything is applied, so
+  none of it is. The two latest changes by time are the ones kept and
+  counted. An earlier release doesn't write the times, so once one has
+  written to the file they are stale: the limit can be applied on a count
+  that misses that release's changes, and a change can be described with an
+  older time than the last one. The same goes for the time of a time to live
+  change and of a switch to on-demand billing. A stored value that can't be
+  read as a record of these times is treated as no record.
+- **UpdateTimeToLive refuses every call for an hour after a change.**
+  Enabling time to live and then disabling it used to work straight away. For
+  an hour after a call that turns time to live on or off, every
+  UpdateTimeToLive call for the table now gets `ValidationException` with
+  `Time to live has been modified multiple times within a fixed interval` and
+  leaves time to live as it was. That includes a call that would change
+  nothing: a repeat of the enable, and after a disable a second disable or an
+  enable.
+  - Captured: DynamoDB refused a disable that way in eu-west-2 on 29 November
+    2026, after DescribeTimeToLive had reported the enable as `ENABLED`, so
+    describing the table doesn't end the wait.
+  - From the documentation, not captured: the hour, and the refusal of every
+    other call inside it. DynamoDB's API reference for UpdateTimeToLive says a
+    change can take up to one hour to process and that any additional
+    UpdateTimeToLive call for the table during that hour results in a
+    `ValidationException`. "Up to one hour" makes Dynoxide's fixed hour an
+    upper bound: DynamoDB may take a call sooner than Dynoxide does.
+  - As before: a call that changes nothing when no change was accepted in the
+    last hour is accepted and starts no wait. That is a disable where time to
+    live has been off, or a repeat of an enable made over an hour ago.
+
+  A refused call starts no wait. The time comes from the database's clock and
+  is stored in the database, so a restart doesn't end the wait. A test that
+  changes time to live twice on one table can open it with
+  `Database::memory_with_clock` and move a `ManualClock` forward an hour, and
+  over HTTP a new table has no wait. Enabling a second attribute still gets
+  `TimeToLive is active on a different AttributeName`, inside the hour too,
+  as it did in the capture. Whether DynamoDB reports the wait or an over-long
+  attribute name first wasn't captured: the name is checked first.
 
 ### Changed
 
@@ -1908,8 +1960,13 @@ The next crate release is `dynoxide-rs` 5.0.0.
     attribute have no definition`. The same now holds for a fault in the
     indexes, the count of attribute definitions or the stream specification,
     which are checked after the throughput when `BillingMode` is
-    `PROVISIONED` too. Dynoxide still creates the table when the missing
-    throughput is the request's only fault, which DynamoDB refuses.
+    `PROVISIONED` too. The missing throughput is not reported ahead of a
+    `TableClass` DynamoDB doesn't have, a fault in `OnDemandThroughput`, a
+    table that already exists or more than 50 tags: those are checked
+    elsewhere, no capture orders them against it, and each is still the fault
+    reported. Dynoxide still creates the table when the missing throughput is
+    the request's only fault. DynamoDB's answer to such a request wasn't
+    captured: the one request captured had the key schema fault as well.
 - **`TableClassSummary` carries `LastUpdateDateTime` after a class change.**
   DescribeTable gave `TableClass` alone. Once UpdateTable has changed the
   class it gives the time of the last change as well, as eu-west-2 did on 29

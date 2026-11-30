@@ -128,7 +128,7 @@ A GSI added through `update_table` is reported `CREATING`, and a `query` or `sca
 
 A change to a table's provisioned throughput is held in a similar way: a second one answers `Table IOPS are currently being updated` until `describe_table` has been called once.
 
-Nothing but `describe_table` ends any of these waits, so retrying a refused call never succeeds: call `describe_table` twice, then make the call. [Strict timing](compatibility-summary.md#strict-timing) in the compatibility summary lists every answer.
+Each wait also ends at the eighth other call about the table, so a refused call sent again gets through in the end, and a table that an item tool has been told is gone after `delete_table` is not found by `describe_table` either. Calling `describe_table` twice is the quickest way through. [Strict timing](compatibility-summary.md#strict-timing) in the compatibility summary lists every answer.
 
 ## Vector indexes
 

@@ -71,19 +71,20 @@ setting on:
 
 | With strict timing on | Lasts until | Meanwhile |
 |---|---|---|
-| A new table is `CREATING` | the table's second `DescribeTable` | `UpdateTable` and `DeleteTable` are refused, and item reads and writes answer as for a table that isn't there |
-| A deleted table is `DELETING` | its second `DescribeTable`, which no longer finds it | another `DeleteTable` is refused. The data is already gone |
-| A global secondary index added by `UpdateTable` is `CREATING`, and its table `UPDATING` | the table's second `DescribeTable` | reads of the index, another index change and `DeleteTable` are refused |
-| A table whose provisioned throughput was changed stays `UPDATING` | the table's next `DescribeTable` | another change of its throughput is refused |
+| A new table is `CREATING` | the table's second `DescribeTable` (a `DescribeStream` of its stream counts as one), the eighth other request about it, or a tag, time to live or stream read request | `UpdateTable` and `DeleteTable` are refused, item reads and writes answer as for a table that isn't there, and its stream is `ENABLING` |
+| A deleted table is `DELETING` | its second `DescribeTable`, the eighth `DeleteTable` after it, or any other request about it, which no longer finds it | another `DeleteTable` is refused. The data is already gone |
+| A global secondary index added by `UpdateTable` is `CREATING`, and its table `UPDATING` | the table's second `DescribeTable`, or the eighth other request about it | reads of the index, another index change and `DeleteTable` are refused |
+| A table whose provisioned throughput was changed stays `UPDATING` | the table's next `DescribeTable`, or the eighth other request about it | another change of its throughput is refused |
 
 Even with the setting on, this isn't DynamoDB's timing:
 
-- **A state ends when the table is described, never after a delay.** A request
-  that is retried without a `DescribeTable` is refused every time, where on
-  DynamoDB it gets through once the work finishes. An SDK table waiter does the
-  describing. It returns on its second poll, so each state costs one poll
-  interval: 20 seconds by default in boto3 and the AWS SDK for JavaScript,
-  unless you give the waiter a shorter delay.
+- **A state ends after a number of requests about its table, never after a
+  delay.** A request retried without a `DescribeTable` is refused seven times
+  and taken the eighth. An SDK table waiter does the describing. It returns on
+  its second poll, so each state costs one poll interval: 20 seconds by default
+  in boto3 and the AWS SDK for JavaScript, unless you give the waiter a shorter
+  delay. Once a request has been answered as though a state is over, nothing
+  reports it again.
 - **The states are kept in memory.** A restart ends them all, and a second
   process on the same database file doesn't see them.
 - **Some answers weren't captured from DynamoDB** and are left as they are with

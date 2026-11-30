@@ -441,8 +441,8 @@ wrong](https://martinhicks.dev/articles/dynamodb-vector-search-docs-get-wrong).
 
 A global secondary index added through `UpdateTable` is ready as soon as the
 request returns, unless [strict timing](#strict-timing) is on. Its window is
-then measured in `DescribeTable` calls, where the vector index's is measured in
-seconds in both modes.
+then measured in requests about the table, where the vector index's is measured
+in seconds in both modes.
 
 Vector search is exact brute-force KNN rather than an approximate index, which
 is difference 1 above. At emulator and embedded scale that reaches a correct
@@ -605,14 +605,43 @@ serve`, `dynoxide mcp`, `dynoxide import` with `--serve` or `--mcp`), with
 Worker has no option for it and runs with it off. Everything in the rest of
 this section needs the setting on.
 
-**A state ends when its table is described, never after a delay.** A new
-table, a deleted table and a new index each take two `DescribeTable` calls: the
-first reports the state and the second ends it. A change of provisioned
-throughput takes one. Nothing else ends a state except a restart or a restore.
+**A state ends after a set number of requests about its table, never after a
+delay.** Whichever of these comes first ends it:
+
+| State | `DescribeTable` calls | Other requests about the table |
+|---|---|---|
+| A table being created | 2. A `DescribeStream` of the table's stream counts as one | 8 |
+| A table being deleted | 2 | 8 `DeleteTable` calls; any other request ends it at once |
+| An index being created | 2 | 8 |
+| A throughput change being applied | 1 | 8 |
+
+The request that uses up a count is answered as though the state were over, and
+so is everything after it. The first `DescribeTable` of a new table reports it
+`CREATING` and the second `ACTIVE`; seven `PutItem` calls sent to it straight
+after `CreateTable` are refused and the eighth is written. The other requests
+counted are the item operations, `UpdateTable`, `DeleteTable`, `DescribeStream`
+and the tag, time to live and stream read operations. Each counts once, however
+many of its items name the table, and the request that starts a state doesn't
+count against it. `ListTables`, `CreateTable` and requests about other tables
+don't count. A restart or a restore ends every state.
+
+**Answers never go backwards.** Two kinds of request end a state at once,
+because they have already answered as though it were over:
+
+- A request served as it would be on an active table ends the table's
+  `CREATING` state: `TagResource`, `UntagResource`, `ListTagsOfResource`,
+  `UpdateTimeToLive`, `DescribeTimeToLive`, `GetShardIterator` and
+  `GetRecords`.
+- A request answered as though a deleted table isn't there ends its `DELETING`
+  state: every request about it except `DescribeTable` and `DeleteTable`, and
+  any `ListTables`, which leaves it out.
+
 On AWS the work finishes by itself, so a loop that retries a refused request
-gets through in the end. Here it never does, however many times the request is
-sent, and the SDKs retry `LimitExceededException` themselves before your code
-sees it. Use the SDK's table waiter, or describe the table twice.
+gets through in the end. Here it gets through after at most seven refusals. The
+SDKs retry `LimitExceededException` themselves before your code sees it, which
+uses up the count sooner. The eight is Dynoxide's own: DynamoDB was seen
+answering four requests about an index build straight after it started, and
+eight leaves room over that.
 
 **Each state costs a waiter one poll interval.** A waiter returns on its second
 poll and sleeps between the two, 20 seconds by default in boto3 and the AWS SDK
@@ -631,14 +660,16 @@ server is.
 `CreateTable` answers with the table `CREATING` in both modes. With strict
 timing on, the first `DescribeTable` reports it `CREATING`, with its global
 secondary indexes and vector indexes `CREATING` beside it, and the second
-reports it `ACTIVE`. Until that second `DescribeTable`:
+reports it `ACTIVE`. Until the state ends:
 
 | Request | Answer | Source |
 |---|---|---|
 | `UpdateTable`, `DeleteTable` | `ResourceInUseException`, `Attempt to change a resource which is still in use: Table is being created: <table>` | eu-west-2, 29 November 2026 |
 | `GetItem`, `PutItem`, `UpdateItem`, `DeleteItem`, `Query`, `Scan`, the batch and transaction operations, PartiQL statements, `SearchVectors` | whatever the operation answers for a table that isn't there. For a single-item call that is `ResourceNotFoundException`, `Requested resource not found` | the error is from AWS's API reference, which gives it for a table whose "status might not be `ACTIVE`"; the message wasn't captured |
+| `DescribeStream` of a stream asked for in `CreateTable` | `StreamStatus` `ENABLING`, with its shard | AWS's API reference names `ENABLING` as the state of a stream being enabled; not captured |
 | `CreateTable` of the same name | `ResourceInUseException`, `Table already exists: <table>` | not captured, as with the setting off |
-| `ListTables`, `TagResource`, `UntagResource`, `ListTagsOfResource`, `UpdateTimeToLive`, `DescribeTimeToLive`, the stream operations | as with the setting off: the table is listed and the call is taken | not captured |
+| `ListTables` | lists the table | not captured |
+| `TagResource`, `UntagResource`, `ListTagsOfResource`, `UpdateTimeToLive`, `DescribeTimeToLive`, `GetShardIterator`, `GetRecords` | as with the setting off, and the table is `ACTIVE` from then on | not captured |
 
 A table with deletion protection answers a `DeleteTable` with the protection
 refusal ahead of this one. AWS wasn't asked that either.
@@ -648,14 +679,13 @@ refusal ahead of this one. AWS wasn't asked that either.
 `DeleteTable` answers with the table `DELETING` in both modes, and the table's
 data goes with the request. With strict timing on, the name and the state
 linger: the first `DescribeTable` reports the table as `DeleteTable` answered
-it, and the second gets `ResourceNotFoundException`. Until that second
-`DescribeTable`:
+it, and the second gets `ResourceNotFoundException`. Until the state ends:
 
 | Request | Answer | Source |
 |---|---|---|
 | `DeleteTable` again | `ResourceInUseException`, `Attempt to change a resource which is still in use: Table is being deleted: <table>` | eu-west-2, 29 November 2026, after a describe that reported `DELETING` |
-| Item operations, `UpdateTable` | as for a table that isn't there | not captured |
-| `ListTables` | doesn't list the table | not captured |
+| Item operations, `UpdateTable`, the stream, tag and time to live operations | as for a table that isn't there, and the state ends: a `DescribeTable` after it gets `ResourceNotFoundException` | not captured |
+| `ListTables` | doesn't list the table, and the state ends | not captured |
 | `CreateTable` of the same name | accepted, and starts a new table that is `CREATING` | not captured |
 
 AWS's API reference says a `DeleteTable` of a table in the `DELETING` state
@@ -671,8 +701,7 @@ in the reference, so Dynoxide accepts it, as it does with the setting off.
 `UpdateTable` builds a new global secondary index inside the request. With
 strict timing on it answers with the table `UPDATING` and the index `CREATING`,
 with `Backfilling` false and an `ItemCount` of 0. The first `DescribeTable`
-shows the same, and the second reports both `ACTIVE`. Until that second
-`DescribeTable`:
+shows the same, and the second reports both `ACTIVE`. Until the state ends:
 
 | Request | Answer | Seen on DynamoDB |
 |---|---|---|
@@ -685,10 +714,11 @@ shows the same, and the second reports both `ACTIVE`. Until that second
 | `DeleteTable` | `ResourceInUseException`, `Cannot delete table while indexes are being created, updated, or deleted.` | us-west-2, 29 November 2026 |
 | A write whose key for the index is of the wrong type | accepted, and left out of the index | eu-west-2, 29 November 2026 |
 
-Code that doesn't use a waiter needs two `DescribeTable` calls before reading a
-new index, between one index change and the next, and before deleting a table
-it has just added an index to. An index created with its table has no window
-of its own: it is ready when the table is.
+Code that doesn't use a waiter needs two `DescribeTable` calls, or eight other
+requests about the table, before reading a new index, between one index change
+and the next, and before deleting a table it has just added an index to. An
+index created with its table has no window of its own: it is ready when the
+table is.
 
 What isn't reproduced: `Backfilling` never reads `true`, and the table reports
 `UPDATING` until the index is `ACTIVE`. AWS accepts a delete of the index being
@@ -704,8 +734,8 @@ created or deleted while a GSI is being built, and the reverse.
 
 `UpdateTable` with `ProvisionedThroughput` answers with the table `UPDATING` in
 both modes. With strict timing on, the table stays `UPDATING` until its next
-`DescribeTable`, which reports it `ACTIVE`. One describe is enough here. Until
-then:
+`DescribeTable`, which reports it `ACTIVE`, or the eighth other request about
+it. One describe is enough here. Until then:
 
 | Request | Answer | Source |
 |---|---|---|
@@ -716,10 +746,10 @@ then:
 
 ### What strict timing doesn't do
 
-- There are no delays in seconds. A state lasts for a number of describes,
-  and a program that never describes the table never sees it end.
-- No time limit ends a state nobody describes. A deleted table's name is held
-  until it has been described twice, or until a restart.
+- There are no delays in seconds. A state lasts for a number of requests about
+  its table, and one nobody asks about lasts until a restart.
+- A stream's `ENABLING` status is shown only while its table is being created.
+  A stream switched on later by `UpdateTable` is `ENABLED` at once.
 - Index reads don't lag behind writes. Once an index is `ACTIVE`, every read
   of it is consistent, as with the setting off.
 - A vector index's lifecycle is timed, as it was before the setting existed,

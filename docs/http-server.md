@@ -168,8 +168,8 @@ dynoxide --strict-timing
 DYNOXIDE_STRICT_TIMING=1 dynoxide
 ```
 
-A state ends when its table is described, which an SDK table waiter does, and
-never after a delay. Tables from `--schema` are ready at startup either way.
+A state ends when its table is described, which an SDK table waiter does, or
+after a few other requests about the table, and never after a delay. Tables from `--schema` are ready at startup either way.
 [Strict timing](compatibility-summary.md#strict-timing) in the compatibility
 summary says what the setting covers and what each request answers.
 

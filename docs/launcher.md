@@ -216,7 +216,8 @@ From Dynoxide 1.9.0 a wrapper can also offer strict timing, passed as
 `--strict-timing` and off unless the caller asks for it. With it, tables and
 indexes pass through DynamoDB's `CREATING`, `UPDATING` and `DELETING` states,
 and code that uses a table straight after creating it is refused until the
-table has been described, as an SDK table waiter does. Tables from `--schema`
+table has been described, as an SDK table waiter does, or asked about a few
+more times. Tables from `--schema`
 are ready when the ready line is printed either way. Never turn it on by
 default: most test code creates a table and uses it at once. An older binary
 exits with a usage error when given the flag, before the ready line. The

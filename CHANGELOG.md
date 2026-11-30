@@ -1193,19 +1193,41 @@ The crate moves to `dynoxide-rs` 5.0.0: see Breaking (Rust API).
 
   The wasm Worker has no option for it and runs with it off.
 
-  **A state ends when its table is described, never after a delay.** A new
-  table, a deleted table and a new index each take two DescribeTable calls:
-  the first reports the state and the second ends it. A throughput change
-  takes one. Nothing else ends a state except a restart or a restore, because
-  the states are kept in memory. On DynamoDB the work finishes by itself, so a
-  client that meets one of these refusals and sends the request again gets
-  through in the end. Here it never does, however often it retries, and
-  `LimitExceededException` is one the SDKs retry themselves before your code
-  sees it. An SDK waiter for the table describes it until it is `ACTIVE`, so
-  code that waits works as it does against DynamoDB. The waiter polls twice
-  per state and sleeps in between, 20 seconds by default in boto3 and the AWS
-  SDK for JavaScript, so each state costs one poll interval unless you give
-  the waiter a shorter delay.
+  **A state ends after a set number of requests about its table, never after
+  a delay.** A new table, a deleted table and a new index each end at their
+  second DescribeTable: the first reports the state and the second ends it. A
+  throughput change ends at its first. Whatever comes first, a state also
+  ends at the eighth other request about its table, refused or not, so a
+  client that sends a refused request again gets through after at most seven
+  refusals, as it would once DynamoDB finished the work. That count is
+  Dynoxide's own. The item operations, UpdateTable, DeleteTable,
+  DescribeStream and the tag, time to live and stream read operations count,
+  each once however many of its items name the table. ListTables, CreateTable
+  and the request that started the state don't. A restart or a restore ends
+  every state, because the states are kept in memory.
+
+  **Answers never go backwards.** The request that ends a state is answered
+  as though it were over, and so is everything after it. A request served as
+  on an active table (TagResource, UntagResource, ListTagsOfResource,
+  UpdateTimeToLive, DescribeTimeToLive, GetShardIterator, GetRecords) ends a
+  table's `CREATING` state at once. A request answered as though a deleted
+  table isn't there (anything but DescribeTable and DeleteTable, and any
+  ListTables) ends its `DELETING` state at once, so a DescribeTable after it
+  gets `ResourceNotFoundException` too.
+
+  **Waiting on a new table's stream waits out the table.** While a table is
+  `CREATING`, DescribeStream of a stream asked for in CreateTable reports
+  `StreamStatus` `ENABLING`, and it counts as a DescribeTable of the table. A
+  client that describes the table once and then waits for the stream can
+  write when the stream is ready. `ENABLING` is the state AWS's API reference
+  gives a stream being enabled; what DynamoDB reports for the stream of a
+  table still being created wasn't captured.
+
+  An SDK waiter for the table describes it until it is `ACTIVE`, so code that
+  waits works as it does against DynamoDB. The waiter polls twice per state
+  and sleeps in between, 20 seconds by default in boto3 and the AWS SDK for
+  JavaScript, so each state costs one poll interval unless you give the
+  waiter a shorter delay.
 
   The states are held by the engine that made the change: the HTTP server,
   the MCP tools and an embedded `Database` with its clones. A second
@@ -1220,7 +1242,7 @@ The crate moves to `dynoxide-rs` 5.0.0: see Breaking (Rust API).
     CreateTable answers `CREATING` in both modes, as it always has. With
     strict timing on, the first DescribeTable reports the table `CREATING`,
     with its global secondary indexes and vector indexes `CREATING` beside
-    it, and the second reports it `ACTIVE`. Until that second DescribeTable:
+    it, and the second reports it `ACTIVE`. Until the state ends:
     - UpdateTable and DeleteTable get `ResourceInUseException` with `Attempt
       to change a resource which is still in use: Table is being created:
       <table>`, as DynamoDB answered in eu-west-2 on 29 November 2026.
@@ -1234,15 +1256,16 @@ The crate moves to `dynoxide-rs` 5.0.0: see Breaking (Rust API).
     - ListTables lists the table, a second CreateTable of the name gets
       `Table already exists`, and TagResource, UntagResource,
       ListTagsOfResource, UpdateTimeToLive, DescribeTimeToLive and the
-      stream operations answer as they do with the setting off. What
-      DynamoDB does with these wasn't captured.
+      stream operations answer as they do with the setting off, apart from
+      the stream's `ENABLING` status. What DynamoDB does with these wasn't
+      captured.
   - **A deleted table is `DELETING` until it has been described twice.** The
     table's data goes with the request, as before, and DeleteTable answers
     `DELETING` in both modes. With strict timing on, the first DescribeTable
     reports the table as DeleteTable answered it, and the second gets
-    `ResourceNotFoundException`. Until that second DescribeTable, another
-    DeleteTable gets `ResourceInUseException` with `Attempt to change a
-    resource which is still in use: Table is being deleted: <table>`.
+    `ResourceNotFoundException`. Until the state ends, another DeleteTable
+    gets `ResourceInUseException` with `Attempt to change a resource which is
+    still in use: Table is being deleted: <table>`.
     DynamoDB reported `DELETING` to a describe and then gave that refusal in
     eu-west-2 on 29 November 2026, which is why the state lasts for two
     describes. Its API reference says a DeleteTable of a table in the
@@ -1257,7 +1280,7 @@ The crate moves to `dynoxide-rs` 5.0.0: see Breaking (Rust API).
     `ItemCount` of 0, and the first DescribeTable after it shows the same, as
     DynamoDB did in eu-west-2 on 29 November 2026. The second DescribeTable
     reports the index `ACTIVE`. The index is still built inside the request.
-    Until that second DescribeTable:
+    Until the state ends:
     - Query and Scan of the index get `ValidationException` with `The table
       does not have the specified index: <index>`. A PartiQL `SELECT` from
       the index gets `The table does not have the specified index`, as it
@@ -1277,8 +1300,8 @@ The crate moves to `dynoxide-rs` 5.0.0: see Breaking (Rust API).
     - A write whose key for the new index is of the wrong type is accepted,
       and the item is left out of the index.
 
-    Code that doesn't use a waiter needs two DescribeTable calls in three
-    places: before it reads an index it has just added, between one index
+    Code that doesn't use a waiter needs two DescribeTable calls, or eight
+    other requests about the table, in three places: before it reads an index it has just added, between one index
     change and the next when it adds several in a row, and before a
     DeleteTable that follows an index create, which is usually a test's
     teardown. An index created with its table has no window of its own: it is
@@ -1316,8 +1339,8 @@ The crate moves to `dynoxide-rs` 5.0.0: see Breaking (Rust API).
     second change gets `ResourceInUseException` with `Attempt to change a
     resource which is still in use: Table IOPS are currently being updated.
     Table: <table>`, as DynamoDB answered in eu-west-2 on 29 November 2026,
-    until a DescribeTable for the table has reported it `ACTIVE`. One
-    DescribeTable is enough here. What was captured is a second change of the
+    until a DescribeTable for the table has reported it `ACTIVE` or the
+    eighth other request about it. One DescribeTable is enough here. What was captured is a second change of the
     table's throughput sent straight after the first. The edges are
     Dynoxide's own reading: any accepted request carrying
     `ProvisionedThroughput` starts the wait, a switch to `PROVISIONED`
@@ -1327,7 +1350,7 @@ The crate moves to `dynoxide-rs` 5.0.0: see Breaking (Rust API).
     already has is told they will not change, ahead of this refusal.
 
   Not built yet: real delays in seconds, a time limit that ends a state
-  nobody describes, and index reads that lag behind writes.
+  nobody asks about, and index reads that lag behind writes.
 
 ### Changed
 

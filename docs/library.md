@@ -159,7 +159,7 @@ A table is ready as soon as `create_table` returns, and an index as soon as the 
 let db = Database::memory().unwrap().with_strict_timing(true);
 ```
 
-Each state ends when the table is described with `describe_table`, never after a delay. `db.strict_timing()` reads the setting back, and clones of a database share it. [Strict timing](compatibility-summary.md#strict-timing) lists what each state answers.
+Each state ends when the table is described with `describe_table`, or after a few other requests about the table, never after a delay. `db.strict_timing()` reads the setting back, and clones of a database share it. [Strict timing](compatibility-summary.md#strict-timing) lists what each state answers.
 
 ## Feature flags
 

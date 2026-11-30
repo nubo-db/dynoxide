@@ -2047,7 +2047,9 @@ async fn a_transaction_checks_its_actions_one_at_a_time_in_request_order() {
                     r#","ConditionExpression":"{long_condition}","ExpressionAttributeValues":{{":v":{{"S":"x"}}}}"#
                 ),
             )],
-            "Invalid ConditionExpression: Expression size has exceeded the maximum allowed size; expression size: 4109".to_string(),
+            // Without the figure, as eu-west-2 sent it on 2026-11-29.
+            "Invalid ConditionExpression: Expression size has exceeded the maximum allowed size;"
+                .to_string(),
         ),
         (
             "an oversized UpdateExpression, then a ConditionCheck key nested 100 levels",

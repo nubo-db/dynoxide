@@ -1378,8 +1378,53 @@ The crate moves to `dynoxide-rs` 5.0.0: see Breaking (Rust API).
     updated.`, and the table stays `UPDATING`, as DynamoDB answered for a 1/1
     table changed to 2/2 in eu-west-2 and us-west-2 on 30 November 2026.
 
-  Not built yet: real delays in seconds, a time limit that ends a state
-  nobody asks about, and index reads that lag behind writes.
+  - **A table's class can change twice in 30 days.** With strict timing on,
+    a third change gets `LimitExceededException` with `Subscriber limit
+    exceeded: Updates to TableClass are limited to 2 times in 30 day(s).` and
+    leaves the class as it was, as eu-west-2 answered on 29 November 2026.
+    With it off every change is taken, as in 1.8.1. A change counts against
+    the table for 30 days from when it was made, which is Dynoxide's reading
+    of the message. A request naming the class the table already has isn't
+    counted or refused, and one that asks for a refused class change and
+    something else applies none of it. DynamoDB wasn't sent either.
+  - **Time to live can be turned on or off once an hour.** With strict timing
+    on, for an hour after a call that turns time to live on or off, every
+    UpdateTimeToLive call for the table gets `ValidationException` with `Time
+    to live has been modified multiple times within a fixed interval` and
+    leaves time to live as it was. That includes a call that would change
+    nothing: a repeat of the enable, and after a disable a second disable or
+    an enable. With it off every change is taken at once, as in 1.8.1.
+    - Captured: DynamoDB refused a disable that way in eu-west-2 on 29
+      November 2026, after DescribeTimeToLive had reported the enable as
+      `ENABLED`, so describing the table doesn't end the wait.
+    - From the documentation, not captured: the hour, and the refusal of
+      every other call inside it. DynamoDB's API reference for
+      UpdateTimeToLive says a change can take up to one hour to process and
+      that any additional UpdateTimeToLive call for the table during that
+      hour results in a `ValidationException`. "Up to one hour" makes
+      Dynoxide's fixed hour an upper bound: DynamoDB may take a call sooner
+      than Dynoxide does.
+    - A call that changes nothing when no change was accepted in the last
+      hour is accepted and starts no wait. That is a disable where time to
+      live has been off, or a repeat of an enable made over an hour ago.
+
+    Unlike the states above, these two limits run on the database's clock,
+    and the time of every change is stored in the database whether or not
+    strict timing is on. A restart doesn't end them, deleting the table does,
+    and switching strict timing on applies them to changes already made. A
+    test that changes time to live twice on one table can open it with
+    `Database::memory_with_clock` and move a `ManualClock` forward an hour.
+    The two latest class changes by time are the ones kept and counted. An
+    earlier release doesn't write the times, so once one has written to the
+    file they are stale: a limit can be applied on a count that misses that
+    release's changes, and a change can be described with an older time than
+    the last one. The same goes for the time of a switch to on-demand
+    billing. A stored value that can't be read as a record of these times is
+    treated as no record.
+
+  Not built yet: real delays in seconds for the states above, a time limit
+  that ends a state nobody asks about, and index reads that lag behind
+  writes.
 - **TagResource refuses a key that starts `aws:`, and words its refusal of
   more than 50 tags in a request as DynamoDB does.** A key with the reserved
   prefix used to be accepted. It now gets `ValidationException` with `Tag Key
@@ -1438,53 +1483,6 @@ The crate moves to `dynoxide-rs` 5.0.0: see Breaking (Rust API).
   - A name of 256 characters in an UpdateTable `AttributeDefinitions` list,
     or among an index's `NonKeyAttributes`, is still accepted. Neither was
     captured.
-- **UpdateTable refuses a third change of table class in 30 days.** Any
-  number of changes used to be accepted. The third now gets
-  `LimitExceededException` with `Subscriber limit exceeded: Updates to
-  TableClass are limited to 2 times in 30 day(s).` and leaves the class as it
-  was, as eu-west-2 answered on 29 November 2026. A change counts against the
-  table for 30 days from when it was made. The times are stored in the
-  database, so restarting Dynoxide doesn't clear them, and deleting the table
-  does. A request naming the class the table already has isn't counted or
-  refused. How DynamoDB counts the 30 days, and its answer to such a request,
-  weren't captured. Nor was a request that asks for a refused class change
-  and something else: the limit is checked before anything is applied, so
-  none of it is. The two latest changes by time are the ones kept and
-  counted. An earlier release doesn't write the times, so once one has
-  written to the file they are stale: the limit can be applied on a count
-  that misses that release's changes, and a change can be described with an
-  older time than the last one. The same goes for the time of a time to live
-  change and of a switch to on-demand billing. A stored value that can't be
-  read as a record of these times is treated as no record.
-- **UpdateTimeToLive refuses every call for an hour after a change.**
-  Enabling time to live and then disabling it used to work straight away. For
-  an hour after a call that turns time to live on or off, every
-  UpdateTimeToLive call for the table now gets `ValidationException` with
-  `Time to live has been modified multiple times within a fixed interval` and
-  leaves time to live as it was. That includes a call that would change
-  nothing: a repeat of the enable, and after a disable a second disable or an
-  enable.
-  - Captured: DynamoDB refused a disable that way in eu-west-2 on 29 November
-    2026, after DescribeTimeToLive had reported the enable as `ENABLED`, so
-    describing the table doesn't end the wait.
-  - From the documentation, not captured: the hour, and the refusal of every
-    other call inside it. DynamoDB's API reference for UpdateTimeToLive says a
-    change can take up to one hour to process and that any additional
-    UpdateTimeToLive call for the table during that hour results in a
-    `ValidationException`. "Up to one hour" makes Dynoxide's fixed hour an
-    upper bound: DynamoDB may take a call sooner than Dynoxide does.
-  - As before: a call that changes nothing when no change was accepted in the
-    last hour is accepted and starts no wait. That is a disable where time to
-    live has been off, or a repeat of an enable made over an hour ago.
-
-  A refused call starts no wait. The time comes from the database's clock and
-  is stored in the database, so a restart doesn't end the wait. A test that
-  changes time to live twice on one table can open it with
-  `Database::memory_with_clock` and move a `ManualClock` forward an hour, and
-  over HTTP a new table has no wait. Enabling a second attribute still gets
-  `TimeToLive is active on a different AttributeName`, inside the hour too,
-  as it did in the capture. Whether DynamoDB reports the wait or an over-long
-  attribute name first wasn't captured: the name is checked first.
 
 ### Changed
 

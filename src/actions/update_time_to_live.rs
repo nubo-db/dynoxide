@@ -117,12 +117,18 @@ pub async fn execute<S: StorageBackend>(
         // hour is accepted, as it always was. Whether this refusal or the one
         // for the name's length comes first wasn't captured.
         //
+        // The wait is one of the transient states strict timing stands for,
+        // so it applies only with strict timing on. With it off every change
+        // is taken at once, as it was before the wait, and still recorded.
+        //
         // The record is read inside the write transaction, so that a second
         // process on the same file can't read it between this one's read and
         // its write and lose a change's time.
         let mut changes = SettingChanges::load(storage, &meta).await?;
         let now = setting_changes::now(storage);
-        if changes.time_to_live_change_in_progress(now) {
+        if crate::actions::pending_changes::strict_timing()
+            && changes.time_to_live_change_in_progress(now)
+        {
             return Err(DynoxideError::ValidationException(
                 "Time to live has been modified multiple times within a fixed interval".to_string(),
             ));

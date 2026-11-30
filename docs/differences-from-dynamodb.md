@@ -75,6 +75,8 @@ setting on:
 | A deleted table is `DELETING` | its second `DescribeTable`, the eighth `DeleteTable` after it, or any other request about it, which no longer finds it | another `DeleteTable` is refused, and so is a `CreateTable` of the name. The data is already gone |
 | A global secondary index added by `UpdateTable` is `CREATING`, and its table `UPDATING` | the table's second `DescribeTable`, or the eighth other request about it | reads of the index, another index change and `DeleteTable` are refused |
 | A table whose provisioned throughput was changed stays `UPDATING` | the table's next `DescribeTable`, or the eighth other request about it | another change of its throughput is refused, and so is `DeleteTable` |
+| A table's class has changed twice | 30 days after the earlier change, on the database's clock | a third change is refused |
+| A table's time to live has been turned on or off | an hour later, on the database's clock | another call to turn it on or off is refused |
 
 Even with the setting on, this isn't DynamoDB's timing:
 

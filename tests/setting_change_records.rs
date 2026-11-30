@@ -6,6 +6,9 @@
 //! value per table in the database's `_config` table, and the point of these
 //! tests is that a file whose value has been damaged or written by another
 //! tool behaves as a file with no value at all.
+//!
+//! The limits the record holds apply only with strict timing on, so the
+//! databases here switch it on.
 
 use dynoxide::Database;
 use serde_json::{Value, json};
@@ -53,6 +56,10 @@ fn create(db: &Database) {
         .unwrap(),
     )
     .unwrap();
+    // With strict timing on, the table is ready once it has been described
+    // twice.
+    describe(db);
+    describe(db);
     db.put_item(
         serde_json::from_value(json!({"TableName": TABLE, "Item": {"pk": {"S": "kept"}}})).unwrap(),
     )
@@ -132,7 +139,9 @@ fn store(path: &std::path::Path, value: &str, table_id: &str) {
 fn deleting_a_table_removes_its_record() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("recorded.db");
-    let db = Database::new(path.to_str().unwrap()).unwrap();
+    let db = Database::new(path.to_str().unwrap())
+        .unwrap()
+        .with_strict_timing(true);
     create(&db);
     assert_eq!(stored_as(&path), None);
 
@@ -149,7 +158,9 @@ fn a_value_that_is_not_a_record_is_read_as_no_record() {
     for (case, value) in NOT_A_RECORD {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("damaged.db");
-        let db = Database::new(path.to_str().unwrap()).unwrap();
+        let db = Database::new(path.to_str().unwrap())
+            .unwrap()
+            .with_strict_timing(true);
         create(&db);
         let before = describe(&db);
         let table_id = before["TableId"].as_str().unwrap().to_string();
@@ -193,7 +204,9 @@ fn a_value_that_is_not_a_record_is_read_as_no_record() {
 fn the_same_record_as_text_is_read() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("recorded.db");
-    let db = Database::new(path.to_str().unwrap()).unwrap();
+    let db = Database::new(path.to_str().unwrap())
+        .unwrap()
+        .with_strict_timing(true);
     create(&db);
     let table_id = describe(&db)["TableId"].as_str().unwrap().to_string();
 

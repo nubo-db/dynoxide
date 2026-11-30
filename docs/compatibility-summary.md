@@ -62,14 +62,7 @@ Conformance fixes ship as patch releases (minor releases up to 1.8.0), so behavi
   - CreateTable with more than 100 projected attributes across its indexes,
     or with a key attribute name longer than 255 characters;
   - TagResource with a key that starts `aws:`;
-  - UpdateTimeToLive with an attribute name longer than 255 characters;
-  - UpdateTable changing a table's class for the third time in 30 days
-    (`LimitExceededException`). The changes are stored with the table, so a
-    restart doesn't clear them;
-  - UpdateTimeToLive within an hour of the last change to the table's time to
-    live, so a disable straight after an enable is refused, and so is a repeat
-    of the enable. The hour runs on the database's clock and survives a
-    restart.
+  - UpdateTimeToLive with an attribute name longer than 255 characters.
 - **Error codes and messages change.** UpdateTable deleting or updating a
   global secondary index the table doesn't have answers
   `ResourceNotFoundException` naming the index and the table. The Update used
@@ -93,7 +86,9 @@ Conformance fixes ship as patch releases (minor releases up to 1.8.0), so behavi
   and indexes pass through DynamoDB's `CREATING`, `UPDATING` and `DELETING`
   states and refuse what DynamoDB refuses meanwhile. With it off, a new table
   or index is ready at once, as in 1.8.1, and none of those answers change.
-  [Strict timing](#strict-timing) has the detail.
+  With it on, a table's class can also change only twice in 30 days, and
+  time to live only once an hour. [Strict timing](#strict-timing) has the
+  detail.
 - **Items with an index key of the wrong type are treated as DynamoDB treats
   them.** A new index's backfill leaves them out, where it used to index them.
   UpdateItem on such an item is refused with `The update expression attempted
@@ -777,10 +772,23 @@ it. One describe is enough here. Until then:
 | A throughput Update for one index, a switch to `PAY_PER_REQUEST`, an `UpdateTable` that changes no throughput | accepted | not captured |
 | `DeleteTable` | `ResourceInUseException`, `Attempt to change a resource which is still in use: Table: <table> is in the process of being updated.` The table stays `UPDATING`, and a delete sent again counts towards the eighth request | eu-west-2 and us-west-2, 30 November 2026, for a 1/1 table changed to 2/2 |
 
+### How often a setting can change
+
+Two limits run on the database's clock rather than on a count of requests.
+Each change's time is stored in the database whether or not strict timing is
+on, so a restart doesn't clear them, deleting the table does, and switching
+strict timing on applies them to changes already made. With strict timing off
+neither refuses anything.
+
+| Request | Answer | Source |
+|---|---|---|
+| `UpdateTable` changing a table's class for the third time in 30 days | `LimitExceededException`, `Subscriber limit exceeded: Updates to TableClass are limited to 2 times in 30 day(s).` | eu-west-2, 29 November 2026. The 30 days counted from each change are Dynoxide's reading of the message |
+| `UpdateTimeToLive` within an hour of the last change to the table's time to live, a repeat of the enable included | `ValidationException`, `Time to live has been modified multiple times within a fixed interval` | eu-west-2, 29 November 2026, for a disable after the enable had been described. The hour is from AWS's API reference |
+
 ### What strict timing doesn't do
 
-- There are no delays in seconds. A state lasts for a number of requests about
-  its table, and one nobody asks about lasts until a restart.
+- The states above have no delays in seconds. A state lasts for a number of
+  requests about its table, and one nobody asks about lasts until a restart.
 - A stream's `ENABLING` status is shown only while its table is being created.
   A stream switched on later by `UpdateTable` is `ENABLED` at once.
 - Index reads don't lag behind writes. Once an index is `ACTIVE`, every read

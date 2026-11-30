@@ -1,6 +1,11 @@
 //! UpdateTable changing a table's class: the limit of two changes in 30 days,
 //! and the time of the change in the table's description.
 //!
+//! The limit is a wait, like the states strict timing stands for, so it
+//! applies only with strict timing on. The tests of the limit switch it on;
+//! with it off a third change is taken, as it was before the limit, and the
+//! time of each change is still reported.
+//!
 //! Observed in eu-west-2 on 29 November 2026 on an on-demand table keyed on
 //! `pk`: the class went to STANDARD_INFREQUENT_ACCESS and back to STANDARD, a
 //! third change straight after was refused and left the class at STANDARD,
@@ -23,6 +28,13 @@ const DAY: Duration = Duration::from_secs(24 * 60 * 60);
 /// A code and message, as `(String, String)`.
 type Refusal = (String, String);
 
+/// `db` with strict timing on, which the limit applies under.
+fn strict(db: Database) -> Database {
+    db.with_strict_timing(true)
+}
+
+/// Create the table and describe it twice, which ends the CREATING state a
+/// new table is in with strict timing on.
 fn create_table(db: &Database) {
     db.create_table(
         serde_json::from_value(json!({
@@ -34,6 +46,10 @@ fn create_table(db: &Database) {
         .unwrap(),
     )
     .unwrap();
+    for _ in 0..2 {
+        db.describe_table(serde_json::from_value(json!({"TableName": TABLE})).unwrap())
+            .unwrap();
+    }
 }
 
 /// Ask for `class`, and answer with the summary UpdateTable returns.
@@ -64,7 +80,7 @@ fn limit_exceeded() -> Refusal {
 
 #[test]
 fn a_third_change_is_refused_and_leaves_the_class_as_it_was() {
-    let db = Database::memory().unwrap();
+    let db = strict(Database::memory().unwrap());
     create_table(&db);
 
     change_class(&db, "STANDARD_INFREQUENT_ACCESS").unwrap();
@@ -79,11 +95,30 @@ fn a_third_change_is_refused_and_leaves_the_class_as_it_was() {
     assert_eq!(summary(&db)["TableClass"], "STANDARD");
 }
 
+/// With strict timing off, the default, a third change and a fourth are taken,
+/// as they were before the limit, and each is reported with its time.
+#[test]
+fn with_strict_timing_off_every_change_is_taken() {
+    let db = Database::memory().unwrap();
+    create_table(&db);
+    for class in [
+        "STANDARD_INFREQUENT_ACCESS",
+        "STANDARD",
+        "STANDARD_INFREQUENT_ACCESS",
+        "STANDARD",
+    ] {
+        let answered = change_class(&db, class).unwrap();
+        assert_eq!(answered["TableClass"], class);
+        assert!(answered["LastUpdateDateTime"].is_f64(), "{answered}");
+        assert_eq!(summary(&db)["TableClass"], class);
+    }
+}
+
 /// Not observed: the 30 days are the message's, counted here from each change.
 #[test]
 fn a_change_is_taken_again_thirty_days_after_the_first() {
     let clock = ManualClock::new(1_800_000_000);
-    let db = Database::memory_with_clock(clock.arc()).unwrap();
+    let db = strict(Database::memory_with_clock(clock.arc()).unwrap());
     create_table(&db);
 
     change_class(&db, "STANDARD_INFREQUENT_ACCESS").unwrap();
@@ -138,7 +173,7 @@ fn the_description_carries_the_time_of_the_change() {
 /// nothing, so it isn't counted as one of the two and carries no new time.
 #[test]
 fn a_request_for_the_class_the_table_has_is_not_a_change() {
-    let db = Database::memory().unwrap();
+    let db = strict(Database::memory().unwrap());
     create_table(&db);
 
     for _ in 0..3 {
@@ -164,7 +199,7 @@ fn the_limit_holds_when_the_database_is_opened_again() {
     let path = dir.path().join("classed.db");
     let path = path.to_str().unwrap();
 
-    let db = Database::new(path).unwrap();
+    let db = strict(Database::new(path).unwrap());
     create_table(&db);
     change_class(&db, "STANDARD_INFREQUENT_ACCESS").unwrap();
     change_class(&db, "STANDARD").unwrap();
@@ -172,7 +207,7 @@ fn the_limit_holds_when_the_database_is_opened_again() {
     assert!(before["LastUpdateDateTime"].is_f64(), "{before}");
     drop(db);
 
-    let db = Database::new(path).unwrap();
+    let db = strict(Database::new(path).unwrap());
     assert_eq!(summary(&db), before);
     assert_eq!(
         change_class(&db, "STANDARD_INFREQUENT_ACCESS"),
@@ -184,7 +219,7 @@ fn the_limit_holds_when_the_database_is_opened_again() {
 /// table, with none of the old one's changes held against it.
 #[test]
 fn a_table_created_again_under_the_name_starts_with_no_changes() {
-    let db = Database::memory().unwrap();
+    let db = strict(Database::memory().unwrap());
     create_table(&db);
     change_class(&db, "STANDARD_INFREQUENT_ACCESS").unwrap();
     change_class(&db, "STANDARD").unwrap();
@@ -243,7 +278,7 @@ const BESIDE_A_CLASS_CHANGE: &[(&str, &str)] = &[
 #[test]
 fn a_refused_class_change_applies_nothing_else_in_the_request() {
     for (case, other) in BESIDE_A_CLASS_CHANGE {
-        let db = Database::memory().unwrap();
+        let db = strict(Database::memory().unwrap());
         create_table(&db);
         change_class(&db, "STANDARD_INFREQUENT_ACCESS").unwrap();
         change_class(&db, "STANDARD").unwrap();
@@ -253,7 +288,7 @@ fn a_refused_class_change_applies_nothing_else_in_the_request() {
         request["TableName"] = json!(TABLE);
         // The other change is one the table would take on its own.
         {
-            let alone = Database::memory().unwrap();
+            let alone = strict(Database::memory().unwrap());
             create_table(&alone);
             let unchanged = described(&alone);
             alone
@@ -299,7 +334,7 @@ fn store_class_changes(path: &std::path::Path, table_id: &str, seconds_ago: &[f6
 fn the_two_latest_changes_count_whatever_order_they_are_stored_in() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("classed.db");
-    let db = Database::new(path.to_str().unwrap()).unwrap();
+    let db = strict(Database::new(path.to_str().unwrap()).unwrap());
     create_table(&db);
     let table_id = described(&db)["TableId"].as_str().unwrap().to_string();
     let day = DAY.as_secs_f64();
@@ -328,9 +363,9 @@ fn the_two_latest_changes_count_whatever_order_they_are_stored_in() {
 fn a_second_handle_on_the_file_counts_the_changes_the_first_made() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("classed.db");
-    let first = Database::new(path.to_str().unwrap()).unwrap();
+    let first = strict(Database::new(path.to_str().unwrap()).unwrap());
     create_table(&first);
-    let second = Database::new(path.to_str().unwrap()).unwrap();
+    let second = strict(Database::new(path.to_str().unwrap()).unwrap());
     assert_eq!(summary(&second), Value::Null);
 
     change_class(&first, "STANDARD_INFREQUENT_ACCESS").unwrap();
@@ -350,7 +385,7 @@ fn a_second_handle_on_the_file_counts_the_changes_the_first_made() {
 fn changes_committed_while_the_call_waits_for_the_file_are_counted() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("classed.db");
-    let db = Database::new(path.to_str().unwrap()).unwrap();
+    let db = strict(Database::new(path.to_str().unwrap()).unwrap());
     create_table(&db);
     let table_id = described(&db)["TableId"].clone();
     let now = std::time::SystemTime::now()
@@ -383,10 +418,12 @@ fn changes_committed_while_the_call_waits_for_the_file_are_counted() {
 mod over_http {
     use super::*;
 
-    async fn start_server() -> String {
+    async fn start_server(strict_timing: bool) -> String {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
-        let db = Database::memory().unwrap();
+        let db = Database::memory()
+            .unwrap()
+            .with_strict_timing(strict_timing);
         tokio::spawn(async move {
             dynoxide::server::serve_on(listener, db).await;
         });
@@ -414,11 +451,10 @@ mod over_http {
         (status, response.json().await.unwrap())
     }
 
-    #[tokio::test]
-    async fn the_third_change_reaches_a_client_as_a_limit_exceeded_error() {
-        let url = start_server().await;
+    /// Create the table and describe it twice, so it is ACTIVE either way.
+    async fn create_table_over_http(url: &str) {
         let (status, created) = send(
-            &url,
+            url,
             "CreateTable",
             json!({
                 "TableName": TABLE,
@@ -429,6 +465,39 @@ mod over_http {
         )
         .await;
         assert_eq!(status, 200, "{created}");
+        for _ in 0..2 {
+            send(url, "DescribeTable", json!({"TableName": TABLE})).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn with_strict_timing_off_a_third_change_is_taken_over_http() {
+        let url = start_server(false).await;
+        create_table_over_http(&url).await;
+        for class in [
+            "STANDARD_INFREQUENT_ACCESS",
+            "STANDARD",
+            "STANDARD_INFREQUENT_ACCESS",
+        ] {
+            let (status, answer) = send(
+                &url,
+                "UpdateTable",
+                json!({"TableName": TABLE, "TableClass": class}),
+            )
+            .await;
+            assert_eq!(status, 200, "{answer}");
+        }
+        let (_, described) = send(&url, "DescribeTable", json!({"TableName": TABLE})).await;
+        assert_eq!(
+            described["Table"]["TableClassSummary"]["TableClass"],
+            "STANDARD_INFREQUENT_ACCESS"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_third_change_reaches_a_client_as_a_limit_exceeded_error() {
+        let url = start_server(true).await;
+        create_table_over_http(&url).await;
 
         for class in ["STANDARD_INFREQUENT_ACCESS", "STANDARD"] {
             let (status, answer) = send(

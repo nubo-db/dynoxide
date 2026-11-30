@@ -1169,10 +1169,13 @@ pub async fn execute<S: StorageBackend>(
     let changes = helpers::with_write_transaction(storage, async {
         // A table's class can change twice in 30 days, and DynamoDB refuses
         // a third change with the class left as it was (eu-west-2,
-        // 29 November 2026). Checked first, before anything is written, so a
-        // request that asks for a refused class change and something else
-        // applies none of it: DynamoDB's answer to such a request wasn't
-        // captured.
+        // 29 November 2026). The limit is a wait like the others strict
+        // timing stands for, so it applies only with strict timing on. With
+        // it off a third change is taken, as it was before the limit, and
+        // every change is still recorded, for the time DescribeTable reports.
+        // Checked first, before anything is written, so a request that asks
+        // for a refused class change and something else applies none of it:
+        // DynamoDB's answer to such a request wasn't captured.
         //
         // The record is read inside the write transaction, so that a second
         // process on the same file can't read it between this one's read and
@@ -1181,7 +1184,10 @@ pub async fn execute<S: StorageBackend>(
         // were applied.
         let mut changes = SettingChanges::load(storage, &meta).await?;
         let changed_at = setting_changes::now(storage);
-        if class_changes && changes.table_class_limit_reached(changed_at) {
+        if class_changes
+            && pending_changes::strict_timing()
+            && changes.table_class_limit_reached(changed_at)
+        {
             return Err(DynoxideError::LimitExceededException(format!(
                 "Subscriber limit exceeded: Updates to TableClass are limited to \
                  {TABLE_CLASS_CHANGES_ALLOWED} times in {TABLE_CLASS_WINDOW_DAYS} day(s)."

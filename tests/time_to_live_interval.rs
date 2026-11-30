@@ -16,6 +16,10 @@
 //!
 //! A call that changes nothing when no change was accepted in the last hour
 //! is accepted, as it was before the wait existed, and starts no wait.
+//!
+//! The wait is one of the transient states strict timing stands for, so it
+//! applies only with strict timing on. The tests of the wait switch it on;
+//! with it off every change is taken at once, as it was before the wait.
 
 use std::time::Duration;
 
@@ -35,6 +39,11 @@ type Refusal = (String, String);
 
 fn too_soon() -> Refusal {
     ("ValidationException".to_string(), TOO_SOON.to_string())
+}
+
+/// `db` with strict timing on, which the wait applies under.
+fn strict(db: Database) -> Database {
+    db.with_strict_timing(true)
 }
 
 fn create_table(db: &Database) {
@@ -82,7 +91,7 @@ fn disabled() -> Value {
 
 #[test]
 fn a_disable_after_the_enable_is_described_is_refused_and_leaves_it_enabled() {
-    let db = Database::memory().unwrap();
+    let db = strict(Database::memory().unwrap());
     create_table(&db);
     assert_eq!(described(&db), disabled());
 
@@ -97,12 +106,28 @@ fn a_disable_after_the_enable_is_described_is_refused_and_leaves_it_enabled() {
     assert_eq!(described(&db), enabled());
 }
 
+/// With strict timing off, the default, there is no wait: a disable straight
+/// after the enable is taken, and so is an enable straight after that.
+#[test]
+fn with_strict_timing_off_every_change_is_taken_at_once() {
+    let db = Database::memory().unwrap();
+    create_table(&db);
+    assert!(update(&db, true).is_ok());
+    assert_eq!(
+        update(&db, false),
+        Ok(json!({"Enabled": false, "AttributeName": ATTRIBUTE}))
+    );
+    assert_eq!(described(&db), disabled());
+    assert!(update(&db, true).is_ok());
+    assert_eq!(described(&db), enabled());
+}
+
 /// The hour is the API reference's, not an observation. A refused call
 /// doesn't start it again: the wait runs from the last change that was taken.
 #[test]
 fn the_next_change_is_taken_an_hour_after_the_last() {
     let clock = ManualClock::new(1_800_000_000);
-    let db = Database::memory_with_clock(clock.arc()).unwrap();
+    let db = strict(Database::memory_with_clock(clock.arc()).unwrap());
     create_table(&db);
     update(&db, true).unwrap();
 
@@ -130,7 +155,7 @@ fn the_next_change_is_taken_an_hour_after_the_last() {
 /// taken is refused like a disable, though it would change nothing.
 #[test]
 fn a_repeat_of_the_enable_is_refused_inside_the_hour() {
-    let db = Database::memory().unwrap();
+    let db = strict(Database::memory().unwrap());
     create_table(&db);
     update(&db, true).unwrap();
     assert_eq!(update(&db, true), Err(too_soon()));
@@ -143,7 +168,7 @@ fn a_repeat_of_the_enable_is_refused_inside_the_hour() {
 #[test]
 fn every_call_is_refused_for_the_hour_after_a_disable() {
     let clock = ManualClock::new(1_800_000_000);
-    let db = Database::memory_with_clock(clock.arc()).unwrap();
+    let db = strict(Database::memory_with_clock(clock.arc()).unwrap());
     create_table(&db);
     update(&db, true).unwrap();
     clock.tick(60 * MINUTE);
@@ -164,7 +189,7 @@ fn every_call_is_refused_for_the_hour_after_a_disable() {
 /// an enable straight after is taken.
 #[test]
 fn a_disable_where_time_to_live_is_off_is_accepted_and_starts_no_wait() {
-    let db = Database::memory().unwrap();
+    let db = strict(Database::memory().unwrap());
     create_table(&db);
     assert!(update(&db, false).is_ok());
     assert!(update(&db, false).is_ok());
@@ -178,7 +203,7 @@ fn a_disable_where_time_to_live_is_off_is_accepted_and_starts_no_wait() {
 #[test]
 fn a_repeat_of_the_enable_after_the_hour_is_accepted_and_starts_no_wait() {
     let clock = ManualClock::new(1_800_000_000);
-    let db = Database::memory_with_clock(clock.arc()).unwrap();
+    let db = strict(Database::memory_with_clock(clock.arc()).unwrap());
     create_table(&db);
     update(&db, true).unwrap();
 
@@ -200,12 +225,12 @@ fn the_wait_holds_when_the_database_is_opened_again() {
     let path = dir.path().join("expiring.db");
     let path = path.to_str().unwrap();
 
-    let db = Database::new(path).unwrap();
+    let db = strict(Database::new(path).unwrap());
     create_table(&db);
     update(&db, true).unwrap();
     drop(db);
 
-    let db = Database::new(path).unwrap();
+    let db = strict(Database::new(path).unwrap());
     assert_eq!(update(&db, false), Err(too_soon()));
     assert_eq!(described(&db), enabled());
 }
@@ -216,9 +241,9 @@ fn the_wait_holds_when_the_database_is_opened_again() {
 fn a_second_handle_on_the_file_is_held_off_by_the_first_ones_change() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("expiring.db");
-    let first = Database::new(path.to_str().unwrap()).unwrap();
+    let first = strict(Database::new(path.to_str().unwrap()).unwrap());
     create_table(&first);
-    let second = Database::new(path.to_str().unwrap()).unwrap();
+    let second = strict(Database::new(path.to_str().unwrap()).unwrap());
     assert_eq!(described(&second), disabled());
 
     update(&first, true).unwrap();
@@ -236,7 +261,7 @@ fn a_second_handle_on_the_file_is_held_off_by_the_first_ones_change() {
 fn a_change_committed_while_the_call_waits_for_the_file_holds_it_off() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("expiring.db");
-    let db = Database::new(path.to_str().unwrap()).unwrap();
+    let db = strict(Database::new(path.to_str().unwrap()).unwrap());
     create_table(&db);
     let table = db
         .describe_table(serde_json::from_value(json!({"TableName": TABLE})).unwrap())
@@ -271,7 +296,7 @@ fn a_change_committed_while_the_call_waits_for_the_file_holds_it_off() {
 /// table, and the old one's change isn't held against it.
 #[test]
 fn a_table_created_again_under_the_name_can_be_changed_at_once() {
-    let db = Database::memory().unwrap();
+    let db = strict(Database::memory().unwrap());
     create_table(&db);
     update(&db, true).unwrap();
 
@@ -286,10 +311,12 @@ fn a_table_created_again_under_the_name_can_be_changed_at_once() {
 mod over_http {
     use super::*;
 
-    async fn start_server() -> String {
+    async fn start_server(strict_timing: bool) -> String {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
-        let db = Database::memory().unwrap();
+        let db = Database::memory()
+            .unwrap()
+            .with_strict_timing(strict_timing);
         tokio::spawn(async move {
             dynoxide::server::serve_on(listener, db).await;
         });
@@ -324,11 +351,9 @@ mod over_http {
         })
     }
 
-    #[tokio::test]
-    async fn the_refusal_reaches_a_client_as_a_validation_error() {
-        let url = start_server().await;
+    async fn create_table_over_http(url: &str) {
         let (status, created) = send(
-            &url,
+            url,
             "CreateTable",
             json!({
                 "TableName": TABLE,
@@ -339,6 +364,25 @@ mod over_http {
         )
         .await;
         assert_eq!(status, 200, "{created}");
+    }
+
+    #[tokio::test]
+    async fn with_strict_timing_off_a_disable_straight_after_the_enable_is_taken() {
+        let url = start_server(false).await;
+        create_table_over_http(&url).await;
+
+        let (status, answer) = send(&url, "UpdateTimeToLive", ttl(true)).await;
+        assert_eq!(status, 200, "{answer}");
+        let (status, answer) = send(&url, "UpdateTimeToLive", ttl(false)).await;
+        assert_eq!(status, 200, "{answer}");
+        let (_, answer) = send(&url, "DescribeTimeToLive", json!({"TableName": TABLE})).await;
+        assert_eq!(answer["TimeToLiveDescription"], disabled());
+    }
+
+    #[tokio::test]
+    async fn the_refusal_reaches_a_client_as_a_validation_error() {
+        let url = start_server(true).await;
+        create_table_over_http(&url).await;
 
         let (status, answer) = send(&url, "UpdateTimeToLive", ttl(true)).await;
         assert_eq!(status, 200, "{answer}");

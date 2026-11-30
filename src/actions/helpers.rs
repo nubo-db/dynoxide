@@ -5,7 +5,7 @@ use crate::types::{
     AttributeDefinition, AttributeValue, KeySchemaElement, KeyType, ScalarAttributeType,
 };
 use crate::validation::ClassifiedValidationError;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 
 /// Run `body` inside a single backend write transaction.
@@ -460,21 +460,35 @@ const UPDATE_EMPTY_BINARY_INDEX_KEY_MSG: &str = "One or more parameter values ar
 /// item was written before the index existed and left out of it, and it can't
 /// be updated until the update itself gives the key a value of the right type
 /// or removes it (eu-west-2, 29 November 2026).
+///
+/// What was captured is an UpdateItem `SET` of another attribute on an item
+/// holding a number under a string key. The same answer is given, without a
+/// capture, for a key of any other wrong type (binary, a set, NULL and the
+/// rest), for the legacy `AttributeUpdates` form, for an index with two key
+/// attributes of which the update fixes one and leaves the other mistyped, and
+/// for a transacted Update and a PartiQL `UPDATE`.
 const UPDATE_KEEPS_MISTYPED_INDEX_KEY_MSG: &str =
     "The update expression attempted to update the secondary index key to unsupported type";
 
 /// Reject the first invalid index key present in `item`, naming the
 /// alphabetically-first offending index as DynamoDB does. With `before` set, an
 /// attribute the update leaves as it was is refused only for being of the
-/// wrong type, and in the update's own words.
+/// wrong type, and in the update's own words. `written` names the attributes
+/// the update itself wrote: one of those is judged as a write even when the
+/// value it was given is the value it had, so `SET gk = :n` with a number
+/// under a string key gets the type mismatch a put of it would.
 ///
 /// An index that is still being created does not hold a write to its key's
 /// type: the write is accepted and the item is left out of the index (see
-/// [`gsi::IndexDef::key_types`](super::gsi::IndexDef)).
+/// [`gsi::IndexDef::key_types`](super::gsi::IndexDef)). That rule is for the
+/// wrong type only. An empty string or empty binary under the new index's key
+/// is refused during the build as it is after it, which DynamoDB was not
+/// asked about.
 fn run_index_key_validation(
     item: &HashMap<String, AttributeValue>,
     meta: &TableMetadata,
     before: Option<&HashMap<String, AttributeValue>>,
+    written: &HashSet<String>,
 ) -> Result<()> {
     let entries = index_key_entries(meta)?;
     let pending = super::pending_changes::on_table(&meta.table_name);
@@ -496,8 +510,14 @@ fn run_index_key_validation(
         {
             // Unchanged by this update. Sets compare as sets: a row stored
             // before sets were sorted holds the same set in another order.
-            keeps_a_mistyped_key |= mistyped;
-            continue;
+            // A mistyped key the update wrote back as it was is still a write
+            // of that value, and is reported as one below. An empty value
+            // written back as it was is left alone, as it was before this
+            // rule.
+            if !(mistyped && written.contains(&entry.attr)) {
+                keeps_a_mistyped_key |= mistyped;
+                continue;
+            }
         }
         if let Some(violation) = violation {
             violations.push((entry.index_name.clone(), entry.attr.clone(), violation));
@@ -548,19 +568,21 @@ pub fn validate_index_key_attributes(
     item: &HashMap<String, AttributeValue>,
     meta: &TableMetadata,
 ) -> Result<()> {
-    run_index_key_validation(item, meta, None)
+    run_index_key_validation(item, meta, None, &HashSet::new())
 }
 
 /// Like [`validate_index_key_attributes`], but checks the index keys this update
 /// changed against `before`, so an unrelated update never re-rejects an untouched
-/// empty value. An untouched key of the wrong type does refuse it. Used by the
-/// update-shaped paths.
+/// empty value. An untouched key of the wrong type does refuse it, and one the
+/// update wrote, named in `written`, is refused as a write of that type. Used by
+/// the update-shaped paths.
 pub fn validate_updated_index_keys(
     before: &HashMap<String, AttributeValue>,
     after: &HashMap<String, AttributeValue>,
+    written: &HashSet<String>,
     meta: &TableMetadata,
 ) -> Result<()> {
-    run_index_key_validation(after, meta, Some(before))?;
+    run_index_key_validation(after, meta, Some(before), written)?;
     // The vector family gets the same changed-values-only treatment, so an
     // unrelated update never re-rejects a pre-existing invalid vector value
     // (for example an item the index backfill sparse-skipped).
@@ -669,6 +691,28 @@ pub(crate) fn update_writes_attribute(
             }
             _ => false,
         })
+}
+
+/// The top-level attributes an update expression's actions name, with each
+/// `#name` resolved. A placeholder that does not resolve is left out: the
+/// expression has been refused for it before this is asked.
+pub fn attributes_named_by_update(
+    parsed: &crate::expressions::update::UpdateExpr,
+    names: &Option<HashMap<String, String>>,
+) -> HashSet<String> {
+    let set = parsed.set_actions.iter().map(|action| &action.path);
+    let add = parsed.add_actions.iter().map(|action| &action.path);
+    let delete = parsed.delete_actions.iter().map(|action| &action.path);
+    set.chain(add)
+        .chain(delete)
+        .chain(&parsed.remove_actions)
+        .filter_map(|path| match path.first() {
+            Some(crate::expressions::PathElement::Attribute(name)) => {
+                crate::expressions::resolve_name(name, names).ok()
+            }
+            _ => None,
+        })
+        .collect()
 }
 
 /// Validate that a Key map has exactly the key attributes (for GetItem/DeleteItem/UpdateItem).
@@ -1639,7 +1683,6 @@ pub(crate) fn read_expected(
 
 /// Validate that AttributesToGet has no duplicate values.
 pub fn validate_attributes_to_get_no_duplicates(attrs: &[String]) -> Result<()> {
-    use std::collections::HashSet;
     let mut seen = HashSet::new();
     for attr in attrs {
         if !seen.insert(attr) {

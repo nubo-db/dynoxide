@@ -581,6 +581,112 @@ fn an_item_left_out_for_its_key_type_cannot_be_updated_until_the_update_fixes_th
     .unwrap();
 }
 
+/// What each update route answers to an update of `before-wrong-type` that
+/// sets `gk` to the number `n`: UpdateItem, UpdateItem through a name
+/// placeholder, the legacy `AttributeUpdates` form, a transacted Update and a
+/// PartiQL `UPDATE`, in that order.
+fn writes_of_a_number_to_the_key(db: &Database, n: &str) -> [Value; 5] {
+    let key = json!({"pk": {"S": "before-wrong-type"}});
+    let answer = |result: Result<(), dynoxide::DynoxideError>| match result {
+        Ok(()) => json!("accepted"),
+        Err(e) => serde_json::from_str(&e.to_json()).unwrap(),
+    };
+    [
+        answer(
+            db.update_item(
+                serde_json::from_value(json!({
+                    "TableName": TABLE,
+                    "Key": key,
+                    "UpdateExpression": "SET gk = :n",
+                    "ExpressionAttributeValues": {":n": {"N": n}}
+                }))
+                .unwrap(),
+            )
+            .map(|_| ()),
+        ),
+        answer(
+            db.update_item(
+                serde_json::from_value(json!({
+                    "TableName": TABLE,
+                    "Key": key,
+                    "UpdateExpression": "SET touched = :t, #g = :n",
+                    "ExpressionAttributeNames": {"#g": "gk"},
+                    "ExpressionAttributeValues": {":n": {"N": n}, ":t": {"BOOL": true}}
+                }))
+                .unwrap(),
+            )
+            .map(|_| ()),
+        ),
+        answer(
+            db.update_item(
+                serde_json::from_value(json!({
+                    "TableName": TABLE,
+                    "Key": key,
+                    "AttributeUpdates": {"gk": {"Action": "PUT", "Value": {"N": n}}}
+                }))
+                .unwrap(),
+            )
+            .map(|_| ()),
+        ),
+        answer(
+            db.transact_write_items(
+                serde_json::from_value(json!({"TransactItems": [{"Update": {
+                    "TableName": TABLE,
+                    "Key": key,
+                    "UpdateExpression": "SET gk = :n",
+                    "ExpressionAttributeValues": {":n": {"N": n}}
+                }}]}))
+                .unwrap(),
+            )
+            .map(|_| ()),
+        ),
+        answer(
+            db.execute_statement(
+                serde_json::from_value(json!({
+                    "Statement":
+                        format!("UPDATE \"Built\" SET gk = {n} WHERE pk = 'before-wrong-type'")
+                }))
+                .unwrap(),
+            )
+            .map(|_| ()),
+        ),
+    ]
+}
+
+// DynamoDB was asked about an update that leaves the mistyped key alone. One
+// that writes the key is a write of a number to a string key whether or not
+// the item already holds that number, so it is answered as any such write
+// is. Not captured.
+#[test]
+fn an_update_that_writes_the_mistyped_key_is_answered_as_a_write_of_the_wrong_type() {
+    let db = seeded();
+    create_index(&db).unwrap();
+    finish_the_build(&db);
+
+    let mismatch = json!({
+        "__type": "com.amazon.coral.validate#ValidationException",
+        "message": MISTYPED_KEY
+    });
+    let cancelled = json!({
+        "__type": "com.amazonaws.dynamodb.v20120810#TransactionCanceledException",
+        "Message": "Transaction cancelled, please refer cancellation reasons for specific \
+                    reasons [ValidationError]",
+        "CancellationReasons": [{"Code": "ValidationError", "Message": MISTYPED_KEY}]
+    });
+    let as_a_write = [
+        mismatch.clone(),
+        mismatch.clone(),
+        mismatch.clone(),
+        cancelled,
+        mismatch,
+    ];
+    // The item holds the number 5 under the key. Writing 5 back is answered
+    // as writing 6 is.
+    assert_eq!(writes_of_a_number_to_the_key(&db, "6"), as_a_write);
+    assert_eq!(writes_of_a_number_to_the_key(&db, "5"), as_a_write);
+    assert!(get(&db, "before-wrong-type").get("touched").is_none());
+}
+
 #[test]
 fn removing_the_mistyped_key_also_frees_the_item() {
     let db = seeded();

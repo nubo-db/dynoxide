@@ -899,9 +899,15 @@ async fn execute_inner<S: StorageBackend>(
 
             // Save old item for ReturnValues
             let old_item = item.clone();
+            // The attributes this update writes, for the index key check below.
+            let mut written = std::collections::HashSet::new();
 
             // Apply UpdateExpression
             if let Some(ref parsed) = parsed_update {
+                written = helpers::attributes_named_by_update(
+                    parsed,
+                    &request.expression_attribute_names,
+                );
                 crate::expressions::update::apply(&mut item, parsed, &tracker)
                     .map_err(DynoxideError::ValidationException)?;
             }
@@ -911,6 +917,7 @@ async fn execute_inner<S: StorageBackend>(
                 && let Some(ref updates) = request.attribute_updates
             {
                 apply_attribute_updates(&mut item, updates, &key_schema)?;
+                written = updates.keys().cloned().collect();
             }
 
             // Note: unused expression attribute validation already done in pre-validation
@@ -934,7 +941,7 @@ async fn execute_inner<S: StorageBackend>(
 
             // Reject an index key set to an invalid value, before the fan-out so the
             // error surfaces. Checks only what this update changed (see the helper).
-            helpers::validate_updated_index_keys(&old_item, &item, &meta)?;
+            helpers::validate_updated_index_keys(&old_item, &item, &written, &meta)?;
 
             // The finished item is held to the limit, key and untouched
             // attributes included, with nothing added for the statement's

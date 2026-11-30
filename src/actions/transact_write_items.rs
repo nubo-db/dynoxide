@@ -1740,7 +1740,8 @@ async fn execute_update<S: StorageBackend>(
     crate::validation::normalize_item_sets(&mut item);
 
     // Reject an index key this update set to an invalid value (see helpers).
-    helpers::validate_updated_index_keys(&before_item, &item, &meta)?;
+    let written = helpers::attributes_named_by_update(&parsed, &update.expression_attribute_names);
+    helpers::validate_updated_index_keys(&before_item, &item, &written, &meta)?;
 
     // The finished item is measured flat, key included: what eu-west-2
     // applied on 2026-11-21, storing a finished item of exactly 409,600. The

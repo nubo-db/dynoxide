@@ -5070,7 +5070,13 @@ async fn execute_update<S: StorageBackend>(
     crate::validation::normalize_item_sets(&mut item);
 
     // Reject an index key this update set to an invalid value (see helpers).
-    crate::actions::helpers::validate_updated_index_keys(&before_item, &item, meta)?;
+    let written = set_clauses
+        .iter()
+        .map(|clause| &clause.path)
+        .chain(remove_paths)
+        .map(|path| root_attribute(path).into_owned())
+        .collect();
+    crate::actions::helpers::validate_updated_index_keys(&before_item, &item, &written, meta)?;
 
     let item_json = serde_json::to_string(&item)
         .map_err(|e| DynoxideError::InternalServerError(e.to_string()))?;

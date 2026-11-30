@@ -153,8 +153,7 @@ fn set_blob(db: &Database, pk: &str, blob_len: usize) -> Result<(), String> {
     db.update_item(UpdateItemRequest {
         table_name: "Items".to_string(),
         key: HashMap::from([("pk".to_string(), AttributeValue::S(pk.to_string()))]),
-        update_expression: Some("SET #b = :v".to_string()),
-        expression_attribute_names: Some(HashMap::from([("#b".to_string(), "b".to_string())])),
+        update_expression: Some("SET b = :v".to_string()),
         expression_attribute_values: Some(HashMap::from([(
             ":v".to_string(),
             AttributeValue::S("x".repeat(blob_len)),
@@ -219,6 +218,38 @@ fn the_set_clauses_of_an_update_add_together() {
 
     run(ceiling).expect("at the limit of what the clauses write");
     assert_eq!(run(ceiling + 1).expect_err("one byte over"), UPDATE_REFUSAL);
+}
+
+#[test]
+fn two_plain_set_clauses_keep_the_charge_captured_on_9_october() {
+    // Captured against eu-west-2 on 9 October 2026 and not measured since.
+    // No statement of 21 November put two plain SET clauses together, so the
+    // charge of 9 October is still the newest measurement of this one: three
+    // for the statement and nineteen for each clause, with the key left out.
+    // It has probably gone, as it has from a single clause, but nobody has
+    // measured that.
+    //
+    //   charge = 3 + (19 + "b" (1) + blob) + (19 + "c" (1) + 1)
+    let db = make_db();
+    let ceiling = 409_556;
+
+    let run = |pk: &str, blob_len: usize| {
+        update(
+            &db,
+            pk,
+            "SET b = :v, c = :w",
+            vec![
+                (":v", AttributeValue::S("x".repeat(blob_len))),
+                (":w", AttributeValue::S("z".to_string())),
+            ],
+        )
+    };
+
+    run("k", ceiling).expect("at the two-clause ceiling");
+    assert_eq!(
+        run("k2", ceiling + 1).expect_err("one byte over"),
+        UPDATE_REFUSAL
+    );
 }
 
 #[test]
@@ -540,12 +571,12 @@ fn an_update_counts_an_attribute_it_leaves_alone() {
 }
 
 #[test]
-fn a_set_through_a_list_index_is_capped_at_the_same_finished_item() {
-    // Measured against eu-west-2 on 21 November 2026: writing the same
-    // finished list through `d[0]` rather than as a whole stops at the same
-    // 409,600-byte item. The capture of 9 October 2026 had the indexed form
-    // stop a byte sooner, when a target was charged for each element of its
-    // path. DynamoDB no longer answers that way.
+fn a_set_of_a_lists_first_element_is_capped_at_the_finished_item() {
+    // Measured against eu-west-2 on 21 November 2026: `SET d[0] = :pad` on an
+    // item holding a one-element list stops at a finished item of 409,600.
+    // The capture of 9 October 2026 had it stop sooner, under a charge for
+    // the statement, the clause and each element of the target's path.
+    // DynamoDB no longer answers that way.
     //
     //   finished = pk (2 + 1) + "d" (1) + list (3 + 1 + blob)
     let db = make_db();
@@ -555,39 +586,72 @@ fn a_set_through_a_list_index_is_capped_at_the_same_finished_item() {
             AttributeValue::L(vec![AttributeValue::S("x".to_string())]),
         )])
     };
-    let whole = |len: usize| AttributeValue::L(vec![AttributeValue::S("x".repeat(len))]);
-    let ceiling = MAX_ITEM_SIZE - 3 - 1 - 4;
+    let ceiling = 409_592;
 
-    seed(&db, "k", one_element());
-    update(&db, "k", "SET d = :whole", vec![(":whole", whole(ceiling))])
-        .expect("the plain SET reaches the ceiling");
-    seed(&db, "k", one_element());
-    let err = update(
-        &db,
-        "k",
-        "SET d = :whole",
-        vec![(":whole", whole(ceiling + 1))],
-    )
-    .expect_err("the plain SET one byte over");
+    let run = |blob_len: usize| {
+        seed(&db, "k", one_element());
+        update(
+            &db,
+            "k",
+            "SET d[0] = :pad",
+            vec![(":pad", AttributeValue::S("x".repeat(blob_len)))],
+        )
+    };
+
+    run(ceiling).expect("a finished item of exactly 409,600");
+    assert_eq!(run(ceiling + 1).expect_err("one byte over"), UPDATE_REFUSAL);
+}
+
+#[test]
+fn a_set_into_a_map_stops_where_a_set_of_the_whole_map_does() {
+    // Measured against eu-west-2 on 21 November 2026, as a comparison only:
+    // `SET d.#leaf = :pad` is accepted up to the padding at which `SET d = :m`
+    // of the same document is, and refused one byte over. Where the two stop
+    // was not measured, and neither statement was among those sent that day
+    // (a map as the value, a target inside a map), so both keep the charge of
+    // 9 October, which puts them at the same padding:
+    //
+    //   SET d = :m          3 + 19 + "d" (1) + map (3 + "leaf" (4) + 1 + blob)
+    //   SET d.#leaf = :pad  3 + 19 + "d" (1) + step (4 + "leaf" (4)) + blob
+    let db = make_db();
+    let whole = |len: usize| {
+        AttributeValue::M(HashMap::from([(
+            "leaf".to_string(),
+            AttributeValue::S("x".repeat(len)),
+        )]))
+    };
+    let ceiling = 409_569;
+
+    update(&db, "k", "SET d = :m", vec![(":m", whole(ceiling))])
+        .expect("the whole map at its ceiling");
+    let err = update(&db, "k", "SET d = :m", vec![(":m", whole(ceiling + 1))])
+        .expect_err("the whole map one byte over");
     assert_eq!(err, UPDATE_REFUSAL);
 
-    seed(&db, "k", one_element());
-    update(
-        &db,
-        "k",
-        "SET d[0] = :pad",
-        vec![(":pad", AttributeValue::S("x".repeat(ceiling)))],
-    )
-    .expect("the list-index SET reaches the same ceiling");
-    seed(&db, "k", one_element());
-    let err = update(
-        &db,
-        "k",
-        "SET d[0] = :pad",
-        vec![(":pad", AttributeValue::S("x".repeat(ceiling + 1)))],
-    )
-    .expect_err("and is refused one byte over");
-    assert_eq!(err, UPDATE_REFUSAL);
+    let through_the_path = |blob_len: usize| {
+        seed(&db, "k", HashMap::from([("d".to_string(), whole(1))]));
+        db.update_item(UpdateItemRequest {
+            table_name: "Items".to_string(),
+            key: HashMap::from([("pk".to_string(), AttributeValue::S("k".to_string()))]),
+            update_expression: Some("SET d.#leaf = :pad".to_string()),
+            expression_attribute_names: Some(HashMap::from([(
+                "#leaf".to_string(),
+                "leaf".to_string(),
+            )])),
+            expression_attribute_values: Some(HashMap::from([(
+                ":pad".to_string(),
+                AttributeValue::S("x".repeat(blob_len)),
+            )])),
+            ..Default::default()
+        })
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+    };
+    through_the_path(ceiling).expect("the path form reaches the same padding");
+    assert_eq!(
+        through_the_path(ceiling + 1).expect_err("and is refused one byte over"),
+        UPDATE_REFUSAL
+    );
 }
 
 #[test]

@@ -945,24 +945,27 @@ The next crate release is `dynoxide-rs` 5.0.0.
   exceeded the maximum allowed size`. It is now `ResourceNotFoundException`,
   as in eu-west-2 on 29 November 2026. BatchWriteItem still reports the size
   first, as DynamoDB does.
-- **UpdateItem sizes a plain SET the way DynamoDB now does.** An UpdateItem
-  was held to a charge worked out from its statement: three bytes, nineteen
-  for each SET clause and more for each function, with the key left out. So
-  `SET b = :v` at a one-byte key stopped at a finished item of 409,581 bytes.
-  On 21 November 2026 eu-west-2 stored that item at 409,600, key included,
-  and held the statement only to what its SET clauses write: each target
-  attribute's name plus the value it is given, counted at every use. Dynoxide
-  now answers that way for a statement made only of the forms measured that
-  day: SET clauses writing a value to an attribute, a list index of one or an
-  attribute of a map, and `if_not_exists` given a value and written to an
-  attribute. Several plain SET clauses in one statement are sized the same
-  way, which follows from those measurements and was not measured itself.
-  Every other statement keeps the charge captured on 9 October 2026, because
-  nothing has measured its forms since: one with an ADD, REMOVE or DELETE
-  clause, arithmetic, `list_append`, parentheses, a path as the value, a
-  target more than one step deep, or an `if_not_exists` that reads a nested
-  path or is written through one. The fixed costs have probably gone from
-  those too.
+- **UpdateItem sizes six statements the way DynamoDB now does.** An
+  UpdateItem was held to a charge worked out from its statement: three bytes,
+  nineteen for each SET clause and more for each function, with the key left
+  out. So `SET b = :v` at a one-byte key stopped at a finished item of 409,581
+  bytes. On 21 November 2026 eu-west-2 stored that item at 409,600, key
+  included, and held the statement only to what its SET clauses write: each
+  target attribute's name plus the value it is given, counted at every use.
+  Six statements were measured that day, all given strings: `SET b = :v`,
+  `SET l[0] = :v`, `SET c = if_not_exists(c, :v)`, two such `if_not_exists`
+  clauses (the second also given a number), and
+  `SET b = :v, c = if_not_exists(c, :v)`. Dynoxide now answers that way for
+  those six, whatever the names, the key or the attribute `if_not_exists`
+  reads. Three variations were not sent and are taken to be the same
+  statement: another list index, an alias for the plain SET's target, and an
+  `if_not_exists` whose target the item does not hold. Every other statement
+  keeps the charge captured on 9 October 2026, which is still the newest
+  measurement of it: two plain SET clauses or more, three clauses, a value
+  that is not a string, a target inside a map, ADD, REMOVE, DELETE,
+  arithmetic, `list_append`, parentheses or a path as the value. The charge
+  has probably gone from those too, because every region was found storing
+  updates it refused, but which of its parts went has not been measured.
 - **UpdateItem evaluates a condition against a value nested 32 levels.** A
   value in `ExpressionAttributeValues` nested 32 levels, one more than an item
   may store, was refused for its depth. eu-west-2 has let such a value through

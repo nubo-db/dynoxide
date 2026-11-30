@@ -108,59 +108,58 @@ impl UpdateExpr {
     /// The figure a standalone `UpdateItem` is held to the 400KB limit by,
     /// beside the size of the finished item.
     ///
-    /// DynamoDB has been measured twice, and where the two measurements
-    /// overlap the later one found the earlier one's fixed costs gone. The
-    /// later one covered fewer forms, so a statement follows it only when
-    /// every clause is a form it measured, and otherwise keeps the earlier
-    /// charge whole:
+    /// DynamoDB has been measured twice. On 9 October 2026 every statement
+    /// carried a charge worked out from the request (`request_charge`). On
+    /// 21 November 2026 six statements were sent again and the charge was gone
+    /// from each: what held them was the finished item and the size of what
+    /// their SET clauses write (`remeasured_size`).
     ///
-    /// - 21 November 2026: `set_clauses_size`, for a statement of SET clauses
-    ///   alone, each writing a `:value` to an attribute, a list index of one
-    ///   or an attribute of a map, or `if_not_exists(name, :value)` to an
-    ///   attribute.
-    /// - 9 October 2026: `request_charge`, for every other statement: one with
-    ///   an ADD, REMOVE or DELETE clause, arithmetic, `list_append`,
-    ///   parentheses, a path as the value, a target more than one step deep,
-    ///   or an `if_not_exists` that reads a nested path or is written through
-    ///   one.
-    ///
-    /// The fixed costs are probably gone from those forms too, but nobody has
-    /// measured them since, so they answer as they were last seen to.
+    /// A statement answers to the later measurement only when it is one of
+    /// those six. Every other statement keeps the 9 October charge whole, two
+    /// plain SET clauses together included, because that is still the newest
+    /// measurement of it. The charge has probably gone from those too: the
+    /// sweep that prompted the second measurement found every region storing
+    /// updates the charge refused. But nobody has measured which of its parts
+    /// went, so they answer as they were last seen to.
     pub fn size_held_to_limit(
         &self,
         tracker: &TrackedExpressionAttributes,
     ) -> Result<usize, String> {
-        match self.set_clauses_size(tracker)? {
+        match self.remeasured_size(tracker)? {
             Some(size) => Ok(size),
             None => self.request_charge(tracker),
         }
     }
 
-    /// The size of what this statement's SET clauses write, or `None` when a
-    /// clause is not one of the forms this was measured on.
-    ///
-    /// Each clause counts the name of the attribute it writes to, with a
-    /// `#name` placeholder counted as the name it stands for, plus the size of
-    /// the value it is given, once for each use:
+    /// The size of what this statement's SET clauses write, or `None` unless
+    /// it is one of the statements eu-west-2 was measured on again on
+    /// 21 November 2026:
     ///
     /// ```text
-    /// SET c = :v                        c + :v
-    /// SET c = if_not_exists(c, :v)      c + :v, though the item keeps its c
-    /// SET c = if_not_exists(z, :v)      c + :v: the path read is free
-    /// SET l[0] = :v, m.x = :v           l + :v + m + :v
+    /// SET b = :s
+    /// SET l[0] = :s
+    /// SET c = if_not_exists(c, :s)
+    /// SET c = if_not_exists(c, :s), d = if_not_exists(d, :s)
+    /// SET c = if_not_exists(c, :s), d = if_not_exists(d, :n)
+    /// SET b = :s, c = if_not_exists(c, :s)
     /// ```
     ///
-    /// Nothing else enters it: not the key, not a placeholder's own spelling,
-    /// not the item's other attributes and not a value used only in the
-    /// ConditionExpression. So a statement can be refused while the item it
-    /// would leave stays small.
+    /// with `:s` a string and `:n` a number. Each clause counts the name of the
+    /// attribute it writes to, with a `#name` placeholder counted as the name
+    /// it stands for, plus the size of the value it is given, once for each
+    /// use. Nothing else enters it: not the key, not a placeholder's own
+    /// spelling, not the path `if_not_exists` reads, not the item's other
+    /// attributes and not a value used only in the ConditionExpression. So a
+    /// statement can be refused while the item it would leave stays small.
     ///
-    /// Captured against eu-west-2 on 21 November 2026 by bisection. The
-    /// statements measured were one plain SET, one and two `if_not_exists`
-    /// clauses, a plain SET beside an `if_not_exists`, and a plain SET through
-    /// a list index and through a map. Two or more plain clauses together
-    /// follow from those and were not measured as such.
-    fn set_clauses_size(
+    /// The measurements varied the names, the key, the attribute
+    /// `if_not_exists` reads and whether the item held other attributes. They
+    /// did not vary the list index, alias a plain SET's target, or send
+    /// `if_not_exists` against an item without its target; those are taken to
+    /// be the same statement. A value of any other type was not sent, and
+    /// sends the statement back to the 9 October charge, as does any other
+    /// combination of clauses.
+    fn remeasured_size(
         &self,
         tracker: &TrackedExpressionAttributes,
     ) -> Result<Option<usize>, String> {
@@ -170,33 +169,50 @@ impl UpdateExpr {
         {
             return Ok(None);
         }
+        let (mut plain, mut indexed, mut fallbacks) = (0, 0, 0);
         let mut size = 0;
         for action in &self.set_actions {
-            let (target, steps) = match action.path.as_slice() {
-                [target] => (target, 0),
-                [target, _] => (target, 1),
-                _ => return Ok(None),
+            let Some((target, steps)) = action.path.split_first() else {
+                return Ok(None);
             };
-            let value = match &action.value {
-                SetValue::Operand(SetOperand::ValueRef(name)) => name,
-                SetValue::Operand(SetOperand::IfNotExists(read, fallback))
-                    if steps == 0 && read.len() == 1 =>
+            let (value, takes_a_number) = match (steps, &action.value) {
+                ([], SetValue::Operand(SetOperand::ValueRef(name))) => {
+                    plain += 1;
+                    (name, false)
+                }
+                ([PathElement::Index(_)], SetValue::Operand(SetOperand::ValueRef(name))) => {
+                    indexed += 1;
+                    (name, false)
+                }
+                ([], SetValue::Operand(SetOperand::IfNotExists(read, fallback)))
+                    if read.len() == 1 =>
                 {
-                    match fallback.as_ref() {
-                        SetOperand::ValueRef(name) => name,
-                        _ => return Ok(None),
-                    }
+                    let SetOperand::ValueRef(name) = fallback.as_ref() else {
+                        return Ok(None);
+                    };
+                    fallbacks += 1;
+                    (name, true)
                 }
                 _ => return Ok(None),
             };
-            size += element_charge(target, tracker)? + tracker.resolve_value(value)?.size();
+            let value = tracker.resolve_value(value)?;
+            match value {
+                AttributeValue::S(_) => {}
+                AttributeValue::N(_) if takes_a_number => {}
+                _ => return Ok(None),
+            }
+            size += element_charge(target, tracker)? + value.size();
         }
-        Ok(Some(size))
+        let sent = matches!(
+            (plain, indexed, fallbacks),
+            (1, 0, 0) | (0, 1, 0) | (0, 0, 1) | (0, 0, 2) | (1, 0, 1)
+        );
+        Ok(sent.then_some(size))
     }
 
     /// What DynamoDB charged a standalone `UpdateItem` for this statement on
-    /// 9 October 2026, which still stands for every form not measured since
-    /// (see `size_held_to_limit`).
+    /// 9 October 2026, which still stands for every statement not measured
+    /// since (see `size_held_to_limit`).
     ///
     /// The charge comes from the request alone. Nothing the table already
     /// stores enters it: an attribute the statement leaves alone, the rest of a
@@ -1765,14 +1781,15 @@ mod charge_tests {
             .unwrap_or_else(|e| panic!("size {expr:?}: {e}"))
     }
 
-    /// The forms eu-west-2 was measured on, 21 November 2026: each figure is
-    /// the target attribute's name plus the value given, with none of the
-    /// fixed costs below. The ceilings themselves are replayed against the
-    /// engine in `tests/update_item_size_captures.rs`.
+    /// The six statements eu-west-2 was measured on again on 21 November
+    /// 2026: each figure is the target attribute's name plus the value given,
+    /// with none of the fixed costs below. The ceilings themselves are
+    /// replayed against the engine in `tests/update_item_size_captures.rs`.
     #[test]
-    fn a_statement_of_the_forms_measured_on_21_november_counts_names_and_values() {
+    fn a_statement_measured_on_21_november_counts_names_and_values() {
         let cases: &[(&str, usize)] = &[
             ("SET b = :v1", 1 + 1),
+            ("SET l[0] = :v10", 1 + 10),
             ("SET c = if_not_exists(c, :s100)", 1 + 100),
             (
                 "SET abcdefghij = if_not_exists(abcdefghij, :s100)",
@@ -1780,7 +1797,6 @@ mod charge_tests {
             ),
             // An alias counts as the name it stands for.
             ("SET #t = if_not_exists(#t, :s100)", 10 + 100),
-            ("SET #e = :v10", 6 + 10),
             // The path if_not_exists reads is free.
             ("SET c = if_not_exists(abcdefghij, :s100)", 1 + 100),
             // A value counts at every use, and the clauses add up.
@@ -1796,22 +1812,24 @@ mod charge_tests {
                 "SET b = :v10, c = if_not_exists(c, :s100)",
                 (1 + 10) + (1 + 100),
             ),
-            // One step into a list or a map counts the attribute's name alone.
-            ("SET l[0] = :v10", 1 + 10),
-            ("SET m.x = :v10", 1 + 10),
-            ("SET m.#e = :v10", 1 + 10),
-            // Plain clauses together, which follows from the rows above and
-            // was not measured as such.
-            ("SET b = :v1, c = :v1", 2 * (1 + 1)),
+            // Not sent that day, and taken to be the same statement: the two
+            // clauses the other way round, an alias for a plain target and
+            // another list index.
+            (
+                "SET c = if_not_exists(c, :s100), b = :v10",
+                (1 + 100) + (1 + 10),
+            ),
+            ("SET #e = :v10", 6 + 10),
+            ("SET l[10] = :v10", 1 + 10),
         ];
         for (expr, expected) in cases {
             assert_eq!(held(expr), *expected, "{expr}");
         }
     }
 
-    /// A statement with any form the 21 November measurement left out keeps
-    /// the whole 9 October charge, the statement's three and each clause's
-    /// fixed cost included.
+    /// Any other statement keeps the whole 9 October charge, the statement's
+    /// three and each clause's fixed cost included: that is still the newest
+    /// measurement of it.
     #[test]
     fn any_other_statement_keeps_the_charge_captured_on_9_october() {
         let cases: &[(&str, usize)] = &[
@@ -1830,7 +1848,9 @@ mod charge_tests {
             ("SET n = (n + :one)", 3 + 19 + 1 + 34 + 16 + 2),
             ("SET c = big", 3 + 19 + 1 + 18),
             ("SET l = list_append(l, :lst)", 3 + 19 + 1 + 37 + 16 + 14),
-            // A target more than one step deep.
+            // A target in a map, or more than one step deep.
+            ("SET m.x = :v10", 3 + 19 + 6 + 10),
+            ("SET m.#e = :v10", 3 + 19 + 11 + 10),
             ("SET m.a.x = :v10", 3 + 19 + 11 + 10),
             ("SET l[0].x = :v10", 3 + 19 + 11 + 10),
             // if_not_exists reading a nested path, or written through one.
@@ -1838,6 +1858,34 @@ mod charge_tests {
             (
                 "SET m.x = if_not_exists(m.x, :v1)",
                 3 + 19 + 6 + 39 + 31 + 1,
+            ),
+            // A combination of clauses that was not sent on 21 November, even
+            // one made of clauses that were: two plain SETs, a list index
+            // beside anything, three clauses.
+            ("SET b = :v1, c = :v1", 3 + 2 * (19 + 1 + 1)),
+            ("SET b = :v1, l[0] = :v10", 3 + (19 + 1 + 1) + (19 + 6 + 10)),
+            (
+                "SET l[0] = :v10, c = if_not_exists(c, :v1)",
+                3 + (19 + 6 + 10) + (19 + 1 + 39 + 16 + 1),
+            ),
+            (
+                "SET b = :v1, c = if_not_exists(c, :v1), d = if_not_exists(d, :v1)",
+                3 + (19 + 1 + 1) + 2 * (19 + 1 + 39 + 16 + 1),
+            ),
+            // A value of a type that was not sent: only strings were, and a
+            // number as the value if_not_exists is given.
+            ("SET b = :one", 3 + 19 + 1 + 2),
+            ("SET b = :true", 3 + 19 + 1 + 1),
+            ("SET b = :map", 3 + 19 + 1 + 105),
+            ("SET l[0] = :lst", 3 + 19 + 6 + 14),
+            (
+                "SET c = if_not_exists(c, :b100)",
+                3 + 19 + 1 + 39 + 16 + 100,
+            ),
+            ("SET c = if_not_exists(c, :map)", 3 + 19 + 1 + 39 + 16 + 105),
+            (
+                "SET b = :v1, c = if_not_exists(c, :null)",
+                3 + (19 + 1 + 1) + (19 + 1 + 39 + 16 + 1),
             ),
         ];
         for (expr, expected) in cases {
@@ -1848,9 +1896,9 @@ mod charge_tests {
 
     /// Every form the UpdateExpression grammar allows, at the cost eu-west-2
     /// charged for it on 9 October 2026. Each figure is the whole statement:
-    /// three for the statement itself plus its clauses. A statement made only
-    /// of the forms measured again on 21 November is no longer held to this
-    /// figure; the tests above say which.
+    /// three for the statement itself plus its clauses. The statements measured
+    /// again on 21 November are no longer held to this figure; the tests above
+    /// say which.
     #[test]
     fn each_form_is_charged_at_its_captured_cost() {
         let cases: &[(&str, usize)] = &[

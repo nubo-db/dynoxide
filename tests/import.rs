@@ -3436,4 +3436,81 @@ action = { type = "fake", generator = "safe_email" }
             summary.warnings
         );
     }
+
+    /// Two tables, each its own source file: `Small` holds one sound item, and
+    /// `Big` holds a sound item and one over 400KB.
+    fn import_with_an_oversized_item(
+        continue_on_error: bool,
+    ) -> Result<import::ImportSummary, import::ImportError> {
+        let tmp = tempfile::tempdir().unwrap();
+        let source = tmp.path().join("export");
+        let schema_file = tmp.path().join("schema.json");
+        setup_export_dir(
+            &source,
+            "Small",
+            &[r#"{"Item": {"pk": {"S": "a"}, "sk": {"S": "1"}}}"#],
+        );
+        let oversized = format!(
+            r#"{{"Item": {{"pk": {{"S": "big"}}, "sk": {{"S": "1"}}, "data": {{"S": "{}"}}}}}}"#,
+            "x".repeat(409_600)
+        );
+        setup_export_dir(
+            &source,
+            "Big",
+            &[
+                r#"{"Item": {"pk": {"S": "sound"}, "sk": {"S": "1"}}}"#,
+                &oversized,
+            ],
+        );
+        create_schema_file(
+            &schema_file,
+            &[simple_table_schema("Small"), simple_table_schema("Big")],
+        );
+        import::run(ImportCommand {
+            source,
+            output: Some(tmp.path().join("output.db")),
+            schema: schema_file,
+            rules: None,
+            tables: None,
+            compress: false,
+            force: false,
+            continue_on_error,
+            data_model: None,
+        })
+    }
+
+    #[test]
+    fn an_item_over_400kb_fails_the_import() {
+        let err =
+            import_with_an_oversized_item(false).expect_err("an item over 400KB fails the run");
+        assert!(
+            err.to_string().contains(
+                "Batch import error for 'Big': Item size has exceeded the maximum allowed size"
+            ),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn continue_on_error_drops_the_batch_that_holds_an_item_over_400kb() {
+        // The flag works by the batch of up to 10,000 items, for this refusal
+        // as for any other: the batch holding the oversized item is dropped
+        // whole, sound items with it, and reported, and the import goes on.
+        let summary = import_with_an_oversized_item(true).unwrap();
+        let imported = |table: &str| {
+            summary
+                .tables
+                .iter()
+                .find(|t| t.table_name == table)
+                .map(|t| t.items_imported)
+        };
+        assert_eq!(imported("Small"), Some(1));
+        assert_eq!(imported("Big"), Some(0));
+        assert!(
+            summary.warnings.iter().any(|w| w
+                == "Batch import error for 'Big': Item size has exceeded the maximum allowed size"),
+            "{:?}",
+            summary.warnings
+        );
+    }
 }

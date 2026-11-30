@@ -123,7 +123,7 @@ async fn execute_inner<S: StorageBackend>(
         let mut imported: std::collections::HashMap<(String, String), crate::types::Item> =
             std::collections::HashMap::new();
 
-        // The first item refused for one of the two limits below. Nothing
+        // The first item refused for one of the limits below. Nothing
         // after it is written, the rest are still validated, and the import
         // fails with this once they have all passed.
         let mut over_a_limit: Option<DynoxideError> = None;
@@ -137,28 +137,29 @@ async fn execute_inner<S: StorageBackend>(
             helpers::validate_item_keys_for_import(&item, &key_schema, &meta)?;
             crate::validation::validate_item_attribute_values(&item)?;
 
-            // Two limits taken from the live writes, where DynamoDB was
-            // captured holding them in eu-west-2 on 2026-11-29: an item's
-            // entries in the table's local secondary indexes count towards
-            // its 400KB, in PutItem's words, and a secondary index key value
-            // is held to the size of a key. An import has no DynamoDB
-            // counterpart to capture. It fails whole, as for any other
-            // invalid item, so data an earlier release stored past either
-            // limit cannot be imported as it is. An item with another fault,
-            // anywhere in the import, is still reported for that fault. (An
-            // import does not hold an item on its own to 400KB, and that is
-            // unchanged: only an item with an entry in a local secondary
-            // index is sized.)
+            // The limits a live write holds an item to, in PutItem's words:
+            // 400KB for the item, with its entries in the table's local
+            // secondary indexes counted towards it, and the size of a key
+            // for a secondary index key value. DynamoDB was captured holding
+            // the last two in eu-west-2 on 2026-11-29. An import has no
+            // DynamoDB counterpart to capture; it holds an item to them so
+            // that nothing it stores is an item every later write would
+            // refuse. It fails whole, as for any other invalid item, so data
+            // an earlier release stored past a limit cannot be imported as it
+            // is. An item with another fault, anywhere in the import, is
+            // still reported for that fault.
             if over_a_limit.is_some() {
                 continue;
             }
-            if meta.lsi_definitions.is_some()
-                && helpers::over_limit_with_local_index_entries(
-                    &item,
-                    crate::types::item_size(&item),
-                    &meta,
-                    &key_schema,
-                )?
+            let item_size = crate::types::item_size(&item);
+            if item_size > crate::types::MAX_ITEM_SIZE
+                || (meta.lsi_definitions.is_some()
+                    && helpers::over_limit_with_local_index_entries(
+                        &item,
+                        item_size,
+                        &meta,
+                        &key_schema,
+                    )?)
             {
                 over_a_limit = Some(DynoxideError::ValidationException(
                     "Item size has exceeded the maximum allowed size".to_string(),

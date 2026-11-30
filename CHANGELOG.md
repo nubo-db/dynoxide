@@ -937,6 +937,18 @@ The crate moves to `dynoxide-rs` 5.0.0: see Breaking (Rust API).
   so the values are sized last, just before the write: a request with another
   fault as well, from an unused value to a failing condition, is still
   answered for that fault.
+- **An import refuses an item over 400 KB.** An item over 409,600 bytes was
+  imported and stored as it was, and every later write to it was refused. An
+  import now refuses it with `Item size has exceeded the maximum allowed
+  size`, PutItem's words, as it already refuses an item over the limit with
+  its local secondary index entries, and fails whole. An import has no
+  DynamoDB counterpart, so none of this was captured. `--continue-on-error`
+  does not skip just the refused item: the flag works by the batch of up to
+  10,000 items of one table, for this refusal as for any other, so the batch
+  holding the item is dropped whole, sound items with it, and the summary
+  reports `Batch import error for '<table>': Item size has exceeded the
+  maximum allowed size`. A small import can therefore finish with an empty
+  table and exit 0.
 - **`if_not_exists` can no longer fall back to a `list_append`.**
   `SET c = if_not_exists(c, list_append(:a, :b))` was accepted. It is now
   refused with `1 validation error detected: Invalid UpdateExpression: The

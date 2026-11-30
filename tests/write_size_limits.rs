@@ -542,27 +542,53 @@ fn an_import_counts_the_lsi_entry_and_fails_whole() {
     assert_eq!(stored(&db, WITH_LSI, key("sound")), None);
     assert_eq!(index_count(&db, WITH_LSI, "sound"), 0);
 
-    // An import sizes nothing on a table without a local secondary index.
+    // An item that fits beside no entry is imported, on a table without a
+    // local secondary index.
     db.import_items(
         PLAIN,
-        vec![from(item_of_size("over", 390_000))],
+        vec![from(item_of_size("fits", 390_000))],
         dynoxide::ImportOptions::default(),
     )
     .unwrap();
-    // Nor an item with no entry in the index, which it stores over 400KB as
-    // it always did.
-    let mut no_entry = item_of_size("no entry", MAX_ITEM_BYTES + 1);
-    no_entry.as_object_mut().unwrap().remove("li");
-    no_entry["more"] = json!({"S": "x".repeat(16)});
-    let typed: dynoxide::types::Item = from(no_entry.clone());
-    assert!(dynoxide::types::item_size(&typed) > MAX_ITEM_BYTES);
-    db.import_items(
-        WITH_LSI,
-        vec![from(no_entry)],
-        dynoxide::ImportOptions::default(),
-    )
-    .unwrap();
-    assert!(stored(&db, WITH_LSI, key("no entry")).is_some());
+    assert!(stored(&db, PLAIN, key("fits")).is_some());
+}
+
+#[test]
+fn an_import_holds_an_item_with_no_index_entry_to_400kb() {
+    // Not captured. An item over 400KB on its own is refused in PutItem's
+    // words, whether or not the table has a local secondary index, and the
+    // import fails whole. Releases up to 1.8.1 stored it.
+    let db = make_db();
+    let over = |pk: &str| {
+        let mut item = item_of_size(pk, MAX_ITEM_BYTES + 1);
+        item.as_object_mut().unwrap().remove("li");
+        item["more"] = json!({"S": "x"});
+        let typed: dynoxide::types::Item = from(item.clone());
+        assert_eq!(dynoxide::types::item_size(&typed), MAX_ITEM_BYTES + 1);
+        item
+    };
+    for table in [WITH_LSI, PLAIN] {
+        let err = db
+            .import_items(
+                table,
+                vec![from(item_of_size("sound", 100)), from(over("over"))],
+                dynoxide::ImportOptions::default(),
+            )
+            .unwrap_err();
+        assert_eq!(err.to_string(), PUT_REFUSAL, "{table}");
+        assert_eq!(stored(&db, table, key("sound")), None, "{table}");
+        assert_eq!(stored(&db, table, key("over")), None, "{table}");
+    }
+
+    // One byte smaller, at exactly 400KB, the item is imported.
+    let mut exact = item_of_size("exact", MAX_ITEM_BYTES);
+    exact.as_object_mut().unwrap().remove("li");
+    exact["more"] = json!({"S": "x"});
+    let typed: dynoxide::types::Item = from(exact.clone());
+    assert_eq!(dynoxide::types::item_size(&typed), MAX_ITEM_BYTES);
+    db.import_items(PLAIN, vec![from(exact)], dynoxide::ImportOptions::default())
+        .unwrap();
+    assert!(stored(&db, PLAIN, key("exact")).is_some());
 }
 
 #[test]

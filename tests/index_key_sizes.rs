@@ -1,16 +1,19 @@
-//! The size limit on a secondary index key value, on every write path.
+//! The size limit on a secondary index key value.
 //!
-//! DynamoDB holds an index key to the size it holds a table key of the same
-//! kind: 2,048 bytes for a partition key attribute. Captured on DynamoDB in
-//! eu-west-2 on 2026-11-29 for a 2,049-byte partition key of a global secondary
-//! index: BatchWriteItem refuses the whole batch and UpdateItem refuses the
-//! update, both in the words of `over_limit` below, and neither writes
-//! anything. A 2,048-byte value is accepted and can be queried on the index.
+//! Captured on DynamoDB in eu-west-2 on 2026-11-29 for a 2,049-byte partition
+//! key of a global secondary index: BatchWriteItem refuses the whole batch and
+//! UpdateItem refuses the update, both in the words of `over_limit` below, and
+//! neither writes anything. A 2,048-byte value is accepted and can be queried
+//! on the index. Each request had nothing else wrong with it.
 //!
-//! The capture covers a global secondary index's partition key on those two
-//! operations. The other write paths share the one check, so they are held to
-//! the same answer here; a sort key attribute's limit of 1,024 bytes follows
-//! the table's own sort key and is not captured for an index.
+//! Everything else here is taken from that capture and was not captured, and
+//! the test that holds it says so: the other routes that write an item; a
+//! sort key attribute's limit of 1,024 bytes, which is the table sort key's;
+//! a table's own key attribute keeping the table's limits when an index
+//! reuses it; each attribute of a multi-attribute key held on its own; an
+//! item refused although it would not be in the index; and where the refusal
+//! sits among a request's other faults, which is last, so that a request
+//! with another fault gets the answer it had before the limit was enforced.
 
 use dynoxide::Database;
 use dynoxide::DynoxideError;
@@ -18,6 +21,27 @@ use dynoxide::actions::execute_statement::ExecuteStatementRequest;
 use serde_json::{Value, json};
 
 const TABLE: &str = "IdxSizes";
+
+fn from<T: serde::de::DeserializeOwned>(value: Value) -> T {
+    serde_json::from_value(value).unwrap()
+}
+
+/// What a caller is told: the refusal in full, or that the write went through.
+fn answer<T>(result: Result<T, DynoxideError>) -> String {
+    match result {
+        Ok(_) => "written".to_string(),
+        Err(e) => format!("{e:?}"),
+    }
+}
+
+fn statement(db: &Database, statement: &str, parameter: &str) -> Result<(), DynoxideError> {
+    db.execute_statement(ExecuteStatementRequest {
+        statement: statement.to_string(),
+        parameters: Some(vec![dynoxide::AttributeValue::S(parameter.to_string())]),
+        ..Default::default()
+    })
+    .map(|_| ())
+}
 
 /// A table with a global index on `gpk`, another sorted by `gsk`, and a local
 /// index sorted by `lsk`.
@@ -126,6 +150,7 @@ fn index_count(db: &Database, gpk: &str) -> usize {
 
 #[test]
 fn put_item_refuses_an_index_partition_key_over_2048_bytes_and_stores_one_at_it() {
+    // Not captured on PutItem: it follows BatchWriteItem, which was.
     let db = make_db();
     assert_eq!(
         put(&db, item("over", 2049)).unwrap_err(),
@@ -185,10 +210,9 @@ fn update_item_leaves_a_stored_item_and_its_index_entry_alone_when_refused() {
     assert_eq!(stored(&db, "p"), before);
 }
 
-#[test]
-fn an_update_that_leaves_an_oversized_index_key_alone_is_not_refused_for_it() {
-    // A value stored before the index existed is only checked when an update
-    // changes it, as a wrong-typed one is.
+/// A table whose item `p` holds a 2,049-byte `gpk` from before the index on
+/// it existed, which is how a table comes to hold one.
+fn db_with_an_oversized_index_key_stored() -> Database {
     let db = Database::memory().unwrap();
     db.create_table(
         serde_json::from_value(json!({
@@ -225,11 +249,96 @@ fn an_update_that_leaves_an_oversized_index_key_alone_is_not_refused_for_it() {
     )
     .unwrap();
 
+    db
+}
+
+#[test]
+fn an_update_that_leaves_an_oversized_index_key_alone_is_not_refused_for_it() {
+    // Not captured. An update is held to the limit for what it writes, so a
+    // statement that does not name the attribute goes through on every route.
+    let db = db_with_an_oversized_index_key_stored();
     update(&db, "p", "untouched", json!({"S": "x"})).unwrap();
+    db.update_item(from(json!({
+        "TableName": TABLE,
+        "Key": key("p"),
+        "AttributeUpdates": {"legacy": {"Action": "PUT", "Value": {"S": "x"}}}
+    })))
+    .unwrap();
+    db.transact_write_items(from(json!({"TransactItems": [{"Update": {
+        "TableName": TABLE,
+        "Key": key("p"),
+        "UpdateExpression": "SET transacted = :v",
+        "ExpressionAttributeValues": {":v": {"S": "x"}}
+    }}]})))
+    .unwrap();
+    statement(
+        &db,
+        &format!("UPDATE \"{TABLE}\" SET partiql = ? WHERE pk = 'p' AND sk = 's'"),
+        "x",
+    )
+    .unwrap();
+
+    let after = stored(&db, "p").unwrap();
+    assert_eq!(after["gpk"], json!({"S": "g".repeat(2049)}));
+    for written in ["untouched", "legacy", "transacted", "partiql"] {
+        assert_eq!(after[written], json!({"S": "x"}), "{written}");
+    }
+
     assert_eq!(
         update(&db, "p", "gpk", json!({"S": "g".repeat(2050)})).unwrap_err(),
         over_limit("gpk", 2050, 2048, "gsi1")
     );
+}
+
+#[test]
+fn an_update_that_names_an_oversized_index_key_is_refused_even_at_the_stored_value() {
+    // Not captured. PutItem of the item as it is stored is refused, so an
+    // update that writes the same value to the attribute is refused as well,
+    // on every route: the routes agree about what may be written.
+    let db = db_with_an_oversized_index_key_stored();
+    let before = stored(&db, "p");
+    let same = "g".repeat(2049);
+    let refusal = over_limit("gpk", 2049, 2048, "gsi1");
+
+    assert_eq!(put(&db, item("p", 2049)).unwrap_err(), refusal);
+    assert_eq!(
+        update(&db, "p", "gpk", json!({"S": same})).unwrap_err(),
+        refusal
+    );
+    let keeping = db.update_item(from(json!({
+        "TableName": TABLE,
+        "Key": key("p"),
+        "UpdateExpression": "SET gpk = if_not_exists(gpk, :v)",
+        "ExpressionAttributeValues": {":v": {"S": "small"}}
+    })));
+    assert_eq!(keeping.unwrap_err().to_string(), refusal);
+    let legacy = db.update_item(from(json!({
+        "TableName": TABLE,
+        "Key": key("p"),
+        "AttributeUpdates": {"gpk": {"Action": "PUT", "Value": {"S": same}}}
+    })));
+    assert_eq!(legacy.unwrap_err().to_string(), refusal);
+    let transacted = db.transact_write_items(from(json!({"TransactItems": [{"Update": {
+        "TableName": TABLE,
+        "Key": key("p"),
+        "UpdateExpression": "SET gpk = :v",
+        "ExpressionAttributeValues": {":v": {"S": same}}
+    }}]})));
+    match transacted.unwrap_err() {
+        DynoxideError::TransactionCanceledException(_, reasons) => {
+            assert_eq!(reasons[0].code, "ValidationError");
+            assert_eq!(reasons[0].message.as_deref(), Some(refusal.as_str()));
+        }
+        other => panic!("expected a cancellation, got {other:?}"),
+    }
+    let partiql = statement(
+        &db,
+        &format!("UPDATE \"{TABLE}\" SET gpk = ? WHERE pk = 'p' AND sk = 's'"),
+        &same,
+    );
+    assert_eq!(partiql.unwrap_err().to_string(), refusal);
+
+    assert_eq!(stored(&db, "p"), before);
 }
 
 #[test]
@@ -340,8 +449,13 @@ fn partiql_insert_and_update_refuse_an_oversized_index_key() {
 
 #[test]
 fn an_import_refuses_an_oversized_index_key() {
+    // Not captured: an import has no DynamoDB counterpart. It fails whole, so
+    // the sound item ahead of the oversized one is not imported either.
     let db = make_db();
-    let items = vec![dynoxide::item! { "pk" => "p", "sk" => "s", "gpk" => "g".repeat(2049) }];
+    let items = vec![
+        dynoxide::item! { "pk" => "sound", "sk" => "s" },
+        dynoxide::item! { "pk" => "p", "sk" => "s", "gpk" => "g".repeat(2049) },
+    ];
     let err = db
         .import_items(TABLE, items, dynoxide::ImportOptions::default())
         .unwrap_err();
@@ -351,6 +465,394 @@ fn an_import_refuses_an_oversized_index_key() {
         "{err}"
     );
     assert_eq!(stored(&db, "p"), None);
+    assert_eq!(stored(&db, "sound"), None);
+}
+
+/// A table whose partition key is also the sort key of the global index
+/// `flip`, with a second index, `multi`, keyed on two partition key
+/// attributes and a sort key attribute.
+fn flip_db() -> Database {
+    let db = Database::memory().unwrap();
+    db.create_table(from(json!({
+        "TableName": TABLE,
+        "KeySchema": [
+            {"AttributeName": "pk", "KeyType": "HASH"},
+            {"AttributeName": "sk", "KeyType": "RANGE"}
+        ],
+        "AttributeDefinitions": [
+            {"AttributeName": "pk", "AttributeType": "S"},
+            {"AttributeName": "sk", "AttributeType": "S"},
+            {"AttributeName": "fk", "AttributeType": "S"},
+            {"AttributeName": "h1", "AttributeType": "S"},
+            {"AttributeName": "h2", "AttributeType": "S"},
+            {"AttributeName": "r", "AttributeType": "S"}
+        ],
+        "GlobalSecondaryIndexes": [{
+            "IndexName": "flip",
+            "KeySchema": [
+                {"AttributeName": "fk", "KeyType": "HASH"},
+                {"AttributeName": "pk", "KeyType": "RANGE"}
+            ],
+            "Projection": {"ProjectionType": "ALL"}
+        }, {
+            "IndexName": "multi",
+            "KeySchema": [
+                {"AttributeName": "h1", "KeyType": "HASH"},
+                {"AttributeName": "h2", "KeyType": "HASH"},
+                {"AttributeName": "r", "KeyType": "RANGE"}
+            ],
+            "Projection": {"ProjectionType": "KEYS_ONLY"}
+        }],
+        "BillingMode": "PAY_PER_REQUEST"
+    })))
+    .unwrap();
+    db
+}
+
+#[test]
+fn a_table_key_reused_as_an_index_sort_key_keeps_the_tables_own_limit() {
+    // Not captured. A table's partition key may be 2,048 bytes long, and no
+    // capture says an index that uses it as a sort key shortens that, so
+    // every route stores such an item and puts it in the index, as it always
+    // did.
+    for len in [1025, 2048] {
+        let db = flip_db();
+        let pk = "p".repeat(len);
+        let key = |sk: &str| json!({"pk": {"S": pk}, "sk": {"S": sk}});
+        let item = |sk: &str| json!({"pk": {"S": pk}, "sk": {"S": sk}, "fk": {"S": "f"}});
+        let insert = |sk: &str, other: &str| {
+            format!("INSERT INTO \"{TABLE}\" VALUE {{'pk': ?, 'sk': '{sk}'{other}}}")
+        };
+
+        put(&db, item("put")).unwrap();
+        db.batch_write_item(from(
+            json!({"RequestItems": {TABLE: [{"PutRequest": {"Item": item("batch")}}]}}),
+        ))
+        .unwrap();
+        db.transact_write_items(from(json!({"TransactItems": [
+            {"Put": {"TableName": TABLE, "Item": item("transacted put")}},
+            {"Update": {
+                "TableName": TABLE,
+                "Key": key("transacted update"),
+                "UpdateExpression": "SET fk = :f",
+                "ExpressionAttributeValues": {":f": {"S": "f"}}
+            }}
+        ]})))
+        .unwrap();
+        statement(&db, &insert("insert", ", 'fk': 'f'"), &pk).unwrap();
+        db.update_item(from(json!({
+            "TableName": TABLE,
+            "Key": key("update"),
+            "UpdateExpression": "SET fk = :f",
+            "ExpressionAttributeValues": {":f": {"S": "f"}}
+        })))
+        .unwrap();
+        db.update_item(from(json!({
+            "TableName": TABLE,
+            "Key": key("legacy"),
+            "AttributeUpdates": {"fk": {"Action": "PUT", "Value": {"S": "f"}}}
+        })))
+        .unwrap();
+        db.import_items(
+            TABLE,
+            vec![from(item("import"))],
+            dynoxide::ImportOptions::default(),
+        )
+        .unwrap();
+        // An item with no `fk` is in neither index, and is stored all the
+        // same. A PartiQL UPDATE then puts it in `flip`.
+        statement(&db, &insert("sparse", ""), &pk).unwrap();
+        statement(
+            &db,
+            &format!("UPDATE \"{TABLE}\" SET fk = 'f' WHERE pk = ? AND sk = 'sparse'"),
+            &pk,
+        )
+        .unwrap();
+
+        let indexed = db
+            .query(from(json!({
+                "TableName": TABLE,
+                "IndexName": "flip",
+                "KeyConditionExpression": "fk = :f",
+                "ExpressionAttributeValues": {":f": {"S": "f"}}
+            })))
+            .unwrap();
+        assert_eq!(indexed.count, 9, "a {len}-byte table partition key");
+    }
+
+    // The table's own limit is the one that applies, and is reported as the
+    // table's.
+    let db = flip_db();
+    let over = json!({"pk": {"S": "p".repeat(2049)}, "sk": {"S": "s"}, "fk": {"S": "f"}});
+    assert_eq!(
+        put(&db, over).unwrap_err(),
+        "One or more parameter values were invalid: Size of hashkey has exceeded the maximum \
+         size limit of2048 bytes"
+    );
+}
+
+#[test]
+fn each_attribute_of_a_multi_attribute_index_key_is_held_to_the_limit_on_its_own() {
+    // Not captured. Two partition key attributes of 2,048 bytes each are
+    // stored; either one a byte longer is refused, naming it.
+    let db = flip_db();
+    let with = |pk: &str, h1: usize, h2: Option<usize>| {
+        let mut item = key(pk);
+        item["h1"] = json!({"S": "a".repeat(h1)});
+        item["r"] = json!({"S": "r"});
+        if let Some(h2) = h2 {
+            item["h2"] = json!({"S": "b".repeat(h2)});
+        }
+        item
+    };
+    put(&db, with("both at the limit", 2048, Some(2048))).unwrap();
+    assert_eq!(
+        put(&db, with("second over", 2048, Some(2049))).unwrap_err(),
+        over_limit("h2", 2049, 2048, "multi")
+    );
+    assert_eq!(stored(&db, "second over"), None);
+
+    // Not captured either: an item with no `h2` would not be in the index,
+    // and is refused for its `h1` all the same.
+    put(&db, with("outside the index", 2048, None)).unwrap();
+    assert_eq!(
+        put(&db, with("outside and over", 2049, None)).unwrap_err(),
+        over_limit("h1", 2049, 2048, "multi")
+    );
+    assert_eq!(stored(&db, "outside and over"), None);
+}
+
+#[test]
+fn a_request_with_another_fault_is_answered_for_that_fault() {
+    // Not captured: each captured request had an oversized index key and
+    // nothing else wrong with it, so no capture says which fault DynamoDB
+    // reports when there are two. The limit is checked last, and each request
+    // here gets the answer it gets with the key at 2,048 bytes, where the
+    // limit plays no part.
+    type Case = (&'static str, fn(&Database, usize) -> String);
+    let cases: Vec<Case> = vec![
+        ("PutItem whose condition fails", |db, len| {
+            answer(db.put_item(from(json!({
+                "TableName": TABLE,
+                "Item": item("p", len),
+                "ConditionExpression": "attribute_not_exists(pk)"
+            }))))
+        }),
+        (
+            "PutItem with a wrong-typed key of another index",
+            |db, len| {
+                let mut both = item("new", len);
+                both["gsk"] = json!({"S": "not binary"});
+                answer(db.put_item(from(json!({"TableName": TABLE, "Item": both}))))
+            },
+        ),
+        ("PutItem with an empty key of another index", |db, len| {
+            let mut both = item("new", len);
+            both["gsk"] = json!({"B": ""});
+            answer(db.put_item(from(json!({"TableName": TABLE, "Item": both}))))
+        }),
+        ("PutItem with no sort key", |db, len| {
+            let mut keyless = item("new", len);
+            keyless.as_object_mut().unwrap().remove("sk");
+            answer(db.put_item(from(json!({"TableName": TABLE, "Item": keyless}))))
+        }),
+        ("UpdateItem whose condition fails", |db, len| {
+            answer(db.update_item(from(json!({
+                "TableName": TABLE,
+                "Key": key("p"),
+                "UpdateExpression": "SET gpk = :g",
+                "ConditionExpression": "attribute_not_exists(pk)",
+                "ExpressionAttributeValues": {":g": {"S": "g".repeat(len)}}
+            }))))
+        }),
+        (
+            "UpdateItem setting a wrong-typed key of another index",
+            |db, len| {
+                answer(db.update_item(from(json!({
+                    "TableName": TABLE,
+                    "Key": key("p"),
+                    "UpdateExpression": "SET gpk = :g, gsk = :w",
+                    "ExpressionAttributeValues": {
+                        ":g": {"S": "g".repeat(len)}, ":w": {"S": "not binary"}
+                    }
+                }))))
+            },
+        ),
+        ("UpdateItem with a value it does not use", |db, len| {
+            answer(db.update_item(from(json!({
+                "TableName": TABLE,
+                "Key": key("p"),
+                "UpdateExpression": "SET gpk = :g",
+                "ExpressionAttributeValues": {
+                    ":g": {"S": "g".repeat(len)}, ":unused": {"S": "x"}
+                }
+            }))))
+        }),
+        (
+            "BatchWriteItem that also names a missing table",
+            |db, len| {
+                answer(db.batch_write_item(from(json!({"RequestItems": {
+                    TABLE: [{"PutRequest": {"Item": item("new", len)}}],
+                    "Absent": [{"PutRequest": {"Item": key("other")}}]
+                }}))))
+            },
+        ),
+        (
+            "BatchWriteItem with a later item missing its sort key",
+            |db, len| {
+                answer(db.batch_write_item(from(json!({"RequestItems": {TABLE: [
+                    {"PutRequest": {"Item": item("new", len)}},
+                    {"PutRequest": {"Item": {"pk": {"S": "keyless"}}}}
+                ]}}))))
+            },
+        ),
+        (
+            "BatchWriteItem with a later wrong-typed index key",
+            |db, len| {
+                answer(db.batch_write_item(from(json!({"RequestItems": {TABLE: [
+                    {"PutRequest": {"Item": item("new", len)}},
+                    {"PutRequest": {"Item": {
+                        "pk": {"S": "wrong"}, "sk": {"S": "s"}, "gsk": {"S": "not binary"}
+                    }}}
+                ]}}))))
+            },
+        ),
+        ("a transacted Put whose condition fails", |db, len| {
+            answer(
+                db.transact_write_items(from(json!({"TransactItems": [{"Put": {
+                    "TableName": TABLE,
+                    "Item": item("new", len),
+                    "ConditionExpression": "attribute_exists(pk)"
+                }}]}))),
+            )
+        }),
+        ("a transacted Put beside a check that fails", |db, len| {
+            answer(db.transact_write_items(from(json!({"TransactItems": [
+                {"Put": {"TableName": TABLE, "Item": item("new", len)}},
+                {"ConditionCheck": {
+                    "TableName": TABLE,
+                    "Key": key("p"),
+                    "ConditionExpression": "attribute_not_exists(pk)"
+                }}
+            ]}))))
+        }),
+        (
+            "a transacted Update beside a Put with a wrong-typed index key",
+            |db, len| {
+                answer(db.transact_write_items(from(json!({"TransactItems": [
+                    {"Update": {
+                        "TableName": TABLE,
+                        "Key": key("p"),
+                        "UpdateExpression": "SET gpk = :g",
+                        "ExpressionAttributeValues": {":g": {"S": "g".repeat(len)}}
+                    }},
+                    {"Put": {"TableName": TABLE, "Item": {
+                        "pk": {"S": "wrong"}, "sk": {"S": "s"}, "gsk": {"S": "not binary"}
+                    }}}
+                ]}))))
+            },
+        ),
+        ("a PartiQL INSERT over an item that exists", |db, len| {
+            answer(statement(
+                db,
+                &format!("INSERT INTO \"{TABLE}\" VALUE {{'pk': 'p', 'sk': 's', 'gpk': ?}}"),
+                &"g".repeat(len),
+            ))
+        }),
+        (
+            "a PartiQL UPDATE of an item that does not exist",
+            |db, len| {
+                answer(statement(
+                    db,
+                    &format!("UPDATE \"{TABLE}\" SET gpk = ? WHERE pk = 'absent' AND sk = 's'"),
+                    &"g".repeat(len),
+                ))
+            },
+        ),
+        (
+            "ExecuteTransaction with a later statement that fails",
+            |db, len| {
+                answer(db.execute_transaction(from(json!({"TransactStatements": [
+                    {
+                        "Statement": format!(
+                            "INSERT INTO \"{TABLE}\" VALUE {{'pk': 'new', 'sk': 's', 'gpk': ?}}"
+                        ),
+                        "Parameters": [{"S": "g".repeat(len)}]
+                    },
+                    {"Statement": format!(
+                        "UPDATE \"{TABLE}\" SET x = 'y' WHERE pk = 'absent' AND sk = 's'"
+                    )}
+                ]}))))
+            },
+        ),
+        (
+            "an import with a later item missing its sort key",
+            |db, len| {
+                answer(db.import_items(
+                    TABLE,
+                    vec![
+                        from(item("new", len)),
+                        from(json!({"pk": {"S": "keyless"}})),
+                    ],
+                    dynoxide::ImportOptions::default(),
+                ))
+            },
+        ),
+    ];
+    assert_eq!(cases.len(), 17);
+    for (name, send) in cases {
+        let seeded = || {
+            let db = make_db();
+            put(&db, key("p")).unwrap();
+            db
+        };
+        let at_the_limit = send(&seeded(), 2048);
+        assert_ne!(
+            at_the_limit, "written",
+            "{name}: the other fault is not one"
+        );
+        assert!(!at_the_limit.contains("Size limit exceeded"), "{name}");
+
+        let db = seeded();
+        assert_eq!(send(&db, 2049), at_the_limit, "{name}");
+        // Refused either way, with nothing written.
+        assert_eq!(stored(&db, "new"), None, "{name}");
+        assert_eq!(stored(&db, "p"), Some(key("p")), "{name}");
+    }
+}
+
+#[test]
+fn a_transaction_reports_the_refusal_once_nothing_else_cancels_it() {
+    // Not captured. The same two actions as above, with the other fault taken
+    // away: the oversized key now cancels the transaction, and the sound
+    // action beside it is not written.
+    let db = make_db();
+    let err = db
+        .execute_transaction(from(json!({"TransactStatements": [
+            {"Statement": format!(
+                "INSERT INTO \"{TABLE}\" VALUE {{'pk': 'sound', 'sk': 's'}}"
+            )},
+            {
+                "Statement": format!(
+                    "INSERT INTO \"{TABLE}\" VALUE {{'pk': 'new', 'sk': 's', 'gpk': ?}}"
+                ),
+                "Parameters": [{"S": "g".repeat(2049)}]
+            }
+        ]})))
+        .unwrap_err();
+    match err {
+        DynoxideError::TransactionCanceledException(_, reasons) => {
+            assert_eq!(reasons[0].code, "None");
+            assert_eq!(reasons[1].code, "ValidationError");
+            assert_eq!(
+                reasons[1].message.as_deref(),
+                Some(over_limit("gpk", 2049, 2048, "gsi1").as_str())
+            );
+        }
+        other => panic!("expected a cancellation, got {other:?}"),
+    }
+    assert_eq!(stored(&db, "sound"), None);
+    assert_eq!(stored(&db, "new"), None);
 }
 
 #[test]

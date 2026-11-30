@@ -216,22 +216,6 @@ async fn execute_inner<S: StorageBackend>(
         None,
     )?;
 
-    // An attribute name of 65,536 bytes or more is refused inside the
-    // envelope, where one of 65,535 is stored (captured on DynamoDB in
-    // eu-west-2, 2026-11-29, for a top-level attribute of the item). Where it
-    // sits among the request's other faults was not captured, so it goes with
-    // the other check on a name. A length is to hand for every name, so this
-    // costs a comparison each.
-    if request
-        .item
-        .keys()
-        .any(|name| name.len() > crate::validation::MAX_ATTRIBUTE_NAME_BYTES)
-    {
-        return Err(DynoxideError::EnvelopedValidation(
-            crate::validation::ATTRIBUTE_NAME_TOO_LARGE.to_string(),
-        ));
-    }
-
     // Reject {NULL: false} up front. The HTTP path rejects it during request
     // deserialisation; this keeps the in-process API in agreement (eu-west-2).
     helpers::validate_no_null_false(&request.item)?;
@@ -384,14 +368,11 @@ async fn execute_inner<S: StorageBackend>(
     // an oversized item to a missing table is ResourceNotFoundException, where
     // BatchWriteItem reports the size (captured on DynamoDB in eu-west-2,
     // 2026-11-29). It still comes ahead of the key checks below, as it did.
-    // The item's entries in the table's local secondary indexes count towards
-    // the same 400KB (same capture, one ALL-projected index).
-    if helpers::over_item_size_limit(
-        &request.item,
-        types::item_size(&request.item),
-        &meta,
-        &key_schema,
-    )? {
+    // So it now comes after the checks on the condition's names and values
+    // above, which that capture and theirs (ahead of the table lookup) put on
+    // the other side of the lookup.
+    let item_size = types::item_size(&request.item);
+    if item_size > types::MAX_ITEM_SIZE {
         return Err(DynoxideError::ValidationException(
             "Item size has exceeded the maximum allowed size".to_string(),
         ));
@@ -512,6 +493,42 @@ async fn execute_inner<S: StorageBackend>(
 
             // Check for unused expression attribute names/values
             tracker.check_unused()?;
+
+            // Three limits DynamoDB was captured holding a PutItem to in
+            // eu-west-2 on 2026-11-29, each on a request with nothing else
+            // wrong. Where they sit among a request's other faults was not
+            // captured, so they are checked here, last: a request with
+            // another fault as well, a failing condition included, gets the
+            // answer it always got. Nothing has been written yet.
+            //
+            // An attribute name of 65,536 bytes or more is refused inside the
+            // envelope, where one of 65,535 is stored (a top-level attribute
+            // of the item). A length is to hand for every name, so this costs
+            // a comparison each.
+            if request
+                .item
+                .keys()
+                .any(|name| name.len() > crate::validation::MAX_ATTRIBUTE_NAME_BYTES)
+            {
+                return Err(DynoxideError::EnvelopedValidation(
+                    crate::validation::ATTRIBUTE_NAME_TOO_LARGE.to_string(),
+                ));
+            }
+            // The item's entries in the table's local secondary indexes count
+            // towards its 400KB (one ALL-projected index).
+            if helpers::over_limit_with_local_index_entries(
+                &request.item,
+                item_size,
+                &meta,
+                &key_schema,
+            )? {
+                return Err(DynoxideError::ValidationException(
+                    "Item size has exceeded the maximum allowed size".to_string(),
+                ));
+            }
+            // A secondary index key value is held to the size of a key
+            // (captured on BatchWriteItem and UpdateItem; PutItem follows).
+            helpers::refuse_oversized_index_keys(&request.item, &meta, &key_schema, None)?;
 
             // Serialize item
             let item_json = serde_json::to_string(&request.item)

@@ -326,7 +326,7 @@ struct IndexKeyEntry {
     attr: String,
     declared: ScalarAttributeType,
     /// A sort key attribute, held to 1,024 bytes where a partition key
-    /// attribute is held to 2,048.
+    /// attribute is held to 2,048 (see [`refuse_oversized_index_keys`]).
     sort_key: bool,
 }
 
@@ -338,11 +338,6 @@ enum IndexKeyViolation {
     },
     EmptyString,
     EmptyBinary,
-    /// A value longer than a key of its kind can be.
-    TooLarge {
-        actual: usize,
-        max: usize,
-    },
 }
 
 impl IndexKeyViolation {
@@ -363,13 +358,6 @@ impl IndexKeyViolation {
                 "One or more parameter values are not valid. A value specified for a secondary \
                  index key is not supported. The AttributeValue for a key attribute cannot \
                  contain an empty binary value. IndexName: {index}, IndexKey: {attr}"
-            ),
-            // Captured on DynamoDB in eu-west-2, 2026-11-29, for a 2,049-byte
-            // partition key of a global secondary index, on BatchWriteItem
-            // and on UpdateItem.
-            IndexKeyViolation::TooLarge { actual, max } => format!(
-                "One or more parameter values were invalid: Size limit exceeded for Index Key \
-                 {attr} Actual Size: {actual} bytes Max Size: {max} bytes IndexName: {index}"
             ),
         }
     }
@@ -433,18 +421,14 @@ fn index_key_entries(meta: &TableMetadata) -> Result<Vec<IndexKeyEntry>> {
     Ok(entries)
 }
 
-/// Classify a present index key value against its declared type and the size
-/// limit for its side of the key, or `None` if valid.
-///
-/// A value of the right type is held to the size a table key of the same kind
-/// is: 2,048 bytes for a partition key attribute and 1,024 for a sort key
-/// attribute. The length is already to hand, so the check costs a comparison.
+/// Classify a present index key value against its declared type, or `None`
+/// if valid. Its size is held to a limit too, by a separate check that runs
+/// last: see [`refuse_oversized_index_keys`].
 fn check_index_key_value(
     val: &AttributeValue,
     declared: &ScalarAttributeType,
-    sort_key: bool,
 ) -> Option<IndexKeyViolation> {
-    let empty = match (val, declared) {
+    match (val, declared) {
         (AttributeValue::S(s), ScalarAttributeType::S) => {
             s.is_empty().then_some(IndexKeyViolation::EmptyString)
         }
@@ -452,22 +436,11 @@ fn check_index_key_value(
         (AttributeValue::B(b), ScalarAttributeType::B) => {
             b.is_empty().then_some(IndexKeyViolation::EmptyBinary)
         }
-        _ => {
-            return Some(IndexKeyViolation::TypeMismatch {
-                actual: val.type_name(),
-                expected: declared.clone(),
-            });
-        }
-    };
-    empty.or_else(|| {
-        let max = if sort_key {
-            MAX_SORT_KEY_BYTES
-        } else {
-            MAX_PARTITION_KEY_BYTES
-        };
-        let actual = key_attribute_size(val);
-        (actual > max).then_some(IndexKeyViolation::TooLarge { actual, max })
-    })
+        _ => Some(IndexKeyViolation::TypeMismatch {
+            actual: val.type_name(),
+            expected: declared.clone(),
+        }),
+    }
 }
 
 /// AWS's message for an empty-string secondary-index key set by an update expression.
@@ -505,7 +478,7 @@ fn run_index_key_validation(
             // before sets were sorted holds the same set in another order.
             continue;
         }
-        if let Some(violation) = check_index_key_value(val, &entry.declared, entry.sort_key) {
+        if let Some(violation) = check_index_key_value(val, &entry.declared) {
             violations.push((entry.index_name.clone(), entry.attr.clone(), violation));
         }
     }
@@ -532,7 +505,7 @@ fn run_index_key_validation(
             };
             Err(DynoxideError::KeyEmptyValueValidation(msg))
         }
-        // A wrong-type or oversized index key is a plain ValidationException (a
+        // A wrong-type index key is a plain ValidationException (a
         // ValidationError cancellation reason inside a transaction), in the
         // same words whether a put or an update set it.
         other => Err(DynoxideError::ValidationException(
@@ -567,6 +540,107 @@ pub fn validate_updated_index_keys(
 
 /// DynamoDB's one refusal of a key that does not fit its table's schema.
 pub(crate) const KEY_SCHEMA_MISMATCH: &str = "The provided key element does not match the schema";
+
+/// Refuse a write that sets a secondary index key attribute to a value longer
+/// than a key of its kind can be: 2,048 bytes for a partition key attribute,
+/// 1,024 for a sort key attribute.
+///
+/// Captured on DynamoDB in eu-west-2, 2026-11-29, for a 2,049-byte partition
+/// key of a global secondary index, on BatchWriteItem and on UpdateItem, with
+/// nothing else wrong in the request. Everything else here is taken from that
+/// and was not captured:
+///
+/// - The sort key limit of 1,024 is the table sort key's, applied to an index.
+/// - A table's own key attribute is left to the table's limits, whatever part
+///   it plays in an index. A table partition key reused as an index sort key
+///   may be 2,048 bytes long, as it always could.
+/// - Each attribute of a multi-attribute index key is held to the limit on
+///   its own.
+/// - The item is refused even when it would not be in the index, because the
+///   index's other key attribute is absent.
+/// - Where this fault sits among the others a request can have. It is checked
+///   last, just before the write, so a request with another fault as well
+///   gets the answer it always got. Every caller places it there.
+///
+/// `written` says which attributes an update names as the target of a clause.
+/// An update is refused for an oversized value it names, even one equal to
+/// what is stored, and is not refused for one it leaves alone: a value an
+/// earlier release stored, or one that was there before the index was
+/// created. `None` is a write of the whole item.
+///
+/// Costs a pass over the item's top-level values comparing lengths on a table
+/// with a secondary index, and nothing on one without. The index definitions
+/// are only read for an item holding a scalar longer than 1,024 bytes.
+pub(crate) fn refuse_oversized_index_keys(
+    item: &HashMap<String, AttributeValue>,
+    meta: &TableMetadata,
+    key_schema: &KeySchema,
+    written: Option<&dyn Fn(&str) -> bool>,
+) -> Result<()> {
+    if meta.gsi_definitions.is_none() && meta.lsi_definitions.is_none() {
+        return Ok(());
+    }
+    if !item
+        .values()
+        .any(|value| key_attribute_size(value) > MAX_SORT_KEY_BYTES)
+    {
+        return Ok(());
+    }
+    // The alphabetically first index is the one named, as for a type mismatch.
+    let mut refusal: Option<(String, String)> = None;
+    for entry in index_key_entries(meta)? {
+        if key_schema.is_key_attribute(&entry.attr) {
+            continue;
+        }
+        let Some(value) = item.get(&entry.attr) else {
+            continue;
+        };
+        let max = if entry.sort_key {
+            MAX_SORT_KEY_BYTES
+        } else {
+            MAX_PARTITION_KEY_BYTES
+        };
+        let actual = key_attribute_size(value);
+        if actual <= max || written.is_some_and(|written| !written(&entry.attr)) {
+            continue;
+        }
+        if refusal
+            .as_ref()
+            .is_none_or(|(index, _)| entry.index_name < *index)
+        {
+            let message = format!(
+                "One or more parameter values were invalid: Size limit exceeded for Index Key \
+                 {} Actual Size: {actual} bytes Max Size: {max} bytes IndexName: {}",
+                entry.attr, entry.index_name
+            );
+            refusal = Some((entry.index_name, message));
+        }
+    }
+    match refusal {
+        Some((_, message)) => Err(DynoxideError::ValidationException(message)),
+        None => Ok(()),
+    }
+}
+
+/// Whether an UpdateExpression names the top-level attribute `attribute` as
+/// the target of a SET or ADD clause, the two that can leave a value there.
+pub(crate) fn update_writes_attribute(
+    expr: &crate::expressions::update::UpdateExpr,
+    expression_attribute_names: &Option<HashMap<String, String>>,
+    attribute: &str,
+) -> bool {
+    expr.set_actions
+        .iter()
+        .map(|action| &action.path)
+        .chain(expr.add_actions.iter().map(|action| &action.path))
+        .any(|path| match path.as_slice() {
+            [crate::expressions::PathElement::Attribute(name)] => {
+                crate::expressions::resolve_name(name, expression_attribute_names)
+                    .is_ok_and(|resolved| resolved == attribute)
+            }
+            _ => false,
+        })
+}
 
 /// Validate that a Key map has exactly the key attributes (for GetItem/DeleteItem/UpdateItem).
 ///
@@ -795,27 +869,39 @@ pub(crate) fn refuse_key_attribute_targets(
     Ok(())
 }
 
-/// Whether `item` is over the 400KB limit: on its own, or together with its
-/// entries in the table's local secondary indexes, which DynamoDB counts
-/// towards the same limit (captured in eu-west-2, 2026-11-29, for PutItem,
-/// BatchWriteItem and UpdateItem on a table with one ALL-projected index).
-/// `size` is [`crate::types::item_size`] of the item, which every caller has
-/// to hand.
+/// Whether `item` goes over the 400KB limit because of its entries in the
+/// table's local secondary indexes: it has an entry, and the item and its
+/// entries together are over the limit. An item with no entry is never over
+/// it here, whatever its size, which is the caller's to check. `size` is
+/// [`crate::types::item_size`] of the item, which every caller has to hand.
+///
+/// DynamoDB documents the limit as the item plus its local secondary index
+/// entries, for the table and not for an operation. It was captured in
+/// eu-west-2, 2026-11-29, on a table with one ALL-projected index: a
+/// 390,000-byte item refused by PutItem, by BatchWriteItem and by an
+/// UpdateItem growing an item to that size, with nothing else wrong in the
+/// request. Applied here on every route that writes an item, each in the
+/// words that route uses for an item over 400KB; the routes other than those
+/// three are an extension of the capture. Where exactly DynamoDB draws the
+/// line, and how it counts a KEYS_ONLY or INCLUDE entry or several indexes,
+/// was not captured: an entry is counted at the size of what the index
+/// stores.
+///
+/// Nor was where this fault sits among the others a request can have. Every
+/// caller checks it last, just before the write, so a request with another
+/// fault as well gets the answer it always got.
 ///
 /// Costs a comparison on a table with no local secondary index, and on one
 /// with them while the item is too small for five entries to matter. Only a
 /// larger item pays for the index definitions to be read and its entries
 /// sized, and no entry is built to size it.
-pub(crate) fn over_item_size_limit(
+pub(crate) fn over_limit_with_local_index_entries(
     item: &HashMap<String, AttributeValue>,
     size: usize,
     meta: &TableMetadata,
     key_schema: &KeySchema,
 ) -> Result<bool> {
     use crate::types::MAX_ITEM_SIZE;
-    if size > MAX_ITEM_SIZE {
-        return Ok(true);
-    }
     // An entry is never larger than its item, so an item this small fits
     // however many of the five indexes hold it.
     if meta.lsi_definitions.is_none()
@@ -831,7 +917,7 @@ pub(crate) fn over_item_size_limit(
         &key_schema.partition_key,
         key_schema.sort_key.as_deref(),
     );
-    Ok(size + entries > MAX_ITEM_SIZE)
+    Ok(entries > 0 && size + entries > MAX_ITEM_SIZE)
 }
 
 /// The refusal for a key value larger than a key can be, if it is: over
@@ -3510,5 +3596,142 @@ mod tests {
             ),
             other => panic!("expected a ValidationException, got {other:?}"),
         }
+    }
+
+    /// A database written by a release that did not count local secondary
+    /// index entries can hold an item that is over 400KB with them. Such an
+    /// item can be deleted, taken out of the index or shrunk until it fits,
+    /// and any other write to it is refused. Not captured: DynamoDB has never
+    /// stored such an item.
+    #[cfg(any(feature = "native-sqlite", feature = "_has-encryption"))]
+    #[test]
+    fn an_item_stored_over_the_limit_with_its_index_entry_can_only_shrink_or_go() {
+        use crate::actions::{create_table, delete_item, put_item, update_item};
+        use crate::storage_backend::StorageBackend;
+        use serde_json::{Value, json};
+
+        const PUT_REFUSAL: &str = "Item size has exceeded the maximum allowed size";
+        const UPDATE_REFUSAL: &str = "Item size to update has exceeded the maximum allowed size";
+        fn from<T: serde::de::DeserializeOwned>(value: Value) -> T {
+            serde_json::from_value(value).unwrap()
+        }
+        let item = json!({
+            "pk": {"S": "p"}, "sk": {"N": "1"}, "li": {"S": "idx"},
+            "keep": {"S": "k"}, "data": {"S": "x".repeat(300_000)}
+        });
+        // The table, holding the item as the earlier release stored it: the
+        // row written without the check.
+        let stored_by_an_earlier_release = || {
+            let storage = crate::storage::Storage::memory().unwrap();
+            let create = from(json!({
+                "TableName": "Earlier",
+                "KeySchema": [
+                    {"AttributeName": "pk", "KeyType": "HASH"},
+                    {"AttributeName": "sk", "KeyType": "RANGE"}
+                ],
+                "AttributeDefinitions": [
+                    {"AttributeName": "pk", "AttributeType": "S"},
+                    {"AttributeName": "sk", "AttributeType": "N"},
+                    {"AttributeName": "li", "AttributeType": "S"}
+                ],
+                "LocalSecondaryIndexes": [{
+                    "IndexName": "lsi1",
+                    "KeySchema": [
+                        {"AttributeName": "pk", "KeyType": "HASH"},
+                        {"AttributeName": "li", "KeyType": "RANGE"}
+                    ],
+                    "Projection": {"ProjectionType": "ALL"}
+                }],
+                "BillingMode": "PAY_PER_REQUEST"
+            }));
+            pollster::block_on(create_table::execute(&storage, create)).unwrap();
+            let meta = pollster::block_on(super::require_table(&storage, "Earlier")).unwrap();
+            let key_schema = super::parse_key_schema(&meta).unwrap();
+            let typed: crate::types::Item = from(item.clone());
+            let (pk, sk) = super::extract_key_strings(&typed, &key_schema).unwrap();
+            pollster::block_on(StorageBackend::put_item_with_hash(
+                &storage,
+                meta.data_table(),
+                &pk,
+                &sk,
+                &item.to_string(),
+                crate::types::item_size(&typed),
+                &crate::storage::compute_hash_prefix(&typed["pk"]),
+            ))
+            .unwrap();
+            storage
+        };
+        let key = json!({"pk": {"S": "p"}, "sk": {"N": "1"}});
+        let update = |storage: &crate::storage::Storage, rest: Value| {
+            let mut request = json!({"TableName": "Earlier", "Key": key});
+            for (name, value) in rest.as_object().unwrap() {
+                request[name] = value.clone();
+            }
+            pollster::block_on(update_item::execute(storage, from(request)))
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        };
+        let shrink_to = |bytes: usize| {
+            json!({
+                "UpdateExpression": "SET #d = :v",
+                "ExpressionAttributeNames": {"#d": "data"},
+                "ExpressionAttributeValues": {":v": {"S": "y".repeat(bytes)}}
+            })
+        };
+
+        let storage = stored_by_an_earlier_release();
+        let refused = [
+            json!({
+                "UpdateExpression": "SET extra = :v",
+                "ExpressionAttributeValues": {":v": {"S": "e"}}
+            }),
+            json!({"UpdateExpression": "REMOVE keep"}),
+            json!({
+                "UpdateExpression": "ADD hits :one",
+                "ExpressionAttributeValues": {":one": {"N": "1"}}
+            }),
+            // Smaller, and still over the limit with its entry.
+            shrink_to(250_000),
+        ];
+        for request in refused {
+            assert_eq!(
+                update(&storage, request.clone()).unwrap_err(),
+                UPDATE_REFUSAL,
+                "{}",
+                request["UpdateExpression"]
+            );
+        }
+        let put = pollster::block_on(put_item::execute(
+            &storage,
+            from(json!({"TableName": "Earlier", "Item": item})),
+        ));
+        assert_eq!(put.unwrap_err().to_string(), PUT_REFUSAL);
+
+        // Shrunk until it fits beside its entry, it is an item like any other.
+        update(&storage, shrink_to(100_000)).unwrap();
+        update(
+            &storage,
+            json!({
+                "UpdateExpression": "SET extra = :v",
+                "ExpressionAttributeValues": {":v": {"S": "e"}}
+            }),
+        )
+        .unwrap();
+
+        // Taken out of the index, it has no entry to count.
+        let storage = stored_by_an_earlier_release();
+        update(&storage, json!({"UpdateExpression": "REMOVE li"})).unwrap();
+        update(&storage, json!({"UpdateExpression": "REMOVE keep"})).unwrap();
+
+        let storage = stored_by_an_earlier_release();
+        pollster::block_on(delete_item::execute(
+            &storage,
+            from(json!({"TableName": "Earlier", "Key": key})),
+        ))
+        .unwrap();
+        let meta = pollster::block_on(super::require_table(&storage, "Earlier")).unwrap();
+        let left =
+            pollster::block_on(StorageBackend::count_items(&storage, meta.data_table())).unwrap();
+        assert_eq!(left, 0);
     }
 }

@@ -669,6 +669,8 @@ async fn execute_by_name<S: StorageBackend>(
     {
         let mut seen_keys: std::collections::HashSet<(String, String, String)> =
             std::collections::HashSet::new();
+        // The tables with a secondary index, kept for the pass below.
+        let mut indexed = Vec::new();
         for (table_name, write_requests) in &request.request_items {
             let meta = helpers::require_table_for_item_op(storage, table_name).await?;
             let key_schema = helpers::parse_key_schema(&meta)?;
@@ -679,25 +681,6 @@ async fn execute_by_name<S: StorageBackend>(
                 // a 400 ValidationException. Mirrors put_item.rs, which validates
                 // before extracting.
                 let key_item = if let Some(ref put) = wr.put_request {
-                    // The item's own size was checked before the table was
-                    // looked up. Its entries in the table's local secondary
-                    // indexes count towards the same 400KB, which takes the
-                    // table, so that is checked here, in the pass that runs
-                    // before any item of the batch is written (captured on
-                    // DynamoDB in eu-west-2, 2026-11-29, for one ALL-projected
-                    // index). A table without one skips it.
-                    if meta.lsi_definitions.is_some()
-                        && helpers::over_item_size_limit(
-                            &put.item,
-                            types::item_size(&put.item),
-                            &meta,
-                            &key_schema,
-                        )?
-                    {
-                        return Err(DynoxideError::ValidationException(
-                            "Item size has exceeded the maximum allowed size".to_string(),
-                        ));
-                    }
                     require_key_attributes(&put.item, &key_schema)?;
                     helpers::validate_item_keys_for_batch(&put.item, &key_schema, &meta)?;
                     &put.item
@@ -714,6 +697,41 @@ async fn execute_by_name<S: StorageBackend>(
                         "Provided list of item keys contains duplicates".to_string(),
                     ));
                 }
+            }
+            if meta.gsi_definitions.is_some() || meta.lsi_definitions.is_some() {
+                indexed.push((table_name, meta, key_schema));
+            }
+        }
+
+        // Two limits DynamoDB was captured holding a BatchWriteItem to in
+        // eu-west-2 on 2026-11-29, each on a batch with nothing else wrong:
+        // an item's entries in the table's local secondary indexes count
+        // towards its 400KB (one ALL-projected index), and a secondary index
+        // key value is held to the size of a key (a 2,049-byte partition key
+        // of a global index). Where they sit among a batch's other faults was
+        // not captured, so they are checked in a pass of their own after
+        // every other check on every request: a batch with another fault as
+        // well, in any table, gets the answer it always got. No item of the
+        // batch has been written yet. A table without a secondary index is
+        // not visited.
+        for (table_name, meta, key_schema) in &indexed {
+            let puts = request.request_items[*table_name]
+                .iter()
+                .filter_map(|wr| wr.put_request.as_ref());
+            for put in puts {
+                if meta.lsi_definitions.is_some()
+                    && helpers::over_limit_with_local_index_entries(
+                        &put.item,
+                        types::item_size(&put.item),
+                        meta,
+                        key_schema,
+                    )?
+                {
+                    return Err(DynoxideError::ValidationException(
+                        "Item size has exceeded the maximum allowed size".to_string(),
+                    ));
+                }
+                helpers::refuse_oversized_index_keys(&put.item, meta, key_schema, None)?;
             }
         }
     }

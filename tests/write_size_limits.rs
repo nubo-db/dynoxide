@@ -6,10 +6,38 @@
 //! Each answer asserted against a capture was given by DynamoDB in eu-west-2
 //! on 2026-11-29; the test that pins it says which request was sent. Anything
 //! else here is marked as following from the rule rather than from a capture.
+//!
+//! Every captured request had the one fault and nothing else wrong with it,
+//! so no capture says which fault DynamoDB reports when a request has two.
+//! The local secondary index entries, the attribute name and the expression
+//! values are each checked last, and the tests named for another fault hold
+//! each request to the answer it had before these limits were enforced.
 
 use dynoxide::Database;
 use dynoxide::DynoxideError;
+use dynoxide::actions::execute_statement::ExecuteStatementRequest;
 use serde_json::{Value, json};
+
+fn from<T: serde::de::DeserializeOwned>(value: Value) -> T {
+    serde_json::from_value(value).unwrap()
+}
+
+/// What a caller is told: the refusal in full, or that the write went through.
+fn answer<T>(result: Result<T, DynoxideError>) -> String {
+    match result {
+        Ok(_) => "written".to_string(),
+        Err(e) => format!("{e:?}"),
+    }
+}
+
+fn statement(db: &Database, statement: String, parameter: &Value) -> Result<(), DynoxideError> {
+    db.execute_statement(ExecuteStatementRequest {
+        statement,
+        parameters: Some(vec![from(parameter.clone())]),
+        ..Default::default()
+    })
+    .map(|_| ())
+}
 
 const PUT_REFUSAL: &str = "Item size has exceeded the maximum allowed size";
 const UPDATE_REFUSAL: &str = "Item size to update has exceeded the maximum allowed size";
@@ -246,6 +274,374 @@ fn the_lsi_entry_is_sized_by_what_the_index_holds() {
     assert_eq!(err.to_string(), PUT_REFUSAL);
 }
 
+/// A small item under the key the routes below write to, for the ones that
+/// update an item.
+fn seed(db: &Database, table: &str) {
+    put(
+        db,
+        table,
+        json!({"pk": {"S": "r"}, "sk": {"N": "1"}, "li": {"S": "idx"}}),
+    )
+    .unwrap();
+}
+
+/// The `data` value that brings the item `r` to `bytes` bytes.
+fn data_for(bytes: usize) -> Value {
+    item_of_size("r", bytes)["data"].clone()
+}
+
+fn first_error(
+    result: Result<
+        dynoxide::actions::batch_execute_statement::BatchExecuteStatementResponse,
+        DynoxideError,
+    >,
+) -> String {
+    match result {
+        Ok(response) => match &response.responses[0].error {
+            Some(error) => format!("{} {}", error.code, error.message),
+            None => "written".to_string(),
+        },
+        Err(e) => format!("{e:?}"),
+    }
+}
+
+const INSERT: &str = "VALUE {'pk': 'r', 'sk': 1, 'li': 'idx', 'data': ?}";
+const UPDATE: &str = "SET \"data\" = ? WHERE pk = 'r' AND sk = 1";
+
+/// A route that writes an item: it brings the item `r` of a table to a
+/// number of bytes and says what it was told.
+type Route = (&'static str, fn(&Database, &str, usize) -> String);
+
+/// Every route but the three captured ones and import, which sizes nothing
+/// on a table without a local secondary index.
+fn uncaptured_routes() -> Vec<Route> {
+    vec![
+        ("UpdateItem with AttributeUpdates", |db, table, bytes| {
+            seed(db, table);
+            answer(db.update_item(from(json!({
+                "TableName": table,
+                "Key": key("r"),
+                "AttributeUpdates": {"data": {"Action": "PUT", "Value": data_for(bytes)}}
+            }))))
+        }),
+        ("a transacted Put", |db, table, bytes| {
+            answer(db.transact_write_items(from(json!({"TransactItems": [
+                {"Put": {"TableName": table, "Item": item_of_size("r", bytes)}}
+            ]}))))
+        }),
+        ("a transacted Update", |db, table, bytes| {
+            seed(db, table);
+            answer(
+                db.transact_write_items(from(json!({"TransactItems": [{"Update": {
+                    "TableName": table,
+                    "Key": key("r"),
+                    "UpdateExpression": "SET #d = :v",
+                    "ExpressionAttributeNames": {"#d": "data"},
+                    "ExpressionAttributeValues": {":v": data_for(bytes)}
+                }}]}))),
+            )
+        }),
+        ("a PartiQL INSERT", |db, table, bytes| {
+            answer(statement(
+                db,
+                format!("INSERT INTO \"{table}\" {INSERT}"),
+                &data_for(bytes),
+            ))
+        }),
+        ("a PartiQL UPDATE", |db, table, bytes| {
+            seed(db, table);
+            answer(statement(
+                db,
+                format!("UPDATE \"{table}\" {UPDATE}"),
+                &data_for(bytes),
+            ))
+        }),
+        ("an INSERT in BatchExecuteStatement", |db, table, bytes| {
+            first_error(db.batch_execute_statement(from(json!({"Statements": [{
+                "Statement": format!("INSERT INTO \"{table}\" {INSERT}"),
+                "Parameters": [data_for(bytes)]
+            }]}))))
+        }),
+        ("an UPDATE in BatchExecuteStatement", |db, table, bytes| {
+            seed(db, table);
+            first_error(db.batch_execute_statement(from(json!({"Statements": [{
+                "Statement": format!("UPDATE \"{table}\" {UPDATE}"),
+                "Parameters": [data_for(bytes)]
+            }]}))))
+        }),
+        ("an INSERT in ExecuteTransaction", |db, table, bytes| {
+            answer(db.execute_transaction(from(json!({"TransactStatements": [{
+                "Statement": format!("INSERT INTO \"{table}\" {INSERT}"),
+                "Parameters": [data_for(bytes)]
+            }]}))))
+        }),
+        ("an UPDATE in ExecuteTransaction", |db, table, bytes| {
+            seed(db, table);
+            answer(db.execute_transaction(from(json!({"TransactStatements": [{
+                "Statement": format!("UPDATE \"{table}\" {UPDATE}"),
+                "Parameters": [data_for(bytes)]
+            }]}))))
+        }),
+    ]
+}
+
+#[test]
+fn every_other_route_counts_the_lsi_entry_in_its_own_words_for_an_item_over_400kb() {
+    // Not captured on these routes. DynamoDB documents the limit as the
+    // table's, so a route that stored what PutItem refuses would leave an
+    // item the captured routes can no longer write. Each route answers a
+    // 390,000-byte item on the table with the index as it answers one over
+    // 400KB on the table without, and stores the same item there.
+    let routes = uncaptured_routes();
+    assert_eq!(routes.len(), 9);
+    for (name, write) in routes {
+        assert_eq!(write(&make_db(), PLAIN, 390_000), "written", "{name}");
+        let over_400kb = write(&make_db(), PLAIN, MAX_ITEM_BYTES + 1);
+        assert!(
+            over_400kb.contains("has exceeded the maximum allowed size"),
+            "{name}: {over_400kb}"
+        );
+
+        let db = make_db();
+        assert_eq!(write(&db, WITH_LSI, 390_000), over_400kb, "{name}");
+        let left = stored(&db, WITH_LSI, key("r"));
+        assert!(
+            left.is_none_or(|item| item.get("data").is_none()),
+            "{name}: nothing is written"
+        );
+        // Half the limit fits with its entry, by every route.
+        assert_eq!(
+            write(&make_db(), WITH_LSI, MAX_ITEM_BYTES / 2),
+            "written",
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn a_transacted_put_over_the_limit_with_its_entry_stops_the_whole_request() {
+    // Not captured. A Put over 400KB is a ValidationException for the request
+    // and not a cancellation, so this is too, and the sound action beside it
+    // is not written.
+    let db = make_db();
+    let err = db
+        .transact_write_items(from(json!({"TransactItems": [
+            {"Put": {"TableName": WITH_LSI, "Item": item_of_size("sound", 100)}},
+            {"Put": {"TableName": WITH_LSI, "Item": item_of_size("over", 390_000)}}
+        ]})))
+        .unwrap_err();
+    assert!(
+        matches!(&err, DynoxideError::ValidationException(message) if message == PUT_REFUSAL),
+        "{err:?}"
+    );
+    assert_eq!(stored(&db, WITH_LSI, key("sound")), None);
+    assert_eq!(stored(&db, WITH_LSI, key("over")), None);
+    assert_eq!(index_count(&db, WITH_LSI, "sound"), 0);
+}
+
+#[test]
+fn an_import_counts_the_lsi_entry_and_fails_whole() {
+    // Not captured: an import has no DynamoDB counterpart. It takes PutItem's
+    // words, and the sound item ahead of the oversized one is not imported.
+    let db = make_db();
+    let err = db
+        .import_items(
+            WITH_LSI,
+            vec![
+                from(item_of_size("sound", 100)),
+                from(item_of_size("over", 390_000)),
+            ],
+            dynoxide::ImportOptions::default(),
+        )
+        .unwrap_err();
+    assert_eq!(err.to_string(), PUT_REFUSAL);
+    assert_eq!(stored(&db, WITH_LSI, key("sound")), None);
+    assert_eq!(index_count(&db, WITH_LSI, "sound"), 0);
+
+    // An import sizes nothing on a table without a local secondary index.
+    db.import_items(
+        PLAIN,
+        vec![from(item_of_size("over", 390_000))],
+        dynoxide::ImportOptions::default(),
+    )
+    .unwrap();
+    // Nor an item with no entry in the index, which it stores over 400KB as
+    // it always did.
+    let mut no_entry = item_of_size("no entry", MAX_ITEM_BYTES + 1);
+    no_entry.as_object_mut().unwrap().remove("li");
+    no_entry["more"] = json!({"S": "x".repeat(16)});
+    let typed: dynoxide::types::Item = from(no_entry.clone());
+    assert!(dynoxide::types::item_size(&typed) > MAX_ITEM_BYTES);
+    db.import_items(
+        WITH_LSI,
+        vec![from(no_entry)],
+        dynoxide::ImportOptions::default(),
+    )
+    .unwrap();
+    assert!(stored(&db, WITH_LSI, key("no entry")).is_some());
+}
+
+#[test]
+fn an_item_over_the_limit_with_its_entry_and_another_fault_is_answered_for_the_fault() {
+    // Not captured. Each request is answered as it is with an item of
+    // 200,000 bytes, which fits beside its entry.
+    type Case = (&'static str, fn(&Database, usize) -> String);
+    let cases: Vec<Case> = vec![
+        ("PutItem with no sort key", |db, bytes| {
+            let mut item = item_of_size("new", bytes);
+            item.as_object_mut().unwrap().remove("sk");
+            answer(put(db, WITH_LSI, item))
+        }),
+        ("PutItem with a wrong-typed index key", |db, bytes| {
+            let mut item = item_of_size("new", bytes);
+            item["li"] = json!({"N": "1"});
+            answer(put(db, WITH_LSI, item))
+        }),
+        ("PutItem whose condition fails", |db, bytes| {
+            answer(db.put_item(from(json!({
+                "TableName": WITH_LSI,
+                "Item": item_of_size("r", bytes),
+                "ConditionExpression": "attribute_not_exists(pk)"
+            }))))
+        }),
+        ("UpdateItem whose condition fails", |db, bytes| {
+            answer(db.update_item(from(json!({
+                "TableName": WITH_LSI,
+                "Key": key("r"),
+                "UpdateExpression": "SET #d = :v",
+                "ConditionExpression": "attribute_not_exists(pk)",
+                "ExpressionAttributeNames": {"#d": "data"},
+                "ExpressionAttributeValues": {":v": data_for(bytes)}
+            }))))
+        }),
+        (
+            "UpdateItem setting the index key to the wrong type",
+            |db, bytes| {
+                answer(db.update_item(from(json!({
+                    "TableName": WITH_LSI,
+                    "Key": key("r"),
+                    "UpdateExpression": "SET #d = :v, li = :n",
+                    "ExpressionAttributeNames": {"#d": "data"},
+                    "ExpressionAttributeValues": {":v": data_for(bytes), ":n": {"N": "1"}}
+                }))))
+            },
+        ),
+        (
+            "BatchWriteItem that also names a missing table",
+            |db, bytes| {
+                answer(db.batch_write_item(from(json!({"RequestItems": {
+                    WITH_LSI: [{"PutRequest": {"Item": item_of_size("new", bytes)}}],
+                    "Absent": [{"PutRequest": {"Item": key("other")}}]
+                }}))))
+            },
+        ),
+        (
+            "BatchWriteItem with a later item missing its sort key",
+            |db, bytes| {
+                answer(db.batch_write_item(from(json!({"RequestItems": {WITH_LSI: [
+                    {"PutRequest": {"Item": item_of_size("new", bytes)}},
+                    {"PutRequest": {"Item": {"pk": {"S": "keyless"}}}}
+                ]}}))))
+            },
+        ),
+        ("a transacted Put whose condition fails", |db, bytes| {
+            answer(
+                db.transact_write_items(from(json!({"TransactItems": [{"Put": {
+                    "TableName": WITH_LSI,
+                    "Item": item_of_size("new", bytes),
+                    "ConditionExpression": "attribute_exists(pk)"
+                }}]}))),
+            )
+        }),
+        ("a transacted Put beside a check that fails", |db, bytes| {
+            answer(db.transact_write_items(from(json!({"TransactItems": [
+                {"Put": {"TableName": WITH_LSI, "Item": item_of_size("new", bytes)}},
+                {"ConditionCheck": {
+                    "TableName": WITH_LSI,
+                    "Key": key("r"),
+                    "ConditionExpression": "attribute_not_exists(pk)"
+                }}
+            ]}))))
+        }),
+        (
+            "a transacted Update beside a check that fails",
+            |db, bytes| {
+                answer(db.transact_write_items(from(json!({"TransactItems": [
+                    {"Update": {
+                        "TableName": WITH_LSI,
+                        "Key": key("r"),
+                        "UpdateExpression": "SET #d = :v",
+                        "ExpressionAttributeNames": {"#d": "data"},
+                        "ExpressionAttributeValues": {":v": data_for(bytes)}
+                    }},
+                    {"ConditionCheck": {
+                        "TableName": WITH_LSI,
+                        "Key": key("other"),
+                        "ConditionExpression": "attribute_exists(pk)"
+                    }}
+                ]}))))
+            },
+        ),
+        ("a PartiQL INSERT over an item that exists", |db, bytes| {
+            answer(statement(
+                db,
+                format!("INSERT INTO \"{WITH_LSI}\" {INSERT}"),
+                &data_for(bytes),
+            ))
+        }),
+        (
+            "ExecuteTransaction with a later statement that fails",
+            |db, bytes| {
+                answer(db.execute_transaction(from(json!({"TransactStatements": [
+                    {
+                        "Statement": format!(
+                            "INSERT INTO \"{WITH_LSI}\" \
+                             VALUE {{'pk': 'new', 'sk': 1, 'li': 'idx', 'data': ?}}"
+                        ),
+                        "Parameters": [data_for(bytes)]
+                    },
+                    {"Statement": format!(
+                        "UPDATE \"{WITH_LSI}\" SET x = 'y' WHERE pk = 'absent' AND sk = 1"
+                    )}
+                ]}))))
+            },
+        ),
+        (
+            "an import with a later item missing its sort key",
+            |db, bytes| {
+                answer(db.import_items(
+                    WITH_LSI,
+                    vec![
+                        from(item_of_size("new", bytes)),
+                        from(json!({"pk": {"S": "keyless"}})),
+                    ],
+                    dynoxide::ImportOptions::default(),
+                ))
+            },
+        ),
+    ];
+    assert_eq!(cases.len(), 13);
+    for (name, send) in cases {
+        let seeded = || {
+            let db = make_db();
+            seed(&db, WITH_LSI);
+            db
+        };
+        let fitting = send(&seeded(), 200_000);
+        assert_ne!(fitting, "written", "{name}: the other fault is not one");
+        assert!(!fitting.contains("maximum allowed size"), "{name}");
+
+        let db = seeded();
+        assert_eq!(send(&db, 390_000), fitting, "{name}");
+        assert_eq!(stored(&db, WITH_LSI, key("new")), None, "{name}");
+        assert_eq!(
+            stored(&db, WITH_LSI, key("r")),
+            Some(json!({"pk": {"S": "r"}, "sk": {"N": "1"}, "li": {"S": "idx"}})),
+            "{name}"
+        );
+    }
+}
+
 // --- An attribute name's length ---
 
 fn named(pk: &str, name_len: usize) -> Value {
@@ -280,6 +676,81 @@ fn an_attribute_name_is_measured_in_utf8_bytes() {
     item["é".repeat(32_768)] = json!({"S": "value"});
     let err = put(&db, HASH_ONLY, item).unwrap_err();
     assert_eq!(err.to_string(), NAME_TOO_LARGE);
+}
+
+#[test]
+fn an_overlong_attribute_name_beside_another_fault_is_answered_for_the_fault() {
+    // Not captured. Each request is answered as it is with a name of 65,535
+    // bytes, the longest that is stored.
+    type Case = (&'static str, fn(&Database, usize) -> String);
+    let cases: Vec<Case> = vec![
+        ("a table that does not exist", |db, len| {
+            answer(put(db, "Absent", named("new", len)))
+        }),
+        ("a ReturnValues PutItem does not take", |db, len| {
+            answer(db.put_item(from(json!({
+                "TableName": HASH_ONLY, "Item": named("new", len), "ReturnValues": "UPDATED_NEW"
+            }))))
+        }),
+        ("a value the condition does not use", |db, len| {
+            answer(db.put_item(from(json!({
+                "TableName": HASH_ONLY,
+                "Item": named("new", len),
+                "ConditionExpression": "attribute_not_exists(pk)",
+                "ExpressionAttributeValues": {":unused": {"S": "v"}}
+            }))))
+        }),
+        ("an empty set", |db, len| {
+            let mut item = named("new", len);
+            item["empty"] = json!({"SS": []});
+            answer(put(db, HASH_ONLY, item))
+        }),
+        ("a value nested too deeply", |db, len| {
+            let mut item = named("new", len);
+            let mut nested = json!({"S": "leaf"});
+            for _ in 0..33 {
+                nested = json!({"L": [nested]});
+            }
+            item["nested"] = nested;
+            answer(put(db, HASH_ONLY, item))
+        }),
+        ("an item over 400KB", |db, len| {
+            let mut item = named("new", len);
+            item["blob"] = json!({"S": "x".repeat(400 * 1024)});
+            answer(put(db, HASH_ONLY, item))
+        }),
+        ("no partition key", |db, len| {
+            let mut item = named("new", len);
+            item.as_object_mut().unwrap().remove("pk");
+            answer(put(db, HASH_ONLY, item))
+        }),
+        ("a partition key of the wrong type", |db, len| {
+            let mut item = named("new", len);
+            item["pk"] = json!({"N": "1"});
+            answer(put(db, HASH_ONLY, item))
+        }),
+        ("a condition that fails", |db, len| {
+            answer(db.put_item(from(json!({
+                "TableName": HASH_ONLY,
+                "Item": named("new", len),
+                "ConditionExpression": "attribute_exists(pk)"
+            }))))
+        }),
+    ];
+    assert_eq!(cases.len(), 9);
+    for (name, send) in cases {
+        let longest = send(&make_db(), 65_535);
+        assert_ne!(longest, "written", "{name}: the other fault is not one");
+        assert!(!longest.contains("Attribute name is too large"), "{name}");
+
+        let db = make_db();
+        assert_eq!(send(&db, 65_536), longest, "{name}");
+        assert_eq!(
+            stored(&db, HASH_ONLY, json!({"pk": {"S": "new"}})),
+            None,
+            "{name}"
+        );
+    }
 }
 
 // --- The total size of ExpressionAttributeValues ---
@@ -374,6 +845,76 @@ fn expression_values_are_held_to_2_mb_of_names_and_values() {
         .update_item(serde_json::from_value(request(limit - fixed + 1)).unwrap())
         .unwrap_err();
     assert_eq!(err.to_string(), VALUES_TOO_LARGE);
+}
+
+#[test]
+fn expression_values_over_2_mb_beside_another_fault_are_answered_for_the_fault() {
+    // Not captured: the one request captured over 2 MB had a condition that
+    // passed and an update DynamoDB would otherwise have applied. Each request
+    // here is the captured one with a fault added, and is answered as it is
+    // with six values of 1,000 bytes in place of six of 490 KB.
+    type Case = (&'static str, fn(&mut Value));
+    let cases: Vec<Case> = vec![
+        ("a value nothing uses", |request| {
+            request["ExpressionAttributeValues"][":unused"] = json!({"S": "v"});
+        }),
+        ("a value that is not defined", |request| {
+            request["UpdateExpression"] = json!("SET marker = :m2, other = :nope");
+        }),
+        ("an UpdateExpression that does not parse", |request| {
+            request["UpdateExpression"] = json!("SET marker = = :m2");
+        }),
+        ("a reserved word", |request| {
+            request["UpdateExpression"] = json!("SET name = :m2");
+        }),
+        ("a table that does not exist", |request| {
+            request["TableName"] = json!("Absent");
+        }),
+        ("a key of the wrong type", |request| {
+            request["Key"] = json!({"pk": {"N": "1"}});
+        }),
+        ("a condition that fails", |request| {
+            request["ConditionExpression"] =
+                json!("attribute_not_exists(pk) OR :o0 = :o1 OR :o2 = :o3 OR :o4 = :o5");
+        }),
+        ("a key attribute as the target", |request| {
+            request["UpdateExpression"] = json!("SET pk = :m2");
+        }),
+        ("an item the update would take over 400KB", |request| {
+            request["UpdateExpression"] = json!("SET marker = :m2, a = :o0, b = :o1");
+            request["ConditionExpression"] =
+                json!("attribute_exists(pk) OR :o2 = :o3 OR :o4 = :o5");
+            // Enough for the item alone: two values of 210,000 bytes.
+            for name in [":o0", ":o1"] {
+                request["ExpressionAttributeValues"][name] = json!({"S": "z".repeat(210_000)});
+            }
+        }),
+    ];
+    assert_eq!(cases.len(), 9);
+    for (name, add_the_fault) in cases {
+        let send = |fill: usize| {
+            let db = make_db();
+            let row = json!({"pk": {"S": "row"}, "marker": {"S": "initial"}});
+            put(&db, HASH_ONLY, row.clone()).unwrap();
+            let mut request = update_with_oversized_values("row");
+            for i in 0..6 {
+                request["ExpressionAttributeValues"][format!(":o{i}")] =
+                    json!({"S": i.to_string().repeat(fill)});
+            }
+            add_the_fault(&mut request);
+            let answer = answer(db.update_item(from(request)));
+            assert_eq!(
+                stored(&db, HASH_ONLY, json!({"pk": {"S": "row"}})),
+                Some(row),
+                "{name}"
+            );
+            answer
+        };
+        let small = send(1_000);
+        assert_ne!(small, "written", "{name}: the other fault is not one");
+        assert!(!small.contains("exceeds max size"), "{name}");
+        assert_eq!(send(490 * 1024), small, "{name}");
+    }
 }
 
 // --- PutItem looks the table up before it sizes the item ---
@@ -525,6 +1066,10 @@ mod over_http {
             answer(&url, "PutItem", put(HASH_ONLY, named("over", 65_536))).await,
             refused(NAME_TOO_LARGE)
         );
+        // The captured request was sent to an item that exists, so its
+        // condition passes.
+        let row = json!({"pk": {"S": "row"}, "marker": {"S": "initial"}});
+        assert_eq!(answer(&url, "PutItem", put(HASH_ONLY, row)).await.0, 200);
         assert_eq!(
             answer(&url, "UpdateItem", update_with_oversized_values("row")).await,
             refused(VALUES_TOO_LARGE)

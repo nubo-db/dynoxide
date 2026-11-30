@@ -123,6 +123,11 @@ async fn execute_inner<S: StorageBackend>(
         let mut imported: std::collections::HashMap<(String, String), crate::types::Item> =
             std::collections::HashMap::new();
 
+        // The first item refused for one of the two limits below. Nothing
+        // after it is written, the rest are still validated, and the import
+        // fails with this once they have all passed.
+        let mut over_a_limit: Option<DynoxideError> = None;
+
         for (idx, mut item) in items.into_iter().enumerate() {
             // 5. Validate required keys and extract pk/sk. The import variant
             // keeps the classic key checks but skips the vector write
@@ -131,6 +136,41 @@ async fn execute_inner<S: StorageBackend>(
             // importing the base item with no shadow row.
             helpers::validate_item_keys_for_import(&item, &key_schema, &meta)?;
             crate::validation::validate_item_attribute_values(&item)?;
+
+            // Two limits taken from the live writes, where DynamoDB was
+            // captured holding them in eu-west-2 on 2026-11-29: an item's
+            // entries in the table's local secondary indexes count towards
+            // its 400KB, in PutItem's words, and a secondary index key value
+            // is held to the size of a key. An import has no DynamoDB
+            // counterpart to capture. It fails whole, as for any other
+            // invalid item, so data an earlier release stored past either
+            // limit cannot be imported as it is. An item with another fault,
+            // anywhere in the import, is still reported for that fault. (An
+            // import does not hold an item on its own to 400KB, and that is
+            // unchanged: only an item with an entry in a local secondary
+            // index is sized.)
+            if over_a_limit.is_some() {
+                continue;
+            }
+            if meta.lsi_definitions.is_some()
+                && helpers::over_limit_with_local_index_entries(
+                    &item,
+                    crate::types::item_size(&item),
+                    &meta,
+                    &key_schema,
+                )?
+            {
+                over_a_limit = Some(DynoxideError::ValidationException(
+                    "Item size has exceeded the maximum allowed size".to_string(),
+                ));
+                continue;
+            }
+            if let Err(refusal) =
+                helpers::refuse_oversized_index_keys(&item, &meta, &key_schema, None)
+            {
+                over_a_limit = Some(refusal);
+                continue;
+            }
 
             // Deduplicate sets (in-place, no clone needed)
             crate::validation::normalize_item_sets(&mut item);
@@ -330,6 +370,11 @@ async fn execute_inner<S: StorageBackend>(
                 storage.put_base_items(data, &base_rows).await?;
                 base_rows.clear();
             }
+        }
+        // Every item has been validated; failing here rolls back what the
+        // items ahead of the refused one wrote.
+        if let Some(refusal) = over_a_limit {
+            return Err(refusal);
         }
         if !base_rows.is_empty() {
             storage.put_base_items(data, &base_rows).await?;

@@ -2046,6 +2046,75 @@ pub(crate) async fn execute_written_page<S: StorageBackend>(
     old_on_condition_failure: bool,
     item_fault: Option<&mut Option<ItemFault>>,
 ) -> Result<StatementPage> {
+    execute_written_page_holding(
+        storage,
+        written,
+        stmt,
+        parameters,
+        limit,
+        next_token,
+        consistent_read,
+        capacity_mode,
+        resolved,
+        old_on_condition_failure,
+        item_fault,
+        None,
+    )
+    .await
+}
+
+/// Where an INSERT or UPDATE puts its refusal for one of two size limits when
+/// the caller wants it kept apart from the statement's other faults, in place
+/// of failing with it. The statement then writes nothing and reports a write
+/// of nothing.
+///
+/// The limits are taken from the item operations, where DynamoDB was captured
+/// holding them in eu-west-2 on 2026-11-29: an item's entries in the table's
+/// local secondary indexes count towards its 400KB, and a secondary index key
+/// value is held to the size of a key. Where they sit among the other faults
+/// of a transaction's statements was not captured, so ExecuteTransaction
+/// reports one only when no statement cancelled the transaction for anything
+/// else, which takes knowing it from the rest.
+pub(crate) type HeldBack<'a> = Option<&'a mut Option<DynoxideError>>;
+
+/// Fail with a size refusal, or hand it to the caller holding it back.
+fn refuse_or_hold(
+    refusal: DynoxideError,
+    held_back: HeldBack<'_>,
+    table_name: &str,
+) -> Result<WriteCapacity> {
+    match held_back {
+        Some(slot) => {
+            *slot = Some(refusal);
+            Ok(WriteCapacity::new(
+                table_name,
+                None,
+                None,
+                HashMap::new(),
+                HashMap::new(),
+            ))
+        }
+        None => Err(refusal),
+    }
+}
+
+/// [`execute_written_page`], for a caller that holds a size refusal back: see
+/// [`HeldBack`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn execute_written_page_holding<S: StorageBackend>(
+    storage: &S,
+    written: &str,
+    stmt: &Statement,
+    parameters: &[AttributeValue],
+    limit: Option<usize>,
+    next_token: Option<&str>,
+    consistent_read: bool,
+    capacity_mode: Option<&str>,
+    resolved: Option<&ResolvedTable>,
+    old_on_condition_failure: bool,
+    item_fault: Option<&mut Option<ItemFault>>,
+    held_back: HeldBack<'_>,
+) -> Result<StatementPage> {
     // A write takes a NextToken and runs as it would without one; only a
     // SELECT reads it (captured eu-west-2, 2026-11-11, for UPDATE, DELETE and
     // INSERT).
@@ -2123,6 +2192,7 @@ pub(crate) async fn execute_written_page<S: StorageBackend>(
                 *if_not_exists,
                 capacity_mode,
                 resolved,
+                held_back,
             )
             .await?;
             Ok(StatementPage {
@@ -2154,6 +2224,7 @@ pub(crate) async fn execute_written_page<S: StorageBackend>(
                 resolved,
                 old_on_condition_failure,
                 item_fault,
+                held_back,
             )
             .await?;
             // RETURNING surfaces the requested projection of the updated item;
@@ -4667,6 +4738,7 @@ fn resolve_insert_item(
 
 /// Returns what the insert consumed. An `if_not_exists` duplicate makes it a
 /// no-op, which carries no images and no index units.
+#[allow(clippy::too_many_arguments)]
 async fn execute_insert<S: StorageBackend>(
     storage: &S,
     table_name: &str,
@@ -4675,6 +4747,7 @@ async fn execute_insert<S: StorageBackend>(
     if_not_exists: bool,
     capacity_mode: Option<&str>,
     resolved: Option<&ResolvedTable>,
+    held_back: HeldBack<'_>,
 ) -> Result<WriteCapacity> {
     let mut item = resolve_insert_item(item_template, parameters)?;
 
@@ -4761,10 +4834,30 @@ async fn execute_insert<S: StorageBackend>(
     // An INSERT is held to the same flat limit as PutItem, and reports it in the
     // same words. Captured against eu-west-2, where the ceiling is 409,600 on
     // the item itself.
-    if crate::types::item_size(&item) > crate::types::MAX_ITEM_SIZE {
+    let flat_size = crate::types::item_size(&item);
+    if flat_size > crate::types::MAX_ITEM_SIZE {
         return Err(DynoxideError::ValidationException(
             "Item size has exceeded the maximum allowed size".to_string(),
         ));
+    }
+    // Two limits taken from PutItem and BatchWriteItem, where DynamoDB was
+    // captured holding them in eu-west-2 on 2026-11-29; an INSERT was not
+    // captured. Both are checked last, once nothing else is wrong with the
+    // statement, and before it writes anything: the item's entries in the
+    // table's local secondary indexes count towards its 400KB, in the words
+    // of an INSERT over 400KB, and a secondary index key value is held to the
+    // size of a key.
+    let over_a_limit = if crate::actions::helpers::over_limit_with_local_index_entries(
+        &item, flat_size, meta, key_schema,
+    )? {
+        Some(DynoxideError::ValidationException(
+            "Item size has exceeded the maximum allowed size".to_string(),
+        ))
+    } else {
+        crate::actions::helpers::refuse_oversized_index_keys(&item, meta, key_schema, None).err()
+    };
+    if let Some(refusal) = over_a_limit {
+        return refuse_or_hold(refusal, held_back, table_name);
     }
     // What the row records and the write is charged: the billed size, with a
     // vector attribute at 4 bytes per dimension.
@@ -4843,6 +4936,7 @@ async fn execute_update<S: StorageBackend>(
     resolved: Option<&ResolvedTable>,
     old_on_condition_failure: bool,
     item_fault: Option<&mut Option<ItemFault>>,
+    held_back: HeldBack<'_>,
 ) -> Result<(Option<Item>, WriteCapacity)> {
     // Resolved by the caller when a preparation pass already did it, which is
     // what stops a batch reading the same table's metadata and parsing the same
@@ -5017,10 +5111,44 @@ async fn execute_update<S: StorageBackend>(
     // 2026-11-21). The standalone UpdateItem is also held to a figure worked
     // out from its statement, which nothing captured applies here; the two
     // share the finished-item limit and the wording.
-    if crate::types::item_size(&item) > crate::types::MAX_ITEM_SIZE {
+    let flat_size = crate::types::item_size(&item);
+    if flat_size > crate::types::MAX_ITEM_SIZE {
         return Err(DynoxideError::ValidationException(
             "Item size to update has exceeded the maximum allowed size".to_string(),
         ));
+    }
+    // Two limits taken from UpdateItem, where DynamoDB was captured holding
+    // them in eu-west-2 on 2026-11-29; an UPDATE was not captured. Both are
+    // checked last, once nothing else is wrong with the statement, and before
+    // it writes anything: the item's entries in the table's local secondary
+    // indexes count towards its 400KB, in the words of an UPDATE over 400KB,
+    // and a secondary index key value is held to the size of a key when a SET
+    // names it.
+    let names_it = |attribute: &str| {
+        set_clauses.iter().any(|clause| {
+            matches!(
+                element_path(&clause.path).as_slice(),
+                [crate::expressions::PathElement::Attribute(name)] if name == attribute
+            )
+        })
+    };
+    let over_a_limit = if crate::actions::helpers::over_limit_with_local_index_entries(
+        &item, flat_size, meta, key_schema,
+    )? {
+        Some(DynoxideError::ValidationException(
+            "Item size to update has exceeded the maximum allowed size".to_string(),
+        ))
+    } else {
+        crate::actions::helpers::refuse_oversized_index_keys(
+            &item,
+            meta,
+            key_schema,
+            Some(&names_it),
+        )
+        .err()
+    };
+    if let Some(refusal) = over_a_limit {
+        return refuse_or_hold(refusal, held_back, table_name).map(|capacity| (None, capacity));
     }
     // What the row records and the write is charged: the billed size.
     let vector_defs = crate::actions::vector_index::parse_vector_defs(meta)?;

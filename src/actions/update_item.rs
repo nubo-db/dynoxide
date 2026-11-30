@@ -468,24 +468,19 @@ async fn execute_inner<S: StorageBackend>(
         .map_err(crate::validation::ClassifiedValidationError::into_tagged)?;
     }
 
-    // The values of a request are held to 2 MB between them, inside the
-    // envelope (captured on DynamoDB in eu-west-2, 2026-11-29: 1,900 KB of
-    // values applied, 2,940 KB refused and the item left as it was). The
-    // figure is the documented one, the placeholder names and the values
-    // together; the capture does not place the boundary to the byte, nor this
-    // check among the other faults a request's values can have, so it sits
-    // after them and leaves each of their answers as it was.
-    if let Some(ref values) = request.expression_attribute_values {
-        let total: usize = values
-            .iter()
-            .map(|(name, value)| name.len() + value.size())
-            .sum();
-        if total > MAX_EXPRESSION_VALUES_BYTES {
-            return Err(DynoxideError::EnvelopedValidation(
-                "ExpressionAttributeValues exceeds max size".to_string(),
-            ));
-        }
-    }
+    // What the request's values come to, placeholder names included, read
+    // here before a legacy Expected condition adds its own to the map. It is
+    // held to 2 MB at the end of the update, where the reason is given.
+    let expression_values_bytes: usize =
+        request
+            .expression_attribute_values
+            .as_ref()
+            .map_or(0, |values| {
+                values
+                    .iter()
+                    .map(|(name, value)| name.len() + value.size())
+                    .sum()
+            });
 
     // ConditionalOperator only joins legacy Expected conditions, so it is
     // refused without two of them, whatever its value (captured 2026-10-09).
@@ -948,10 +943,9 @@ async fn execute_inner<S: StorageBackend>(
 
             // The finished item is held to the limit, key and untouched
             // attributes included, as well as the statement's own figure,
-            // checked before the transaction. Its entries in the table's local
-            // secondary indexes count towards the same 400KB (captured on
-            // DynamoDB in eu-west-2, 2026-11-29, for one ALL-projected index).
-            if helpers::over_item_size_limit(&item, types::item_size(&item), &meta, &key_schema)? {
+            // checked before the transaction.
+            let item_size = types::item_size(&item);
+            if item_size > types::MAX_ITEM_SIZE {
                 return Err(DynoxideError::ValidationException(
                     "Item size to update has exceeded the maximum allowed size".to_string(),
                 ));
@@ -960,6 +954,51 @@ async fn execute_inner<S: StorageBackend>(
             // Nothing else refuses this update, so its condition's operands do.
             if let Some(fault) = operand_fault.take() {
                 return Err(fault);
+            }
+
+            // Three limits DynamoDB was captured holding an UpdateItem to in
+            // eu-west-2 on 2026-11-29, each on a request with nothing else
+            // wrong. Where they sit among a request's other faults was not
+            // captured, so they are checked here, last: a request with
+            // another fault as well, from a value nobody uses to a failing
+            // condition or a finished item over 400KB, gets the answer it
+            // always got. Nothing has been written yet.
+            //
+            // The item's entries in the table's local secondary indexes count
+            // towards its 400KB (one ALL-projected index, an update growing
+            // the item). An item an earlier release stored over that line can
+            // be shrunk under it, and is refused any other update.
+            if helpers::over_limit_with_local_index_entries(&item, item_size, &meta, &key_schema)? {
+                return Err(DynoxideError::ValidationException(
+                    "Item size to update has exceeded the maximum allowed size".to_string(),
+                ));
+            }
+            // A secondary index key value is held to the size of a key, when
+            // this update names it (a 2,049-byte partition key of a global
+            // index).
+            let names_it = |attribute: &str| match (&parsed_update, &request.attribute_updates) {
+                (Some(parsed), _) => helpers::update_writes_attribute(
+                    parsed,
+                    &request.expression_attribute_names,
+                    attribute,
+                ),
+                (None, Some(updates)) => updates
+                    .get(attribute)
+                    .is_some_and(|update| update.action != "DELETE"),
+                (None, None) => false,
+            };
+            helpers::refuse_oversized_index_keys(&item, &meta, &key_schema, Some(&names_it))?;
+            // The request's values are held to 2 MB between them, inside the
+            // envelope: 1,900 KB of values was applied and 2,940 KB refused,
+            // with the item left as it was. The figure is the documented one,
+            // the placeholder names and the values together; the capture does
+            // not place the boundary to the byte. The request captured was
+            // one whose condition passed and whose update would have been
+            // applied.
+            if expression_values_bytes > MAX_EXPRESSION_VALUES_BYTES {
+                return Err(DynoxideError::EnvelopedValidation(
+                    "ExpressionAttributeValues exceeds max size".to_string(),
+                ));
             }
 
             // What the row records and the write is charged: the billed size, with

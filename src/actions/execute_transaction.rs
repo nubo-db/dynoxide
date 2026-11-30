@@ -802,10 +802,15 @@ async fn execute_within_transaction<S: StorageBackend>(
     let mut charges: Vec<StatementCharge> = Vec::with_capacity(parsed.len());
     let mut cancellation_reasons: Vec<CancellationReason> = Vec::with_capacity(parsed.len());
     let mut failed = false;
+    // The statements refused for a size limit that is reported only when
+    // nothing else cancelled the transaction, by position: see
+    // `partiql::executor::HeldBack`.
+    let mut held_back: Vec<(usize, DynoxideError)> = Vec::new();
 
     // `parsed` holds each statement of `statements`, in order.
-    for ((stmt, params), written) in parsed.iter().zip(statements) {
+    for (position, ((stmt, params), written)) in parsed.iter().zip(statements).enumerate() {
         let resolved = resolved_for(stmt);
+        let mut over_a_limit = None;
         // Whether the statement asked for the item a failed condition was
         // evaluated against.
         let old_on_failure =
@@ -821,7 +826,7 @@ async fn execute_within_transaction<S: StorageBackend>(
         let outcome = match insert_keys {
             Err(e) => Err(e),
             Ok(()) => {
-                partiql::executor::execute_written_page(
+                partiql::executor::execute_written_page_holding(
                     storage,
                     &written.statement,
                     stmt,
@@ -833,12 +838,16 @@ async fn execute_within_transaction<S: StorageBackend>(
                     resolved,
                     old_on_failure,
                     None,
+                    Some(&mut over_a_limit),
                 )
                 .await
             }
         };
         match outcome {
             Ok(page) => {
+                if let Some(refusal) = over_a_limit {
+                    held_back.push((position, refusal));
+                }
                 // A DELETE with a condition, of an item that isn't there, does
                 // nothing when the transaction commits, and is reported as a
                 // failed condition, with no item, when it is cancelled
@@ -897,6 +906,15 @@ async fn execute_within_transaction<S: StorageBackend>(
         return Err(DynoxideError::ValidationException(format!(
             "Validation failed in TransactStatements[{index}]: {message}"
         )));
+    }
+    // Every statement has been tried and none cancelled the transaction, so a
+    // size limit held back cancels it now, as an INSERT or UPDATE over 400KB
+    // does. Returning here rolls back whatever the other statements wrote.
+    if !held_back.is_empty() {
+        for (position, refusal) in held_back {
+            cancellation_reasons[position] = failure_reason("ValidationError", refusal);
+        }
+        return Err(cancelled(cancellation_reasons));
     }
     Ok((responses, charges))
 }

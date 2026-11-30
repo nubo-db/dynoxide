@@ -860,13 +860,20 @@ async fn execute_within_transaction<S: StorageBackend>(
     let mut has_failure = false;
     let mut delete_refusal: Option<DynoxideError> = None;
     let mut failure_outside_refusal = false;
+    // The actions held back for a size limit, by position: see `Outcome`.
+    let mut held_back: Vec<(usize, DynoxideError, bool)> = Vec::new();
 
-    for item in items {
+    for (position, item) in items.iter().enumerate() {
         let own_refusal = delete_operand_refusal(item);
         let reason = execute_single_action(storage, item, capacity_mode).await;
         match reason {
-            Ok(action_capacity) => {
-                capacity.push(action_capacity);
+            Ok(outcome) => {
+                match outcome {
+                    Outcome::Written(action_capacity) => capacity.push(action_capacity),
+                    Outcome::HeldBack { refusal, cancels } => {
+                        held_back.push((position, refusal, cancels));
+                    }
+                }
                 cancellation_reasons.push(CancellationReason {
                     code: "None".to_string(),
                     message: None,
@@ -958,6 +965,38 @@ async fn execute_within_transaction<S: StorageBackend>(
         ));
     }
 
+    // Every action has been tried and none cancelled the transaction for a
+    // fault it always had an answer for, so the size limits held back are
+    // reported now. Returning here rolls back whatever the other actions
+    // wrote.
+    //
+    // A Put over 400KB is a ValidationException for the whole request, not a
+    // cancellation, and so is one that is over it with its index entries.
+    if let Some(position) = held_back.iter().position(|(_, _, cancels)| !cancels) {
+        return Err(held_back.swap_remove(position).1);
+    }
+    if !held_back.is_empty() {
+        for (position, refusal, _) in held_back {
+            cancellation_reasons[position] = CancellationReason {
+                code: "ValidationError".to_string(),
+                message: Some(refusal.to_string()),
+                item: None,
+            };
+        }
+        let codes: Vec<&str> = cancellation_reasons
+            .iter()
+            .map(|r| r.code.as_str())
+            .collect();
+        let message = format!(
+            "Transaction cancelled, please refer cancellation reasons for specific reasons [{}]",
+            codes.join(", ")
+        );
+        return Err(DynoxideError::TransactionCanceledException(
+            message,
+            cancellation_reasons,
+        ));
+    }
+
     let metrics = item_collection_metrics(storage, items, return_item_collection_metrics).await?;
     Ok((capacity, metrics))
 }
@@ -1032,19 +1071,47 @@ async fn item_collection_metrics<S: StorageBackend>(
     Ok((!metrics.is_empty()).then_some(metrics))
 }
 
+/// What an action came to when nothing a transaction was always refused for
+/// is wrong with it.
+enum Outcome {
+    /// It did its write, or its check passed.
+    Written(WriteCapacity),
+    /// It wrote nothing, because its item is over one of two size limits
+    /// taken from the standalone writes, where DynamoDB was captured holding
+    /// them in eu-west-2 on 2026-11-29: an item's entries in the table's local
+    /// secondary indexes count towards its 400KB, and a secondary index key
+    /// value is held to the size of a key. A transaction was not captured,
+    /// neither that it is held to them nor where they sit among its other
+    /// faults. So the refusal is kept until every action has been tried, and
+    /// given only when no other fault cancelled the transaction: a
+    /// transaction with another fault as well, in any action, gets the answer
+    /// it always got.
+    HeldBack {
+        refusal: DynoxideError,
+        /// Whether it is this action's cancellation reason, or a
+        /// ValidationException for the whole request as a Put over 400KB is.
+        cancels: bool,
+    },
+}
+
+/// Carry out one action.
 async fn execute_single_action<S: StorageBackend>(
     storage: &S,
     item: &TransactWriteItem,
     capacity_mode: Option<&str>,
-) -> Result<WriteCapacity> {
+) -> Result<Outcome> {
     if let Some(ref put) = item.put {
         execute_put(storage, put, capacity_mode).await
     } else if let Some(ref update) = item.update {
         execute_update(storage, update, capacity_mode).await
     } else if let Some(ref delete) = item.delete {
-        execute_delete(storage, delete, capacity_mode).await
+        execute_delete(storage, delete, capacity_mode)
+            .await
+            .map(Outcome::Written)
     } else if let Some(ref check) = item.condition_check {
-        execute_condition_check(storage, check).await
+        execute_condition_check(storage, check)
+            .await
+            .map(Outcome::Written)
     } else {
         Err(DynoxideError::ValidationException(
             "TransactItem must contain exactly one of Put, Update, Delete, or ConditionCheck"
@@ -1404,7 +1471,7 @@ async fn execute_put<S: StorageBackend>(
     storage: &S,
     put: &TransactPut,
     capacity_mode: Option<&str>,
-) -> Result<WriteCapacity> {
+) -> Result<Outcome> {
     crate::validation::validate_table_name(&put.table_name)?;
     let meta = helpers::require_table_for_item_op(storage, &put.table_name).await?;
     let key_schema = helpers::parse_key_schema(&meta)?;
@@ -1463,6 +1530,37 @@ async fn execute_put<S: StorageBackend>(
         tracker.check_unused()?;
     }
 
+    // The two size limits of `Outcome::HeldBack`, checked last, once nothing
+    // else is wrong with this action, and before it writes anything.
+    //
+    // The item's entries in the table's local secondary indexes count towards
+    // its 400KB. The limit is the table's, not an operation's, so a Put cannot
+    // store what PutItem refuses. In the words of a Put over 400KB, and like
+    // it a refusal of the whole request.
+    if meta.lsi_definitions.is_some()
+        && helpers::over_limit_with_local_index_entries(
+            &item,
+            types::item_size(&item),
+            &meta,
+            &key_schema,
+        )?
+    {
+        return Ok(Outcome::HeldBack {
+            refusal: DynoxideError::ValidationException(
+                "Item size has exceeded the maximum allowed size".to_string(),
+            ),
+            cancels: false,
+        });
+    }
+    // A secondary index key value is held to the size of a key, as this
+    // action's cancellation reason, which a wrong-typed one is.
+    if let Err(refusal) = helpers::refuse_oversized_index_keys(&item, &meta, &key_schema, None) {
+        return Ok(Outcome::HeldBack {
+            refusal,
+            cancels: true,
+        });
+    }
+
     let item_json = serde_json::to_string(&item)
         .map_err(|e| DynoxideError::InternalServerError(e.to_string()))?;
     let hash_prefix = item
@@ -1496,23 +1594,25 @@ async fn execute_put<S: StorageBackend>(
     // Record stream event
     crate::streams::record_stream_event(storage, &meta, old_item.as_ref(), Some(&item)).await?;
 
-    Ok(WriteCapacity::new(
-        &put.table_name,
-        old_item
-            .as_ref()
-            .map(|old| types::billed_item_size(old, &vector_defs)),
-        Some(size),
-        gsi_units,
-        lsi_units,
-    )
-    .with_vector_bytes(vector_bytes))
+    Ok(Outcome::Written(
+        WriteCapacity::new(
+            &put.table_name,
+            old_item
+                .as_ref()
+                .map(|old| types::billed_item_size(old, &vector_defs)),
+            Some(size),
+            gsi_units,
+            lsi_units,
+        )
+        .with_vector_bytes(vector_bytes),
+    ))
 }
 
 async fn execute_update<S: StorageBackend>(
     storage: &S,
     update: &TransactUpdate,
     capacity_mode: Option<&str>,
-) -> Result<WriteCapacity> {
+) -> Result<Outcome> {
     crate::validation::validate_table_name(&update.table_name)?;
     let meta = helpers::require_table_for_item_op(storage, &update.table_name).await?;
     let key_schema = helpers::parse_key_schema(&meta)?;
@@ -1590,13 +1690,13 @@ async fn execute_update<S: StorageBackend>(
         // cancels the action as it does when the item exists.
         crate::expressions::update::resolve_takeaway_references(&parsed, &tracker)
             .map_err(DynoxideError::ValidationException)?;
-        return Ok(WriteCapacity::new(
+        return Ok(Outcome::Written(WriteCapacity::new(
             &update.table_name,
             None,
             None,
             HashMap::new(),
             HashMap::new(),
-        ));
+        )));
     }
     crate::expressions::update::apply(&mut item, &parsed, &tracker)
         .map_err(DynoxideError::ValidationException)?;
@@ -1622,11 +1722,41 @@ async fn execute_update<S: StorageBackend>(
     // ap-northeast-2 had begun charging a transacted update for its request up
     // front, and what eu-west-2 applied on 2026-11-21, storing a finished item
     // of exactly 409,600.
-    if types::item_size(&item) > types::MAX_ITEM_SIZE {
+    let flat_size = types::item_size(&item);
+    if flat_size > types::MAX_ITEM_SIZE {
         return Err(DynoxideError::ValidationException(
             "Item size to update has exceeded the maximum allowed size".to_string(),
         ));
     }
+
+    // The two size limits of `Outcome::HeldBack`, checked last, once nothing
+    // else is wrong with this action, and before it writes anything. Both are
+    // this action's cancellation reason, as an Update over 400KB is.
+    //
+    // The item's entries in the table's local secondary indexes count towards
+    // its 400KB, in the words of an Update over 400KB.
+    if helpers::over_limit_with_local_index_entries(&item, flat_size, &meta, &key_schema)? {
+        return Ok(Outcome::HeldBack {
+            refusal: DynoxideError::ValidationException(
+                "Item size to update has exceeded the maximum allowed size".to_string(),
+            ),
+            cancels: true,
+        });
+    }
+    // A secondary index key value is held to the size of a key, when this
+    // update names it.
+    let names_it = |attribute: &str| {
+        helpers::update_writes_attribute(&parsed, &update.expression_attribute_names, attribute)
+    };
+    if let Err(refusal) =
+        helpers::refuse_oversized_index_keys(&item, &meta, &key_schema, Some(&names_it))
+    {
+        return Ok(Outcome::HeldBack {
+            refusal,
+            cancels: true,
+        });
+    }
+
     let vector_defs = super::vector_index::parse_vector_defs(&meta)?;
     let size = types::billed_item_size(&item, &vector_defs);
 
@@ -1671,16 +1801,18 @@ async fn execute_update<S: StorageBackend>(
     // which matters on an upsert: the assembled item carries the key attributes
     // this function injected, and charging against that would read as a key move
     // rather than an insert.
-    Ok(WriteCapacity::new(
-        &update.table_name,
-        old_item
-            .as_ref()
-            .map(|old| types::billed_item_size(old, &vector_defs)),
-        Some(size),
-        gsi_units,
-        lsi_units,
-    )
-    .with_vector_bytes(vector_bytes))
+    Ok(Outcome::Written(
+        WriteCapacity::new(
+            &update.table_name,
+            old_item
+                .as_ref()
+                .map(|old| types::billed_item_size(old, &vector_defs)),
+            Some(size),
+            gsi_units,
+            lsi_units,
+        )
+        .with_vector_bytes(vector_bytes),
+    ))
 }
 
 async fn execute_delete<S: StorageBackend>(

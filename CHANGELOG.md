@@ -860,40 +860,78 @@ The crate moves to `dynoxide-rs` 5.0.0: see Breaking (Rust API).
   `One or more parameter values were invalid: Size limit exceeded for Index
   Key gpk Actual Size: 2049 bytes Max Size: 2048 bytes IndexName: gsi1`, and
   nothing is written: a BatchWriteItem is refused whole. DynamoDB gave that
-  answer to BatchWriteItem and UpdateItem in eu-west-2 on 29 November 2026.
-  PutItem, a transaction's Put and Update (as a `ValidationError`
-  cancellation reason), a PartiQL INSERT and UPDATE and an import go through
-  the same check and get the same answer. A sort key attribute of a global or
-  local secondary index is held to 1,024 bytes in the same words, which is
-  the table sort key's limit applied to an index and not something captured.
-  An update that leaves an oversized value alone is not refused for it.
+  answer to BatchWriteItem and UpdateItem in eu-west-2 on 29 November 2026,
+  each time to a request with nothing else wrong with it. The rest is taken
+  from that capture and was not captured:
+  - PutItem, a transaction's Put and Update (as a `ValidationError`
+    cancellation reason), a PartiQL INSERT and UPDATE and an import get the
+    same answer. An import fails whole, so data an earlier release stored
+    with an index key over the limit cannot be imported again as it is.
+  - A sort key attribute of a global or local secondary index is held to
+    1,024 bytes in the same words. That is the table sort key's limit,
+    inferred for an index.
+  - A table's own key attribute keeps the table's limits when an index uses
+    it too. A table partition key that is also an index's sort key can still
+    be 2,048 bytes long, on every route.
+  - Each attribute of a multi-attribute index key is held to the limit on its
+    own.
+  - An item is refused for an oversized index key even when it would not be
+    in the index, because the index's other key attribute is absent.
+  - A request with another fault as well is still answered for that fault:
+    the limit is checked last, just before the write. In a transaction it is
+    reported only when nothing else cancels the transaction.
+  - An update is refused when its statement names the attribute, even to
+    write the value already stored. An update that does not name it is not
+    refused for an oversized value the item already holds, whether an earlier
+    release stored it or it was there before the index was created.
 - **An item's local secondary index entries count towards the 400 KB
-  limit.** On a table with a local secondary index, PutItem, BatchWriteItem
-  and UpdateItem sized the item alone, so a 390,000-byte item was stored
-  beside an ALL-projected index entry of the same size. They now add the size
-  of each index entry the item has, and refuse the write when the total is
-  over 409,600 bytes: `Item size has exceeded the maximum allowed size` from
-  PutItem and BatchWriteItem, which stores none of the batch, and `Item size
-  to update has exceeded the maximum allowed size` from UpdateItem. DynamoDB
-  gave those answers for one ALL-projected index in eu-west-2 on 29 November
-  2026. Where exactly it draws the line, and how it counts a KEYS_ONLY or
-  INCLUDE entry or several indexes, was not captured; an entry is counted at
-  the size of what the index stores. A transaction's Put and Update and a
-  PartiQL INSERT and UPDATE were not captured either and still size the item
-  alone.
+  limit.** On a table with a local secondary index every write sized the item
+  alone, so a 390,000-byte item was stored beside an ALL-projected index
+  entry of the same size. A write now adds the size of each index entry the
+  item has, and is refused when the total is over 409,600 bytes: `Item size
+  has exceeded the maximum allowed size` from PutItem and BatchWriteItem,
+  which stores none of the batch, and `Item size to update has exceeded the
+  maximum allowed size` from UpdateItem. DynamoDB gave those answers for one
+  ALL-projected index in eu-west-2 on 29 November 2026, each time to a
+  request with nothing else wrong with it. The rest is taken from that
+  capture and was not captured:
+  - DynamoDB documents the limit as the table's, so the other routes that
+    write an item are held to it too, each in the words it uses for an item
+    over 400 KB: a transaction's Put (a ValidationException for the whole
+    request) and Update (a `ValidationError` cancellation reason), a PartiQL
+    INSERT and UPDATE on their own, in BatchExecuteStatement and in
+    ExecuteTransaction, and an import, which fails whole.
+  - Where exactly DynamoDB draws the line, and how it counts a KEYS_ONLY or
+    INCLUDE entry or several indexes. An entry is counted at the size of what
+    the index stores.
+  - A request with another fault as well is still answered for that fault:
+    the entries are counted last, just before the write, and in a transaction
+    only when nothing else cancels it.
+
+  A database written by an earlier release can hold an item that is over the
+  limit with its index entries. It can be read, deleted, taken out of the
+  index or shrunk until it fits. Any other write to it is refused, including
+  an update that makes it smaller but leaves it over the limit.
 - **PutItem refuses an attribute name over 65,535 bytes.** A longer name was
   stored. It is now refused with `1 validation error detected: Attribute name
   is too large, must be less than 65536 bytes`, as DynamoDB refused it in
   eu-west-2 on 29 November 2026. The check covers the top-level attribute
   names of a PutItem item, which is what was captured. The other write paths,
-  and names nested inside a map, are not checked.
+  and names nested inside a map, are not checked. The captured request had
+  nothing else wrong with it, so the name is checked last: a PutItem with
+  another fault as well, from a missing table to a failing condition, is
+  still answered for that fault.
 - **UpdateItem refuses more than 2 MB of `ExpressionAttributeValues`.** A
   request whose placeholder names and values come to more than 2,097,152
   bytes was accepted. It is now refused with `1 validation error detected:
   ExpressionAttributeValues exceeds max size` and the item is left as it was.
   DynamoDB applied 1,900 KB of values and refused 2,940 KB in eu-west-2 on
   29 November 2026; the boundary between the two is the documented 2 MB, not
-  a measured one. Other operations are not checked.
+  a measured one. Other operations are not checked. The refused request had a
+  condition that passed and an update that would otherwise have been applied,
+  so the values are sized last, just before the write: a request with another
+  fault as well, from an unused value to a failing condition, is still
+  answered for that fault.
 
 ### Changed
 

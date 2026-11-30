@@ -858,16 +858,45 @@ pub(crate) fn parse_transaction_statement(input: &str) -> Result<ParsedStatement
     }
 }
 
+/// Whether the statement's first word may be `EXISTS`, found without
+/// tokenising the statement.
+///
+/// What stands ahead of the word is stepped over by the rules [`tokenize`]
+/// reads whitespace by: ASCII whitespace, `--` to the end of its line, and
+/// `/* ... */` to its first close. A yes for a statement the tokeniser reads
+/// another way (`EXISTSX`, say) costs a second tokenising and nothing more,
+/// because [`parse_exists`] still reads the tokens. A no for a statement whose
+/// first token is `EXISTS` would refuse a statement that should run, and
+/// `the_quick_test_for_exists_never_misses_one` holds it to the tokeniser.
+fn may_begin_with_exists(input: &str) -> bool {
+    let bytes = input.as_bytes();
+    let mut at = 0;
+    loop {
+        match bytes.get(at..) {
+            Some([b, ..]) if b.is_ascii_whitespace() => at += 1,
+            Some([b'-', b'-', rest @ ..]) => {
+                at += 2 + rest.iter().position(|&b| b == b'\n').unwrap_or(rest.len());
+            }
+            Some([b'/', b'*', rest @ ..]) => match rest.windows(2).position(|w| w == b"*/") {
+                Some(close) => at += 2 + close + 2,
+                None => return false,
+            },
+            Some(rest) => {
+                return rest
+                    .get(.."EXISTS".len())
+                    .is_some_and(|word| word.eq_ignore_ascii_case(b"EXISTS"));
+            }
+            None => return false,
+        }
+    }
+}
+
 /// Read `EXISTS ( SELECT ... )` and nothing else, or `None` when the
 /// statement is not that.
 fn parse_exists(input: &str) -> Option<Result<ParsedStatement, ParseFailure>> {
     // Looked for before the statement is tokenised, so every other statement
     // is tokenised once, by `parse_statement`.
-    let begins = input
-        .trim_start()
-        .get(.."EXISTS".len())
-        .is_some_and(|word| word.eq_ignore_ascii_case("EXISTS"));
-    if !begins {
+    if !may_begin_with_exists(input) {
         return None;
     }
     let mut t = Tokenizer::new(input).ok()?;
@@ -7339,6 +7368,88 @@ mod tests {
         // Inside a string or a quoted name the characters are data.
         let (tokens, _) = tokenize("'a -- b' \"c /* d */\"").unwrap();
         assert_eq!(tokens, vec!["'a -- b'", "\"c /* d */\""]);
+    }
+
+    /// The quick test ahead of the EXISTS reader agrees with the tokeniser on
+    /// every statement whose first token is `EXISTS`, whatever whitespace or
+    /// comment stands ahead of it. It may also say yes where the tokeniser
+    /// reads something else, which the reader then sorts out.
+    #[test]
+    fn the_quick_test_for_exists_never_misses_one() {
+        let body = "(SELECT * FROM \"T\" WHERE pk = 1 AND v = 2)";
+        let mut first_is_exists = 0;
+        for lead in [
+            "",
+            " ",
+            "\t\r\n\u{c}",
+            "-- c\n",
+            "--\n",
+            "---\n",
+            "-- c\r\n  ",
+            "-- a\n-- b\n",
+            "/* c */",
+            "/* c */ ",
+            "/**/",
+            "/***/",
+            "/* a */ /* b */\n",
+            "/* -- */",
+            "-- /* \n",
+            "/* \u{e9} */ ",
+            "-- \u{e9}\n",
+            // Not whitespace to the tokeniser, so not a lead.
+            "\u{a0}",
+            "\u{2003}",
+            "#\n",
+            "/*/ ",
+            "/* never closed ",
+            "-- never ends ",
+            "- -\n",
+            "/ * c */",
+            "x ",
+            "(",
+        ] {
+            for word in [
+                "EXISTS",
+                "exists",
+                "Exists",
+                "EXIST",
+                "EXISTSX",
+                "\"EXISTS\"",
+            ] {
+                let input = format!("{lead}{word}{body}");
+                let tokenised = tokenize(&input)
+                    .ok()
+                    .and_then(|(tokens, _)| tokens.into_iter().next())
+                    .is_some_and(|first| is_keyword(&first, "EXISTS"));
+                if tokenised {
+                    first_is_exists += 1;
+                    assert!(may_begin_with_exists(&input), "{input:?}");
+                    assert!(
+                        matches!(
+                            parse_transaction_statement(&input),
+                            Ok(ParsedStatement {
+                                statement: Statement::Exists { .. },
+                                ..
+                            })
+                        ),
+                        "{input:?}"
+                    );
+                } else {
+                    assert!(
+                        !matches!(
+                            parse_transaction_statement(&input),
+                            Ok(ParsedStatement {
+                                statement: Statement::Exists { .. },
+                                ..
+                            })
+                        ),
+                        "{input:?}"
+                    );
+                }
+            }
+        }
+        // 17 leads the tokeniser reads as whitespace, 3 spellings of the word.
+        assert_eq!(first_is_exists, 51);
     }
 
     #[test]

@@ -1483,6 +1483,42 @@ fn a_failed_exists_statement_returns_no_item_with_all_old() {
     assert_eq!(target_v(&db), "0");
 }
 
+/// A comment ahead of an `EXISTS(SELECT ...)` is read as whitespace, as it is
+/// ahead of any other statement, so the check runs. DynamoDB reading `--` and
+/// `/* ... */` as whitespace was captured on other statements (eu-west-2,
+/// 2026-10-09); a comment ahead of an EXISTS in particular is not captured.
+#[test]
+fn an_exists_statement_runs_after_a_leading_comment() {
+    for lead in ["-- c\n", "/* c */ ", "  /* a */\n-- b\n\t"] {
+        let db = exists_fixture();
+        let check = |flag: &str| {
+            with_parameters(&format!("{lead}{EXISTS_CHECK}"), &["sentinel", "s1", flag])
+        };
+        transaction(
+            &db,
+            vec![
+                check("yes"),
+                with_parameters(TARGET_UPDATE, &["1", "target", "s1"]),
+            ],
+        )
+        .unwrap_or_else(|e| panic!("{lead:?}: {e:?}"));
+        assert_eq!(target_v(&db), "1", "{lead:?}");
+
+        let (message, _) = cancellation(
+            transaction(
+                &db,
+                vec![
+                    check("no"),
+                    with_parameters(TARGET_UPDATE, &["2", "target", "s1"]),
+                ],
+            )
+            .unwrap_err(),
+        );
+        assert_eq!(message, CHECK_FAILED, "{lead:?}");
+        assert_eq!(target_v(&db), "1", "{lead:?}");
+    }
+}
+
 /// An `EXISTS(SELECT ...)` naming the key and nothing more is refused, with
 /// the statement's index, and nothing beside it is written (captured
 /// eu-west-2, us-east-1, eu-west-1 and us-west-2, October 2026, on a table

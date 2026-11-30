@@ -105,8 +105,96 @@ pub struct DeleteAction {
 }
 
 impl UpdateExpr {
-    /// What DynamoDB charges a standalone `UpdateItem` for this statement when
-    /// it holds the request to the 400KB limit.
+    /// The figure a standalone `UpdateItem` is held to the 400KB limit by,
+    /// beside the size of the finished item.
+    ///
+    /// DynamoDB has been measured twice, and where the two measurements
+    /// overlap the later one found the earlier one's fixed costs gone. The
+    /// later one covered fewer forms, so a statement follows it only when
+    /// every clause is a form it measured, and otherwise keeps the earlier
+    /// charge whole:
+    ///
+    /// - 21 November 2026: `set_clauses_size`, for a statement of SET clauses
+    ///   alone, each writing a `:value` to an attribute, a list index of one
+    ///   or an attribute of a map, or `if_not_exists(name, :value)` to an
+    ///   attribute.
+    /// - 9 October 2026: `request_charge`, for a statement with an ADD, REMOVE
+    ///   or DELETE clause, arithmetic, `list_append`, parentheses, a path as
+    ///   the value, or a target more than one step deep.
+    ///
+    /// The fixed costs are probably gone from those forms too, but nobody has
+    /// measured them since, so they answer as they were last seen to.
+    pub fn size_held_to_limit(
+        &self,
+        tracker: &TrackedExpressionAttributes,
+    ) -> Result<usize, String> {
+        match self.set_clauses_size(tracker)? {
+            Some(size) => Ok(size),
+            None => self.request_charge(tracker),
+        }
+    }
+
+    /// The size of what this statement's SET clauses write, or `None` when a
+    /// clause is not one of the forms this was measured on.
+    ///
+    /// Each clause counts the name of the attribute it writes to, with a
+    /// `#name` placeholder counted as the name it stands for, plus the size of
+    /// the value it is given, once for each use:
+    ///
+    /// ```text
+    /// SET c = :v                        c + :v
+    /// SET c = if_not_exists(c, :v)      c + :v, though the item keeps its c
+    /// SET c = if_not_exists(z, :v)      c + :v: the path read is free
+    /// SET l[0] = :v, m.x = :v           l + :v + m + :v
+    /// ```
+    ///
+    /// Nothing else enters it: not the key, not a placeholder's own spelling,
+    /// not the item's other attributes and not a value used only in the
+    /// ConditionExpression. So a statement can be refused while the item it
+    /// would leave stays small.
+    ///
+    /// Captured against eu-west-2 on 21 November 2026 by bisection. The
+    /// statements measured were one plain SET, one and two `if_not_exists`
+    /// clauses, a plain SET beside an `if_not_exists`, and a plain SET through
+    /// a list index and through a map. Two or more plain clauses together
+    /// follow from those and were not measured as such.
+    fn set_clauses_size(
+        &self,
+        tracker: &TrackedExpressionAttributes,
+    ) -> Result<Option<usize>, String> {
+        if !(self.add_actions.is_empty()
+            && self.remove_actions.is_empty()
+            && self.delete_actions.is_empty())
+        {
+            return Ok(None);
+        }
+        let mut size = 0;
+        for action in &self.set_actions {
+            let (target, steps) = match action.path.as_slice() {
+                [target] => (target, 0),
+                [target, _] => (target, 1),
+                _ => return Ok(None),
+            };
+            let value = match &action.value {
+                SetValue::Operand(SetOperand::ValueRef(name)) => name,
+                SetValue::Operand(SetOperand::IfNotExists(read, fallback))
+                    if steps == 0 && read.len() == 1 =>
+                {
+                    match fallback.as_ref() {
+                        SetOperand::ValueRef(name) => name,
+                        _ => return Ok(None),
+                    }
+                }
+                _ => return Ok(None),
+            };
+            size += element_charge(target, tracker)? + tracker.resolve_value(value)?.size();
+        }
+        Ok(Some(size))
+    }
+
+    /// What DynamoDB charged a standalone `UpdateItem` for this statement on
+    /// 9 October 2026, which still stands for every form not measured since
+    /// (see `size_held_to_limit`).
     ///
     /// The charge comes from the request alone. Nothing the table already
     /// stores enters it: an attribute the statement leaves alone, the rest of a
@@ -141,7 +229,7 @@ impl UpdateExpr {
     /// and a `#name` placeholder is charged at the length of the name it stands
     /// for. Names and values must already be validated; one that does not
     /// resolve is an error.
-    pub fn request_charge(&self, tracker: &TrackedExpressionAttributes) -> Result<usize, String> {
+    fn request_charge(&self, tracker: &TrackedExpressionAttributes) -> Result<usize, String> {
         const STATEMENT: usize = 3;
         const WRITES_A_VALUE: usize = 19;
         const CLEARS: usize = 1;
@@ -167,7 +255,7 @@ impl UpdateExpr {
     }
 }
 
-/// The length a path element counts for in the request charge.
+/// The length a path element counts for under either measure.
 fn element_charge(
     element: &PathElement,
     tracker: &TrackedExpressionAttributes,
@@ -1663,9 +1751,104 @@ mod charge_tests {
             .unwrap_or_else(|e| panic!("charge {expr:?}: {e}"))
     }
 
+    /// The figure one statement is held to the limit by, from whichever
+    /// measurement covers it.
+    fn held(expr: &str) -> usize {
+        let names = Some(names());
+        let values = Some(values());
+        let tracker = TrackedExpressionAttributes::without_tracking(&names, &values);
+        parse(expr)
+            .unwrap_or_else(|e| panic!("parse {expr:?}: {e}"))
+            .size_held_to_limit(&tracker)
+            .unwrap_or_else(|e| panic!("size {expr:?}: {e}"))
+    }
+
+    /// The forms eu-west-2 was measured on, 21 November 2026: each figure is
+    /// the target attribute's name plus the value given, with none of the
+    /// fixed costs below. The ceilings themselves are replayed against the
+    /// engine in `tests/update_item_size_captures.rs`.
+    #[test]
+    fn a_statement_of_the_forms_measured_on_21_november_counts_names_and_values() {
+        let cases: &[(&str, usize)] = &[
+            ("SET b = :v1", 1 + 1),
+            ("SET c = if_not_exists(c, :s100)", 1 + 100),
+            (
+                "SET abcdefghij = if_not_exists(abcdefghij, :s100)",
+                10 + 100,
+            ),
+            // An alias counts as the name it stands for.
+            ("SET #t = if_not_exists(#t, :s100)", 10 + 100),
+            ("SET #e = :v10", 6 + 10),
+            // The path if_not_exists reads is free.
+            ("SET c = if_not_exists(abcdefghij, :s100)", 1 + 100),
+            // A value counts at every use, and the clauses add up.
+            (
+                "SET c = if_not_exists(c, :s100), d = if_not_exists(d, :s100)",
+                2 * (1 + 100),
+            ),
+            (
+                "SET c = if_not_exists(c, :s100), d = if_not_exists(d, :one)",
+                (1 + 100) + (1 + 2),
+            ),
+            (
+                "SET b = :v10, c = if_not_exists(c, :s100)",
+                (1 + 10) + (1 + 100),
+            ),
+            // One step into a list or a map counts the attribute's name alone.
+            ("SET l[0] = :v10", 1 + 10),
+            ("SET m.x = :v10", 1 + 10),
+            ("SET m.#e = :v10", 1 + 10),
+            // Plain clauses together, which follows from the rows above and
+            // was not measured as such.
+            ("SET b = :v1, c = :v1", 2 * (1 + 1)),
+        ];
+        for (expr, expected) in cases {
+            assert_eq!(held(expr), *expected, "{expr}");
+        }
+    }
+
+    /// A statement with any form the 21 November measurement left out keeps
+    /// the whole 9 October charge, the statement's three and each clause's
+    /// fixed cost included.
+    #[test]
+    fn any_other_statement_keeps_the_charge_captured_on_9_october() {
+        let cases: &[(&str, usize)] = &[
+            ("ADD n :one", 3 + 19 + 1 + 2),
+            ("REMOVE r", 3 + 1 + 1),
+            ("DELETE ss :v10", 3 + 1 + 2),
+            // One such clause sends the whole statement there.
+            ("SET b = :v1 REMOVE r", 3 + (19 + 1 + 1) + (1 + 1)),
+            ("SET b = :v1 ADD n :one", 3 + (19 + 1 + 1) + (19 + 1 + 2)),
+            ("SET b = :v1 DELETE ss :v10", 3 + (19 + 1 + 1) + (1 + 2)),
+            (
+                "SET b = :v1, n = n + :one",
+                3 + (19 + 1 + 1) + (19 + 1 + 34 + 16 + 2),
+            ),
+            ("SET n = :v1 - :v10", 3 + 19 + 1 + 37 + 1 + 10),
+            ("SET n = (n + :one)", 3 + 19 + 1 + 34 + 16 + 2),
+            ("SET c = big", 3 + 19 + 1 + 18),
+            ("SET l = list_append(l, :lst)", 3 + 19 + 1 + 37 + 16 + 14),
+            // A target more than one step deep.
+            ("SET m.a.x = :v10", 3 + 19 + 11 + 10),
+            ("SET l[0].x = :v10", 3 + 19 + 11 + 10),
+            // if_not_exists reading a nested path, or written through one.
+            ("SET c = if_not_exists(m.z, :v1)", 3 + 19 + 1 + 39 + 31 + 1),
+            (
+                "SET m.x = if_not_exists(m.x, :v1)",
+                3 + 19 + 6 + 39 + 31 + 1,
+            ),
+        ];
+        for (expr, expected) in cases {
+            assert_eq!(held(expr), *expected, "{expr}");
+            assert_eq!(charge(expr), *expected, "{expr}");
+        }
+    }
+
     /// Every form the UpdateExpression grammar allows, at the cost eu-west-2
     /// charged for it on 9 October 2026. Each figure is the whole statement:
-    /// three for the statement itself plus its clauses.
+    /// three for the statement itself plus its clauses. A statement made only
+    /// of the forms measured again on 21 November is no longer held to this
+    /// figure; the tests above say which.
     #[test]
     fn each_form_is_charged_at_its_captured_cost() {
         let cases: &[(&str, usize)] = &[

@@ -5013,10 +5013,10 @@ async fn execute_update<S: StorageBackend>(
         .map_err(|e| DynoxideError::InternalServerError(e.to_string()))?;
 
     // A PartiQL UPDATE is measured flat against the resulting item, the same as
-    // an INSERT, and unlike the standalone UpdateItem, which is also charged for
-    // what its request carries. Captured against eu-west-2: an update this
-    // surface accepts at 409,600 is refused by UpdateItem at the same key. Only
-    // the wording is shared with UpdateItem.
+    // an INSERT: eu-west-2 accepts one of exactly 409,600 (captured again on
+    // 2026-11-21). The standalone UpdateItem is also held to a figure worked
+    // out from its statement, which nothing captured applies here; the two
+    // share the finished-item limit and the wording.
     if crate::types::item_size(&item) > crate::types::MAX_ITEM_SIZE {
         return Err(DynoxideError::ValidationException(
             "Item size to update has exceeded the maximum allowed size".to_string(),

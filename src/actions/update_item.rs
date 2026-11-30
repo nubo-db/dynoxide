@@ -756,21 +756,23 @@ async fn execute_inner<S: StorageBackend>(
         &request.expression_attribute_values,
     );
 
-    // Hold the request to the 400KB limit before the item is read. DynamoDB
-    // charges a standalone update for what its request carries, worked out from
-    // the statement alone, so the charge needs nothing from the stored item and
-    // is refused ahead of the condition, a SET on a key attribute and anything
-    // else that only shows once the update is applied. Request validation above
-    // still answers first. Captured against eu-west-2 on 9 October 2026; see
-    // `UpdateExpr::request_charge` for the costs. The legacy AttributeUpdates
-    // parameter carries no charge of its own.
+    // Hold the statement to the 400KB limit before the item is read. DynamoDB
+    // sizes it from the request alone, so it needs nothing from the stored
+    // item and is refused ahead of the condition, a SET on a key attribute
+    // and anything else that only shows once the update is applied. Request
+    // validation above still answers first. The order was captured against
+    // eu-west-2 on 9 October 2026. The figure is what the SET clauses write
+    // for the forms measured again on 21 November 2026, and the 9 October
+    // charge for the rest; see `UpdateExpr::size_held_to_limit`. The legacy
+    // AttributeUpdates parameter has no such figure, only the finished
+    // item's.
     if let Some(ref update_expr) = request.update_expression {
         let parsed = crate::expressions::update::parse(update_expr)
             .map_err(DynoxideError::ValidationException)?;
-        let charge = parsed
-            .request_charge(&tracker)
+        let held = parsed
+            .size_held_to_limit(&tracker)
             .map_err(DynoxideError::ValidationException)?;
-        if charge > types::MAX_ITEM_SIZE {
+        if held > types::MAX_ITEM_SIZE {
             return Err(DynoxideError::ValidationException(
                 "Item size to update has exceeded the maximum allowed size".to_string(),
             ));
@@ -941,7 +943,7 @@ async fn execute_inner<S: StorageBackend>(
             helpers::validate_updated_index_keys(&old_item, &item, &meta)?;
 
             // The finished item is held to the limit, key and untouched
-            // attributes included, as well as what the SET clauses write,
+            // attributes included, as well as the statement's own figure,
             // checked before the transaction. Its entries in the table's local
             // secondary indexes count towards the same 400KB (captured on
             // DynamoDB in eu-west-2, 2026-11-29, for one ALL-projected index).

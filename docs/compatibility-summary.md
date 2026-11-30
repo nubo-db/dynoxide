@@ -566,7 +566,7 @@ Parameter placeholders (`?`) supported in all positions including nested list/ma
 | Empty set rejection | Enforced on all write paths |
 | Number precision (38 digits, ±1E+126 range) | Enforced on all write paths |
 | Set deduplication (SS/NS/BS) | Enforced on all write paths |
-| 400KB item size limit | Enforced. A standalone `UpdateItem` is also held to a charge worked out from its request, as DynamoDB holds it; `TransactWriteItems` updates and PartiQL `UPDATE` are measured by the finished item. `PutItem`, `BatchWriteItem` and `UpdateItem` count an item's local secondary index entries towards the limit; transactions and PartiQL writes do not |
+| 400KB item size limit | Enforced. A standalone `UpdateItem` is also held to a figure worked out from its statement: what its SET clauses write (each target attribute's name plus the value it is given) for the forms measured in eu-west-2 on 21 November 2026, and the charge captured on 9 October 2026 for a statement with ADD, REMOVE, DELETE, arithmetic, `list_append`, parentheses, a path as the value or a target more than one step deep, which nobody has measured since. `TransactWriteItems` updates and PartiQL `UPDATE` are measured by the finished item alone. `PutItem`, `BatchWriteItem` and `UpdateItem` count an item's local secondary index entries towards the limit; transactions and PartiQL writes do not |
 | Attribute name length (65,535 bytes) | Enforced on `PutItem` for top-level attribute names |
 | `ExpressionAttributeValues` total size (2 MB) | Enforced on `UpdateItem` |
 | Key value size (2,048 bytes for a partition key, 1,024 for a sort key) | Enforced for table keys and for the key attributes of global and local secondary indexes, on every write path |

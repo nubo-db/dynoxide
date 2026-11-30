@@ -1615,11 +1615,13 @@ async fn execute_update<S: StorageBackend>(
     // Reject an index key this update set to an invalid value (see helpers).
     helpers::validate_updated_index_keys(&before_item, &item, &meta)?;
 
-    // A transacted update is measured flat against the resulting item, unlike the
-    // standalone UpdateItem, which is also charged for what its request carries.
-    // The flat measure is what 30 regions applied on 2026-10-08. eu-west-2,
-    // eu-north-1 and ap-northeast-2 began charging a transacted update for its
-    // request up front that day, mid-rollout; this follows the majority.
+    // A transacted update is measured flat against the resulting item. The
+    // standalone UpdateItem is also held to a figure worked out from its
+    // statement, which nothing captured applies here. The flat measure is what 30
+    // regions applied on 2026-10-08, when eu-west-2, eu-north-1 and
+    // ap-northeast-2 had begun charging a transacted update for its request up
+    // front, and what eu-west-2 applied on 2026-11-21, storing a finished item
+    // of exactly 409,600.
     if types::item_size(&item) > types::MAX_ITEM_SIZE {
         return Err(DynoxideError::ValidationException(
             "Item size to update has exceeded the maximum allowed size".to_string(),

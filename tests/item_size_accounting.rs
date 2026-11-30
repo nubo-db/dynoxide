@@ -114,8 +114,7 @@ fn update_item_sizes_expanding_numbers_the_same_way() {
     // Built the other way round from the PutItem cases: a base item already near
     // the limit, then an update that adds numbers which expand on storage. The
     // update expression stays small, so this isolates the size measure from the
-    // separate 4KB expression limit. Sized to clear UpdateItem's own lower
-    // ceiling, which the tests below cover.
+    // separate 4KB expression limit.
     let db = make_db();
     let mut base = HashMap::new();
     base.insert("pk".to_string(), AttributeValue::S("k".to_string()));
@@ -167,65 +166,59 @@ fn set_blob(db: &Database, pk: &str, blob_len: usize) -> Result<(), String> {
 }
 
 #[test]
-fn update_item_is_measured_against_a_lower_ceiling_than_put_item() {
-    // Captured against eu-west-2. An update is not sized the way a put is: it
-    // is charged for what its request carries, three bytes for the statement
-    // plus nineteen, the target and the value for a SET. With a one-character
-    // key the resulting item may reach 409,581, where PutItem accepts 409,600.
+fn update_item_stores_a_finished_item_of_exactly_400kb_at_a_one_byte_key() {
+    // Measured against eu-west-2 on 21 November 2026: an update is held to the
+    // finished item, key included, and with a one-character key that item
+    // reaches 409,600 as PutItem's does. The capture of 9 October 2026 had it
+    // stop at 409,581, under a rule that left the key out and charged each
+    // clause a fixed cost. DynamoDB no longer answers that way.
     //
-    //   charge         = 3 + 19 + "b" (1) + blob
-    //   resulting item = pk (2 + 1) + "b" (1) + blob
+    //   finished item = pk (2 + 1) + "b" (1) + blob
     let db = make_db();
-    let ceiling = 409_581 - 4;
+    let ceiling = MAX_ITEM_SIZE - 4;
 
-    set_blob(&db, "k", ceiling).expect("at the ceiling");
-    let err = set_blob(&db, "k2", ceiling + 1).expect_err("one byte over");
+    set_blob(&db, "k", ceiling).expect("a finished item of exactly 409,600");
+    let err = set_blob(&db, "l", ceiling + 1).expect_err("one byte over");
     assert_eq!(
         err,
         "Item size to update has exceeded the maximum allowed size"
     );
-
-    // The same finished item is within reach of PutItem, which is the asymmetry
-    // the capture found: an item can be puttable and not updatable.
-    let mut item = HashMap::new();
-    item.insert("pk".to_string(), AttributeValue::S("k3".to_string()));
-    item.insert("b".to_string(), AttributeValue::S("x".repeat(ceiling + 1)));
-    db.put_item(PutItemRequest {
-        table_name: "Items".to_string(),
-        item,
-        ..Default::default()
-    })
-    .expect("PutItem accepts what UpdateItem refused");
 }
 
 #[test]
-fn each_update_action_adds_to_what_the_gate_measures() {
-    // A second SET costs nineteen plus its target and value, so the ceiling
-    // drops by twenty-one.
+fn the_set_clauses_of_an_update_add_together() {
+    // Measured against eu-west-2 on 21 November 2026. Beside the finished
+    // item, an update is held to what its SET clauses write: each target's
+    // name plus the value it is given. Both targets hold a value already, so
+    // `if_not_exists` keeps them, the item stays a few bytes long and the
+    // statement's own size is the limit found.
+    //
+    //   written = "c" (1) + blob + "d" (1) + the number 1 (2)
     let db = make_db();
-    let two_set_ceiling = 409_581 - 19 - 4 - 2; // second attribute is name + 1 byte
+    let ceiling = MAX_ITEM_SIZE - 4;
 
-    let run = |pk: &str, blob_len: usize| {
-        db.update_item(UpdateItemRequest {
-            table_name: "Items".to_string(),
-            key: HashMap::from([("pk".to_string(), AttributeValue::S(pk.to_string()))]),
-            update_expression: Some("SET #b = :v, #c = :w".to_string()),
-            expression_attribute_names: Some(HashMap::from([
-                ("#b".to_string(), "b".to_string()),
-                ("#c".to_string(), "c".to_string()),
-            ])),
-            expression_attribute_values: Some(HashMap::from([
-                (":v".to_string(), AttributeValue::S("x".repeat(blob_len))),
-                (":w".to_string(), AttributeValue::S("z".to_string())),
-            ])),
-            ..Default::default()
-        })
-        .map(|_| ())
-        .map_err(|e| e.to_string())
+    let run = |blob_len: usize| {
+        seed(
+            &db,
+            "k",
+            HashMap::from([
+                ("c".to_string(), AttributeValue::S("x".to_string())),
+                ("d".to_string(), AttributeValue::S("x".to_string())),
+            ]),
+        );
+        update(
+            &db,
+            "k",
+            "SET c = if_not_exists(c, :v), d = if_not_exists(d, :one)",
+            vec![
+                (":v", AttributeValue::S("x".repeat(blob_len))),
+                (":one", AttributeValue::N("1".to_string())),
+            ],
+        )
     };
 
-    run("k", two_set_ceiling).expect("at the two-action ceiling");
-    run("k2", two_set_ceiling + 1).expect_err("one byte over");
+    run(ceiling).expect("at the limit of what the clauses write");
+    assert_eq!(run(ceiling + 1).expect_err("one byte over"), UPDATE_REFUSAL);
 }
 
 #[test]
@@ -288,42 +281,59 @@ fn a_transacted_write_reports_an_oversized_item_the_way_dynamodb_does() {
 }
 
 #[test]
-fn a_transacted_update_is_not_charged_the_standalone_update_overhead() {
-    // The standalone UpdateItem is charged for what its request carries; a
-    // transacted one is measured flat against the resulting item. So an item
-    // that UpdateItem refuses goes through inside a transaction.
+fn a_transacted_update_is_measured_by_the_finished_item() {
+    // Captured against eu-west-2: an Update inside a transaction stores a
+    // finished item of exactly 409,600, as the standalone UpdateItem now does.
     let db = make_db();
-    let just_over_update_ceiling = 409_581 - 4 + 1;
-
-    set_blob(&db, "k", just_over_update_ceiling).expect_err("UpdateItem refuses it");
-
-    db.transact_write_items(TransactWriteItemsRequest {
-        transact_items: vec![TransactWriteItem {
-            update: Some(TransactUpdate {
-                table_name: "Items".to_string(),
-                key: HashMap::from([("pk".to_string(), AttributeValue::S("k".to_string()))]),
-                update_expression: "SET b = :v".to_string(),
-                expression_attribute_values: Some(HashMap::from([(
-                    ":v".to_string(),
-                    AttributeValue::S("x".repeat(just_over_update_ceiling)),
-                )])),
+    let transact = |pk: &str, expression: &str, value_len: usize| {
+        db.transact_write_items(TransactWriteItemsRequest {
+            transact_items: vec![TransactWriteItem {
+                update: Some(TransactUpdate {
+                    table_name: "Items".to_string(),
+                    key: HashMap::from([("pk".to_string(), AttributeValue::S(pk.to_string()))]),
+                    update_expression: expression.to_string(),
+                    expression_attribute_values: Some(HashMap::from([(
+                        ":v".to_string(),
+                        AttributeValue::S("x".repeat(value_len)),
+                    )])),
+                    ..Default::default()
+                }),
                 ..Default::default()
-            }),
+            }],
             ..Default::default()
-        }],
-        ..Default::default()
-    })
-    .expect("a transacted update accepts it");
+        })
+    };
+
+    // finished item = pk (2 + 1) + "b" (1) + blob
+    transact("k", "SET b = :v", MAX_ITEM_SIZE - 4).expect("a finished item of exactly 409,600");
+
+    // What the SET clauses write is a measure of the standalone UpdateItem.
+    // Nothing captured shows a transacted Update held to it, so it keeps the
+    // finished item as its only measure: a statement the standalone operation
+    // refuses for its size goes through here and leaves the item small.
+    seed(
+        &db,
+        "k2",
+        HashMap::from([("c".to_string(), AttributeValue::S("x".to_string()))]),
+    );
+    let statement = "SET c = if_not_exists(c, :v)";
+    let err = update(
+        &db,
+        "k2",
+        statement,
+        vec![(":v", AttributeValue::S("x".repeat(MAX_ITEM_SIZE)))],
+    )
+    .expect_err("UpdateItem refuses the statement");
+    assert_eq!(err, UPDATE_REFUSAL);
+    transact("k2", statement, MAX_ITEM_SIZE).expect("a transacted update is not held to it");
 }
 
 #[test]
 fn an_update_can_never_store_an_item_over_the_hard_limit() {
-    // An update is held both to its request charge and to the finished item's
-    // own size. The key never enters the charge, so past a 20-byte key the
-    // item's own size binds and the ceiling is flat at 400KB however long the
-    // key gets, which was measured out to 1024 bytes. Without the item check, a
-    // long key would let an over-limit item through and its size would then
-    // feed table statistics.
+    // An update is held to the finished item's own size, key included, so the
+    // ceiling is flat at 400KB however long the key gets, which was measured
+    // out to 1024 bytes. A long key must not let an over-limit item through,
+    // where its size would then feed table statistics.
     let db = Database::memory().unwrap();
     db.create_table(CreateTableRequest {
         table_name: "Big".to_string(),
@@ -363,11 +373,8 @@ fn an_update_can_never_store_an_item_over_the_hard_limit() {
     let big = stats.iter().find(|s| s.table_name == "Big").unwrap();
     assert_eq!(big.item_count, 0, "nothing over the limit was stored");
 
-    // The crossover, captured against eu-west-2: with a 20-byte key the finished
-    // item (22 bytes of key, then "b" and the blob) is exactly as large as the
-    // charge (3 + 19 + "b" + the blob), so the two checks meet and the ceiling
-    // lands on 400KB itself. Below this the charge binds; above it the item's
-    // own size does.
+    // A 20-byte key, captured against eu-west-2: the finished item (22 bytes
+    // of key, then "b" and the blob) reaches 400KB itself.
     let key = "k".repeat(20);
     let at_ceiling = MAX_ITEM_SIZE - 2 - 20 - 1;
     db.update_item(UpdateItemRequest {
@@ -458,9 +465,9 @@ fn the_partiql_write_paths_hold_the_item_size_limit() {
 #[test]
 fn a_partiql_update_is_measured_flat_like_an_insert() {
     // Captured against eu-west-2: a PartiQL UPDATE accepts a resulting item of
-    // 409,600, which the standalone UpdateItem refuses at the same key because
-    // it charges the request rather than the item. Of the write surfaces, only
-    // UpdateItem carries that rule.
+    // 409,600 and, as `the_partiql_write_paths_hold_the_item_size_limit` shows,
+    // refuses one byte more. Since 21 November 2026 the standalone UpdateItem
+    // stores the same item at the same key.
     let db = make_db();
     partiql(&db, "INSERT INTO \"Items\" VALUE {'pk': 'k'}".to_string()).unwrap();
 
@@ -473,7 +480,7 @@ fn a_partiql_update_is_measured_flat_like_an_insert() {
     )
     .expect("PartiQL UPDATE accepts an item at the flat limit");
 
-    set_blob(&db, "k2", MAX_ITEM_SIZE - 4).expect_err("UpdateItem refuses the same item");
+    set_blob(&db, "j", MAX_ITEM_SIZE - 4).expect("UpdateItem stores the same item");
 }
 
 /// Store `item` at key `pk`, replacing whatever was there.
@@ -513,34 +520,34 @@ fn update(
 const UPDATE_REFUSAL: &str = "Item size to update has exceeded the maximum allowed size";
 
 #[test]
-fn an_update_does_not_charge_an_attribute_it_leaves_alone() {
-    // Captured against eu-west-2 on 9 October 2026, and pinned by the Parity
-    // Suite: an untouched 10-byte attribute lifts the accepted finished item by
-    // its own 11 bytes, from 409,581 to 409,592, because the update is charged
-    // for what its request carries and the stored item never enters the charge.
+fn an_update_counts_an_attribute_it_leaves_alone() {
+    // Measured against eu-west-2 on 21 November 2026: an attribute the
+    // statement never names counts towards the finished item, which stops at
+    // 409,600 with it. The capture of 9 October 2026 had an untouched
+    // attribute lift the accepted item by its own size, when the stored item
+    // stayed out of the figure. DynamoDB no longer answers that way.
     //
-    //   charge   = 3 + SET (19 + "b" 1 + blob)
-    //   finished = pk (2 + 1) + "u" (1 + 10) + "b" (1) + blob
+    //   finished = pk (2 + 1) + "u" (1 + 999) + "b" (1) + blob
     let db = make_db();
-    let untouched = || HashMap::from([("u".to_string(), AttributeValue::S("y".repeat(10)))]);
-    let ceiling = 409_577;
+    let untouched = || HashMap::from([("u".to_string(), AttributeValue::S("y".repeat(999)))]);
+    let ceiling = MAX_ITEM_SIZE - 3 - 1000 - 1;
 
     seed(&db, "k", untouched());
-    set_blob(&db, "k", ceiling).expect("accepted at a finished item of 409,592");
+    set_blob(&db, "k", ceiling).expect("accepted at a finished item of 409,600");
     seed(&db, "k", untouched());
-    let err = set_blob(&db, "k", ceiling + 1).expect_err("one byte over the charge");
+    let err = set_blob(&db, "k", ceiling + 1).expect_err("one byte over");
     assert_eq!(err, UPDATE_REFUSAL);
 }
 
 #[test]
-fn a_set_through_a_list_index_costs_one_byte_more_than_a_plain_set() {
-    // Pinned by the Parity Suite and captured against eu-west-2: writing the
-    // same finished list through `d[0]` rather than as a whole costs one byte
-    // more, because the target `d[0]` charges 1 + 4 + 1 where `d` charges 1,
-    // and the value it writes is the bare string rather than the list around it.
+fn a_set_through_a_list_index_is_capped_at_the_same_finished_item() {
+    // Measured against eu-west-2 on 21 November 2026: writing the same
+    // finished list through `d[0]` rather than as a whole stops at the same
+    // 409,600-byte item. The capture of 9 October 2026 had the indexed form
+    // stop a byte sooner, when a target was charged for each element of its
+    // path. DynamoDB no longer answers that way.
     //
-    //   SET d = :whole   3 + 19 + 1 + list (3 + 1 + blob)
-    //   SET d[0] = :pad  3 + 19 + 6 + blob
+    //   finished = pk (2 + 1) + "d" (1) + list (3 + 1 + blob)
     let db = make_db();
     let one_element = || {
         HashMap::from([(
@@ -549,7 +556,7 @@ fn a_set_through_a_list_index_costs_one_byte_more_than_a_plain_set() {
         )])
     };
     let whole = |len: usize| AttributeValue::L(vec![AttributeValue::S("x".repeat(len))]);
-    let ceiling = 409_573;
+    let ceiling = MAX_ITEM_SIZE - 3 - 1 - 4;
 
     seed(&db, "k", one_element());
     update(&db, "k", "SET d = :whole", vec![(":whole", whole(ceiling))])
@@ -565,30 +572,31 @@ fn a_set_through_a_list_index_costs_one_byte_more_than_a_plain_set() {
     assert_eq!(err, UPDATE_REFUSAL);
 
     seed(&db, "k", one_element());
-    let err = update(
+    update(
         &db,
         "k",
         "SET d[0] = :pad",
         vec![(":pad", AttributeValue::S("x".repeat(ceiling)))],
     )
-    .expect_err("the list-index SET is refused where the plain SET is accepted");
-    assert_eq!(err, UPDATE_REFUSAL);
+    .expect("the list-index SET reaches the same ceiling");
     seed(&db, "k", one_element());
-    update(
+    let err = update(
         &db,
         "k",
         "SET d[0] = :pad",
-        vec![(":pad", AttributeValue::S("x".repeat(ceiling - 1)))],
+        vec![(":pad", AttributeValue::S("x".repeat(ceiling + 1)))],
     )
-    .expect("and accepted one byte lower");
+    .expect_err("and is refused one byte over");
+    assert_eq!(err, UPDATE_REFUSAL);
 }
 
 #[test]
-fn an_over_limit_charge_is_refused_before_the_condition_is_evaluated() {
-    // Captured against eu-west-2 on 9 October 2026: an update whose request
-    // charge is over the limit is refused for its size whether its condition
-    // would fail, would pass, or is absent. The charge needs nothing from the
-    // stored item, so it is checked before the item is read.
+fn an_over_limit_statement_is_refused_before_the_condition_is_evaluated() {
+    // Captured against eu-west-2 on 9 October 2026, and still the answer on
+    // 21 November 2026: an update whose SET clauses write more than the limit
+    // is refused for its size whether its condition would fail, would pass, or
+    // is absent. The figure needs nothing from the stored item, so it is
+    // checked before the item is read.
     let db = make_db();
     let huge = || AttributeValue::S("h".repeat(409_700));
     for condition in [
@@ -619,14 +627,17 @@ fn an_over_limit_charge_is_refused_before_the_condition_is_evaluated() {
 }
 
 #[test]
-fn the_charge_is_checked_after_request_validation_and_before_the_update_applies() {
-    // Captured against eu-west-2 on 9 October 2026, pairing an over-limit
-    // charge with one other problem. Request validation still answers first:
-    // unused and undefined names and values, a missing table, a key that does
-    // not match the schema, a malformed or undefined condition, and an invalid
-    // ReturnValues. The charge answers ahead of everything that happens once the
-    // update is under way: a SET on a key attribute, a path or type the stored
-    // item cannot take, and a condition that fails.
+fn the_statement_is_sized_after_request_validation_and_before_the_update_applies() {
+    // Captured against eu-west-2 on 9 October 2026, pairing a statement over
+    // the limit with one other problem. The measure has changed since for
+    // most of these forms and the pairings were not sent again; every
+    // statement here is over the limit under either measure. Request validation
+    // still answers first: unused and undefined names and values, a missing
+    // table, a key that does not match the schema, a malformed or undefined
+    // condition, and an invalid ReturnValues. The size answers ahead of
+    // everything that happens once the update is under way: a SET on a key
+    // attribute, a path or type the stored item cannot take, and a condition
+    // that fails.
     let db = make_db();
     let huge = || AttributeValue::S("h".repeat(409_700));
     let base = |expression: &str| UpdateItemRequest {
@@ -723,7 +734,7 @@ fn the_charge_is_checked_after_request_validation_and_before_the_update_applies(
             "Member must satisfy enum value set: [ALL_OLD, UPDATED_OLD, ALL_NEW, UPDATE_NEW, NONE]",
         ),
     ];
-    let charge_first: Vec<(&str, UpdateItemRequest)> = vec![
+    let size_first: Vec<(&str, UpdateItemRequest)> = vec![
         (
             "SET on the key attribute",
             with_value(base("SET pk = :k, c = :v"), ":k", small()),
@@ -771,12 +782,12 @@ fn the_charge_is_checked_after_request_validation_and_before_the_update_applies(
             "{what}: request validation should answer first, got: {err}"
         );
     }
-    for (what, request) in charge_first {
+    for (what, request) in size_first {
         reseed();
         let err = db.update_item(request).expect_err(what).to_string();
         assert_eq!(
             err, UPDATE_REFUSAL,
-            "{what}: the charge should answer first"
+            "{what}: the statement's size should answer first"
         );
     }
 }

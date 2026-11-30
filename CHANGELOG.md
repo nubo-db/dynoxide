@@ -945,6 +945,21 @@ The next crate release is `dynoxide-rs` 5.0.0.
   exceeded the maximum allowed size`. It is now `ResourceNotFoundException`,
   as in eu-west-2 on 29 November 2026. BatchWriteItem still reports the size
   first, as DynamoDB does.
+- **UpdateItem sizes a plain SET the way DynamoDB now does.** An UpdateItem
+  was held to a charge worked out from its statement: three bytes, nineteen
+  for each SET clause and more for each function, with the key left out. So
+  `SET b = :v` at a one-byte key stopped at a finished item of 409,581 bytes.
+  On 21 November 2026 eu-west-2 stored that item at 409,600, key included,
+  and held the statement only to what its SET clauses write: each target
+  attribute's name plus the value it is given, counted at every use. Dynoxide
+  now answers that way for a statement made only of the forms measured that
+  day: SET clauses writing a value to an attribute, a list index of one or an
+  attribute of a map, and `if_not_exists` given a value and written to an
+  attribute. A
+  statement with an ADD, REMOVE or DELETE clause, arithmetic, `list_append`,
+  parentheses, a path as the value or a deeper target keeps the charge
+  captured on 9 October 2026, because nothing has measured those forms since.
+  The fixed costs have probably gone from them too.
 
 - **A list index in an UpdateExpression may have whitespace inside its
   brackets.** `SET l[ 1 ] = :v` was a syntax error and is now read as

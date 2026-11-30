@@ -383,9 +383,10 @@ The next crate release is `dynoxide-rs` 5.0.0.
 - **A SearchVectors comparison that gets one of those two messages is
   reported after the table and the index are looked up.** Both messages name
   something only the index holds, so a search that would get one now reports
-  another fault first if it has one: a missing table or index, an index still
-  being built, a search vector of the wrong dimension, an unused expression
-  value, or a nested or repeated `=` condition. It used to get the generic
+  another fault first if it has one. That covers a missing table or index, an
+  index still being built, a search vector of the wrong dimension, an unused
+  or undefined expression name or value, a nested or repeated `=` condition,
+  and a faulty `ProjectionExpression`. It used to get the generic
   comparator message whatever else was wrong with it. This order is inferred
   from what the messages need, not captured: no capture pairs one of these
   comparisons with a second fault. A comparison that keeps the generic

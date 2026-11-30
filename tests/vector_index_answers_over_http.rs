@@ -4,7 +4,8 @@
 //!
 //! The comparator messages were captured in every DynamoDB region that
 //! answered on 21 November 2026, and the rest in eu-west-2 on 29 November
-//! 2026.
+//! 2026. The one exception is what a search with a comparison answers on a
+//! missing table, which is inferred and says so on its test.
 
 #![cfg(feature = "http-server")]
 

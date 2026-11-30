@@ -69,9 +69,10 @@ has each of these in full.
 - **Index creation** goes through the same states as on AWS, but not in
   anything like AWS's time.
 - **`VectorSearchRequestBytes`** is Dynoxide's own figure, not AWS's. The two
-  agree that a search returning one small entry reports the 1,024-byte floor
-  and that returning more entries reports more. Above the floor they differ.
-  AWS's figure also rises when a `ProjectionExpression` returns the vector
+  agree that a search returning one small entry reports the 1,024-byte floor.
+  AWS reported more for 25 results than for one, and Dynoxide does too once the
+  entries returned pass 1,024 bytes in total. Above the floor the two figures
+  differ. AWS's also rises when a `ProjectionExpression` returns the vector
   attribute, and Dynoxide's doesn't.
 
 [Four things about vector search that will never match AWS](compatibility-summary.md#four-things-about-vector-search-that-will-never-match-aws)

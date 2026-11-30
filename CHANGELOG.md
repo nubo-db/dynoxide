@@ -7,6 +7,74 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+The first writable open by this release moves a database to schema version
+13, which 1.3.0 to 1.8.x refuse: see the first entry under Behaviour changes.
+The crate moves to `dynoxide-rs` 5.0.0: see Breaking (Rust API).
+
+### Behaviour changes
+
+- **Table and index names that differ only in case are accepted and kept
+  apart.** CreateTable `users` beside an existing `Users` now makes a second
+  table with items of its own, as DynamoDB does, where 1.8.1 refused it with
+  `ResourceInUseException`. GSIs, LSIs and vector indexes whose names differ
+  only in case, such as `byG` and `BYG`, can sit on one table, whether created
+  together in CreateTable or one at a time through UpdateTable, and each holds
+  its own entries. Index names are compared exactly, so a Query naming `byg`
+  on a table with only `byG` is refused with `The table does not have the
+  specified index: byg`. Captured against eu-west-2 on 29 November 2026.
+  Table names matching one of Dynoxide's own tables (`_tables`, `_config`,
+  `_stream_records`) in any case, and names starting `sqlite_`, are valid
+  DynamoDB names, and Dynoxide no longer refuses them either.
+  ([#366](https://github.com/nubo-db/dynoxide/issues/366))
+
+  Each table and index created from this release is stored in an SQLite table
+  whose name is built from its DynamoDB name (`t::` followed by the name in
+  hex), and `_tables` records it. Tables and indexes created by earlier
+  releases keep the SQLite names they have, so a large file needs no copying
+  on upgrade.
+
+- **Database files move to schema version 13 on their first writable open.**
+  1.3.0 to 1.8.x refuse a file once this release has opened it, and leave it
+  as it is. 1.2.x and earlier don't check the version, so they must not open
+  it. A healthy file gains two columns in `_tables` and nothing else. A file
+  with a table that a CreateTable before 1.8.1 left listed without a table of
+  its own gets new, empty tables for it: the items written to it back then
+  went into the table whose name it collided with, and stay there, because
+  they can't be told apart from that table's own. Two indexes whose names
+  differ only in case and shared one SQLite table before 1.8.1 are each
+  rebuilt from the base table. A read-only open of a healthy file reads it as
+  it is; a read-only open of a damaged one is refused until the file has been
+  opened writable once. [installation.md](docs/installation.md#upgrading-to-190)
+  has the upgrade steps.
+
+### Changed
+
+#### Breaking (Rust API)
+
+The next crate release is `dynoxide-rs` 5.0.0.
+
+- Every `StorageBackend` method that reads or writes a data or index table
+  takes a `DataTable` or `IndexTable` (from the new `storage_backend::names`
+  module, also re-exported from `storage_backend`) in place of a table name and
+  index name. The matching `Storage` methods and `sql_builders` functions
+  change the same way. Get the names from
+  `TableMetadata::data_table()` and `TableMetadata::index_table()`.
+- `IndexWriteOp`'s variants carry `index: IndexTable<'static>` in place of
+  `table_name` and `index_name`.
+- `StorageBackend` gains `sqlite_table_names`, `add_physical_name_columns`,
+  `set_physical_names` and `reload_metadata_columns`, and loses
+  `table_name_taken`. The trait is sealed, so only Dynoxide's own backends
+  implement it.
+- `TableMetadata` gains the `physical_name` and `index_tables` fields and is
+  now `#[non_exhaustive]`, so a column added later is not a breaking change.
+  Code outside the crate can no longer build one with a struct literal; read
+  it with `Storage::get_table_metadata`.
+- `sql_builders::escape_table_name` and `sql_builders::TABLE_NAME_TAKEN` are
+  removed, and `sql_builders::SCHEMA_VERSION` is 13.
+- `BackendError` gains `MissingTable`, returned when a data or index table a
+  request was about to use isn't there. `BackendError` is
+  `#[non_exhaustive]`, so this alone breaks nothing.
+
 ### Fixed
 
 - **`export_env()` in the Python package also sets

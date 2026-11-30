@@ -173,3 +173,133 @@ fn a_callers_filter_expression_keeps_its_size_limit() {
         "Invalid FilterExpression: Expression size has exceeded the maximum allowed size;"
     );
 }
+
+/// The `sk` of each item a Scan and a Query of partition `p` return through
+/// the same legacy filter, checked to be the same for both.
+fn legacy_filtered(db: &Database, filter: Value) -> Vec<String> {
+    let sort_keys = |items: Option<Vec<dynoxide::Item>>| {
+        let mut keys: Vec<String> = items
+            .unwrap_or_default()
+            .iter()
+            .map(|item| {
+                serde_json::to_value(&item["sk"]).unwrap()["S"]
+                    .as_str()
+                    .unwrap()
+                    .to_string()
+            })
+            .collect();
+        keys.sort();
+        keys
+    };
+    let scan = db
+        .scan(request(json!({"TableName": "Tbl", "ScanFilter": filter})))
+        .unwrap();
+    let query = db
+        .query(request(json!({
+            "TableName": "Tbl",
+            "KeyConditions": {
+                "pk": {"ComparisonOperator": "EQ", "AttributeValueList": [{"S": "p"}]}
+            },
+            "QueryFilter": filter
+        })))
+        .unwrap();
+    let scanned = sort_keys(scan.items);
+    assert_eq!(sort_keys(query.items), scanned, "{filter}");
+    scanned
+}
+
+#[test]
+fn not_contains_does_not_match_an_item_without_the_attribute() {
+    // Captured for a ScanFilter on DynamoDB in eu-west-2, 2026-11-29; the
+    // QueryFilter is read by the same rule. Dynoxide matched the item that
+    // lacks the attribute, as `NOT contains()` in an expression does.
+    let db = db();
+    db.put_item(request(json!({
+        "TableName": "Tbl", "Item": {"pk": {"S": "p"}, "sk": {"S": "bare"}}
+    })))
+    .unwrap();
+    let on_tag = |operator: &str, value: &str| json!({"tag": {"ComparisonOperator": operator, "AttributeValueList": [{"S": value}]}});
+
+    // `t1` contains "1", the other four tags don't, and `bare` has no tag.
+    assert_eq!(
+        legacy_filtered(&db, on_tag("NOT_CONTAINS", "1")),
+        ["0", "2", "3", "4"]
+    );
+    assert_eq!(legacy_filtered(&db, on_tag("NOT_CONTAINS", "t")), [""; 0]);
+    assert_eq!(legacy_filtered(&db, on_tag("CONTAINS", "1")), ["1"]);
+    // NE goes the other way: the missing attribute is not equal to anything.
+    assert_eq!(
+        legacy_filtered(&db, on_tag("NE", "t1")),
+        ["0", "2", "3", "4", "bare"]
+    );
+    // Joined to another condition by OR, it still only speaks for itself.
+    let either = db
+        .scan(request(json!({
+            "TableName": "Tbl",
+            "Select": "COUNT",
+            "ConditionalOperator": "OR",
+            "ScanFilter": {
+                "tag": {"ComparisonOperator": "NOT_CONTAINS", "AttributeValueList": [{"S": "t"}]},
+                "sk": {"ComparisonOperator": "EQ", "AttributeValueList": [{"S": "bare"}]}
+            }
+        })))
+        .unwrap();
+    assert_eq!(either.count, 1);
+
+    // The expression keeps its own meaning.
+    let expression = db
+        .scan(request(json!({
+            "TableName": "Tbl",
+            "FilterExpression": "NOT contains(tag, :v)",
+            "ExpressionAttributeValues": {":v": {"S": "t"}}
+        })))
+        .unwrap();
+    assert_eq!(expression.count, 1);
+}
+
+const REVERSED_BETWEEN: &str = "One or more parameter values were invalid: The BETWEEN condition \
+    was provided a range where the lower bound is greater than the upper bound";
+
+#[test]
+fn a_legacy_filter_between_with_reversed_bounds_is_refused() {
+    // Captured for a ScanFilter with binary bounds on DynamoDB in eu-west-2,
+    // 2026-11-29; strings, numbers and the QueryFilter are read by the same
+    // rule. Dynoxide ran the filter, which matched nothing.
+    let db = db();
+    for (lower, upper) in [
+        (json!({"B": "gA=="}), json!({"B": "AQ=="})),
+        (json!({"S": "t3"}), json!({"S": "t1"})),
+        (json!({"N": "10"}), json!({"N": "9.5"})),
+    ] {
+        let filter = json!({
+            "tag": {"ComparisonOperator": "BETWEEN", "AttributeValueList": [lower, upper]}
+        });
+        let scan = db
+            .scan(request(json!({"TableName": "Tbl", "ScanFilter": filter})))
+            .unwrap_err();
+        assert_eq!(scan.to_string(), REVERSED_BETWEEN, "{filter}");
+        let query = db
+            .query(request(json!({
+                "TableName": "Tbl",
+                "KeyConditions": {
+                    "pk": {"ComparisonOperator": "EQ", "AttributeValueList": [{"S": "p"}]}
+                },
+                "QueryFilter": filter
+            })))
+            .unwrap_err();
+        assert_eq!(query.to_string(), REVERSED_BETWEEN, "{filter}");
+    }
+}
+
+#[test]
+fn a_legacy_filter_between_with_ordered_or_equal_bounds_runs() {
+    let db = db();
+    let between = |lower: &str, upper: &str| {
+        json!({"tag": {
+            "ComparisonOperator": "BETWEEN",
+            "AttributeValueList": [{"S": lower}, {"S": upper}]
+        }})
+    };
+    assert_eq!(legacy_filtered(&db, between("t1", "t3")), ["1", "2", "3"]);
+    assert_eq!(legacy_filtered(&db, between("t2", "t2")), ["2"]);
+}

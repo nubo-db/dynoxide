@@ -2131,6 +2131,23 @@ pub fn convert_filter_conditions(
             &mut val_idx,
             &mut values,
         )?;
+        // Bounds the wrong way round are refused. Dynoxide ran the filter,
+        // which then matched nothing (captured for a ScanFilter on DynamoDB
+        // in eu-west-2, 2026-11-29).
+        if op == "BETWEEN"
+            && let Some([lower, upper]) = cond.attribute_value_list.as_deref()
+            && crate::expressions::condition::compare_values(
+                lower,
+                &crate::expressions::condition::CompOp::Gt,
+                upper,
+            )
+        {
+            return Err(DynoxideError::ValidationException(
+                "One or more parameter values were invalid: The BETWEEN condition was provided \
+                 a range where the lower bound is greater than the upper bound"
+                    .to_string(),
+            ));
+        }
         parts.push(legacy_condition_text(op, &name_ref, &refs));
     }
 
@@ -2206,7 +2223,13 @@ fn legacy_condition_text(op: &str, name: &str, refs: &[String]) -> String {
         "BETWEEN" => format!("{name} BETWEEN {} AND {}", refs[0], refs[1]),
         "BEGINS_WITH" => format!("begins_with({name}, {})", refs[0]),
         "CONTAINS" => format!("contains({name}, {})", refs[0]),
-        "NOT_CONTAINS" => format!("NOT contains({name}, {})", refs[0]),
+        // An item without the attribute does not match, unlike
+        // `NOT contains(...)` written as an expression, which holds for it
+        // (captured for a ScanFilter on DynamoDB in eu-west-2, 2026-11-29).
+        "NOT_CONTAINS" => format!(
+            "(attribute_exists({name}) AND NOT contains({name}, {}))",
+            refs[0]
+        ),
         // IN, the only operator left.
         _ => format!("{name} IN ({})", refs.join(", ")),
     }

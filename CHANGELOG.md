@@ -1874,13 +1874,17 @@ The next crate release is `dynoxide-rs` 5.0.0.
     [STANDARD, STANDARD_INFREQUENT_ACCESS].` It used to answer with the `1
     validation error detected` message for an enum, which UpdateTable still
     gives: DynamoDB's answer there wasn't captured.
-  - A request with no `BillingMode` and no `ProvisionedThroughput` that also
-    has a fault in its key schema or indexes answers `One or more parameter
-    values were invalid: ReadCapacityUnits and WriteCapacityUnits must both be
-    specified when BillingMode is PROVISIONED`. It used to report the later
-    fault, such as `Invalid KeySchema: Some index key attribute have no
-    definition`. Dynoxide still creates the table when the missing throughput
-    is the request's only fault, which DynamoDB refuses.
+  - A request with no `BillingMode` and no `ProvisionedThroughput` that is
+    refused for a fault checked after the throughput answers `One or more
+    parameter values were invalid: ReadCapacityUnits and WriteCapacityUnits
+    must both be specified when BillingMode is PROVISIONED`. It used to report
+    the later fault. The capture was of a key schema naming an undefined
+    attribute, which used to answer `Invalid KeySchema: Some index key
+    attribute have no definition`. The same now holds for a fault in the
+    indexes, the count of attribute definitions or the stream specification,
+    which are checked after the throughput when `BillingMode` is
+    `PROVISIONED` too. Dynoxide still creates the table when the missing
+    throughput is the request's only fault, which DynamoDB refuses.
 - **`TableClassSummary` carries `LastUpdateDateTime` after a class change.**
   DescribeTable gave `TableClass` alone. Once UpdateTable has changed the
   class it gives the time of the last change as well, as eu-west-2 did on 29

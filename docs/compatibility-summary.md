@@ -75,9 +75,9 @@ Conformance fixes ship as patch releases (minor releases up to 1.8.0), so behavi
   `ResourceNotFoundException` naming the index and the table. The Update used
   to answer `ValidationException`. Three `ValidationException` messages are
   reworded: CreateTable's for a table class DynamoDB doesn't have, CreateTable's
-  for a request with no billing mode, no throughput and a fault in its keys or
-  indexes, which now reports the missing throughput, and UpdateTimeToLive's for
-  a second attribute.
+  for a request with no billing mode, no throughput and a fault checked after
+  the throughput, such as a key the definitions don't have, which now reports
+  the missing throughput, and UpdateTimeToLive's for a second attribute.
 - **Answers change shape.** DeleteTable's `TableDescription` has no
   `GlobalSecondaryIndexes` member.
 - **New: strict timing, off by default.** With `--strict-timing`,

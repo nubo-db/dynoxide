@@ -430,6 +430,10 @@ async fn a_fault_in_a_value_is_reported_ahead_of_a_key_that_breaks_a_newer_rule(
                       have the value of true";
     let empty_set = "ExpressionAttributeValues contains invalid value: One or more parameter \
                      values were invalid: An string set  may not be empty for key :e";
+    // UpdateItem words an empty set without the map or the key (captured in
+    // eu-west-2 and us-west-2, 2026-11-29, for a value its expression uses).
+    let update_empty_set = "One or more parameter values were invalid: An string set  may not \
+                            be empty";
     let cases = [
         (
             None,
@@ -462,6 +466,11 @@ async fn a_fault_in_a_value_is_reported_ahead_of_a_key_that_breaks_a_newer_rule(
     for operation in ["PutItem", "UpdateItem", "DeleteItem", "Scan", "Query"] {
         for (names, values, message) in &cases {
             let body = with_maps(operation, names.as_ref(), Some(values));
+            let message = if operation == "UpdateItem" && message == empty_set {
+                update_empty_set
+            } else {
+                message.as_str()
+            };
             for _ in 0..REPEATS {
                 let (status, answer) = send(&url, operation, &body).await;
                 assert_eq!(status, 400, "{operation} {body}: {answer}");

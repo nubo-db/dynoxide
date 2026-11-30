@@ -2420,12 +2420,20 @@ impl Storage {
         self.change_streams(|| {
             let (sql, params) = sql_builders::stream_tags(table_name, label);
             use rusqlite::OptionalExtension;
-            let stored: Option<Option<String>> = self
+            let stored: Option<Option<String>> = match self
                 .conn
                 .query_row(&sql, rusqlite::params_from_iter(params.iter()), |row| {
                     row.get(0)
                 })
-                .optional()?;
+                .optional()
+            {
+                Ok(stored) => stored,
+                // A file below schema version 14 opened read-only has no
+                // stream history, and so no stream to tag, as `read_streams`
+                // answers for it.
+                Err(e) if is_stream_history_missing(&e) => None,
+                Err(e) => return Err(e.into()),
+            };
             let Some(stored) = stored else {
                 return Ok(false);
             };

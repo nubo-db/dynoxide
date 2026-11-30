@@ -921,10 +921,77 @@ fn a_read_only_file_from_before_the_stream_history_is_refused_only_when_it_has_a
             db.describe_stream(serde_json::from_value(request).unwrap()),
             Err(DynoxideError::ResourceNotFoundException(_))
         ));
+
+        // Its table has no stream to tag: TagResource answers as
+        // ListTagsOfResource does, and UntagResource as it does for a
+        // stream the table hasn't had.
+        let arn = "arn:aws:dynamodb:dynoxide:000000000000:table/Plain/stream/1";
+        let listed = db
+            .list_tags_of_resource(serde_json::from_value(json!({"ResourceArn": arn})).unwrap())
+            .unwrap_err();
+        let tagged = tag(&db, arn, "k").unwrap_err();
+        assert!(
+            matches!(tagged, DynoxideError::ResourceNotFoundException(_)),
+            "{tagged:?}"
+        );
+        assert_eq!(tagged.to_string(), listed.to_string());
+        let request = json!({"ResourceArn": arn, "TagKeys": ["k"]});
+        match db.untag_resource(serde_json::from_value(request).unwrap()) {
+            Err(DynoxideError::ResourceNotFoundException(message)) => {
+                assert_eq!(message, "Requested resource not found")
+            }
+            other => panic!("{other:?}"),
+        }
     }
     assert_eq!(std::fs::read(&path).unwrap(), before);
     tidy_read_only(&path);
     assert!(!history_exists(&path));
+}
+
+/// A stream that was disabled before the upgrade is a stream to record as
+/// much as an enabled one, so a read-only file whose only stream is disabled
+/// is refused too, rather than opened with that stream missing.
+#[cfg(unix)]
+#[test]
+fn a_read_only_file_from_before_the_stream_history_whose_only_stream_is_disabled_is_refused() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = temp_path(&dir);
+    {
+        let db = Database::new(&path).unwrap();
+        create(&db, "Off", Some("KEYS_ONLY"));
+        put(&db, "Off", "x0");
+        create(&db, "Plain", None);
+    }
+    as_a_file_from_before_stream_history(
+        &path,
+        "UPDATE _tables SET stream_enabled = 0 WHERE table_name = 'Off';",
+    );
+    assert_eq!(
+        count(
+            &path,
+            "SELECT count(*) FROM _tables WHERE COALESCE(stream_enabled, 0) = 1"
+        ),
+        0
+    );
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444)).unwrap();
+    let before = std::fs::read(&path).unwrap();
+
+    let message = match Database::new(&path) {
+        Ok(_) => panic!("a read-only file with a disabled stream to record opened"),
+        Err(e) => e.to_string(),
+    };
+    assert!(message.contains("open it once"), "{message}");
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    tidy_read_only(&path);
+    assert!(!history_exists(&path));
+
+    // Opened writable, the stream is there, disabled, with its record.
+    let db = Database::new(&path).unwrap();
+    let arn = stream_arns(&db, "Off").remove(0);
+    assert_eq!(state(&db, &arn).0, "DISABLED");
+    assert_eq!(read(&db, &arn), (keys(&["x0"]), true));
 }
 
 #[cfg(unix)]

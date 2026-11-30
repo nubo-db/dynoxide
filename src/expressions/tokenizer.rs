@@ -309,11 +309,33 @@ fn is_name_byte(b: u8) -> bool {
 pub struct TokenStream {
     tokens: Vec<(Token, TokenSpan)>,
     pos: usize,
+    /// Whether a condition's operand may stand in parentheses. See
+    /// [`TokenStream::without_parenthesised_operands`].
+    parenthesised_operands: bool,
 }
 
 impl TokenStream {
     pub fn new(tokens: Vec<(Token, TokenSpan)>) -> Self {
-        Self { tokens, pos: 0 }
+        Self {
+            tokens,
+            pos: 0,
+            parenthesised_operands: true,
+        }
+    }
+
+    /// Have the condition grammar read `(` only as the start of a
+    /// parenthesised condition, never as the start of an operand, so that
+    /// `pk = (:v)` stops on its `(`. A KeyConditionExpression is read this
+    /// way: an operand in parentheses was captured in a FilterExpression
+    /// only, and a key condition holding one keeps the syntax error it had.
+    pub fn without_parenthesised_operands(mut self) -> Self {
+        self.parenthesised_operands = false;
+        self
+    }
+
+    /// Whether an operand may stand in parentheses.
+    pub fn takes_parenthesised_operands(&self) -> bool {
+        self.parenthesised_operands
     }
 
     pub fn peek(&self) -> Option<&Token> {

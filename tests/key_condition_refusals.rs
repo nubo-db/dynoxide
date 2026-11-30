@@ -174,6 +174,9 @@ fn a_reserved_word_is_reported_with_the_prefix_and_ahead_of_a_nested_path() {
     }
 }
 
+/// Dynoxide already answered this way before the messages above were matched
+/// to DynamoDB's. The test is kept so that matching them doesn't move it: a
+/// reserved word and `size()` are both looked for in the same text.
 #[test]
 fn a_condition_on_a_nested_attribute_is_refused() {
     let db = db();
@@ -202,6 +205,10 @@ fn a_condition_on_a_nested_attribute_is_refused() {
     }
 }
 
+/// Dynoxide already answered this way before the messages above were matched
+/// to DynamoDB's. The test is kept so that matching them doesn't move it: a
+/// key condition is read with the expression grammar first, and text that
+/// breaks it is reported as that.
 #[test]
 fn a_key_condition_that_breaks_the_grammar_is_a_syntax_error() {
     let db = db();
@@ -215,6 +222,95 @@ fn a_key_condition_that_breaks_the_grammar_is_a_syntax_error() {
         assert_eq!(
             refusal(&db, "Tbl", expr, json!({":p": {"S": "p"}}), json!(null)),
             format!("Invalid KeyConditionExpression: {detail}"),
+            "{expr}"
+        );
+    }
+}
+
+/// Not captured. A FilterExpression's operand may stand in parentheses, which
+/// DynamoDB showed for `(size(s)) = :n` on a Scan. Nobody asked it the same of
+/// a key condition, so these are answered as they were before that was
+/// learnt: as text the grammar doesn't read, stopping at the parenthesis.
+#[test]
+fn an_operand_in_parentheses_is_a_syntax_error_in_a_key_condition() {
+    let db = db();
+    for (expr, detail) in [
+        ("pk = (:p)", r#"Syntax error; token: "(", near: "= (:p""#),
+        ("(pk) = :p", r#"Syntax error; token: ")", near: "pk) =""#),
+        (
+            "pk = :p AND sk = (:s)",
+            r#"Syntax error; token: "(", near: "= (:s""#,
+        ),
+        (
+            "pk = :p AND (sk) = :s",
+            r#"Syntax error; token: ")", near: "sk) =""#,
+        ),
+        (
+            "pk = :p AND sk BETWEEN (:p) AND (:s)",
+            r#"Syntax error; token: "(", near: "BETWEEN (:p""#,
+        ),
+        (
+            "pk = :p AND begins_with((sk), :s)",
+            r#"Syntax error; token: "(", near: "((sk""#,
+        ),
+    ] {
+        assert_eq!(
+            refusal(&db, "Tbl", expr, p_and_s(), json!(null)),
+            format!("Invalid KeyConditionExpression: {detail}"),
+            "{expr}"
+        );
+    }
+    // A whole condition in parentheses is read, as it always was.
+    for expr in ["(pk = :p) AND sk = :s", "pk = :p AND (sk = :s)"] {
+        let query = db
+            .query(request(json!({
+                "TableName": "Tbl",
+                "KeyConditionExpression": expr,
+                "ExpressionAttributeValues": p_and_s()
+            })))
+            .unwrap();
+        assert_eq!(query.count, 1, "{expr}");
+    }
+}
+
+/// Not captured: DynamoDB was asked about each of these faults alone. Where an
+/// expression holds two, the one met first reading left to right is reported,
+/// which is where Dynoxide's key condition parser stopped before its messages
+/// were matched to DynamoDB's.
+#[test]
+fn the_first_of_two_faults_in_a_key_condition_is_the_one_reported() {
+    let db = db();
+    let undefined = "Invalid KeyConditionExpression: An expression attribute name used in the \
+                     document path is not defined; attribute name: #u";
+    let invalid = "Invalid KeyConditionExpression: Invalid operator used in KeyConditionExpression";
+    let nested = "Invalid KeyConditionExpression: KeyConditionExpressions cannot contain nested \
+                  operations";
+    let reserved = "Invalid KeyConditionExpression: Attribute name is a reserved keyword; \
+                    reserved keyword: data";
+    let n = || json!({":p": {"S": "p"}, ":s": {"S": "s"}, ":n": {"N": "1"}});
+    for (expr, message) in [
+        // A name nobody defined, then an operator a key condition can't use.
+        ("pk = :p AND #u <> :s", undefined),
+        ("#u = :p OR sk = :s", undefined),
+        // The other way round.
+        ("pk = :p AND sk <> #u", invalid),
+        // An operator, then `size()`; and `size()`, then an operator.
+        ("pk = :p AND sk <> :s AND size(zz) = :n", invalid),
+        ("size(pk) = :n OR pk = :p", nested),
+        // A reserved word on either side of them.
+        ("data = :p AND sk <> :s", reserved),
+        ("pk = :p AND sk <> data", invalid),
+        ("pk = :p AND sk < size(data)", nested),
+    ] {
+        let values = match expr {
+            e if e.contains(":n") && e.contains(":s") => n(),
+            e if e.contains(":n") => json!({":p": {"S": "p"}, ":n": {"N": "1"}}),
+            e if e.contains(":s") => p_and_s(),
+            _ => json!({":p": {"S": "p"}}),
+        };
+        assert_eq!(
+            refusal(&db, "Tbl", expr, values, json!(null)),
+            message,
             "{expr}"
         );
     }

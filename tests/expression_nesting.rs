@@ -486,9 +486,11 @@ fn a_key_condition_nested_at_any_depth_is_answered() {
                 "(".repeat(4096),
                 "Invalid KeyConditionExpression: Syntax error; token: \"<EOF>\", near: \"(\"",
             ),
+            // A key condition's operand doesn't stand in parentheses, so
+            // the first one is where the text stops being read.
             (
                 format!("pk = {}", "(".repeat(4091)),
-                "Invalid KeyConditionExpression: Syntax error; token: \"<EOF>\", near: \"(\"",
+                "Invalid KeyConditionExpression: Syntax error; token: \"(\", near: \"= ((\"",
             ),
             (
                 "NOT ".repeat(1024),
@@ -502,8 +504,14 @@ fn a_key_condition_nested_at_any_depth_is_answered() {
                 format!("{}pk = :v{}", "NOT(".repeat(817), ")".repeat(817)),
                 "Invalid KeyConditionExpression: Invalid operator used in KeyConditionExpression",
             ),
+            // The first thing in the text that a key condition may not hold
+            // is the one named.
             (
                 format!("{}size(pk) = :v", "NOT ".repeat(1020)),
+                "Invalid KeyConditionExpression: Invalid operator used in KeyConditionExpression",
+            ),
+            (
+                format!("size(pk) = :v AND {}pk = :v", "NOT ".repeat(1017)),
                 "Invalid KeyConditionExpression: KeyConditionExpressions cannot contain nested operations",
             ),
         ] {

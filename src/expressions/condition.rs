@@ -3,7 +3,7 @@
 //! Both use identical syntax: comparisons, functions, BETWEEN, IN, AND/OR/NOT.
 
 use crate::expressions::tokenizer::{
-    Token, TokenStream, check_redundant_parens, tokenize, tokenizer_syntax_error,
+    Token, TokenSpan, TokenStream, check_redundant_parens, tokenize, tokenizer_syntax_error,
 };
 use crate::expressions::{
     PathElement, TrackedExpressionAttributes, resolve_path, resolve_path_elements,
@@ -255,100 +255,81 @@ pub(crate) fn parse_text(expr: &str, generated: bool) -> Result<ConditionExpr, S
 /// apply, so its parser asks here when it fails:
 ///
 /// - text that breaks the grammar is its `Syntax error; token: ..., near:
-///   ...`, an unknown function name, or a reserved word used as a name, which
-///   comes ahead of the rule on nested attributes (`data.foo = :v`);
-/// - `size()` anywhere is a nested operation;
-/// - OR, NOT, `<>`, IN and every function but `begins_with` are operators a
-///   key condition cannot use.
+///   ...` or an unknown function name, wherever in the text it is;
+/// - otherwise the first thing in the text, reading left to right, that a key
+///   condition may not hold: a reserved word used as a name, which comes
+///   ahead of the rule on nested attributes (`data.foo = :v`); `size()`,
+///   which is a nested operation; or one of OR, NOT, `<>`, IN and the
+///   functions other than `begins_with`, which are operators a key condition
+///   cannot use.
 ///
 /// The reserved word, `size(pk) = :n`, `sk <> :s`, OR, `attribute_type` and
-/// `contains` were captured on DynamoDB in eu-west-2, 2026-11-29; NOT, IN and
-/// the two existence functions are inferred from those.
+/// `contains` were captured on DynamoDB in eu-west-2, 2026-11-29, each as the
+/// only fault in its expression. NOT, IN and the two existence functions are
+/// inferred from those. So is the order when an expression holds more than
+/// one of them: the first in the text is the one the key condition's own
+/// parser stopped on before these messages were DynamoDB's, and that is kept.
+///
+/// The grammar is applied without operands in parentheses (see
+/// [`TokenStream::without_parenthesised_operands`]).
 pub(crate) fn key_condition_fault(expr: &str) -> Option<String> {
-    fn operands(term: &ConditionExpr) -> Vec<&Operand> {
-        match term {
-            ConditionExpr::Comparison { left, right, .. } => vec![left, right],
-            ConditionExpr::Between { operand, lo, hi } => vec![operand, lo, hi],
-            ConditionExpr::In { operand, values } => {
-                std::iter::once(operand).chain(values).collect()
+    /// What the token at `at` is, if a key condition may not hold it.
+    fn fault_at(tokens: &[(Token, TokenSpan)], at: usize) -> Option<&'static str> {
+        const NESTED_OPERATION: &str = "KeyConditionExpressions cannot contain nested operations";
+        const OTHER_OPERATOR: &str = "Invalid operator used in KeyConditionExpression";
+        match &tokens[at].0 {
+            Token::Ne | Token::Or | Token::Not | Token::In => Some(OTHER_OPERATOR),
+            Token::Identifier(name) if matches!(tokens.get(at + 1), Some((Token::LParen, _))) => {
+                match name.as_str() {
+                    "size" => Some(NESTED_OPERATION),
+                    "begins_with" => None,
+                    _ => Some(OTHER_OPERATOR),
+                }
             }
-            ConditionExpr::AttributeType(_, operand) => vec![operand],
-            ConditionExpr::BeginsWith(a, b) | ConditionExpr::Contains(a, b) => vec![a, b],
-            ConditionExpr::AttributeExists(_)
-            | ConditionExpr::AttributeNotExists(_)
-            | ConditionExpr::And(..)
-            | ConditionExpr::Or(..)
-            | ConditionExpr::Not(_) => vec![],
-        }
-    }
-    fn is_other_operator(node: &ConditionExpr) -> bool {
-        match node {
-            ConditionExpr::Comparison { op, .. } => *op == CompOp::Ne,
-            ConditionExpr::Between { .. }
-            | ConditionExpr::BeginsWith(..)
-            | ConditionExpr::And(..) => false,
-            ConditionExpr::Or(..)
-            | ConditionExpr::Not(_)
-            | ConditionExpr::In { .. }
-            | ConditionExpr::AttributeExists(_)
-            | ConditionExpr::AttributeNotExists(_)
-            | ConditionExpr::AttributeType(..)
-            | ConditionExpr::Contains(..) => true,
+            _ => None,
         }
     }
 
-    let parsed = match tokenize(expr) {
-        Ok(tokens) => parse_tokens(expr, tokens),
-        Err(e) => Err(tokenizer_syntax_error(expr, &e)),
+    let tokens = match tokenize(expr) {
+        Ok(tokens) => tokens,
+        Err(e) => return Some(tokenizer_syntax_error(expr, &e)),
     };
-    match parsed {
-        Err(e) => Some(e).filter(|e| {
-            e.starts_with("Syntax error; ")
-                || e.starts_with("Invalid function name;")
-                || e.starts_with("Attribute name is a reserved keyword;")
-        }),
+    let first_fault_before = |end: usize| {
+        (0..end.min(tokens.len()))
+            .find_map(|at| fault_at(&tokens, at))
+            .map(str::to_string)
+    };
+    let mut stream = TokenStream::new(tokens.clone()).without_parenthesised_operands();
+    match parse_stream(expr, &mut stream) {
         Ok(parsed) => {
-            // No limit has been applied to this text, so the tree is walked
-            // through a list and taken apart the same way.
-            let mut nested_operation = false;
-            let mut other_operator = false;
-            let mut pending = vec![&parsed];
-            while let Some(node) = pending.pop() {
-                nested_operation |= operands(node)
-                    .iter()
-                    .any(|operand| matches!(operand, Operand::Size(_)));
-                other_operator |= is_other_operator(node);
-                match node {
-                    ConditionExpr::And(a, b) | ConditionExpr::Or(a, b) => {
-                        pending.push(a);
-                        pending.push(b);
-                    }
-                    ConditionExpr::Not(inner) => pending.push(inner),
-                    _ => {}
-                }
-            }
+            // No limit has been applied to this text, so the tree is taken
+            // apart through a list.
             dismantle(parsed);
-            if nested_operation {
-                Some("KeyConditionExpressions cannot contain nested operations".to_string())
-            } else if other_operator {
-                Some("Invalid operator used in KeyConditionExpression".to_string())
-            } else {
-                None
-            }
+            first_fault_before(tokens.len())
         }
+        Err(e) if e.starts_with("Syntax error; ") || e.starts_with("Invalid function name;") => {
+            Some(e)
+        }
+        // The stream is left on the reserved word.
+        Err(e) if e.starts_with("Attribute name is a reserved keyword;") => {
+            first_fault_before(stream.pos()).or(Some(e))
+        }
+        Err(_) => None,
     }
 }
 
-fn parse_tokens(
-    expr: &str,
-    tokens: Vec<(Token, crate::expressions::tokenizer::TokenSpan)>,
-) -> Result<ConditionExpr, String> {
-    let mut stream = TokenStream::new(tokens);
+fn parse_tokens(expr: &str, tokens: Vec<(Token, TokenSpan)>) -> Result<ConditionExpr, String> {
+    parse_stream(expr, &mut TokenStream::new(tokens))
+}
+
+/// Read the whole of `stream` as one condition. On a failure the stream is
+/// left on the token that caused it.
+fn parse_stream(expr: &str, stream: &mut TokenStream) -> Result<ConditionExpr, String> {
     // Every grammar failure below leaves the stream on the token it stopped at
     // and says "Expected ..."; that becomes DynamoDB's token and near window.
     // Other failures (reserved words, unknown functions) pass through as they
     // are.
-    let result = parse_condition(&mut stream).map_err(|e| {
+    let result = parse_condition(stream).map_err(|e| {
         if e.starts_with("Expected ") {
             stream.syntax_error(expr)
         } else {
@@ -845,6 +826,9 @@ fn parse_path_argument(stream: &mut TokenStream) -> Result<Vec<PathElement>, Str
 /// parentheses are counted here and closed by [`expect_close_parens`], so a
 /// long run of them costs no stack.
 fn skip_open_parens(stream: &mut TokenStream) -> usize {
+    if !stream.takes_parenthesised_operands() {
+        return 0;
+    }
     let mut parens = 0;
     while matches!(stream.peek(), Some(Token::LParen)) {
         stream.next();
@@ -872,12 +856,14 @@ fn parse_operand(stream: &mut TokenStream) -> Result<Operand, String> {
 /// An operand with no parentheses around it.
 fn parse_bare_operand(stream: &mut TokenStream) -> Result<Operand, String> {
     // size() is the one function that stands as an operand. Its name is
-    // matched as written, like every function's: `Size(a)` is not it.
+    // matched as written, like every function's: `Size(a)` is not it. The
+    // word with no argument list after it, in any case, is a syntax error at
+    // the token that follows, as it was before function names were matched
+    // as written: what DynamoDB says of `size = :n` was not captured.
     if let Some(Token::Identifier(name)) = stream.peek()
         && name.eq_ignore_ascii_case("size")
-        && matches!(stream.peek_at(1), Some(Token::LParen))
     {
-        if name != "size" {
+        if name != "size" && matches!(stream.peek_at(1), Some(Token::LParen)) {
             return Err(format!("Invalid function name; function: {name}"));
         }
         stream.next();

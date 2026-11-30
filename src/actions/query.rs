@@ -1407,13 +1407,23 @@ fn missing_key_condition() -> DynoxideError {
 /// `size()`, an invalid operator for OR, `<>` and the other functions. Size
 /// and redundant-parenthesis errors come first and keep their wording, as does
 /// every other failure of the key condition's own rules.
+///
+/// A `#name` or `:value` the request doesn't define, met before anything a
+/// key condition may not hold, is still the fault reported (`pk = :p AND #u
+/// <> :s` names `#u`). Each of those messages was captured as the only fault
+/// in its expression, so nothing says which DynamoDB reports of the two.
 fn key_condition_error(expr: &str, err: String) -> String {
     if err.contains("Expression size has exceeded") || err.contains("redundant parentheses") {
         return err;
     }
+    let grammar = |fault: &str| {
+        fault.starts_with("Syntax error; ") || fault.starts_with("Invalid function name;")
+    };
     match expressions::condition::key_condition_fault(expr) {
-        Some(fault) => format!("Invalid KeyConditionExpression: {fault}"),
-        None => err,
+        Some(fault) if grammar(&fault) || !err.contains(" is not defined; attribute ") => {
+            format!("Invalid KeyConditionExpression: {fault}")
+        }
+        _ => err,
     }
 }
 

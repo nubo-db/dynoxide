@@ -578,6 +578,37 @@ fn a_function_name_in_another_case_is_not_that_function() {
     }
 }
 
+/// Not captured: DynamoDB was asked about `Size(tag)`, not about the word on
+/// its own. Dynoxide read `size` in any case as the start of the function and
+/// reported whatever followed where the `(` should be, and that answer is
+/// kept.
+#[test]
+fn size_with_no_argument_list_is_a_syntax_error_at_what_follows() {
+    let db = db();
+    let one = json!({":n": {"N": "1"}});
+    for (expr, detail) in [
+        (
+            "size = :n",
+            r#"Syntax error; token: "=", near: "size = :n""#,
+        ),
+        (
+            "Size = :n",
+            r#"Syntax error; token: "=", near: "Size = :n""#,
+        ),
+        (
+            "SIZE <> :n",
+            r#"Syntax error; token: "<>", near: "SIZE <> :n""#,
+        ),
+        (":n = size", r#"Syntax error; token: "<EOF>", near: "size""#),
+        (
+            "size IN (:n)",
+            r#"Syntax error; token: "IN", near: "size IN (""#,
+        ),
+    ] {
+        assert_refused_everywhere(&db, expr, &json!(null), &one, detail);
+    }
+}
+
 #[test]
 fn an_operand_may_stand_in_parentheses() {
     // `(size(tag)) = :n` was a syntax error at the second `)`. The forms

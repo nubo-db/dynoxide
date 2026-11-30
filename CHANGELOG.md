@@ -1509,6 +1509,12 @@ The next crate release is `dynoxide-rs` 5.0.0.
 - `actions::TableClassSummary` gains a public `last_update_date_time` field,
   `None` until UpdateTable changes the table's class. Code that builds one
   with a struct literal needs to set it or add `..Default::default()`.
+- Not breaking to compile, but a change for code that reads it:
+  `DeleteTableResponse::table_description` comes back with `key_schema` and
+  `attribute_definitions` empty and with `creation_date_time`,
+  `global_secondary_indexes`, `local_secondary_indexes` and `vector_indexes`
+  `None`, to match what the serialised answer leaves out. Read those from
+  `describe_table` before deleting.
 - Not breaking, but new: `StorageBackend` gains `get_table_setting_changes`
   and `set_table_setting_changes`, and `Storage` has methods of the same
   names. They read and write when a table's settings last changed, as one
@@ -1857,10 +1863,29 @@ The next crate release is `dynoxide-rs` 5.0.0.
   switch, which wasn't sent. Nor was the third request with a delete of the
   table's last vector index beside the switch: it was refused on 12 August,
   and now gets the new message.
-- **DeleteTable's answer leaves out the table's global secondary indexes.**
-  It listed them, each still `ACTIVE`, beside a `TableStatus` of `DELETING`.
-  `TableDescription` now has no `GlobalSecondaryIndexes` member, as eu-west-2
-  answered on 29 November 2026. The rest of the description is unchanged.
+- **DeleteTable's answer carries the members DynamoDB's does.** It described
+  the deleted table almost as DescribeTable would, with its indexes each still
+  `ACTIVE` beside a `TableStatus` of `DELETING`. `TableDescription` now has no
+  `AttributeDefinitions`, `KeySchema`, `CreationDateTime`,
+  `GlobalSecondaryIndexes`, `LocalSecondaryIndexes` or `VectorIndexes` member.
+  For an on-demand table that leaves `TableName`, `TableId`, `TableArn`,
+  `TableStatus`, `ItemCount` and `TableSizeBytes` (both 0),
+  `ProvisionedThroughput`, `BillingModeSummary`, `TableThroughputModeSummary`
+  and `DeletionProtectionEnabled`. That is what DynamoDB answered for an
+  on-demand table with a global and a local secondary index in eu-west-2 and
+  us-east-1 on 9 October 2026 and for one with a vector index as well in
+  eu-west-2, and what eu-west-2 answered about the global secondary indexes
+  on 29 November 2026. Leaving the six members out for every other table is
+  an extension of those captures. What DynamoDB answers for a provisioned
+  table, and whether it keeps the stream, encryption, table class and
+  on-demand throughput members, wasn't captured: those are answered as
+  before.
+- **A DeleteTable that fails part way leaves the table whole.** The table's
+  SQLite tables were dropped one statement at a time and its metadata row
+  deleted afterwards, so a failure in between left a table that was still
+  listed with its data gone. The drops and the deletes are now one
+  transaction, and a failure at any step leaves the table as it was, with its
+  data and indexes.
 - **UpdateTimeToLive names the attribute time to live is already on.**
   Enabling it on a second attribute answered `TimeToLive is already enabled
   with a different attribute name`. It now answers `TimeToLive is active on a
@@ -1890,14 +1915,34 @@ The next crate release is `dynoxide-rs` 5.0.0.
   class it gives the time of the last change as well, as eu-west-2 did on 29
   November 2026. A table still in the class it was created with has no
   `LastUpdateDateTime`.
-- **DescribeTable keeps `BillingModeSummary` after UpdateTable switches the
-  billing mode.** A table switched to `PROVISIONED` was described with no
-  summary, and one switched back to `PAY_PER_REQUEST` with no
-  `LastUpdateToPayPerRequestDateTime`. The first is now described with a
-  `BillingModeSummary` of `PROVISIONED`, and the second with the time of the
-  switch, as eu-west-2 answered on 29 November 2026. Tables that have never
-  been switched are described as before: no summary on a provisioned table,
-  and no time on an on-demand one. `TableThroughputModeSummary` is unchanged.
+- **A table's billing summaries carry the time it became on-demand, and
+  `BillingModeSummary` survives a switch to `PROVISIONED`.** An on-demand
+  table was described with the mode alone in `BillingModeSummary` and
+  `TableThroughputModeSummary`, and a table switched to `PROVISIONED` with no
+  `BillingModeSummary`.
+  - An on-demand table now carries `LastUpdateToPayPerRequestDateTime` in
+    both summaries. For a table created on demand it equals
+    `CreationDateTime`, as eu-west-2 and us-east-1 answered on 9 October 2026
+    and eu-west-2 on 29 November 2026. For a table UpdateTable switched to on
+    demand it is the time of the switch, as eu-west-2 answered in
+    `BillingModeSummary` on 29 November 2026. The same time in
+    `TableThroughputModeSummary` after a switch is by inference. DescribeTable,
+    UpdateTable and DeleteTable carry it. CreateTable's own answer, which
+    describes the table as `CREATING`, has the mode without the time, as
+    before.
+  - A table switched to `PROVISIONED` is described with a `BillingModeSummary`
+    of `PROVISIONED`, as eu-west-2 answered on 29 November 2026. Whether that
+    summary keeps the time of an earlier switch to on demand, and what
+    `TableThroughputModeSummary` says of such a table, weren't captured: the
+    summary has no time and `TableThroughputModeSummary` is left out, as
+    before.
+  - A table that has been provisioned since it was created still has no
+    `BillingModeSummary`.
+
+  The time of a switch is stored in the database. A table with no stored
+  switch reports its creation time, which is every table an earlier release
+  created, including one that release switched to on demand later.
+
 - **An `EXISTS(SELECT ...)` statement works in ExecuteTransaction.** Every one
   was refused with `EXISTS can only be used in ExecuteTransaction write
   requests.` A statement such as `EXISTS(SELECT * FROM "t" WHERE pk = ? AND sk

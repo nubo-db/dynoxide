@@ -79,7 +79,14 @@ Conformance fixes ship as patch releases (minor releases up to 1.8.0), so behavi
   the throughput, such as a key the definitions don't have, which now reports
   the missing throughput, and UpdateTimeToLive's for a second attribute.
 - **Answers change shape.** DeleteTable's `TableDescription` has no
-  `GlobalSecondaryIndexes` member.
+  `AttributeDefinitions`, `KeySchema`, `CreationDateTime`,
+  `GlobalSecondaryIndexes`, `LocalSecondaryIndexes` or `VectorIndexes` member.
+  An on-demand table's `BillingModeSummary` and `TableThroughputModeSummary`
+  carry `LastUpdateToPayPerRequestDateTime`, equal to `CreationDateTime` until
+  UpdateTable switches the table to on demand, and a table switched to
+  `PROVISIONED` keeps a `BillingModeSummary`. Code that compares a whole
+  summary to `{"BillingMode": "PAY_PER_REQUEST"}` needs to compare the mode
+  instead.
 - **New: strict timing, off by default.** With `--strict-timing`,
   `DYNOXIDE_STRICT_TIMING=1` or `Database::with_strict_timing(true)`, tables
   and indexes pass through DynamoDB's `CREATING`, `UPDATING` and `DELETING`

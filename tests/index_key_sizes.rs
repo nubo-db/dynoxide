@@ -1121,3 +1121,28 @@ fn a_conditions_operand_rule_is_reported_ahead_of_an_oversized_index_key() {
     assert_eq!(answers.len(), 4);
     assert_eq!(stored(&db, "op"), None);
 }
+
+/// Not captured: a transaction with a Put over the index key limit and a
+/// Delete whose key does not fit the table. The key mismatch cancelled the
+/// transaction before the limit was enforced, with every other action's
+/// reason `None`, and it still does: the oversized Put is one of those
+/// others. Nothing is written.
+#[test]
+fn a_key_that_does_not_fit_cancels_a_transaction_ahead_of_an_oversized_index_key() {
+    let db = make_db();
+    let outcome = db.transact_write_items(from(json!({"TransactItems": [
+        {"Put": {"TableName": TABLE, "Item": item("big", 2049)}},
+        {"Delete": {"TableName": TABLE, "Key": {"pk": {"S": "other"}}}}
+    ]})));
+    match outcome {
+        Err(DynoxideError::TransactionCanceledException(message, reasons)) => {
+            assert!(message.ends_with("[None, ValidationError]"), "{message}");
+            assert_eq!(
+                reasons[1].message.as_deref(),
+                Some("The provided key element does not match the schema")
+            );
+        }
+        other => panic!("expected a cancellation, got {other:?}"),
+    }
+    assert_eq!(stored(&db, "big"), None);
+}

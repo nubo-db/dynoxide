@@ -66,10 +66,15 @@ pub enum BackendError {
 
     /// The SQLite table a data or index method was given isn't there: the
     /// DynamoDB table it was resolved from has been deleted, or deleted and
-    /// created again, since its metadata was read, as another process sharing
-    /// the file can do. Carries the SQLite table's name. Surfaces as
-    /// `ResourceNotFoundException` through `From<BackendError> for
-    /// DynoxideError`.
+    /// created again under other names, since its metadata was read, as
+    /// another process sharing the file can do. Carries the SQLite table's
+    /// name. Surfaces as `ResourceNotFoundException` through
+    /// `From<BackendError> for DynoxideError`.
+    ///
+    /// A metadata row read before such a change doesn't always miss. A table
+    /// created from 1.9.0 and created again is stored under the same names,
+    /// so a request through the old row reaches the new table, as a request
+    /// through any old row did before 1.9.0.
     #[error("backend: no such table: {0}")]
     MissingTable(String),
 

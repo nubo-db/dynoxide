@@ -48,8 +48,11 @@ impl Storage {
     /// [`dyno_to_backend`], forgetting every cached metadata row when a data
     /// or index table isn't there. The table was resolved from a cached row
     /// that another process has since made stale, by deleting the table or
-    /// deleting and creating it again, so the next request reads the row
-    /// afresh.
+    /// deleting it and creating it again under other names, so the next
+    /// request reads the row afresh. A stale row that names tables still
+    /// there, such as those of a table created from 1.9.0 and created again
+    /// under the same names, reaches them instead and isn't caught here;
+    /// DeleteTable and UpdateTable read the row again before they change it.
     fn backend_error(&self, err: DynoxideError) -> BackendError {
         self.sqlite_error(match err {
             DynoxideError::SqliteError(e) => error::from_rusqlite(e),

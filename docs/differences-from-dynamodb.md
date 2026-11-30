@@ -72,8 +72,9 @@ has each of these in full.
   agree that a search returning one small entry reports the 1,024-byte floor.
   AWS reported more for 25 results than for one, and Dynoxide does too once the
   entries returned pass 1,024 bytes in total. Above the floor the two figures
-  differ. AWS's also rises when a `ProjectionExpression` returns the vector
-  attribute, and Dynoxide's doesn't.
+  differ. In the one search where it was checked, AWS also reported more when
+  a `ProjectionExpression` returned the vector attribute than when it returned
+  the key alone. Dynoxide reports the same for both.
 
 [Four things about vector search that will never match AWS](compatibility-summary.md#four-things-about-vector-search-that-will-never-match-aws)
 has the detail.

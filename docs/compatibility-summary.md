@@ -469,10 +469,19 @@ DynamoDB reports for that `Scan` has not been captured. A `Scan` of an LSI that
 fetches from the table, because it names an attribute the index does not carry or
 asks for `Select: ALL_ATTRIBUTES`, reports both arms as the PartiQL read does.
 
-One read-side gap remains, and it is not specific to indexes: a PartiQL read with
-no key condition is charged on the rows it returns, where DynamoDB charges a flat
-figure for the scan regardless of how many rows it evaluated. An unqualified base
-table scan diverges by the same margin as an index one.
+A PartiQL `SELECT` whose partition key value can't be the key, such as `pk = true`
+on a string key beside a sort-key range written as two comparisons, names no
+partition. It is read and charged as a scan of the whole table: at least half a
+read unit for each partition DynamoDB keeps the table in, which is four for an
+on-demand table and `ceil(RCU / 3000 + WCU / 1000)` for a provisioned one, so 2
+units on a small on-demand table and 4 with `ConsistentRead`.
+
+One read-side gap remains, and it is not specific to indexes: `Scan`, and a
+PartiQL read with no key condition, are charged on the rows they read alone,
+without that per-partition minimum. A small on-demand table costs 0.5 to scan
+here and 2 on DynamoDB. A sort-key range written as two comparisons beside a
+partition key that can be the key is a scan on DynamoDB too, and is read and
+charged by key here.
 
 ---
 
@@ -487,7 +496,7 @@ Supports `SELECT`, `INSERT`, `UPDATE`, `DELETE` with full WHERE clause support:
 - **Logical:** `AND`, `OR`, `NOT`, parenthesised grouping up to 64 levels deep. `AND` binds tighter than `OR`, and a `NOT` over a group is applied by De Morgan, so `NOT (a=1 OR b=2)` selects what `a<>1 AND b<>2` does. The clause is flattened to an OR of ANDs to plan its reads, and evaluated as a tree whenever flattening it would pass Dynoxide's planner budget, so no clause DynamoDB accepts is refused for its size (40 pairs of `(a = 1 OR a = 2)` run, as they do on eu-west-2). A partition key equality beside such a clause still reads only that partition
 - **Projections:** Nested dot-notation paths
 - **Aggregates:** Not supported, matching DynamoDB: a `COUNT(...)` projection is rejected with DynamoDB's `Unexpected path component` message carrying the token's position (captured against eu-west-2)
-- **Pagination:** `LIMIT` and `NextToken` on `SELECT`. `LIMIT` bounds the rows evaluated, as it does on Query and Scan, so a filtered page can come back short or empty and still carry a token. The statement must stay identical character for character across pages, and so must the parameters, though `Limit` may change; a token replayed with any difference is rejected with DynamoDB's `NextToken does not match request` message, and one that cannot be decoded at all with `Invalid NextToken` (both captured against eu-west-2). A statement with a list or map parameter is never resumed, even with the same parameter sent again (captured against eu-west-2 and us-east-1)
+- **Pagination:** the request's `Limit` and `NextToken` on `SELECT`; a `LIMIT` clause in the statement is refused, as DynamoDB refuses it. `Limit` bounds the rows evaluated, as it does on Query and Scan, so a filtered page can come back short or empty and still carry a token. The statement must stay identical character for character across pages, and so must the parameters, though `Limit` may change; a token replayed with any difference is rejected with DynamoDB's `NextToken does not match request` message, and one that cannot be decoded at all with `Invalid NextToken` (both captured against eu-west-2). A statement with a list or map parameter is never resumed, even with the same parameter sent again (captured against eu-west-2 and us-east-1)
 - **Literals:** Set literals (`<< >>`), negative numbers, escaped quotes
 - **Mutations:** `INSERT` (with IF NOT EXISTS, rejects duplicates), `UPDATE` (SET with expressions, REMOVE, supports `RETURNING`), `DELETE` (requires sort key, supports `RETURNING ALL OLD *`)
 - **Transactions:** `ExecuteTransaction` with all-or-nothing semantics. An `EXISTS(SELECT ...)` statement naming one item by its whole key and a further condition is a condition check beside the writes: the transaction is cancelled with `ConditionalCheckFailed` when the item does not meet it, and that reason carries no item whatever `ReturnValuesOnConditionCheckFailure` asks for. One naming the key and nothing more is refused. The rest of what an EXISTS does here has not been captured: an item that isn't there fails the check, a partial key is refused as a key alone is, a read of an index is refused, and the check is charged as a `TransactWriteItems` ConditionCheck is. A cancelled transaction lists a reason for every statement that failed, not only the first. A key of the wrong type on any statement is reported alone, with `None` for every other statement. A `DELETE` with a condition, of an item that isn't there, does nothing when the transaction commits and is reported as a failed condition when it is cancelled. Captured against eu-west-2 and us-east-1

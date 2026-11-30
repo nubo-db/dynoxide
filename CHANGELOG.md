@@ -353,6 +353,38 @@ The crate moves to `dynoxide-rs` 5.0.0: see Breaking (Rust API).
   30 November 2026. A number anywhere else outside a set, in an item, a key,
   a list or a map, or among another action's values, is still matched as it
   is spelt, which is not captured.
+- **A PartiQL INSERT is held to more of DynamoDB's grammar.** Two shapes that
+  were accepted and wrote the item are now refused, as DynamoDB refused them
+  in eu-west-2 on 29 November 2026:
+  - a table name in single quotes, `INSERT INTO 'Things' VALUE {...}`:
+    `Statement wasn't well formed, can't be processed: Expected identifier for
+    simple path`. Double quotes are the way to quote a table name;
+  - an unquoted keyword as an attribute name, `VALUE {'pk': 'a', size: 'x'}`:
+    `Statement wasn't well formed, can't be processed: Unexpected keyword`.
+    The capture is for `size`. Every other word Dynoxide treats as a PartiQL
+    keyword is refused the same way, which is not captured.
+- **A PartiQL SELECT list can't name two paths that come back under one
+  name.** `SELECT m.a.b, m.l[0].b FROM ...` returned a single `b`, the second
+  path's. It is now refused with `Duplicate identifiers in select clause: b`,
+  as DynamoDB refused it in eu-west-2 on 29 November 2026. Paths that end in a
+  list index come back under their own names and are not compared.
+- **A PartiQL SELECT whose partition key value can't be the key is charged as
+  a read of the whole table.** `pk = true` or `pk = 1` on a string key, beside
+  closed sort-key ranges written as two comparisons, such as `pk = true AND
+  ((sk >= 'a' AND sk <= 'b') OR (sk >= 'c' AND sk <= 'd'))`, returns nothing
+  and was charged half a unit for each range, or one with `ConsistentRead`. It
+  names no partition, so it is
+  now read and charged as a scan with the clause as its filter: on a small
+  on-demand table 2 read units, or 4 with `ConsistentRead`, however many
+  ranges there are, as DynamoDB charged in eu-west-2 and us-east-1 on 4 and 5
+  November 2026. The floor is half a unit for each partition DynamoDB keeps
+  the table in: four for an on-demand table and `ceil(RCU / 3000 + WCU /
+  1000)` for a provisioned one, which was captured for Scan on 6 November 2026
+  and not for this statement. A table holding more than that is charged on
+  what was read. The same range beside a partition key that can be the key is
+  a scan on DynamoDB too, and is still read and charged by key here; Scan and
+  a SELECT with no key condition are still charged on what they read alone.
+  (#288)
 
 - **BatchWriteItem with an empty `RequestItems` is refused as a missing one
   again.** `{"RequestItems": {}}` answers `The requestItems parameter is
@@ -1021,6 +1053,71 @@ The next crate release is `dynoxide-rs` 5.0.0.
   ["a", "b", "b"] contains duplicates.`, the wording 31 of 33 regions gave on
   13 November 2026 and eu-west-2 still gave on 29 November. The
   `transact_get_items` MCP tool follows.
+- **A PartiQL statement DynamoDB can't read is refused in DynamoDB's words.**
+  Each of these was refused already, with a detail of Dynoxide's own after
+  `Statement wasn't well formed, can't be processed: `. They now end as
+  DynamoDB's did in eu-west-2 on 29 November 2026:
+  - a string that never closes, and a backslash before a quote
+    (`'rock\'n\'roll'`): nothing after the colon;
+  - `SELECT *` with no FROM: `Expected FROM after SELECT list`;
+  - an UPDATE with no SET or REMOVE, and one with a FROM after its table
+    (`UPDATE "t" FROM "t" SET ...`, which read `Aliasing is not supported`):
+    `Expected data manipulation`;
+  - an INSERT with nothing after its table, and a point with no digit after
+    it (`.e5`): `Unexpected term`.
+- **A PartiQL statement DynamoDB reads and then refuses says why, without the
+  envelope.** These read `Statement wasn't well formed, can't be processed:
+  Unexpected token after expression` or another syntax error, and now give
+  what DynamoDB gave in eu-west-2 on 29 November 2026:
+  - `DROP TABLE "t"`: `Unsupported operation: DropTable`;
+  - a `LIMIT` clause, `SELECT * FROM "Things" LIMIT 1`: `Unsupported clause:
+    LIMIT at 1:30:1`, the line, column and length of the token after `LIMIT`.
+    Page a SELECT with the request's `Limit`;
+  - `RETURNING` on an INSERT: `RETURNING is not supported in INSERT`. In
+    BatchExecuteStatement that is the statement's own error and the rest of
+    the batch runs;
+  - a bare word as a value, `VALUE {'pk': 'a', 'flag': yes}`: `Unsupported
+    data type: yes under key root at`, then where the word is;
+  - a negative list index in an UPDATE, `SET tags[-1] = ?`: `List index is
+    not within the allowable range; index: [-1] at`, then where its digits
+    are. A REMOVE path is refused the same way, which is not captured.
+- **A SELECT with many ANDed OR pairs that each name the sort key runs.**
+  `pk = 'k' AND (sk = 's0' OR x = 0) AND ... AND (sk = 's8' OR x = 8)`, nine
+  pairs, was refused with `WHERE clause is too complex to evaluate`, where two
+  pairs ran. It now runs, as it did on DynamoDB in eu-west-2 and us-east-1
+  between 3 and 5 November 2026. A clause whose key conditions come to more
+  than 256 OR branches is checked for overlapping sort-key conditions branch
+  by branch, and is still refused when none of the first 256 settles it.
+- **A SELECT on an index may filter on an attribute the index doesn't carry
+  when the key is named inside each OR branch.** `(pk = 'P' AND lsk = 1 AND
+  not_projected = 'a') OR (pk = 'P' AND lsk = 3 AND projected = 'b')` on a
+  local index was refused with `Secondary index lsi1 does not project one or
+  more filter attributes`. It now runs, and the branch that filters on the
+  missing attribute matches nothing, as on DynamoDB in eu-west-2 on 29
+  November 2026. The refusal stands when the index's partition key is beside
+  the filter, joined to the rest of the clause by AND. A global index is
+  treated the same way, which is not captured.
+- **A SELECT list naming attributes a global index doesn't carry is refused
+  with them in DynamoDB's order.** `Global secondary index gsi-keys does not
+  project [...]` listed the attributes in the order the statement named them.
+  `SELECT nonproj, lsiSk` and `SELECT lsiSk, nonproj` now both get `[nonproj,
+  lsiSk]`, as DynamoDB gave in eu-west-2 and us-east-1 on 14 November 2026.
+  The order used is a Java hash set's, which fits that one pair of names and
+  has not been captured for others.
+- **A BatchExecuteStatement SELECT refused for overlapping key conditions
+  fails alone.** A SELECT such as `pk = 'p' AND hue = 'red' OR pk = 'p' AND sk
+  = '2'` beside a statement reading the same key had the whole batch refused
+  with `Provided list of item keys contains duplicates`. The SELECT now gets
+  `Overlapping conditions with range keys are not supported in where clause`
+  as its own error and the other statement runs, as on DynamoDB in eu-west-2
+  on 29 November 2026.
+- **A BatchExecuteStatement UPDATE that fails on the stored value names its
+  table.** When an UPDATE is refused for what it finds in the item, with `An
+  operand in the update expression has an incorrect data type` or `The
+  document path provided in the update expression is invalid for update`, its
+  response now carries `TableName` beside the error, as DynamoDB's did in
+  eu-west-2 on 29 November 2026. A statement refused before it reads the item
+  still names no table.
 
 - **BatchGetItem names no table when the 100-key cap is passed across
   several tables.** A request for more than 100 keys in all, with no table

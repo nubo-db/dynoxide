@@ -76,8 +76,8 @@ Conformance fixes ship as patch releases (minor releases up to 1.8.0), so behavi
   to answer `ValidationException`. Five `ValidationException` messages are
   reworded: CreateTable's and UpdateTable's for a table class DynamoDB
   doesn't have, CreateTable's for a request with no billing mode, no
-  throughput and a key the definitions don't have, which now reports the
-  missing throughput,
+  throughput and no attribute definitions, which now reports the missing
+  throughput,
   UpdateTimeToLive's for a second attribute, and the one TagResource and
   CreateTable give for more than 50 tags, on a request or on the table.
   TagResource checks a request's tags before it looks the table up, and its

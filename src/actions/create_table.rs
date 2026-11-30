@@ -484,7 +484,8 @@ fn ve(msg: String) -> DynoxideError {
 /// 3. ProvisionedThroughput out-of-bounds
 /// 4. Missing ProvisionedThroughput (default PROVISIONED billing)
 /// 5. Key attribute definition checks ("Invalid KeySchema" / detailed missing-attr
-///    message), reported as the missing throughput when there is none
+///    message), reported as the missing throughput when there is none and no
+///    attribute is defined
 /// 6. Key schema structure (duplicate names, wrong types)
 /// 7. Empty LSI/GSI/VectorIndexes lists
 /// 8. LSI/GSI structural validation (key schema, projections, duplicates, limits)
@@ -577,21 +578,27 @@ fn validate_typed_request(request: &CreateTableRequest) -> Result<()> {
     }
 
     // A request with no BillingMode is PROVISIONED to DynamoDB, which refused
-    // it for its missing throughput ahead of a key with no definition
-    // (eu-west-2, 29 November 2026). Dynoxide takes such a request when the
-    // rest of it is in order, so the missing throughput is reported only when
-    // the key definitions are at fault: the refusal is then DynamoDB's. A
-    // later fault is reported as before, since no capture orders it against
-    // the throughput. A view type outside the enum is reported as such, ahead
-    // of the missing throughput (eu-west-2 and us-west-2, 30 November 2026).
+    // it for its missing throughput ahead of a key schema when there were no
+    // attribute definitions at all (eu-west-2, 29 November 2026). Dynoxide
+    // takes such a request when the rest of it is in order, so the missing
+    // throughput is reported only for that captured fault: the refusal is
+    // then DynamoDB's. Every other fault is reported as before, since no
+    // capture orders it against the throughput. A view type outside the enum
+    // is reported as such, ahead of the missing throughput (eu-west-2 and
+    // us-west-2, 30 November 2026).
     if let Err(fault) =
         validate_key_attrs_in_defs(&request.key_schema, &request.attribute_definitions)
     {
-        return Err(if no_throughput && enum_faults(request).is_none() {
-            throughput_missing()
-        } else {
-            ve(fault)
-        });
+        return Err(
+            if no_throughput
+                && request.attribute_definitions.is_empty()
+                && enum_faults(request).is_none()
+            {
+                throughput_missing()
+            } else {
+                ve(fault)
+            },
+        );
     }
     validate_keys_and_indexes(request)
 }

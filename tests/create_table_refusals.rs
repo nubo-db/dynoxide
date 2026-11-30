@@ -417,13 +417,23 @@ fn a_request_built_in_code_reports_the_throughput_fault_first_too() {
     assert!(!exists(&db, "Faulty"));
 }
 
-/// With no billing mode and no throughput, a fault checked after the key
-/// definitions is still reported for itself, as it was before: no capture
-/// orders one against the missing throughput.
+/// With no billing mode and no throughput, a fault other than the captured one
+/// (a key schema with no attribute definitions at all) is still reported for
+/// itself, as it was before: no capture orders one against the missing
+/// throughput.
 #[test]
 fn a_later_fault_is_reported_for_itself_when_the_throughput_is_missing() {
     let db = Database::memory().unwrap();
     let rows = [
+        (
+            json!({"KeySchema": hash_key("other")}),
+            "One or more parameter values were invalid: Some index key attributes are not \
+             defined in AttributeDefinitions. Keys: [other], AttributeDefinitions: [pk]",
+        ),
+        (
+            json!({"KeySchema": doubled_hash_key()}),
+            "Invalid KeySchema: Some index key attribute have no definition",
+        ),
         (
             json!({"LocalSecondaryIndexes": []}),
             "One or more parameter values were invalid: List of LocalSecondaryIndexes is empty",

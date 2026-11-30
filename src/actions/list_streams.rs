@@ -34,6 +34,9 @@ pub struct StreamSummary {
     pub stream_label: String,
 }
 
+/// The most streams one page of ListStreams holds.
+const MAX_LIMIT: usize = 100;
+
 pub async fn execute<S: StorageBackend>(
     storage: &S,
     request: ListStreamsRequest,
@@ -51,6 +54,15 @@ pub async fn execute<S: StorageBackend>(
         return Err(DynoxideError::ValidationException(
             crate::validation::EMPTY_CONTROL_TABLE_NAME_REJECTION.to_string(),
         ));
+    }
+
+    // A page holds at most 100 streams, and a larger Limit is refused rather
+    // than capped (eu-west-2, 29 November 2026).
+    if request.limit.is_some_and(|limit| limit > MAX_LIMIT) {
+        return Err(DynoxideError::ValidationException(format!(
+            "One or more parameter values were invalid: Limit cannot be greater than the \
+             maximum allowed size: {MAX_LIMIT}"
+        )));
     }
 
     let tables = storage.list_stream_enabled_tables().await?;

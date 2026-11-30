@@ -1,6 +1,7 @@
 use crate::errors::{DynoxideError, Result};
 use crate::storage_backend::StorageBackend;
 use crate::streams;
+use crate::types::KeySchemaElement;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Default, Deserialize)]
@@ -31,6 +32,9 @@ pub struct StreamDescription {
     pub stream_view_type: String,
     #[serde(rename = "TableName")]
     pub table_name: String,
+    /// The key schema of the stream's table.
+    #[serde(rename = "KeySchema")]
+    pub key_schema: Vec<KeySchemaElement>,
     #[serde(rename = "Shards")]
     pub shards: Vec<Shard>,
     #[serde(rename = "CreationRequestDateTime")]
@@ -63,29 +67,25 @@ pub async fn execute<S: StorageBackend>(
     storage: &S,
     request: DescribeStreamRequest,
 ) -> Result<DescribeStreamResponse> {
-    // Parse table name from ARN
-    let table_name = parse_table_name_from_arn(&request.stream_arn).ok_or_else(|| {
+    // A stream ARN that names no stream is answered in DynamoDB's words for
+    // one whose table does not exist (eu-west-2, 29 November 2026). An ARN
+    // with no table in it, and one for a table that has no stream, were not
+    // captured and get the same answer, as they did before.
+    let not_found = || {
         DynoxideError::ResourceNotFoundException(format!(
-            "Requested resource not found: Stream: {}",
+            "Requested resource not found: Stream: {} not found",
             request.stream_arn
         ))
-    })?;
+    };
+    let table_name = parse_table_name_from_arn(&request.stream_arn).ok_or_else(not_found)?;
 
     let meta = storage
         .get_table_metadata(&table_name)
         .await?
-        .ok_or_else(|| {
-            DynoxideError::ResourceNotFoundException(format!(
-                "Requested resource not found: Stream: {}",
-                request.stream_arn
-            ))
-        })?;
+        .ok_or_else(not_found)?;
 
     if !meta.stream_enabled {
-        return Err(DynoxideError::ResourceNotFoundException(format!(
-            "Requested resource not found: Stream: {}",
-            request.stream_arn
-        )));
+        return Err(not_found());
     }
 
     let label = meta.stream_label.clone().unwrap_or_default();
@@ -107,6 +107,9 @@ pub async fn execute<S: StorageBackend>(
                 .stream_view_type
                 .unwrap_or_else(|| "NEW_AND_OLD_IMAGES".to_string()),
             table_name,
+            // The table's key schema, as DynamoDB reports it here (eu-west-2,
+            // 29 November 2026).
+            key_schema: serde_json::from_str(&meta.key_schema).unwrap_or_default(),
             shards: vec![Shard {
                 shard_id: public_sid,
                 sequence_number_range: SequenceNumberRange {

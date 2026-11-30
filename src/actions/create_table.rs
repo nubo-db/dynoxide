@@ -466,7 +466,8 @@ fn ve(msg: String) -> DynoxideError {
 /// 10. Cross-index duplicate names (LSI/GSI/vector share one namespace)
 /// 11. Attribute definition count mismatch (SearchSchema attributes join the
 ///     used set)
-/// 12. StreamSpecification consistency (a disabled stream must not set a view type)
+/// 12. StreamSpecification consistency (a disabled stream must not set a view
+///     type, and an enabled one must)
 fn validate_typed_request(request: &CreateTableRequest) -> Result<()> {
     if request.table_name.is_empty() {
         return Err(DynoxideError::ValidationException(
@@ -623,6 +624,19 @@ fn validate_typed_request(request: &CreateTableRequest) -> Result<()> {
         return Err(DynoxideError::ValidationException(
             "One or more parameter values were invalid: Table is being created with a stream \
                  disabled, UpdateViewType should not be specified"
+                .to_string(),
+        ));
+    }
+
+    // And an enabled stream must carry one: DynamoDB refuses the table
+    // rather than choosing a view type for it (eu-west-2, 29 November 2026).
+    if let Some(ref spec) = request.stream_specification
+        && spec.stream_enabled
+        && spec.stream_view_type.is_none()
+    {
+        return Err(DynoxideError::ValidationException(
+            "One or more parameter values were invalid: Table is being created with a stream \
+                 enabled, UpdateViewType is required"
                 .to_string(),
         ));
     }

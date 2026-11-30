@@ -834,8 +834,11 @@ fn create_table_stream_enabled_with_view_type_succeeds() {
         .expect("enabled stream with a view type should succeed");
 }
 
+/// An enabled stream with no view type is refused: DynamoDB does not choose
+/// one (eu-west-2, 29 November 2026). Earlier releases created the table
+/// with `NEW_AND_OLD_IMAGES`.
 #[test]
-fn create_table_stream_enabled_without_view_type_succeeds() {
+fn create_table_stream_enabled_without_view_type_rejected() {
     let db = make_db();
     let req: CreateTableRequest = serde_json::from_value(serde_json::json!({
         "TableName": "StreamEnabledNoView",
@@ -844,7 +847,12 @@ fn create_table_stream_enabled_without_view_type_succeeds() {
         "BillingMode": "PAY_PER_REQUEST",
         "StreamSpecification": {"StreamEnabled": true}
     }))
-    .unwrap();
-    db.create_table(req)
-        .expect("enabled stream with no view type should default and succeed");
+    .expect("enabled stream with no view type deserialises; rejection happens at create_table");
+    match db.create_table(req) {
+        Err(DynoxideError::ValidationException(msg)) => assert_eq!(
+            msg,
+            "One or more parameter values were invalid: Table is being created with a stream enabled, UpdateViewType is required"
+        ),
+        other => panic!("Expected ValidationException, got: {other:?}"),
+    }
 }

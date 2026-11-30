@@ -738,6 +738,24 @@ The crate moves to `dynoxide-rs` 5.0.0: see Breaking (Rust API).
     resolves. DescribeStream echoes `StreamArn` as it was sent, so an ARN
     passed with another region comes back with that region. ListStreams
     matches `ExclusiveStartStreamArn` on its table and stream label.
+- **CreateTable refuses a stream enabled with no view type.** A
+  `StreamSpecification` of `StreamEnabled: true` and no `StreamViewType`
+  created the table with `NEW_AND_OLD_IMAGES`. It is now a
+  `ValidationException`, `One or more parameter values were invalid: Table is
+  being created with a stream enabled, UpdateViewType is required`, as on
+  DynamoDB (eu-west-2, 2026-11-29), and no table is created. UpdateTable
+  enabling a stream with no view type wasn't captured and still defaults to
+  `NEW_AND_OLD_IMAGES`.
+- **UpdateTable refuses to disable a stream the table doesn't have.**
+  `StreamEnabled: false` on a table with no enabled stream was accepted and
+  did nothing. It is now a `ValidationException`, `Table has no stream to
+  disable: TableName: <table>`, as on DynamoDB (eu-west-2, 2026-11-29, on a
+  table that never had a stream). A table whose stream is already disabled
+  wasn't captured and gets the same answer.
+- **ListStreams refuses a `Limit` over 100.** A larger `Limit` was accepted.
+  It is now a `ValidationException`, `One or more parameter values were
+  invalid: Limit cannot be greater than the maximum allowed size: 100`, as on
+  DynamoDB (eu-west-2, 2026-11-29).
 
 - **A Query or Scan of a global secondary index refuses a projection naming
   an attribute the index doesn't hold.** A `ProjectionExpression` or
@@ -1573,6 +1591,26 @@ The next crate release is `dynoxide-rs` 5.0.0.
   on BatchWriteItem. Captured on DynamoDB in eu-west-2 and us-west-2 on 30
   November 2026. Any other fault beside the count, such as an empty attribute
   name, wasn't captured and still gets the count.
+- **DescribeStream returns the table's `KeySchema`.** `StreamDescription` had
+  no `KeySchema`. It now carries the key schema of the stream's table, as
+  DynamoDB's does (eu-west-2, 2026-11-29).
+- **A stream ARN that names no stream gets DynamoDB's two messages.**
+  DescribeStream and GetShardIterator both answered `Requested resource not
+  found: Stream: <arn>`. DescribeStream now says `Requested resource not
+  found: Stream: <arn> not found` and GetShardIterator `Requested resource not
+  found: Stream does not exist`, as DynamoDB does for an ARN whose table
+  doesn't exist (eu-west-2, 2026-11-29). An ARN for a table that has no
+  stream, and a string with no table in it, weren't captured and get the same
+  two answers.
+- **GetRecords words an unreadable iterator as DynamoDB does.** The
+  `ValidationException` said `Invalid shard iterator`. It now says `Invalid
+  ShardIterator` (eu-west-2, 2026-11-29).
+
+#### Breaking (Rust API)
+
+- `actions::describe_stream::StreamDescription` has a new public field,
+  `key_schema`. Code that builds one with a struct literal needs to set it or
+  add `..Default::default()`.
 
 ## [1.8.2] - 2026-12-03
 

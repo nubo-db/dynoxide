@@ -56,29 +56,25 @@ pub async fn execute<S: StorageBackend>(
         check_sequence_number_length(value)?;
     }
 
-    // Parse table name from ARN
-    let table_name = parse_table_name_from_arn(&request.stream_arn).ok_or_else(|| {
-        DynoxideError::ResourceNotFoundException(format!(
-            "Requested resource not found: Stream: {}",
-            request.stream_arn
-        ))
-    })?;
+    // A stream ARN that names no stream is answered in DynamoDB's words for
+    // one whose table does not exist, which do not repeat the ARN as
+    // DescribeStream's do (eu-west-2, 29 November 2026). An ARN with no
+    // table in it, and one for a table that has no stream, were not captured
+    // and get the same answer, as they did before.
+    let not_found = || {
+        DynoxideError::ResourceNotFoundException(
+            "Requested resource not found: Stream does not exist".to_string(),
+        )
+    };
+    let table_name = parse_table_name_from_arn(&request.stream_arn).ok_or_else(not_found)?;
 
     let meta = storage
         .get_table_metadata(&table_name)
         .await?
-        .ok_or_else(|| {
-            DynoxideError::ResourceNotFoundException(format!(
-                "Requested resource not found: Stream: {}",
-                request.stream_arn
-            ))
-        })?;
+        .ok_or_else(not_found)?;
 
     if !meta.stream_enabled {
-        return Err(DynoxideError::ResourceNotFoundException(format!(
-            "Requested resource not found: Stream: {}",
-            request.stream_arn
-        )));
+        return Err(not_found());
     }
 
     let kind = request.shard_iterator_type.as_str();

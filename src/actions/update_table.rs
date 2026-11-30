@@ -471,6 +471,23 @@ pub async fn execute<S: StorageBackend>(
         )));
     }
 
+    // Disabling a stream on a table that has none enabled is refused too,
+    // rather than accepted as nothing to do (eu-west-2, 29 November 2026,
+    // on a table that never had a stream). A table whose stream is already
+    // disabled was not captured and gets the same answer, since it has no
+    // stream to disable either.
+    if request
+        .stream_specification
+        .as_ref()
+        .is_some_and(|spec| !spec.stream_enabled)
+        && !meta.stream_enabled
+    {
+        return Err(DynoxideError::ValidationException(format!(
+            "Table has no stream to disable: TableName: {}",
+            request.table_name
+        )));
+    }
+
     // Parse existing GSI definitions
     let mut current_gsis: Vec<GlobalSecondaryIndex> = meta
         .gsi_definitions

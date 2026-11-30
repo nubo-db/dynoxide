@@ -79,10 +79,13 @@ pub async fn execute<S: StorageBackend>(
     storage: &S,
     request: GetRecordsRequest,
 ) -> Result<GetRecordsResponse> {
-    let (table_name, shard_id, position) = super::get_shard_iterator::decode_shard_iterator(
-        &request.shard_iterator,
-    )
-    .ok_or_else(|| DynoxideError::ValidationException("Invalid shard iterator".to_string()))?;
+    let (table_name, shard_id, position) =
+        super::get_shard_iterator::decode_shard_iterator(&request.shard_iterator)
+            // DynamoDB's wording for a string that is no iterator and for a real
+            // iterator cut short (eu-west-2, 29 November 2026).
+            .ok_or_else(|| {
+                DynoxideError::ValidationException("Invalid ShardIterator".to_string())
+            })?;
 
     let meta = storage
         .get_table_metadata(&table_name)

@@ -118,13 +118,17 @@ With a OneTable data model for single-table designs:
 | Snapshots | `create_snapshot`, `restore_snapshot`, `list_snapshots`, `delete_snapshot` |
 | Info | `get_database_info` |
 
-## Adding a GSI to a live table
+## Strict timing
 
-A GSI added through `update_table` is reported `CREATING`, and a `query` or `scan` of it answers `The table does not have the specified index: <name>` until `describe_table` has been called for the table twice. The first call shows the index with `index_status` `CREATING` and the table `UPDATING`, and the second shows both `ACTIVE`. Reads work from then on.
+By default a table is ready as soon as `create_table` returns and a GSI as soon as the `update_table` that adds it returns, so an agent can use either in its next call. Start the server with `--strict-timing`, or with `DYNOXIDE_STRICT_TIMING=1` in its environment, and both pass through DynamoDB's transient states instead, with the refusals DynamoDB gives meanwhile. That is for checking that code waits where it has to. The rest of this section applies only with the setting on.
 
-Until that second call, no other GSI can be created or deleted, the new one can't be deleted, and `delete_table` answers `Cannot delete table while indexes are being created, updated, or deleted.` Nothing but `describe_table` ends the wait, so retrying a refused call never succeeds: call `describe_table` twice, then make the call. A GSI created as part of `create_table` needs none of this.
+A table from `create_table` is `CREATING` until `describe_table` has been called for it twice: the first call shows `status` `CREATING` and the second `ACTIVE`. Until then the item tools answer `Requested resource not found`, and `update_table` and `delete_table` answer `Table is being created: <name>`. After `delete_table`, the first `describe_table` shows the table `DELETING` and the second no longer finds it. A second `delete_table` in between answers `Table is being deleted: <name>`.
+
+A GSI added through `update_table` is reported `CREATING`, and a `query` or `scan` of it answers `The table does not have the specified index: <name>` until `describe_table` has been called for the table twice. The first call shows the index with `index_status` `CREATING` and the table `UPDATING`, and the second shows both `ACTIVE`. Reads work from then on. Until that second call, no other GSI can be created or deleted, the new one can't be deleted, and `delete_table` answers `Cannot delete table while indexes are being created, updated, or deleted.` A GSI created as part of `create_table` is ready when its table is.
 
 A change to a table's provisioned throughput is held in a similar way: a second one answers `Table IOPS are currently being updated` until `describe_table` has been called once.
+
+Nothing but `describe_table` ends any of these waits, so retrying a refused call never succeeds: call `describe_table` twice, then make the call. [Strict timing](compatibility-summary.md#strict-timing) in the compatibility summary lists every answer.
 
 ## Vector indexes
 

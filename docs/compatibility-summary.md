@@ -64,24 +64,12 @@ Conformance fixes ship as patch releases (minor releases up to 1.8.0), so behavi
   global secondary index the table doesn't have answers
   `ResourceNotFoundException` naming the index and the table. The Update used
   to answer `ValidationException`.
-- **An index added by UpdateTable can't be read until the table has been
-  described twice.** UpdateTable answers with the index `CREATING` and the
-  table `UPDATING`, the first DescribeTable shows the same, and the second
-  reports both `ACTIVE`. Before that second call a Query or Scan of the index
-  is refused, as are another index create or delete, a delete of the new
-  index and DeleteTable. Only DescribeTable ends the wait: a request that is
-  retried without one is refused every time, where on DynamoDB it gets
-  through once the build finishes. Code that waits for the table with an SDK
-  waiter needs no change, but the waiter now polls twice and sleeps in
-  between: 20 seconds by default in boto3 and the AWS SDK for JavaScript, so
-  give it a shorter delay in tests. Code that reads the index straight after
-  UpdateTable, adds several indexes in a row, or deletes the table in
-  teardown after adding an index needs the waiter or two DescribeTable calls
-  first.
-- **A second change to a table's provisioned throughput is refused until the
-  table is described.** UpdateTable answers the first with the table
-  `UPDATING`, and a second sent before a DescribeTable gets
-  `ResourceInUseException`.
+- **New: strict timing, off by default.** With `--strict-timing`,
+  `DYNOXIDE_STRICT_TIMING=1` or `Database::with_strict_timing(true)`, tables
+  and indexes pass through DynamoDB's `CREATING`, `UPDATING` and `DELETING`
+  states and refuse what DynamoDB refuses meanwhile. With it off, a new table
+  or index is ready at once, as in 1.8.x, and none of those answers change.
+  [Strict timing](#strict-timing) has the detail.
 - **Items with an index key of the wrong type are treated as DynamoDB treats
   them.** A new index's backfill leaves them out, where it used to index them.
   UpdateItem on such an item is refused with `The update expression attempted
@@ -451,48 +439,10 @@ The behaviour above, and where AWS's own documentation contradicts it, is
 written up in [what the DynamoDB vector search docs get
 wrong](https://martinhicks.dev/articles/dynamodb-vector-search-docs-get-wrong).
 
-Adding a GSI has a window too, measured in calls where the vector index's is
-measured in seconds. `UpdateTable` builds the index inside the request and
-answers with the table `UPDATING` and the index `CREATING`, with `Backfilling`
-false. The first `DescribeTable` of the table shows the same, and the second
-reports the index `ACTIVE`. It is active from then on, so an SDK waiter returns
-on its second poll. The waiter sleeps between the two, 20 seconds by default in
-boto3 and the AWS SDK for JavaScript, so a test that waits after adding an index
-wants a shorter delay. Until that second `DescribeTable`:
-
-| Request | Answer | Seen on DynamoDB |
-|---|---|---|
-| Query or Scan of the index | `ValidationException`, `The table does not have the specified index: <index>` | eu-west-2, 29 November 2026 |
-| PartiQL `SELECT` from the index | `ValidationException`, `The table does not have the specified index` | no, follows Query and Scan |
-| Create the same index again | `ResourceInUseException`, `Index is being created.` | eu-west-2, 29 November 2026 |
-| Create another index | the one-at-a-time `LimitExceededException` | 29 November 2026, in a run that failed at a later step |
-| Delete another index, or one the table doesn't have | the same `LimitExceededException` | no, follows the vector index |
-| Delete the index being created | `ResourceInUseException`, `Index creation is in resource allocation phase. ...` | the refusal on 29 November 2026; the wording is the vector index's |
-| `DeleteTable` | `ResourceInUseException`, `Cannot delete table while indexes are being created, updated, or deleted.` | us-west-2, 29 November 2026 |
-| A write whose key for the index is of the wrong type | accepted, and left out of the index | eu-west-2, 29 November 2026 |
-
-**Only a `DescribeTable` of that table ends the window.** On AWS the build
-finishes by itself, so a loop that retries a refused request gets through in
-the end. Here it never does: a second index create, a read of the index and a
-`DeleteTable` are refused however many times they are sent, and the SDKs retry
-`LimitExceededException` themselves before your code sees it. Use the SDK's
-table waiter, or describe the table twice, before reading a new index, between
-one index change and the next, and before deleting a table you have just added
-an index to. A restart ends every window, because they are kept in memory.
-
-What isn't reproduced: `Backfilling` never reads `true`, and the table reports
-`UPDATING` until the index is `ACTIVE`. AWS accepts a delete of the index being
-created once its build is past resource allocation, which cancels it; Dynoxide's
-window has no later phase and refuses the delete throughout. Three more answers
-during a build are Dynoxide's own and weren't checked against AWS: a Query or
-Scan of the index with `ConsistentRead: true` gets the consistent-read refusal
-ahead of the missing-index one, a write that gives the index's key an empty
-string is refused where a wrong-typed one is accepted, and a vector index can be
-created or deleted while a GSI is being built, and the reverse.
-
-A table that is itself `CREATING` or `DELETING` has no window at all.
-`CreateTable` and `DeleteTable` finish inside the request, so the answers AWS
-gives to a change sent to such a table aren't reproduced.
+A global secondary index added through `UpdateTable` is ready as soon as the
+request returns, unless [strict timing](#strict-timing) is on. Its window is
+then measured in `DescribeTable` calls, where the vector index's is measured in
+seconds in both modes.
 
 Vector search is exact brute-force KNN rather than an approximate index, which
 is difference 1 above. At emulator and embedded scale that reaches a correct
@@ -621,6 +571,159 @@ DynamoDB scans beside a partition key, such as `contains(sk, ...)` and
 `size(sk) = 5`, are read and charged by key here.
 
 ---
+
+## Strict timing
+
+DynamoDB answers `CreateTable`, `DeleteTable` and some `UpdateTable` requests
+before the work is done. Until it is, the table or index reports a transient
+state (`CREATING`, `UPDATING`, `DELETING`) and some requests are refused.
+Dynoxide does the work inside the request, and by default it stops there: a
+table is `ACTIVE` and usable as soon as `CreateTable` returns, an index added
+by `UpdateTable` is `ACTIVE` and readable as soon as `UpdateTable` returns, a
+deleted table is gone at once, and nothing is refused because something is
+still being built.
+
+That default differs from DynamoDB on purpose. Local test code creates a table
+and uses it in the next line, and a suite that had to wait for every table
+would be slower for no gain. DynamoDB Local makes the same choice: its tables
+and indexes are ready at once unless it is started with
+`-delayTransientStatuses`.
+
+What the default won't catch is code that uses a table or an index before
+DynamoDB would have finished making it: a `PutItem` straight after
+`CreateTable` with no waiter, a `Query` of an index straight after the
+`UpdateTable` that added it, a second index added before the first is active,
+a `DeleteTable` in teardown while an index is still building. All of those
+pass here by default and fail against DynamoDB.
+
+**Strict timing** is the setting for that. It is off by default. Switch it on
+with `--strict-timing` on any command that serves (`dynoxide`, `dynoxide
+serve`, `dynoxide mcp`, `dynoxide import` with `--serve` or `--mcp`), with
+`DYNOXIDE_STRICT_TIMING=1` in the server's environment, with
+`Database::with_strict_timing(true)` in Rust, or with `strictTiming: true` and
+`strict_timing=True` in the npm and Python packages' `start()`. The wasm
+Worker has no option for it and runs with it off. Everything in the rest of
+this section needs the setting on.
+
+**A state ends when its table is described, never after a delay.** A new
+table, a deleted table and a new index each take two `DescribeTable` calls: the
+first reports the state and the second ends it. A change of provisioned
+throughput takes one. Nothing else ends a state except a restart or a restore.
+On AWS the work finishes by itself, so a loop that retries a refused request
+gets through in the end. Here it never does, however many times the request is
+sent, and the SDKs retry `LimitExceededException` themselves before your code
+sees it. Use the SDK's table waiter, or describe the table twice.
+
+**Each state costs a waiter one poll interval.** A waiter returns on its second
+poll and sleeps between the two, 20 seconds by default in boto3 and the AWS SDK
+for JavaScript. Give it a shorter delay in tests that run with strict timing
+on. With the setting off a waiter returns on its first poll.
+
+The states are held in memory by the engine that made the change. The HTTP
+server, the MCP tools and an embedded `Database` with its clones all see them.
+A second `Database` opened on the same file, in the same process or another,
+sees every table and index as finished, and so does the same file after a
+restart. Tables made at startup by `--schema` or by `import` are ready when the
+server is.
+
+### A table being created
+
+`CreateTable` answers with the table `CREATING` in both modes. With strict
+timing on, the first `DescribeTable` reports it `CREATING`, with its global
+secondary indexes and vector indexes `CREATING` beside it, and the second
+reports it `ACTIVE`. Until that second `DescribeTable`:
+
+| Request | Answer | Source |
+|---|---|---|
+| `UpdateTable`, `DeleteTable` | `ResourceInUseException`, `Attempt to change a resource which is still in use: Table is being created: <table>` | eu-west-2, 29 November 2026 |
+| `GetItem`, `PutItem`, `UpdateItem`, `DeleteItem`, `Query`, `Scan`, the batch and transaction operations, PartiQL statements, `SearchVectors` | whatever the operation answers for a table that isn't there. For a single-item call that is `ResourceNotFoundException`, `Requested resource not found` | the error is from AWS's API reference, which gives it for a table whose "status might not be `ACTIVE`"; the message wasn't captured |
+| `CreateTable` of the same name | `ResourceInUseException`, `Table already exists: <table>` | not captured, as with the setting off |
+| `ListTables`, `TagResource`, `UntagResource`, `ListTagsOfResource`, `UpdateTimeToLive`, `DescribeTimeToLive`, the stream operations | as with the setting off: the table is listed and the call is taken | not captured |
+
+A table with deletion protection answers a `DeleteTable` with the protection
+refusal ahead of this one. AWS wasn't asked that either.
+
+### A table being deleted
+
+`DeleteTable` answers with the table `DELETING` in both modes, and the table's
+data goes with the request. With strict timing on, the name and the state
+linger: the first `DescribeTable` reports the table as `DeleteTable` answered
+it, and the second gets `ResourceNotFoundException`. Until that second
+`DescribeTable`:
+
+| Request | Answer | Source |
+|---|---|---|
+| `DeleteTable` again | `ResourceInUseException`, `Attempt to change a resource which is still in use: Table is being deleted: <table>` | eu-west-2, 29 November 2026, after a describe that reported `DELETING` |
+| Item operations, `UpdateTable` | as for a table that isn't there | not captured |
+| `ListTables` | doesn't list the table | not captured |
+| `CreateTable` of the same name | accepted, and starts a new table that is `CREATING` | not captured |
+
+AWS's API reference says a `DeleteTable` of a table in the `DELETING` state
+returns no error, and that DynamoDB "might continue to accept data read and
+write operations" on such a table. The first disagrees with what eu-west-2
+did, and Dynoxide follows the capture. For the second there is nothing left
+to read here, since the data is already gone. What AWS answers to a
+`CreateTable` of a name that is still being deleted wasn't captured and isn't
+in the reference, so Dynoxide accepts it, as it does with the setting off.
+
+### An index being created
+
+`UpdateTable` builds a new global secondary index inside the request. With
+strict timing on it answers with the table `UPDATING` and the index `CREATING`,
+with `Backfilling` false and an `ItemCount` of 0. The first `DescribeTable`
+shows the same, and the second reports both `ACTIVE`. Until that second
+`DescribeTable`:
+
+| Request | Answer | Seen on DynamoDB |
+|---|---|---|
+| Query or Scan of the index | `ValidationException`, `The table does not have the specified index: <index>` | eu-west-2, 29 November 2026 |
+| PartiQL `SELECT` from the index | `ValidationException`, `The table does not have the specified index` | no, follows Query and Scan |
+| Create the same index again | `ResourceInUseException`, `Index is being created.` | eu-west-2, 29 November 2026 |
+| Create another index | the one-at-a-time `LimitExceededException` | 29 November 2026, in a run that failed at a later step |
+| Delete another index, or one the table doesn't have | the same `LimitExceededException` | no, follows the vector index |
+| Delete the index being created | `ResourceInUseException`, `Index creation is in resource allocation phase. ...` | the refusal on 29 November 2026; the wording is the vector index's |
+| `DeleteTable` | `ResourceInUseException`, `Cannot delete table while indexes are being created, updated, or deleted.` | us-west-2, 29 November 2026 |
+| A write whose key for the index is of the wrong type | accepted, and left out of the index | eu-west-2, 29 November 2026 |
+
+Code that doesn't use a waiter needs two `DescribeTable` calls before reading a
+new index, between one index change and the next, and before deleting a table
+it has just added an index to. An index created with its table has no window
+of its own: it is ready when the table is.
+
+What isn't reproduced: `Backfilling` never reads `true`, and the table reports
+`UPDATING` until the index is `ACTIVE`. AWS accepts a delete of the index being
+created once its build is past resource allocation, which cancels it; Dynoxide's
+window has no later phase and refuses the delete throughout. Three more answers
+during a build are Dynoxide's own and weren't checked against AWS: a Query or
+Scan of the index with `ConsistentRead: true` gets the consistent-read refusal
+ahead of the missing-index one, a write that gives the index's key an empty
+string is refused where a wrong-typed one is accepted, and a vector index can be
+created or deleted while a GSI is being built, and the reverse.
+
+### A throughput change being applied
+
+`UpdateTable` with `ProvisionedThroughput` answers with the table `UPDATING` in
+both modes. With strict timing on, the table stays `UPDATING` until its next
+`DescribeTable`, which reports it `ACTIVE`. One describe is enough here. Until
+then:
+
+| Request | Answer | Source |
+|---|---|---|
+| Another change of the table's throughput | `ResourceInUseException`, `Attempt to change a resource which is still in use: Table IOPS are currently being updated. Table: <table>` | eu-west-2, 29 November 2026 |
+| A request for the throughput the table already has | told the throughput will not change, ahead of the refusal above | not captured |
+| A throughput Update for one index, a switch to `PAY_PER_REQUEST`, an `UpdateTable` that changes no throughput | accepted | not captured |
+| `DeleteTable` | accepted. AWS's API reference says a table in the `UPDATING` state refuses it, without giving the message | not captured |
+
+### What strict timing doesn't do
+
+- There are no delays in seconds. A state lasts for a number of describes,
+  and a program that never describes the table never sees it end.
+- No time limit ends a state nobody describes. A deleted table's name is held
+  until it has been described twice, or until a restart.
+- Index reads don't lag behind writes. Once an index is `ACTIVE`, every read
+  of it is consistent, as with the setting off.
+- A vector index's lifecycle is timed, as it was before the setting existed,
+  and runs the same with the setting on or off.
 
 ## PartiQL Support
 

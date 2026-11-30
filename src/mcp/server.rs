@@ -2320,7 +2320,7 @@ impl McpServer {
     // -----------------------------------------------------------------------
 
     #[tool(
-        description = "[WRITE] Update a table: add/remove GSIs, change stream settings, switch BillingMode, ProvisionedThroughput or OnDemandThroughput, change TableClass, or toggle DeletionProtectionEnabled. A GSI added here is reported CREATING and can't be queried or scanned until describe_table has been called for the table twice: the first call reports it CREATING and the second ACTIVE. Nothing else ends that wait, so retrying a refused call without describe_table never succeeds. Until then no other GSI can be created or deleted and delete_table is refused, so call describe_table twice before the next index change or before deleting the table. A second ProvisionedThroughput change is refused until describe_table has been called once."
+        description = "[WRITE] Update a table: add/remove GSIs, change stream settings, switch BillingMode, ProvisionedThroughput or OnDemandThroughput, change TableClass, or toggle DeletionProtectionEnabled. A GSI added here is ready at once unless the server runs with --strict-timing. With it, the GSI is reported CREATING and can't be queried or scanned until describe_table has been called for the table twice: the first call reports it CREATING and the second ACTIVE. Nothing else ends that wait, so retrying a refused call without describe_table never succeeds. Until then no other GSI can be created or deleted and delete_table is refused, and a second ProvisionedThroughput change is refused until describe_table has been called once."
     )]
     fn update_table(
         &self,
@@ -2968,9 +2968,12 @@ impl ServerHandler for McpServer {
             - Items use DynamoDB JSON format: `{\"pk\": {\"S\": \"value\"}, \"age\": {\"N\": \"30\"}}`\n\
             - Tool names prefixed with `[WRITE]` modify data; `[DESTRUCTIVE]` may cause data loss.\n\
             - In read-only mode (`--read-only`), all write tools return an error.\n\
-            - A GSI added with `update_table` is reported `CREATING` until `describe_table` has been \
-            called twice for its table. Call it twice before a query or scan of the new index, \
-            another index change, or `delete_table`: retrying those without it never succeeds.\n\
+            - A new table or GSI is ready at once unless the server was started with \
+            `--strict-timing`. With it, a table from `create_table` and a GSI from `update_table` \
+            are reported `CREATING` until `describe_table` has been called twice for the table, \
+            and a deleted table is reported `DELETING` until then. If a call is refused because \
+            a table or index is being created, call `describe_table` twice and send it again: \
+            retrying without it never succeeds.\n\
             - Batch tools accept both PascalCase and snake_case keys (e.g. `PutRequest` or `put_request`).\n\
             - The item, query, scan, search_vectors, batch_get_item, batch_write_item, \
             transaction and PartiQL tools take `return_consumed_capacity`: TOTAL or INDEXES adds \
@@ -3140,10 +3143,10 @@ fn flatten_table_description(desc: &crate::actions::TableDescription) -> serde_j
                         "sort_key": gsi_sk,
                         "projection_type": projection_type,
                         "item_count": gsi.item_count.unwrap_or(0),
-                        // An index added to a live table can't be read until
-                        // the second describe, which is the one that shows it
-                        // ACTIVE here. Without the status the two answers
-                        // look the same.
+                        // With strict timing on, an index added to a live
+                        // table can't be read until the second describe,
+                        // which is the one that shows it ACTIVE here. Without
+                        // the status the two answers look the same.
                         "index_status": gsi.index_status,
                     })
                 })

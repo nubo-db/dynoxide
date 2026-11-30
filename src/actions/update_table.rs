@@ -1415,8 +1415,9 @@ pub async fn execute<S: StorageBackend>(
     }
 
     // A global secondary index is armed and forgotten on the same terms. The
-    // index is built and its rows are in place, but it is held as still being
-    // created until the table has been described twice: the answer below and
+    // index is built and its rows are in place. With strict timing on it is
+    // then held as still being created until the table has been described
+    // twice (arming does nothing with it off): the answer below and
     // the first describe announce it CREATING, and reads of it are refused
     // until the second.
     for update in request.global_secondary_index_updates.iter().flatten() {

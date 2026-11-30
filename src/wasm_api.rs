@@ -99,10 +99,12 @@ impl<'a> DispatchContext<'a> {
         }
     }
 
-    /// Borrow the engine's pending changes too, so an index added through
-    /// `UpdateTable` is held as still being created until its table has been
-    /// described twice, as it is on the native build. A context without them
-    /// finishes every change inside the request that makes it.
+    /// Borrow the engine's pending changes too. If strict timing is on for
+    /// them, a new table, a deleted table and an index added through
+    /// `UpdateTable` are held in their transient state until the table has
+    /// been described twice, as on the native build. A context without them,
+    /// or with strict timing off, finishes every change inside the request
+    /// that makes it.
     pub fn with_pending_changes(
         mut self,
         pending_changes: &'a std::sync::Arc<crate::actions::pending_changes::PendingChanges>,

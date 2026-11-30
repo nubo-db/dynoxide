@@ -154,6 +154,25 @@ Rust programs that serve with `dynoxide::server` set the same thing through
 `ServerOptions::with_allowed_origins`: see
 [Using Dynoxide as a Rust library](library.md#browser-origins).
 
+## Strict timing
+
+By default a table or an index is ready as soon as the request that makes it
+returns, so test code can create a table and use it in the next line. To have
+tables and indexes pass through DynamoDB's `CREATING`, `UPDATING` and
+`DELETING` states instead, with the refusals DynamoDB gives meanwhile:
+
+```sh
+dynoxide --strict-timing
+
+# Or via environment variable
+DYNOXIDE_STRICT_TIMING=1 dynoxide
+```
+
+A state ends when its table is described, which an SDK table waiter does, and
+never after a delay. Tables from `--schema` are ready at startup either way.
+[Strict timing](compatibility-summary.md#strict-timing) in the compatibility
+summary says what the setting covers and what each request answers.
+
 ## Logging
 
 Without `--log`, Dynoxide prints its informational startup and shutdown

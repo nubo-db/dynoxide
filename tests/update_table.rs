@@ -1296,6 +1296,12 @@ fn a_throughput_change_being_applied_holds_off_only_another_throughput_change() 
     let resp = db.update_table(req).unwrap();
     assert_eq!(resp.table_description.table_status, "UPDATING");
     assert!(set_throughput(&db, "TestTable", 5, 5).is_err());
+
+    // The table can still be deleted. Not captured: DynamoDB's reference says
+    // a table in the UPDATING state refuses a delete, without giving the
+    // message, so this is left as it is with strict timing off.
+    db.delete_table(serde_json::from_value(json!({"TableName": "TestTable"})).unwrap())
+        .unwrap();
 }
 
 #[test]

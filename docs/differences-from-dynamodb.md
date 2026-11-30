@@ -46,6 +46,52 @@ summary.
   Requests with no `Origin`, which is what SDKs and the AWS CLI send, are
   unaffected.
 
+## Strict timing
+
+DynamoDB takes time to create a table, delete one, build an index or apply a
+change of throughput, and it reports a transient state and refuses some
+requests until it has finished. By default Dynoxide finishes all of that inside
+the request: a new table or index is ready as soon as the call returns, a
+deleted table is gone at once, and an SDK table waiter returns on its first
+poll.
+
+That is on purpose. Local test code creates a table and uses it in the next
+line, and DynamoDB Local makes the same choice unless it is started with
+`-delayTransientStatuses`. What it means is that the default won't catch code
+that uses a table or an index before DynamoDB would have it ready: a write
+straight after `CreateTable` with no waiter, a `Query` of an index straight
+after the `UpdateTable` that added it, or a `DeleteTable` while an index is
+still building.
+
+Start the server with `--strict-timing`, or set `DYNOXIDE_STRICT_TIMING=1`, to
+get those states and refusals. In Rust it is
+`Database::with_strict_timing(true)`, and the npm and Python packages take
+`strictTiming: true` and `strict_timing=True`. Every row below needs the
+setting on:
+
+| With strict timing on | Lasts until | Meanwhile |
+|---|---|---|
+| A new table is `CREATING` | the table's second `DescribeTable` | `UpdateTable` and `DeleteTable` are refused, and item reads and writes answer as for a table that isn't there |
+| A deleted table is `DELETING` | its second `DescribeTable`, which no longer finds it | another `DeleteTable` is refused. The data is already gone |
+| A global secondary index added by `UpdateTable` is `CREATING`, and its table `UPDATING` | the table's second `DescribeTable` | reads of the index, another index change and `DeleteTable` are refused |
+| A table whose provisioned throughput was changed stays `UPDATING` | the table's next `DescribeTable` | another change of its throughput is refused |
+
+Even with the setting on, this isn't DynamoDB's timing:
+
+- **A state ends when the table is described, never after a delay.** A request
+  that is retried without a `DescribeTable` is refused every time, where on
+  DynamoDB it gets through once the work finishes. An SDK table waiter does the
+  describing. It returns on its second poll, so each state costs one poll
+  interval: 20 seconds by default in boto3 and the AWS SDK for JavaScript,
+  unless you give the waiter a shorter delay.
+- **The states are kept in memory.** A restart ends them all, and a second
+  process on the same database file doesn't see them.
+- **Some answers weren't captured from DynamoDB** and are left as they are with
+  the setting off. The compatibility summary's
+  [Strict timing](compatibility-summary.md#strict-timing) section marks each
+  one, and gives every refusal's code and message.
+- **The wasm Worker has no option for it** and runs with the setting off.
+
 ## Small differences in edge cases
 
 - **Number arithmetic** uses arbitrary-precision decimals, which may differ from

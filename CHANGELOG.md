@@ -361,13 +361,41 @@ The crate moves to `dynoxide-rs` 5.0.0: see Breaking (Rust API).
     simple path`. Double quotes are the way to quote a table name;
   - an unquoted keyword as an attribute name, `VALUE {'pk': 'a', size: 'x'}`:
     `Statement wasn't well formed, can't be processed: Unexpected keyword`.
-    The capture is for `size`. Every other word Dynoxide treats as a PartiQL
-    keyword is refused the same way, which is not captured.
+    The capture is for `size`, at the top of the item. Refused the same way,
+    and not captured: the 244 other words DynamoDB refused as the part of a
+    path after a dot (`a.size`) in eu-west-2 and us-east-1 on 9 October 2026,
+    which is what shows it reads them as keywords, and any of them as a name
+    in a map nested in the item, a map in a list included. A word it accepted
+    there, such as `year`, is still a name. `true`, `false`, `null` and
+    `missing` as names are read as they were, and so is a map written in an
+    UPDATE's SET or in a WHERE clause (`SET h = {size: 1}`); none of those was
+    captured either.
+
+  Both statements captured had nothing else wrong with them. An INSERT that
+  is refused for something else as well is still refused for that: a table
+  that isn't there, a missing key, a key of the wrong type, a number too
+  large, an item already there. The new refusal is made only of an INSERT
+  that would have been carried out, and nothing is written. In
+  BatchExecuteStatement the statement still counts towards `Provided list of
+  item keys contains duplicates`, and in ExecuteTransaction the refusal is
+  reported against its statement once no statement is cancelled.
 - **A PartiQL SELECT list can't name two paths that come back under one
   name.** `SELECT m.a.b, m.l[0].b FROM ...` returned a single `b`, the second
   path's. It is now refused with `Duplicate identifiers in select clause: b`,
-  as DynamoDB refused it in eu-west-2 on 29 November 2026. Paths that end in a
-  list index come back under their own names and are not compared.
+  as DynamoDB refused it in eu-west-2 on 29 November 2026. That statement is
+  what was captured. Any other two paths that come back under one name are
+  refused the same way and were not: an attribute named twice (`pk, pk`), a
+  quoted name beside the same one bare, a top-level attribute beside a nested
+  one of its name. Paths that end in a list index are not compared:
+  `SELECT l[0], l[0]` still returns one `l[0]`, and what DynamoDB makes of it
+  is not captured. A statement that is refused for something else as well is
+  still refused for that, as nothing captured says which DynamoDB reports: a
+  table or index that isn't there, an attribute the index doesn't carry, a
+  number too large, an unknown function, a refused ORDER BY. The capture is
+  an ExecuteStatement. A BatchExecuteStatement member is refused the same way
+  as its own error, and an ExecuteTransaction reports the refusal against its
+  statement once no statement is cancelled; neither was captured. An
+  `EXISTS(SELECT ...)` returns nothing under any name and runs as it did.
 - **A PartiQL SELECT that DynamoDB answers with a scan is charged as a scan of
   the whole table.** Two shapes pin the partition key and are still scanned by
   DynamoDB, with the clause as the scan's filter: a sort-key range written as
@@ -1087,22 +1115,36 @@ The next crate release is `dynoxide-rs` 5.0.0.
     `Expected data manipulation`;
   - an INSERT with nothing after its table, and a point with no digit after
     it (`.e5`): `Unexpected term`.
+
+  Answered the same way and not captured: a backslash anywhere else in a
+  statement (nothing after the colon), and a `-` or `+` with no number after
+  it (`Unexpected term`).
 - **A PartiQL statement DynamoDB reads and then refuses says why, without the
   envelope.** These read `Statement wasn't well formed, can't be processed:
   Unexpected token after expression` or another syntax error, and now give
   what DynamoDB gave in eu-west-2 on 29 November 2026:
   - `DROP TABLE "t"`: `Unsupported operation: DropTable`;
-  - a `LIMIT` clause, `... LIMIT 1`: `Unsupported clause: LIMIT at`, then
-    where the token after `LIMIT` is. The capture has a one-character token
-    there. Page a SELECT with the request's `Limit`;
-  - `RETURNING` on an INSERT: `RETURNING is not supported in INSERT`. In
-    BatchExecuteStatement that is the statement's own error and the rest of
-    the batch runs;
+  - a `LIMIT` clause: `Unsupported clause: LIMIT at`, then where the token
+    after `LIMIT` is. The capture is `SELECT * FROM "t" LIMIT 1`. Refused the
+    same way and not captured: a `LIMIT` after a WHERE clause or an ORDER BY
+    or inside a transaction's `EXISTS(SELECT ...)`, and one followed by a
+    longer number, a string, a name or a `?`, placed at that token with its
+    length. Page a SELECT with the request's `Limit`;
+  - `RETURNING` on an INSERT: `RETURNING is not supported in INSERT`. It was
+    captured as a member of a BatchExecuteStatement, where it is the
+    statement's own error and the rest of the batch runs; ExecuteStatement is
+    taken to say the same;
   - a bare word as a value, `VALUE {'pk': 'a', 'flag': yes}`: `Unsupported
-    data type: yes under key root at`, then where the word is;
+    data type: yes under key root at`, then where the word is. The capture is
+    one word at the top of the item. Not captured: of two words the first is
+    named, as it was before; a word inside a nested map keeps the answer it
+    had (`Unexpected value in item literal: yes`); and a word inside a list
+    is still stored as a string;
   - a negative list index in an UPDATE, `SET tags[-1] = ?`: `List index is
     not within the allowable range; index: [-1] at`, then where its digits
-    are. A REMOVE path is refused the same way, which is not captured.
+    are. Refused the same way and not captured: a REMOVE path, and an index
+    written `-0`, `- 1`, `-1.5`, `-1e2` or `-01`, named as written after the
+    sign.
 - **A SELECT with many ANDed OR pairs that each name the sort key runs.**
   `pk = 'k' AND (sk = 's0' OR x = 0) AND ... AND (sk = 's8' OR x = 8)`, nine
   pairs, was refused with `WHERE clause is too complex to evaluate`, where two
@@ -1147,14 +1189,25 @@ The next crate release is `dynoxide-rs` 5.0.0.
   with `Provided list of item keys contains duplicates`. The SELECT now gets
   `Overlapping conditions with range keys are not supported in where clause`
   as its own error and the other statement runs, as on DynamoDB in eu-west-2
-  on 29 November 2026.
+  on 29 November 2026. The batch captured had the refused SELECT first; the
+  other order is answered the same way and was not. Two SELECTs each refused
+  that way for one key are still duplicates, as they were, which was not
+  captured either.
 - **A BatchExecuteStatement UPDATE that fails on the stored value names its
   table.** When an UPDATE is refused for what it finds in the item, with `An
   operand in the update expression has an incorrect data type` or `The
   document path provided in the update expression is invalid for update`, its
   response now carries `TableName` beside the error, as DynamoDB's did in
-  eu-west-2 on 29 November 2026. A statement refused before it reads the item
-  still names no table.
+  eu-west-2 on 29 November 2026. The two statements captured were `SET s = s +
+  1` on a stored string and `SET m.x.y = 1` through a stored number. Other
+  UPDATEs that fail for the same two reasons name their table too and were
+  not captured: a stored value of the wrong type for the operation
+  (`list_append` on a number, `set_add` of a number to a string set), and a
+  path the stored item can't hold (`SET nope.x = 1`, `REMOVE n.x`, `SET s[0] =
+  1`), with or without RETURNING. A statement refused before it reads the
+  item still names no table, and neither does one that fails on its item for
+  another reason, such as an attribute that isn't there, a number too large
+  or two paths that overlap.
 
 - **BatchGetItem names no table when the 100-key cap is passed across
   several tables.** A request for more than 100 keys in all, with no table

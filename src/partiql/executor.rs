@@ -2165,7 +2165,7 @@ fn insert_nested_projection(result: &mut Item, path: &str, val: AttributeValue) 
 /// The key a projected path is returned under: its last name, with any list
 /// indexes after it. A quoted name is the name it quotes, so `"a.b"` comes
 /// back as `a.b` (captured eu-west-2 and us-east-1, 2026-10-10).
-fn projection_key(path: &str) -> String {
+pub(crate) fn projection_key(path: &str) -> String {
     if !path.contains('"') {
         // Use the leaf segment as the key
         return path.rsplit('.').next().unwrap_or(path).to_string();

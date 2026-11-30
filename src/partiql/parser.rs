@@ -808,6 +808,11 @@ pub(crate) fn parse_statement(input: &str) -> Result<ParsedStatement, ParseFailu
         }
         "DELETE" => parse_delete(&mut tokenizer),
         "FROM" if next.as_deref().is_some_and(is_name) => parse_from_first(&mut tokenizer),
+        // `DROP TABLE "T"` reads as a statement, and one DynamoDB does not
+        // support (run on DynamoDB in eu-west-2, 2026-11-29).
+        "DROP" if drops_a_table(&tokenizer)? => Err(ParseError::Validation(
+            "Unsupported operation: DropTable".to_string(),
+        )),
         // A statement that does not begin with a DML keyword is not valid
         // PartiQL, and DynamoDB says why by reading it as an expression.
         _ => {
@@ -939,6 +944,18 @@ fn parse_exists(input: &str) -> Option<Result<ParsedStatement, ParseFailure>> {
         placeholders: t.param_counter,
         set_refusal: None,
     }))
+}
+
+/// Whether the tokens after `DROP` are `TABLE`, a name and the end of the
+/// statement.
+fn drops_a_table(t: &Tokenizer) -> Result<bool, String> {
+    Ok(t.peek_token()?.is_some_and(|tok| is_keyword(&tok, "TABLE"))
+        && t.peek_token_at(1)?.as_deref().is_some_and(is_name)
+        && match t.peek_token_at(2)?.as_deref() {
+            None => true,
+            Some(";") => t.peek_token_at(3)?.is_none(),
+            Some(_) => false,
+        })
 }
 
 /// Check that the statement has ended: nothing left, or one semicolon and
@@ -2080,7 +2097,19 @@ fn parse_order_by(t: &mut Tokenizer) -> Result<Vec<OrderByTerm>, String> {
 fn parse_select(t: &mut Tokenizer) -> Result<Statement, ParseError> {
     // Parse projections
     let projections = parse_projections(t)?;
+    // Two paths that would come back under one name are refused once the
+    // statement has parsed: `m.a.b` beside `m.l[0].b` is `Duplicate
+    // identifiers in select clause: b` (run on DynamoDB in eu-west-2,
+    // 2026-11-29).
+    if let Some(name) = duplicate_identifier(&projections) {
+        t.note_term(format!("Duplicate identifiers in select clause: {name}"));
+    }
 
+    // A select list with nothing after it (run on DynamoDB in eu-west-2,
+    // 2026-11-29).
+    if t.peek_token()?.is_none() {
+        return Err("Expected FROM after SELECT list".into());
+    }
     // Expect FROM
     expect_keyword(t, "FROM")?;
     // Nothing or a keyword where the table should be (captured eu-west-2 and
@@ -2108,6 +2137,19 @@ fn parse_select(t: &mut Tokenizer) -> Result<Statement, ParseError> {
         Vec::new()
     };
 
+    // LIMIT is a clause DynamoDB reads and does not support. It places the
+    // refusal at the token after the word: `Unsupported clause: LIMIT at
+    // 1:30:1` for `SELECT * FROM "Things" LIMIT 1` (run on DynamoDB in
+    // eu-west-2, 2026-11-29).
+    if t.peek_token()?.is_some_and(|tok| is_keyword(&tok, "LIMIT"))
+        && t.peek_token_at(1)?.is_some_and(|tok| tok != ";")
+    {
+        let at = t.position(t.span_at(t.pos + 1));
+        t.note_term(format!("Unsupported clause: LIMIT at {at}"));
+        t.next_token()?;
+        t.next_token()?;
+    }
+
     Ok(Statement::Select {
         table_name: target.name,
         index_name: target.index,
@@ -2115,6 +2157,18 @@ fn parse_select(t: &mut Tokenizer) -> Result<Statement, ParseError> {
         where_clause,
         order_by,
     })
+}
+
+/// The first name two of a SELECT list's paths would both come back under.
+/// Only paths that end in a name are compared; what DynamoDB makes of two
+/// that end in the same list index is not captured.
+fn duplicate_identifier(projections: &[String]) -> Option<String> {
+    let mut seen = std::collections::HashSet::new();
+    projections
+        .iter()
+        .filter(|path| !path.ends_with(']'))
+        .map(|path| crate::partiql::executor::projection_key(path))
+        .find(|name| !seen.insert(name.clone()))
 }
 
 fn parse_projections(t: &mut Tokenizer) -> Result<Vec<String>, String> {
@@ -2184,8 +2238,10 @@ fn parse_projections(t: &mut Tokenizer) -> Result<Vec<String>, String> {
 
 fn parse_insert(t: &mut Tokenizer) -> Result<Statement, ParseError> {
     expect_keyword(t, "INTO")?;
-    // Captured eu-west-2 and us-east-1, 2026-10-09.
-    if t.peek_token()?.is_none() {
+    // Captured eu-west-2 and us-east-1, 2026-10-09. A table name in single
+    // quotes is a string, not a name, and refused the same way (run on
+    // DynamoDB in eu-west-2, 2026-11-29).
+    if t.peek_token()?.is_none_or(|tok| tok.starts_with('\'')) {
         return Err(EXPECTED_SIMPLE_PATH.into());
     }
     let target = parse_table_name(t)?;
@@ -2211,6 +2267,11 @@ fn parse_insert(t: &mut Tokenizer) -> Result<Statement, ParseError> {
     {
         return Err("Unexpected token after expression".into());
     }
+    // An INSERT that ends at its table (run on DynamoDB in eu-west-2,
+    // 2026-11-29).
+    if t.peek_token()?.is_none() {
+        return Err(UNEXPECTED_TERM.into());
+    }
     expect_keyword(t, "VALUE")?;
 
     // Parse the item literal as a map of possibly-parameterised values
@@ -2231,6 +2292,15 @@ fn parse_insert(t: &mut Tokenizer) -> Result<Statement, ParseError> {
         false
     };
 
+    // DynamoDB reads a RETURNING clause on an INSERT and refuses it in its
+    // own words (run on DynamoDB in eu-west-2, 2026-11-29, as a member of a
+    // BatchExecuteStatement).
+    if parse_optional_returning(t)?.is_some() {
+        return Err(ParseError::Validation(
+            "RETURNING is not supported in INSERT".to_string(),
+        ));
+    }
+
     Ok(Statement::Insert {
         table_name,
         item,
@@ -2240,11 +2310,18 @@ fn parse_insert(t: &mut Tokenizer) -> Result<Statement, ParseError> {
 
 fn parse_update(t: &mut Tokenizer) -> Result<Statement, ParseError> {
     let target = parse_table_name(t)?;
+    // An UPDATE whose table is followed by FROM, or by neither SET nor
+    // REMOVE, does nothing to it (run on DynamoDB in eu-west-2, 2026-11-29:
+    // `UPDATE "T" FROM "T" SET ...` and `UPDATE "T" WHERE pk = 'k'`).
+    const NO_VERB: &str = "Expected data manipulation";
+    if t.peek_token()?.is_some_and(|tok| is_keyword(&tok, "FROM")) {
+        return Err(NO_VERB.into());
+    }
     reject_alias(t)?;
 
     let (set_clauses, remove_paths) = parse_update_clauses(t)?;
     if set_clauses.is_empty() && remove_paths.is_empty() {
-        return Err("UPDATE requires at least one SET or REMOVE clause".into());
+        return Err(NO_VERB.into());
     }
 
     let where_clause = parse_optional_where(t)?;
@@ -2278,7 +2355,8 @@ fn parse_update_clauses(t: &mut Tokenizer) -> Result<(Vec<SetClause>, Vec<String
         t.next_token()?;
         loop {
             let path_tok = t.next_token()?.ok_or(EXPECTED_SIMPLE_PATH)?;
-            let path = parse_dotted_path_from_token(&path_tok, t)?;
+            t.clause = LiteralClause::Set;
+            let path = read_path(&path_tok, t, true)?;
             if remove {
                 remove_paths.push(path);
             } else {
@@ -4487,6 +4565,15 @@ fn path_end(t: &Tokenizer) -> Result<usize, String> {
 /// Parse a dotted path starting from an already-consumed first token.
 /// Greedily consumes `.segment` continuations.
 fn parse_dotted_path_from_token(first_tok: &str, t: &mut Tokenizer) -> Result<String, String> {
+    read_path(first_tok, t, false)
+}
+
+/// Read a path whose first token is consumed. For the path an UPDATE sets or
+/// removes, `update_target`, a negative list index is refused once the
+/// statement has parsed, placed at its digits: `List index is not within the
+/// allowable range; index: [-1] at 1:27:1` (run on DynamoDB in eu-west-2,
+/// 2026-11-29, for a SET).
+fn read_path(first_tok: &str, t: &mut Tokenizer, update_target: bool) -> Result<String, String> {
     let mut path = path_segment(first_tok);
     while let Some(ref next) = t.peek_token()? {
         if next == "." {
@@ -4497,7 +4584,19 @@ fn parse_dotted_path_from_token(first_tok: &str, t: &mut Tokenizer) -> Result<St
             path.push_str(&path_segment(&seg));
         } else if next == "[" {
             t.next_token()?; // consume [
-            let idx = t.next_token()?.ok_or("Expected index in '[]'")?;
+            let mut idx = t.next_token()?.ok_or("Expected index in '[]'")?;
+            if update_target
+                && idx == "-"
+                && let Some(digits) = t.peek_token()?
+                && is_number_token(&digits)
+            {
+                let at = t.position(t.span_at(t.pos));
+                t.next_token()?;
+                t.note_term(format!(
+                    "List index is not within the allowable range; index: [-{digits}] at {at}"
+                ));
+                idx = format!("-{digits}");
+            }
             let close = t.next_token()?.ok_or("Expected ']'")?;
             if close != "]" {
                 return Err(format!("Expected ']' but got '{close}'"));
@@ -5095,6 +5194,22 @@ fn ion_number(text: &str) -> Option<&'static str> {
     })
 }
 
+/// Refuse an item literal's attribute name written as a bare keyword: `{size:
+/// 'x'}` is `Unexpected keyword`, where `{'size': 'x'}` is stored (run on
+/// DynamoDB in eu-west-2, 2026-11-29). The literal words are left to the
+/// reader, as what DynamoDB says of one as a name is not captured.
+fn check_item_key(tok: &str) -> Result<(), String> {
+    let lower = tok.to_ascii_lowercase();
+    if !is_any(tok, &["TRUE", "FALSE", "NULL", "MISSING"])
+        && DOT_COMPONENT_KEYWORDS
+            .binary_search(&lower.as_str())
+            .is_ok()
+    {
+        return Err(UNEXPECTED_KEYWORD.to_string());
+    }
+    Ok(())
+}
+
 /// Parse a `{ 'key': 'value', ... }` item literal into a DynamoDB attribute map.
 fn parse_item_literal(
     t: &mut Tokenizer,
@@ -5122,6 +5237,7 @@ fn parse_item_literal(
 
         // Parse key
         let key_tok = t.next_token()?.ok_or("Expected key in item literal")?;
+        check_item_key(&key_tok)?;
         let key = unquote(&key_tok);
         t.note_key(&key);
 
@@ -5270,6 +5386,32 @@ fn parse_item_value(t: &mut Tokenizer, depth: usize) -> Result<AttributeValue, S
         {
             Ok(AttributeValue::NULL(true))
         }
+        // A bare word is a name, which DynamoDB can't store. It gives the
+        // word when it is an attribute's whole value, with the path and where
+        // it stands: `Unsupported data type: yes under key root at 1:55:3`
+        // (run on DynamoDB in eu-west-2, 2026-11-29). Deeper in it is taken
+        // to be called by its kind, as a call is; that was not run. Read as
+        // `NULL`, which is never used.
+        _ if is_name(&tok)
+            && !tok.starts_with('"')
+            && DOT_COMPONENT_KEYWORDS
+                .binary_search(&tok.to_ascii_lowercase().as_str())
+                .is_err()
+            && !t
+                .peek_token()?
+                .is_some_and(|next| matches!(next.as_str(), "." | "[")) =>
+        {
+            let name = if depth == 0 { tok.as_str() } else { "Id" };
+            let path: String = t.value_path.concat();
+            let at = t.position(t.span_at(t.pos - 1));
+            t.note_literal(format!(
+                "Unsupported data type: {name} under key root{path} at {at}"
+            ));
+            Ok(AttributeValue::NULL(true))
+        }
+        // A point or a sign with no number after it can't start a term (run
+        // on DynamoDB in eu-west-2, 2026-11-29, for `.e5`).
+        "." | "-" | "+" => Err(UNEXPECTED_TERM.to_string()),
         _ => Err(format!("Unexpected value in item literal: {tok}")),
     }
 }
@@ -5302,6 +5444,7 @@ fn parse_item_literal_partiql(
 
         // Parse key
         let key_tok = t.next_token()?.ok_or("Expected key in item literal")?;
+        check_item_key(&key_tok)?;
         let key = unquote(&key_tok);
         t.note_key(&key);
 
@@ -5913,14 +6056,9 @@ fn tokenize(input: &str) -> Result<(Vec<String>, Vec<Span>), String> {
                 }
             }
             if i >= len {
-                // DynamoDB returns the envelope with nothing after it here.
-                // The detail is deliberately kept anyway: the exception type and
-                // the accept/reject outcome match, and the wording is the half
-                // that drifts. AWS's own validation prose differed across two of
-                // four regions in the 2026-06 capture, so a caller matching it
-                // exactly is already broken; one branching on the type is not.
-                // Extra detail is additive and cannot break either.
-                return Err("Unterminated string literal".to_string());
+                // A string that never closes is refused with nothing after
+                // the envelope (run on DynamoDB in eu-west-2, 2026-11-29).
+                return Err(String::new());
             }
             s.push('\'');
             i += 1;
@@ -5952,7 +6090,9 @@ fn tokenize(input: &str) -> Result<(Vec<String>, Vec<Span>), String> {
             // character, and sliced s[1..0], which panics. Rejecting it here
             // fixes the crash at its source and leaves `unquote` total.
             if i >= len {
-                // Detail kept, for the reason given on the string-literal case.
+                // What DynamoDB says after the envelope for a quoted name that
+                // never closes is not captured, so this keeps a detail of its
+                // own: the exception type and the refusal match either way.
                 return Err("Unterminated quoted identifier".to_string());
             }
             s.push('"');
@@ -6035,8 +6175,11 @@ fn tokenize(input: &str) -> Result<(Vec<String>, Vec<Span>), String> {
         // Unknown character: report an error rather than silently skipping.
         // DynamoDB says nothing after "can't be processed: " for a character
         // outside ASCII, the no-break space included (captured eu-west-2 and
-        // us-east-1, 2026-10-09); an unexpected ASCII character wasn't captured.
-        if !chars[i].is_ascii() {
+        // us-east-1, 2026-10-09), and for a backslash, which does not escape a
+        // quote: `'rock\'n\'roll'` ends its string at the first backslash's
+        // quote (run on DynamoDB in eu-west-2, 2026-11-29). Any other
+        // unexpected ASCII character wasn't captured.
+        if !chars[i].is_ascii() || chars[i] == '\\' {
             return Err(String::new());
         }
         return Err(format!("Unexpected character: '{}'", chars[i]));

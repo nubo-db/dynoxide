@@ -110,9 +110,9 @@ pub(crate) fn select_rejection(select: &str) -> Option<String> {
 }
 
 /// An `AttributesToGet` list with nothing in it. Dynoxide accepted it and
-/// returned whole items (captured on a Query of a global secondary index on
-/// DynamoDB in eu-west-2, 2026-11-29). Its place ahead of a `Limit` below 1,
-/// when a request has both faults, is a guess.
+/// returned each item with no attributes (captured on a Query of a global
+/// secondary index on DynamoDB in eu-west-2, 2026-11-29). Its place ahead of a
+/// `Limit` below 1, when a request has both faults, is a guess.
 const EMPTY_ATTRIBUTES_TO_GET: &str = "Value at 'AttributesToGet' failed to satisfy constraint: \
      Member must have length greater than or equal to 1";
 

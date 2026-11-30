@@ -2,7 +2,7 @@
 //!
 //! Captured on a Query of a global secondary index through `KeyConditions` on
 //! DynamoDB in eu-west-2, 2026-11-29. Dynoxide accepted an empty list and
-//! returned every attribute.
+//! returned each item with no attributes.
 
 #![cfg(feature = "http-server")]
 

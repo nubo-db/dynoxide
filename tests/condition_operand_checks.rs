@@ -1,5 +1,7 @@
 //! What DynamoDB refuses about the operands of a condition before it looks at
-//! any item, and in what words.
+//! any item, and in what words: operands with no order, an operand repeated,
+//! a type or function name it doesn't have, more than 300 operators and an
+//! `IN` with more than 100 operands.
 //!
 //! Captured on DynamoDB in eu-west-2, 2026-11-29. A ConditionExpression on
 //! PutItem, UpdateItem and DeleteItem answers in the request-validation

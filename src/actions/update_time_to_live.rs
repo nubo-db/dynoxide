@@ -47,17 +47,6 @@ pub async fn execute<S: StorageBackend>(
         ));
     }
 
-    // Nor can it be longer than 255, counted as a table name's length is, and
-    // the refusal echoes it (eu-west-2, 29 November 2026).
-    let attribute_name = &request.time_to_live_specification.attribute_name;
-    if crate::validation::length_in_utf16_units(attribute_name) > MAX_ATTRIBUTE_NAME_LENGTH {
-        return Err(DynoxideError::ValidationException(format!(
-            "1 validation error detected: Value '{attribute_name}' at \
-             'timeToLiveSpecification.attributeName' failed to satisfy constraint: Member must \
-             have length less than or equal to {MAX_ATTRIBUTE_NAME_LENGTH}"
-        )));
-    }
-
     // Verify table exists. With strict timing on, the request is served as on
     // an active table, so a table still being created is not reported
     // CREATING again.
@@ -86,28 +75,58 @@ pub async fn execute<S: StorageBackend>(
         )));
     }
 
-    // One change to time to live holds off the next. DynamoDB refused a
-    // disable sent after the enable had been described as ENABLED (eu-west-2,
-    // 29 November 2026), so describing the table doesn't end the wait, and
-    // its API reference gives the wait as an hour, which is what is kept
-    // here. Checked after the refusal above, which DynamoDB gave straight
-    // after an enable.
-    let mut changes = SettingChanges::load(storage, &meta).await?;
-    let now = setting_changes::now(storage);
-    if changes.time_to_live_change_in_progress(now) {
-        return Err(DynoxideError::ValidationException(
-            "Time to live has been modified multiple times within a fixed interval".to_string(),
-        ));
+    // Nor can the name be longer than 255, counted in UTF-16 units as a table
+    // name's length is, and the refusal echoes it. DynamoDB refused a name of
+    // 256 ASCII characters on a table whose time to live was off (eu-west-2,
+    // 29 November 2026). Where a request has this fault and one of the two
+    // checked above, a missing table or another attribute already in use,
+    // DynamoDB's choice between them wasn't captured, and the earlier fault
+    // is the one reported, as it was before the length was checked at all.
+    let attribute_name = &request.time_to_live_specification.attribute_name;
+    if crate::validation::length_in_utf16_units(attribute_name) > MAX_ATTRIBUTE_NAME_LENGTH {
+        return Err(DynoxideError::ValidationException(format!(
+            "1 validation error detected: Value '{attribute_name}' at \
+             'timeToLiveSpecification.attributeName' failed to satisfy constraint: Member must \
+             have length less than or equal to {MAX_ATTRIBUTE_NAME_LENGTH}"
+        )));
     }
 
     let enabled = request.time_to_live_specification.enabled;
     let attr_name = enabled.then_some(request.time_to_live_specification.attribute_name.as_str());
 
-    // Only a call that turns time to live on or off starts the hour. One that
-    // leaves it as it is is still accepted, as it was before, and DynamoDB's
-    // answer to one wasn't captured.
+    // A call that turns time to live on or off is a change, and starts the
+    // wait. One that leaves it as it is, such as a disable where it is
+    // already off, starts none.
     let changes_setting = meta.ttl_enabled != enabled;
     helpers::with_write_transaction(storage, async {
+        // After a change is accepted, every call for the table is refused
+        // until the wait is over, whether or not it would change anything.
+        //
+        // Captured: a disable sent after the enable had been described as
+        // ENABLED was refused with this message (eu-west-2, 29 November
+        // 2026), so describing the table doesn't end the wait.
+        //
+        // From DynamoDB's API reference for UpdateTimeToLive, not captured:
+        // the wait is an hour, and "any additional UpdateTimeToLive calls for
+        // the same table" inside it are refused, which is why a repeat of
+        // the enable, a second disable and an enable after a disable are
+        // refused too. The reference says a change takes "up to one hour", so
+        // the fixed hour kept here is an upper bound.
+        //
+        // A call that changes nothing when no change was accepted in the last
+        // hour is accepted, as it always was. Whether this refusal or the one
+        // for the name's length comes first wasn't captured.
+        //
+        // The record is read inside the write transaction, so that a second
+        // process on the same file can't read it between this one's read and
+        // its write and lose a change's time.
+        let mut changes = SettingChanges::load(storage, &meta).await?;
+        let now = setting_changes::now(storage);
+        if changes.time_to_live_change_in_progress(now) {
+            return Err(DynoxideError::ValidationException(
+                "Time to live has been modified multiple times within a fixed interval".to_string(),
+            ));
+        }
         storage
             .update_ttl_config(&request.table_name, attr_name, enabled)
             .await?;

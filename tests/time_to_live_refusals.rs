@@ -3,7 +3,10 @@
 //! another.
 //!
 //! Each was observed in eu-west-2 on 29 November 2026 on an on-demand table
-//! keyed on `pk`, and each left the table's time to live as it was.
+//! keyed on `pk`, and each left the table's time to live as it was. The
+//! over-long name was 256 ASCII characters, sent with `Enabled: true` to a
+//! table whose time to live was off. A request with two faults wasn't
+//! observed: the tests of those say which fault is reported and why.
 
 use dynoxide::Database;
 use serde_json::{Value, json};
@@ -79,13 +82,67 @@ fn an_attribute_name_of_256_characters_is_refused_and_one_of_255_is_taken() {
     );
 }
 
-/// Not observed: the length is refused in the words the empty name is, so
-/// it is checked where the empty name is, before the table is looked up.
+/// Not observed: a disable naming an over-long attribute. The limit is on
+/// the member, whatever `Enabled` says, so it is refused the same way.
 #[test]
-fn the_length_is_refused_before_a_missing_table_is() {
+fn a_disable_with_an_attribute_name_of_256_characters_is_refused_too() {
+    let db = Database::memory().unwrap();
+    create_table(&db);
+    let over = "a".repeat(256);
+    assert_eq!(update(&db, false, &over), Err(validation(&too_long(&over))));
+}
+
+/// Not observed: the length is counted in UTF-16 units, as a table name's
+/// is. Only ASCII was sent to DynamoDB.
+#[test]
+fn the_length_is_counted_in_utf16_units() {
+    let db = Database::memory().unwrap();
+    create_table(&db);
+    // 128 characters outside the basic plane are 256 units.
+    let over = "\u{1F600}".repeat(128);
+    assert_eq!(update(&db, true, &over), Err(validation(&too_long(&over))));
+    // 255 two-byte characters are 255 units, and 510 bytes.
+    let at_limit = "\u{e9}".repeat(255);
+    assert!(update(&db, true, &at_limit).is_ok());
+}
+
+/// Not observed: an over-long name for a table that doesn't exist. DynamoDB's
+/// choice between the two faults wasn't captured, so the missing table is
+/// reported, as it was before the length was checked.
+#[test]
+fn a_missing_table_is_reported_ahead_of_the_length() {
     let db = Database::memory().unwrap();
     let over = "a".repeat(256);
-    assert_eq!(update(&db, true, &over), Err(validation(&too_long(&over))));
+    assert_eq!(
+        update(&db, true, &over),
+        Err((
+            "ResourceNotFoundException".to_string(),
+            "Requested resource not found: Table: Expiring not found".to_string()
+        ))
+    );
+}
+
+/// Not observed: an over-long name while time to live is enabled on another
+/// attribute. DynamoDB's choice between the two faults wasn't captured, so
+/// the attribute in use is reported, as it was before the length was checked.
+#[test]
+fn a_second_attribute_is_reported_ahead_of_its_length() {
+    let db = Database::memory().unwrap();
+    create_table(&db);
+    update(&db, true, "expires_at").unwrap();
+
+    let over = "b".repeat(256);
+    assert_eq!(
+        update(&db, true, &over),
+        Err(validation(
+            "TimeToLive is active on a different AttributeName: current AttributeName is \
+             expires_at"
+        ))
+    );
+    assert_eq!(
+        described(&db),
+        json!({"TimeToLiveStatus": "ENABLED", "AttributeName": "expires_at"})
+    );
 }
 
 #[test]

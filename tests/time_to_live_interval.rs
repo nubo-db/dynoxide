@@ -1,12 +1,21 @@
-//! UpdateTimeToLive refusing a second change to a table's time to live soon
-//! after the first.
+//! UpdateTimeToLive refusing every call for a table for an hour after a
+//! change to its time to live.
 //!
 //! Observed in eu-west-2 on 29 November 2026 on an on-demand table keyed on
 //! `pk`: time to live was enabled on `expires_at`, DescribeTimeToLive
 //! reported it ENABLED, and a disable sent then was refused and left it
-//! ENABLED. How long the refusal lasts wasn't observed. DynamoDB's API
-//! reference for UpdateTimeToLive gives an hour, and says any further call
-//! for the table inside it is refused. The tests that rest on that say so.
+//! ENABLED. That one refusal is all that was observed.
+//!
+//! The rest is from DynamoDB's API reference for UpdateTimeToLive, which
+//! says: "It can take up to one hour for the change to fully process. Any
+//! additional UpdateTimeToLive calls for the same table during this one hour
+//! duration result in a ValidationException." So here every call inside the
+//! hour after an accepted change is refused, whether or not it would change
+//! anything, and "up to one hour" makes the fixed hour an upper bound on
+//! DynamoDB's own wait. The tests that rest on the reference say so.
+//!
+//! A call that changes nothing when no change was accepted in the last hour
+//! is accepted, as it was before the wait existed, and starts no wait.
 
 use std::time::Duration;
 
@@ -117,8 +126,8 @@ fn the_next_change_is_taken_an_hour_after_the_last() {
     assert_eq!(described(&db), enabled());
 }
 
-/// From the API reference, which refuses any further call for the table: an
-/// enable that repeats the one just taken is refused like a disable.
+/// From the API reference, not observed: an enable that repeats the one just
+/// taken is refused like a disable, though it would change nothing.
 #[test]
 fn a_repeat_of_the_enable_is_refused_inside_the_hour() {
     let db = Database::memory().unwrap();
@@ -128,16 +137,59 @@ fn a_repeat_of_the_enable_is_refused_inside_the_hour() {
     assert_eq!(described(&db), enabled());
 }
 
-/// Not observed: a disable on a table whose time to live is already off is
-/// accepted, as it was before, and changes nothing, so it starts no hour.
+/// From the API reference, not observed: a disable is a change like an
+/// enable, and for the hour after it a second disable and an enable are both
+/// refused.
 #[test]
-fn a_call_that_changes_nothing_holds_nothing_off() {
+fn every_call_is_refused_for_the_hour_after_a_disable() {
+    let clock = ManualClock::new(1_800_000_000);
+    let db = Database::memory_with_clock(clock.arc()).unwrap();
+    create_table(&db);
+    update(&db, true).unwrap();
+    clock.tick(60 * MINUTE);
+    update(&db, false).unwrap();
+
+    clock.tick(MINUTE);
+    assert_eq!(update(&db, false), Err(too_soon()));
+    assert_eq!(update(&db, true), Err(too_soon()));
+    assert_eq!(described(&db), disabled());
+
+    clock.tick(59 * MINUTE);
+    assert!(update(&db, true).is_ok());
+    assert_eq!(described(&db), enabled());
+}
+
+/// Not observed: a disable on a table whose time to live has never been on
+/// changes nothing. It is accepted, as it was before, and starts no wait, so
+/// an enable straight after is taken.
+#[test]
+fn a_disable_where_time_to_live_is_off_is_accepted_and_starts_no_wait() {
     let db = Database::memory().unwrap();
     create_table(&db);
     assert!(update(&db, false).is_ok());
     assert!(update(&db, false).is_ok());
     assert!(update(&db, true).is_ok());
     assert_eq!(described(&db), enabled());
+}
+
+/// Not observed: once the hour after the enable is over, an enable of the
+/// same attribute changes nothing. It is accepted, as it was before, and
+/// starts no wait, so a disable straight after is taken.
+#[test]
+fn a_repeat_of_the_enable_after_the_hour_is_accepted_and_starts_no_wait() {
+    let clock = ManualClock::new(1_800_000_000);
+    let db = Database::memory_with_clock(clock.arc()).unwrap();
+    create_table(&db);
+    update(&db, true).unwrap();
+
+    clock.tick(60 * MINUTE);
+    assert_eq!(
+        update(&db, true),
+        Ok(json!({"Enabled": true, "AttributeName": ATTRIBUTE}))
+    );
+    assert_eq!(described(&db), enabled());
+    assert!(update(&db, false).is_ok());
+    assert_eq!(described(&db), disabled());
 }
 
 /// The time of the change is stored with the database, so closing it doesn't
@@ -156,6 +208,63 @@ fn the_wait_holds_when_the_database_is_opened_again() {
     let db = Database::new(path).unwrap();
     assert_eq!(update(&db, false), Err(too_soon()));
     assert_eq!(described(&db), enabled());
+}
+
+/// The time of the change is read from the file on every call, so a second
+/// handle on the same file is held off by a change the first one made.
+#[test]
+fn a_second_handle_on_the_file_is_held_off_by_the_first_ones_change() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("expiring.db");
+    let first = Database::new(path.to_str().unwrap()).unwrap();
+    create_table(&first);
+    let second = Database::new(path.to_str().unwrap()).unwrap();
+    assert_eq!(described(&second), disabled());
+
+    update(&first, true).unwrap();
+    assert_eq!(update(&second, false), Err(too_soon()));
+    assert_eq!(update(&second, true), Err(too_soon()));
+    assert_eq!(described(&first), enabled());
+}
+
+/// The time of the last change is read once the call holds the file's write
+/// lock, not before it. Another process holds the lock here, records a change
+/// and commits while the call waits, and the call is held off by that change.
+/// Read before the lock, the record would have shown no change and the call
+/// would have been taken.
+#[test]
+fn a_change_committed_while_the_call_waits_for_the_file_holds_it_off() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("expiring.db");
+    let db = Database::new(path.to_str().unwrap()).unwrap();
+    create_table(&db);
+    let table = db
+        .describe_table(serde_json::from_value(json!({"TableName": TABLE})).unwrap())
+        .unwrap();
+    let table_id = serde_json::to_value(table).unwrap()["Table"]["TableId"].clone();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs_f64();
+    let record = json!({"TableId": table_id, "TimeToLiveChange": now});
+
+    let other = rusqlite::Connection::open(&path).unwrap();
+    other.execute_batch("BEGIN IMMEDIATE").unwrap();
+    other
+        .execute(
+            "INSERT OR REPLACE INTO _config (key, value) VALUES (?1, ?2)",
+            [format!("setting_changes:{TABLE}"), record.to_string()],
+        )
+        .unwrap();
+
+    std::thread::scope(|scope| {
+        let waiting = scope.spawn(|| update(&db, true));
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(!waiting.is_finished(), "the call didn't wait for the file");
+        other.execute_batch("COMMIT").unwrap();
+        assert_eq!(waiting.join().unwrap(), Err(too_soon()));
+    });
+    assert_eq!(described(&db), disabled());
 }
 
 /// Not observed: a table created under the name of a deleted one is a new

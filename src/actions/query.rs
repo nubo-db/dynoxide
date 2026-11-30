@@ -1305,9 +1305,9 @@ fn check_key_condition_types(
 
 /// Refuse a read against a vector index by type.
 ///
-/// The wording differs between the two operations, full stop included: AWS
-/// ends Query's with one where the other has none. Captured eu-west-2,
-/// 2026-08-19.
+/// The message ends with a full stop, as Scan's does (captured eu-west-2,
+/// 2026-11-29). When Query's was first captured, in eu-west-2 on 2026-08-19,
+/// Scan's had none.
 fn reject_vector_index(
     meta: &crate::storage::TableMetadata,
     index_name: &str,

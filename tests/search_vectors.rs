@@ -794,9 +794,10 @@ async fn missing_condition_on_a_hash_schema_index_rejects() {
     );
 }
 
-/// A comparison that is not `=` is worded by the element it is made on
-/// (captured in every DynamoDB region that answered, 2026-11-21). Until
-/// November 2026 one message covered both: "Invalid SearchConditionExpression:
+/// The two requests captured in every DynamoDB region that answered on
+/// 2026-11-21: `<` on the HASH element, and `<` with a string operand on an
+/// INLINE_FILTER element declared as a string. Each has its own message. Until
+/// November 2026 one covered both: "Invalid SearchConditionExpression:
 /// Invalid comparator used in SearchConditionExpression".
 #[tokio::test(flavor = "current_thread")]
 async fn non_equality_comparator_rejects_on_hash_and_inline_filter_elements() {
@@ -873,6 +874,329 @@ async fn other_disallowed_condition_shapes_keep_the_generic_comparator_message()
             "Invalid SearchConditionExpression: Invalid comparator used in \
              SearchConditionExpression",
             "{expression}"
+        );
+    }
+}
+
+const GENERIC_COMPARATOR: &str =
+    "Invalid SearchConditionExpression: Invalid comparator used in SearchConditionExpression";
+const HASH_MUST_USE_EQUALS: &str = "SearchConditionExpression must use = on the HASH attribute, \
+     not inside OR or NOT; HASH attribute: tenant";
+const CATEGORY_IS_NOT_A_NUMBER: &str = "SearchConditionExpression allows this operator only on \
+     Number (N) attributes; operator: <, attribute: category, attribute type: S";
+
+/// The schema fixture's index with a second INLINE_FILTER element, `price`,
+/// declared as a number. `shade` is in neither the SearchSchema nor the
+/// attribute definitions.
+async fn create_number_filter_fixture(storage: &Storage, table: &str) {
+    create_table(
+        storage,
+        json!({
+            "TableName": table,
+            "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
+            "AttributeDefinitions": [
+                {"AttributeName": "pk", "AttributeType": "S"},
+                {"AttributeName": "tenant", "AttributeType": "S"},
+                {"AttributeName": "category", "AttributeType": "S"},
+                {"AttributeName": "price", "AttributeType": "N"}
+            ],
+            "BillingMode": "PAY_PER_REQUEST",
+            "VectorIndexes": [
+                {"IndexName": "schema", "VectorAttribute": {"AttributeName": "embedding"},
+                 "Dimensions": 3, "DistanceFunction": "COSINE",
+                 "Projection": {"ProjectionType": "ALL"},
+                 "SearchSchema": [
+                     {"AttributeName": "tenant", "SearchSchemaElementType": "HASH"},
+                     {"AttributeName": "category", "SearchSchemaElementType": "INLINE_FILTER"},
+                     {"AttributeName": "price", "SearchSchemaElementType": "INLINE_FILTER"}
+                 ]}
+            ]
+        }),
+    )
+    .await;
+}
+
+/// What a search of `index` on `table` with `expression` is refused with. The
+/// values cover every reference the cases below make, and `extra` adds more.
+async fn comparator_refusal(
+    storage: &Storage,
+    table: &str,
+    index: &str,
+    vector: &[&str],
+    expression: &str,
+    extra: serde_json::Value,
+) -> String {
+    let mut values = serde_json::Map::new();
+    for (name, value) in [
+        (":t", json!({"S": "t1"})),
+        (":c", json!({"S": "c9"})),
+        (":p", json!({"N": "5"})),
+    ] {
+        if expression.contains(name) {
+            values.insert(name.to_string(), value);
+        }
+    }
+    values.extend(extra.as_object().cloned().unwrap_or_default());
+    search(
+        storage,
+        json!({
+            "TableName": table, "IndexName": index,
+            "SearchVector": n_vec(vector), "TopK": 1,
+            "SearchConditionExpression": expression,
+            "ExpressionAttributeValues": values
+        }),
+    )
+    .await
+    .unwrap_err()
+    .to_string()
+}
+
+/// An extension, not a capture: the HASH wording was captured for `<` alone.
+/// The other operators get it because the message says the attribute must use
+/// `=`.
+#[tokio::test(flavor = "current_thread")]
+async fn the_other_operators_on_the_hash_element_get_the_wording_captured_for_less_than() {
+    let storage = Storage::memory().unwrap();
+    create_number_filter_fixture(&storage, "VecHashOps").await;
+
+    for operator in ["<=", ">", ">=", "<>"] {
+        let expression = format!("tenant {operator} :t");
+        assert_eq!(
+            comparator_refusal(
+                &storage,
+                "VecHashOps",
+                "schema",
+                &["1", "0", "0"],
+                &expression,
+                json!({}),
+            )
+            .await,
+            HASH_MUST_USE_EQUALS,
+            "{expression}"
+        );
+    }
+}
+
+/// Which message a search gets doesn't depend on the order its conditions are
+/// written in. A comparison on the HASH element is worded first, then the
+/// first that earns the Number wording, and a comparison that earns neither
+/// doesn't hide one that does. A range operator on a Number element, alone,
+/// keeps the generic message. Only the two single-comparison requests were
+/// captured, so the choice between several is Dynoxide's own.
+#[tokio::test(flavor = "current_thread")]
+async fn the_comparator_wording_does_not_depend_on_the_order_of_the_conditions() {
+    let storage = Storage::memory().unwrap();
+    create_number_filter_fixture(&storage, "VecOrder").await;
+
+    let cases = [
+        (
+            "tenant = :t AND price < :p AND category < :c",
+            CATEGORY_IS_NOT_A_NUMBER,
+        ),
+        (
+            "tenant = :t AND category < :c AND price < :p",
+            CATEGORY_IS_NOT_A_NUMBER,
+        ),
+        (
+            "tenant = :t AND category <> :c AND category < :c",
+            CATEGORY_IS_NOT_A_NUMBER,
+        ),
+        ("category < :c AND tenant < :t", HASH_MUST_USE_EQUALS),
+        ("tenant < :t AND category < :c", HASH_MUST_USE_EQUALS),
+        ("price < :p AND tenant < :t", HASH_MUST_USE_EQUALS),
+        ("tenant = :t AND price < :p", GENERIC_COMPARATOR),
+    ];
+    for (expression, expected) in cases {
+        assert_eq!(
+            comparator_refusal(
+                &storage,
+                "VecOrder",
+                "schema",
+                &["1", "0", "0"],
+                expression,
+                json!({}),
+            )
+            .await,
+            expected,
+            "{expression}"
+        );
+    }
+}
+
+/// One search for the two-fault tests: the table, the index, the query vector,
+/// the expression, and any expression values beyond those the expression uses.
+type FaultedSearch<'a> = (
+    &'a str,
+    &'a str,
+    &'a [&'a str],
+    &'a str,
+    &'a serde_json::Value,
+);
+
+/// A comparison that earns one of the two specific messages is not refused
+/// until the index is resolved, so a fault found on the way there is reported
+/// in its place. This order is inferred, not captured: both messages name
+/// something only the index holds, so DynamoDB can't raise them before it has
+/// the index. No capture pairs one of these comparisons with a second fault.
+///
+/// With the table or the index missing there is nothing to say which message
+/// a comparison would have earned. A range operator is held then whatever its
+/// attribute, which the last two cases pin.
+#[tokio::test(flavor = "current_thread")]
+async fn a_comparison_the_index_words_gives_way_to_a_fault_found_before_the_index() {
+    let storage = Storage::memory().unwrap();
+    create_number_filter_fixture(&storage, "VecHeld").await;
+
+    let three = ["1", "0", "0"];
+    let two = ["1", "0"];
+    let no_extra = json!({});
+    let unused = json!({":unused": {"S": "x"}});
+    let no_index = "The table does not have the specified index: nope";
+    let cases: [(FaultedSearch, &str); 8] = [
+        (
+            ("NoSuchTable", "schema", &three, "tenant < :t", &no_extra),
+            "Requested resource not found",
+        ),
+        (
+            (
+                "VecHeld",
+                "nope",
+                &three,
+                "tenant = :t AND category < :c",
+                &no_extra,
+            ),
+            no_index,
+        ),
+        (
+            ("VecHeld", "schema", &two, "tenant < :t", &no_extra),
+            "Input search vector dimension 2 does not match vector index dimension 3",
+        ),
+        (
+            (
+                "VecHeld",
+                "schema",
+                &three,
+                "tenant = :t AND category < :c",
+                &unused,
+            ),
+            "Value provided in ExpressionAttributeValues unused in expressions: keys: {:unused}",
+        ),
+        (
+            (
+                "VecHeld",
+                "schema",
+                &three,
+                "tenant < :t AND category = :c AND category = :c",
+                &no_extra,
+            ),
+            "Invalid SearchConditionExpression: SearchConditionExpression must only contain one \
+             condition per attribute",
+        ),
+        (
+            (
+                "VecHeld",
+                "schema",
+                &three,
+                "tenant < :t AND category.part = :c",
+                &no_extra,
+            ),
+            "Invalid SearchConditionExpression: SearchConditionExpression cannot have conditions \
+             on nested attributes",
+        ),
+        (
+            (
+                "NoSuchTable",
+                "schema",
+                &three,
+                "tenant = :t AND shade < :c",
+                &no_extra,
+            ),
+            "Requested resource not found",
+        ),
+        (
+            (
+                "VecHeld",
+                "nope",
+                &three,
+                "tenant = :t AND price < :p",
+                &no_extra,
+            ),
+            no_index,
+        ),
+    ];
+    for ((table, index, vector, expression, extra), expected) in cases {
+        assert_eq!(
+            comparator_refusal(&storage, table, index, vector, expression, extra.clone()).await,
+            expected,
+            "{expression} on {table}.{index}"
+        );
+    }
+}
+
+/// A comparison that keeps the generic message is refused where it was before
+/// the two specific messages existed: ahead of an unused value, the table, the
+/// index and the vector's dimension. Telling a Number element or an attribute
+/// outside the SearchSchema from one that earns a specific message takes the
+/// index, so the handler reads it early to keep these answers as they were.
+#[tokio::test(flavor = "current_thread")]
+async fn a_comparison_that_keeps_the_generic_message_is_refused_ahead_of_the_table() {
+    let storage = Storage::memory().unwrap();
+    create_number_filter_fixture(&storage, "VecEarly").await;
+
+    let three = ["1", "0", "0"];
+    let two = ["1", "0"];
+    let no_extra = json!({});
+    let unused = json!({":unused": {"S": "x"}});
+    let cases: [FaultedSearch; 7] = [
+        ("NoSuchTable", "schema", &three, "category <> :c", &no_extra),
+        (
+            "VecEarly",
+            "nope",
+            &three,
+            "tenant = :t AND category <> :c",
+            &no_extra,
+        ),
+        (
+            "VecEarly",
+            "schema",
+            &two,
+            "tenant = :t AND price < :p",
+            &no_extra,
+        ),
+        (
+            "VecEarly",
+            "schema",
+            &two,
+            "tenant = :t AND shade < :c",
+            &no_extra,
+        ),
+        (
+            "VecEarly",
+            "schema",
+            &two,
+            "tenant = :t AND category <> :c",
+            &no_extra,
+        ),
+        (
+            "VecEarly",
+            "schema",
+            &three,
+            "tenant = :t AND price >= :p",
+            &unused,
+        ),
+        (
+            "NoSuchTable",
+            "schema",
+            &three,
+            "tenant = :t OR category < :c",
+            &no_extra,
+        ),
+    ];
+    for (table, index, vector, expression, extra) in cases {
+        assert_eq!(
+            comparator_refusal(&storage, table, index, vector, expression, extra.clone()).await,
+            GENERIC_COMPARATOR,
+            "{expression} on {table}.{index}"
         );
     }
 }
@@ -2029,25 +2353,23 @@ async fn search_bytes(storage: &Storage, table: &str, index: &str, req: serde_js
         .expect("a search asked for capacity reports it")
 }
 
-/// What DynamoDB's figure was seen to do in eu-west-2 on 2026-11-29, over 25
-/// items each holding a 4-dimension and a 128-dimension vector, one index on
-/// each:
-///
-/// - A TopK of 1 on the 4-dimension index reports exactly 1024.0, the floor,
-///   under TOTAL and under INDEXES. The figure is not a sum over the entries
-///   the index holds: 25 of these come to several times the floor.
-/// - On the 128-dimension index a TopK of 25 reports more than a TopK of 1.
-///
-/// DynamoDB also reported more for a ProjectionExpression that returns the
-/// vector attribute than for one that does not, at a TopK of 1. Dynoxide does
-/// not reproduce that, and it is not asserted here.
-#[tokio::test(flavor = "current_thread")]
-async fn search_capacity_sits_on_the_floor_for_one_small_result_and_grows_with_top_k() {
-    let storage = Storage::memory().unwrap();
+/// A 128-dimension vector: 1.0, then `second`, then zeros.
+fn wide_vec(second: &str) -> serde_json::Value {
+    let mut elements = vec!["0.0".to_string(); 128];
+    elements[0] = "1.0".to_string();
+    elements[1] = second.to_string();
+    json!(elements.iter().map(|n| json!({"N": n})).collect::<Vec<_>>())
+}
+
+/// 25 items, `v0` to `v24`, each holding a 4-dimension vector indexed by
+/// `idx-small` and a 128-dimension one indexed by `idx-big`. An entry of
+/// `idx-big` is 544 bytes by the captured write measure, or 545 where the key
+/// has two digits, so one is under the 1KB floor and all 25 come to 13615.
+async fn create_two_width_fixture(storage: &Storage, table: &str) {
     create_table(
-        &storage,
+        storage,
         json!({
-            "TableName": "VecScale",
+            "TableName": table,
             "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
             "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}],
             "BillingMode": "PAY_PER_REQUEST",
@@ -2062,25 +2384,38 @@ async fn search_capacity_sits_on_the_floor_for_one_small_result_and_grows_with_t
         }),
     )
     .await;
-    let small = n_vec(&["1.0", "0.0", "0.0", "0.0"]);
-    let big = |second: String| -> serde_json::Value {
-        let mut elements = vec!["0.0".to_string(); 128];
-        elements[0] = "1.0".to_string();
-        elements[1] = second;
-        json!(elements.iter().map(|n| json!({"N": n})).collect::<Vec<_>>())
-    };
     for i in 0..25 {
         put_item(
-            &storage,
-            "VecScale",
+            storage,
+            table,
             json!({
                 "pk": {"S": format!("v{i}")},
-                "emb_small": {"L": small},
-                "emb_big": {"L": big(format!("{}", f64::from(i) * 0.001))}
+                "emb_small": {"L": n_vec(&["1.0", "0.0", "0.0", "0.0"])},
+                "emb_big": {"L": wide_vec(&format!("{}", f64::from(i) * 0.001))}
             }),
         )
         .await;
     }
+}
+
+/// What DynamoDB's figure was seen to do in eu-west-2 on 2026-11-29, over 25
+/// items each holding a 4-dimension and a 128-dimension vector, one index on
+/// each:
+///
+/// - A TopK of 1 on the 4-dimension index reports exactly 1024.0, the floor,
+///   under TOTAL and under INDEXES. The figure is not a sum over the entries
+///   the index holds: 25 of these come to several times the floor.
+/// - On the 128-dimension index a TopK of 25 reports more than a TopK of 1.
+///
+/// DynamoDB also reported more for a ProjectionExpression that returns the
+/// vector attribute than for one that does not, at a TopK of 1. Dynoxide does
+/// not reproduce that: `search_capacity_does_not_yet_follow_the_projection`
+/// pins what it does instead.
+#[tokio::test(flavor = "current_thread")]
+async fn search_capacity_sits_on_the_floor_for_one_small_result_and_grows_with_top_k() {
+    let storage = Storage::memory().unwrap();
+    create_two_width_fixture(&storage, "VecScale").await;
+    let small = n_vec(&["1.0", "0.0", "0.0", "0.0"]);
 
     for rcc in ["TOTAL", "INDEXES"] {
         let resp = search(
@@ -2100,7 +2435,7 @@ async fn search_capacity_sits_on_the_floor_for_one_small_result_and_grows_with_t
         );
     }
 
-    let query_big = big("0.0".to_string());
+    let query_big = wide_vec("0.0");
     let top_1 = search_bytes(
         &storage,
         "VecScale",
@@ -2170,6 +2505,65 @@ async fn search_capacity_does_not_grow_with_the_number_of_entries_held() {
         );
     }
     assert_eq!(figures, [1062.0, 1062.0]);
+}
+
+/// The difference from DynamoDB that is still open. DynamoDB's figure follows
+/// the projection: in eu-west-2 on 2026-11-29, a TopK of 1 on the
+/// 128-dimension index reported more for a ProjectionExpression returning the
+/// vector attribute than for one returning the key alone. Dynoxide's doesn't
+/// yet: it sizes the stored entry whatever the search returns of it, so the
+/// two report the same. The recorded figures don't settle what DynamoDB adds
+/// for the projection.
+///
+/// This pins what Dynoxide does today, so that closing the difference shows up
+/// here. One result sits on the floor, where equal figures would prove little,
+/// so 25 results, well above it, are compared too.
+#[tokio::test(flavor = "current_thread")]
+async fn search_capacity_does_not_yet_follow_the_projection() {
+    let storage = Storage::memory().unwrap();
+    create_two_width_fixture(&storage, "VecProjected").await;
+
+    for (top_k, expected) in [(1, 1024.0), (25, 13615.0)] {
+        let mut figures = Vec::new();
+        for projection in [None, Some("pk"), Some("pk, emb_big")] {
+            let mut req = json!({"SearchVector": wide_vec("0.0"), "TopK": top_k});
+            if let Some(projection) = projection {
+                req["ProjectionExpression"] = json!(projection);
+            }
+            figures.push(search_bytes(&storage, "VecProjected", "idx-big", req).await);
+        }
+        assert_eq!(figures, [expected; 3], "TopK {top_k}");
+    }
+}
+
+/// A search that returns nothing reports the floor, as one small result does.
+/// The floor is DynamoDB's documented minimum. No capture in this repo records
+/// its figure for an empty result.
+#[tokio::test(flavor = "current_thread")]
+async fn search_capacity_is_the_floor_when_nothing_is_returned() {
+    let storage = Storage::memory().unwrap();
+    create_schema_fixture(&storage, "VecEmpty").await;
+
+    for rcc in ["TOTAL", "INDEXES"] {
+        let resp = search(
+            &storage,
+            json!({
+                "TableName": "VecEmpty", "IndexName": "schema",
+                "SearchVector": n_vec(&["1", "0", "0"]), "TopK": 5,
+                "SearchConditionExpression": "tenant = :t",
+                "ExpressionAttributeValues": {":t": {"S": "nobody"}},
+                "ReturnConsumedCapacity": rcc
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(resp.search_results.is_empty());
+        assert_eq!(
+            serde_json::to_value(&resp).unwrap()["ConsumedCapacity"],
+            json!({"VectorSearchRequestBytes": 1024.0}),
+            "no results under {rcc}"
+        );
+    }
 }
 
 #[tokio::test(flavor = "current_thread")]

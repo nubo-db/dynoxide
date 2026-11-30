@@ -1475,6 +1475,38 @@ async fn update_table_backfill_include_projection_stores_exact_item() {
     );
 }
 
+/// UpdateTable still accepts a new vector index whose projection is INCLUDE
+/// with no NonKeyAttributes, where CreateTable now refuses one. Unpinned:
+/// DynamoDB's answer was captured for CreateTable alone, so this records what
+/// Dynoxide does until UpdateTable's is captured too.
+#[tokio::test(flavor = "current_thread")]
+async fn update_table_still_accepts_an_include_projection_without_non_key_attributes() {
+    let storage = Storage::memory().unwrap();
+    create_plain_ppr_table(&storage, "VecInclUpdate").await;
+
+    update_table_raw(
+        &storage,
+        json!({
+            "TableName": "VecInclUpdate",
+            "VectorIndexUpdates": [{"Create": {
+                "IndexName": "vix",
+                "VectorAttribute": {"AttributeName": "embedding"},
+                "Dimensions": 3,
+                "DistanceFunction": "COSINE",
+                "Projection": {"ProjectionType": "INCLUDE"}
+            }}]
+        }),
+    )
+    .await
+    .unwrap();
+
+    let described = describe_raw(&storage, "VecInclUpdate").await;
+    assert_eq!(
+        serde_json::to_value(&described.table.vector_indexes.unwrap()[0].projection).unwrap(),
+        json!({"ProjectionType": "INCLUDE"})
+    );
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn update_table_backfill_stores_inline_filter_values_exactly() {
     let storage = Storage::memory().unwrap();

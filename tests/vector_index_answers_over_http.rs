@@ -197,6 +197,38 @@ async fn search_vectors_words_a_comparator_by_the_element_it_is_used_on() {
     );
 }
 
+/// On a table that doesn't exist, a range comparison is held for the index and
+/// the missing table is reported, while `<>` keeps the generic message it
+/// always had. The first is inferred, not captured: the two specific messages
+/// need the index, so DynamoDB can't be refusing `<` before it has looked the
+/// table up. No capture pairs either comparison with a missing table.
+#[tokio::test]
+async fn search_vectors_on_a_missing_table_holds_a_range_comparison_for_the_index() {
+    let url = start().await;
+    let search = |expression: &str| {
+        json!({
+            "TableName": "Missing", "IndexName": "schema",
+            "SearchVector": n_vec(&[1.0, 0.0, 0.0]), "TopK": 1,
+            "SearchConditionExpression": expression,
+            "ExpressionAttributeValues": {":v": {"S": "x"}}
+        })
+    };
+    assert_eq!(
+        refusal(&url, "SearchVectors", search("tenant < :v")).await,
+        (
+            "ResourceNotFoundException".to_string(),
+            "Requested resource not found".to_string()
+        )
+    );
+    assert_eq!(
+        refusal(&url, "SearchVectors", search("category <> :v")).await,
+        validation(
+            "Invalid SearchConditionExpression: Invalid comparator used in \
+             SearchConditionExpression"
+        )
+    );
+}
+
 #[tokio::test]
 async fn scan_and_query_refuse_a_vector_index_with_a_full_stop() {
     let url = start().await;

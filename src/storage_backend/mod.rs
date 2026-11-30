@@ -130,8 +130,8 @@ pub struct VectorItemRow {
     /// Projected item JSON.
     pub item_json: String,
     /// The entry's billable size in bytes, by the captured write formula.
-    /// Stored so a search sums a column instead of rebuilding every entry it
-    /// scanned.
+    /// Stored so a search sums a column over the entries it returns instead
+    /// of rebuilding each one.
     pub entry_bytes: i64,
 }
 

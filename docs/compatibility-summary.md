@@ -258,7 +258,9 @@ the ones worth knowing.
 Everything else on this page is either the same as DynamoDB or a bug waiting to
 be fixed. These four are neither. They come from how the two systems are built,
 so no amount of work here will close them, and a conformance test for them would
-have nothing to assert.
+have nothing to assert. The one exception sits inside the fourth: how its figure
+follows a projection is a gap that more captures from AWS could close, and that
+section says so.
 
 Each one can make a test pass locally and fail against AWS.
 
@@ -311,9 +313,15 @@ returns, using the same unit AWS uses.
 
 Two things about the figure do match what AWS reported in eu-west-2 on 29
 November 2026. A search for one small entry in an index of 25 reports the
-1,024-byte floor, and a larger `TopK` reports more. One thing doesn't: AWS
-reported more when a `ProjectionExpression` returned the vector attribute, and
-Dynoxide's figure takes no account of the projection.
+1,024-byte floor. And 25 results from a 128-dimension index report more than
+one result does: in Dynoxide a larger `TopK` reports more once the entries
+returned pass 1,024 bytes in total.
+
+One thing doesn't match. AWS reported more when a `ProjectionExpression`
+returned the vector attribute than when it returned the key alone. Dynoxide's
+figure takes no account of the projection, so it reports the same for both.
+This part isn't built in. The figures recorded so far don't settle how much AWS
+adds for the projection, and a capture that did would let Dynoxide follow it.
 
 *What to do:* use it to compare one search against another within Dynoxide,
 where it is meaningful. Do not compare it to a figure from AWS, and do not

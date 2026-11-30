@@ -885,9 +885,9 @@ const HASH_MUST_USE_EQUALS: &str = "SearchConditionExpression must use = on the 
 const CATEGORY_IS_NOT_A_NUMBER: &str = "SearchConditionExpression allows this operator only on \
      Number (N) attributes; operator: <, attribute: category, attribute type: S";
 
-/// The schema fixture's index with a second INLINE_FILTER element, `price`,
-/// declared as a number. `shade` is in neither the SearchSchema nor the
-/// attribute definitions.
+/// The schema fixture's index with two more INLINE_FILTER elements: `price`,
+/// declared as a number, and `digest`, declared as binary. `shade` is in
+/// neither the SearchSchema nor the attribute definitions.
 async fn create_number_filter_fixture(storage: &Storage, table: &str) {
     create_table(
         storage,
@@ -898,7 +898,8 @@ async fn create_number_filter_fixture(storage: &Storage, table: &str) {
                 {"AttributeName": "pk", "AttributeType": "S"},
                 {"AttributeName": "tenant", "AttributeType": "S"},
                 {"AttributeName": "category", "AttributeType": "S"},
-                {"AttributeName": "price", "AttributeType": "N"}
+                {"AttributeName": "price", "AttributeType": "N"},
+                {"AttributeName": "digest", "AttributeType": "B"}
             ],
             "BillingMode": "PAY_PER_REQUEST",
             "VectorIndexes": [
@@ -908,7 +909,8 @@ async fn create_number_filter_fixture(storage: &Storage, table: &str) {
                  "SearchSchema": [
                      {"AttributeName": "tenant", "SearchSchemaElementType": "HASH"},
                      {"AttributeName": "category", "SearchSchemaElementType": "INLINE_FILTER"},
-                     {"AttributeName": "price", "SearchSchemaElementType": "INLINE_FILTER"}
+                     {"AttributeName": "price", "SearchSchemaElementType": "INLINE_FILTER"},
+                     {"AttributeName": "digest", "SearchSchemaElementType": "INLINE_FILTER"}
                  ]}
             ]
         }),
@@ -972,6 +974,43 @@ async fn the_other_operators_on_the_hash_element_get_the_wording_captured_for_le
             )
             .await,
             HASH_MUST_USE_EQUALS,
+            "{expression}"
+        );
+    }
+}
+
+/// An extension, not a capture: the Number wording was captured for `<` on an
+/// element declared as a string, with a string operand. The other range
+/// operators get it, written as the request wrote them, and so does an element
+/// declared as binary. The type reported is the element's declared one, which
+/// the capture can't tell from the operand's, since both were strings.
+#[tokio::test(flavor = "current_thread")]
+async fn the_number_wording_extends_to_the_other_range_operators_and_declared_types() {
+    let storage = Storage::memory().unwrap();
+    create_number_filter_fixture(&storage, "VecRangeOps").await;
+
+    let cases = [
+        ("tenant = :t AND category <= :c", "<=", "category", "S"),
+        ("tenant = :t AND category > :c", ">", "category", "S"),
+        ("tenant = :t AND category >= :c", ">=", "category", "S"),
+        ("tenant = :t AND category < :p", "<", "category", "S"),
+        ("tenant = :t AND digest < :c", "<", "digest", "B"),
+    ];
+    for (expression, operator, attribute, declared) in cases {
+        assert_eq!(
+            comparator_refusal(
+                &storage,
+                "VecRangeOps",
+                "schema",
+                &["1", "0", "0"],
+                expression,
+                json!({}),
+            )
+            .await,
+            format!(
+                "SearchConditionExpression allows this operator only on Number (N) attributes; \
+                 operator: {operator}, attribute: {attribute}, attribute type: {declared}"
+            ),
             "{expression}"
         );
     }

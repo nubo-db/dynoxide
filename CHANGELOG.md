@@ -1136,7 +1136,11 @@ The crate moves to `dynoxide-rs` 5.0.0: see Breaking (Rust API).
   - A new index on a provisioned table needs its own
     `ProvisionedThroughput`: `Both ReadCapacityUnits and WriteCapacityUnits
     must be specified for index: <name>`. The throughput was ignored before
-    and is now stored and described. On an on-demand table it is refused
+    and is now stored and described until the table switches to on demand,
+    when it is dropped and the index is described at 0/0 again. An index made
+    with its table keeps its throughput through such a switch, as it always
+    has. What DynamoDB describes for either after a switch wasn't captured.
+    On an on-demand table it is refused
     with `Neither ReadCapacityUnits nor WriteCapacityUnits can be specified
     for index: <name> when BillingMode is PAY_PER_REQUEST`. DynamoDB was sent
     an index with no throughput at all. One naming a single unit, or

@@ -199,6 +199,75 @@ fn a_new_index_on_a_provisioned_table_keeps_the_throughput_it_was_given() {
     assert_eq!(index["ProvisionedThroughput"]["WriteCapacityUnits"], 2);
 }
 
+/// An index added by UpdateTable keeps its throughput while the table is
+/// provisioned, and is described at 0/0 once the table switches to on demand,
+/// as it was before such an index kept its throughput. An index made with
+/// the table keeps its throughput through the switch, as it always has. What
+/// DynamoDB describes for either after a switch was not captured.
+#[test]
+fn a_switch_to_on_demand_drops_the_throughput_of_an_index_added_by_update_table_only() {
+    let db = database();
+    create(
+        &db,
+        json!({
+            "TableName": "Switched",
+            "AttributeDefinitions": [string("pk"), string("made-key")],
+            "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
+            "GlobalSecondaryIndexes": [{
+                "IndexName": "made",
+                "KeySchema": [{"AttributeName": "made-key", "KeyType": "HASH"}],
+                "Projection": {"ProjectionType": "ALL"},
+                "ProvisionedThroughput": {"ReadCapacityUnits": 5, "WriteCapacityUnits": 5}
+            }],
+            "ProvisionedThroughput": {"ReadCapacityUnits": 1, "WriteCapacityUnits": 1}
+        }),
+    );
+    let mut action = create_action("added", "gk");
+    action["Create"]["ProvisionedThroughput"] =
+        json!({"ReadCapacityUnits": 3, "WriteCapacityUnits": 3});
+    update(
+        &db,
+        json!({
+            "TableName": "Switched",
+            "AttributeDefinitions": [string("gk")],
+            "GlobalSecondaryIndexUpdates": [action]
+        }),
+    )
+    .unwrap();
+    // A later change that leaves the indexes alone rewrites their stored
+    // definitions too.
+    update(
+        &db,
+        json!({"TableName": "Switched", "DeletionProtectionEnabled": false}),
+    )
+    .unwrap();
+
+    let throughput = |db: &Database| -> Vec<(String, i64, i64)> {
+        describe(db, "Switched")["GlobalSecondaryIndexes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|g| {
+                let pt = &g["ProvisionedThroughput"];
+                (
+                    g["IndexName"].as_str().unwrap().to_string(),
+                    pt["ReadCapacityUnits"].as_i64().unwrap(),
+                    pt["WriteCapacityUnits"].as_i64().unwrap(),
+                )
+            })
+            .collect()
+    };
+    let named = |name: &str, read, write| (name.to_string(), read, write);
+    assert_eq!(throughput(&db), [named("made", 5, 5), named("added", 3, 3)]);
+
+    update(
+        &db,
+        json!({"TableName": "Switched", "BillingMode": "PAY_PER_REQUEST"}),
+    )
+    .unwrap();
+    assert_eq!(throughput(&db), [named("made", 5, 5), named("added", 0, 0)]);
+}
+
 /// What a new index's capacity unit below 1 is refused with. Not sent to
 /// DynamoDB: AWS's API reference gives each unit of a `ProvisionedThroughput`
 /// a minimum of 1, and the words are those an Update action's unit gets.

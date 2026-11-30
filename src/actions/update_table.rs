@@ -570,6 +570,7 @@ pub async fn execute<S: StorageBackend>(
         .transpose()
         .map_err(|e| DynoxideError::InternalServerError(format!("Bad GSI JSON: {e}")))?
         .unwrap_or_default();
+    let mut added_by_update_table = indexes_added_by_update_table(meta.gsi_definitions.as_deref());
 
     // Parse existing LSI definitions: the cross-family duplicate checks below
     // and the AttributeDefinitions reconciliation both need them.
@@ -1182,12 +1183,14 @@ pub async fn execute<S: StorageBackend>(
                     .await?;
 
                     current_gsis.push(gsi_def);
+                    added_by_update_table.insert(create.index_name.clone());
                 }
 
                 if let Some(ref delete) = update.delete {
                     let dropped = names.remove(IndexKind::Gsi, &delete.index_name)?;
                     storage.drop_gsi_table(&dropped).await?;
                     current_gsis.retain(|g| g.index_name != delete.index_name);
+                    added_by_update_table.remove(&delete.index_name);
                 }
             }
         }
@@ -1250,16 +1253,31 @@ pub async fn execute<S: StorageBackend>(
             &current_vixs,
         );
 
+        // An index added here keeps the throughput it was given while the
+        // table is provisioned, and drops it when the table switches to on
+        // demand, so it is described at 0/0 from then on, as it was before
+        // indexes added here kept their throughput. An index made with its
+        // table keeps its throughput through the switch, as it always has.
+        // What DynamoDB describes for either after a switch was not captured.
+        if request.billing_mode.as_deref() == Some("PAY_PER_REQUEST") {
+            for gsi in current_gsis
+                .iter_mut()
+                .filter(|gsi| added_by_update_table.contains(&gsi.index_name))
+            {
+                gsi.provisioned_throughput = None;
+            }
+        }
+
         // Update metadata
         let attr_defs_json = serde_json::to_string(&attr_defs)
             .map_err(|e| DynoxideError::InternalServerError(e.to_string()))?;
         let gsi_json = if current_gsis.is_empty() {
             None
         } else {
-            Some(
-                serde_json::to_string(&current_gsis)
-                    .map_err(|e| DynoxideError::InternalServerError(e.to_string()))?,
-            )
+            Some(stored_gsi_definitions(
+                &current_gsis,
+                &added_by_update_table,
+            )?)
         };
 
         storage
@@ -1888,6 +1906,44 @@ struct StoredProvisionedThroughput {
         skip_serializing_if = "Option::is_none"
     )]
     number_of_decreases_today: Option<u64>,
+}
+
+/// The member of a stored index definition that marks an index added by
+/// `UpdateTable` rather than made with its table. Only this module reads or
+/// writes it, and every other reader of the definitions passes over it.
+const ADDED_BY_UPDATE_TABLE: &str = "AddedByUpdateTable";
+
+/// The names of the indexes in stored definitions that were added by
+/// `UpdateTable`.
+fn indexes_added_by_update_table(stored: Option<&str>) -> std::collections::HashSet<String> {
+    let Some(stored) = stored else {
+        return Default::default();
+    };
+    serde_json::from_str::<Vec<serde_json::Value>>(stored)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|gsi| gsi[ADDED_BY_UPDATE_TABLE] == serde_json::Value::Bool(true))
+        .filter_map(|gsi| gsi["IndexName"].as_str().map(str::to_string))
+        .collect()
+}
+
+/// The index definitions as they are stored, with the indexes added by
+/// `UpdateTable` marked as such.
+fn stored_gsi_definitions(
+    gsis: &[GlobalSecondaryIndex],
+    added_by_update_table: &std::collections::HashSet<String>,
+) -> Result<String> {
+    let mut stored = serde_json::to_value(gsis)
+        .map_err(|e| DynoxideError::InternalServerError(e.to_string()))?;
+    for gsi in stored.as_array_mut().into_iter().flatten() {
+        let added = gsi["IndexName"]
+            .as_str()
+            .is_some_and(|name| added_by_update_table.contains(name));
+        if added && let Some(gsi) = gsi.as_object_mut() {
+            gsi.insert(ADDED_BY_UPDATE_TABLE.to_string(), true.into());
+        }
+    }
+    serde_json::to_string(&stored).map_err(|e| DynoxideError::InternalServerError(e.to_string()))
 }
 
 /// Parse current provisioned throughput from table metadata.

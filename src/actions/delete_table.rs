@@ -40,9 +40,17 @@ impl<'de> serde::Deserialize<'de> for DeleteTableRequest {
     }
 }
 
+/// What DeleteTable answers. The description is of a table that is going,
+/// and carries less than DescribeTable's: no key schema, attribute
+/// definitions, creation time or indexes. Those fields are empty or `None`
+/// here, and `KeySchema` and `AttributeDefinitions`, which a description
+/// otherwise always has, are left out of the serialised answer.
 #[derive(Debug, Default, Serialize)]
 pub struct DeleteTableResponse {
-    #[serde(rename = "TableDescription")]
+    #[serde(
+        rename = "TableDescription",
+        serialize_with = "serialize_deleted_table"
+    )]
     pub table_description: TableDescription,
 }
 
@@ -52,6 +60,20 @@ pub(crate) fn table_is_being_created(table_name: &str) -> String {
     format!(
         "Attempt to change a resource which is still in use: Table is being created: {table_name}"
     )
+}
+
+/// Serialise the description of a deleted table without the two members that
+/// a [`TableDescription`] can't leave out by itself.
+fn serialize_deleted_table<S: serde::Serializer>(
+    description: &TableDescription,
+    serializer: S,
+) -> std::result::Result<S::Ok, S::Error> {
+    let mut value = serde_json::to_value(description).map_err(serde::ser::Error::custom)?;
+    if let Some(members) = value.as_object_mut() {
+        members.remove("KeySchema");
+        members.remove("AttributeDefinitions");
+    }
+    value.serialize(serializer)
 }
 
 /// Refuse to delete a table with deletion protection on.
@@ -244,9 +266,23 @@ pub async fn execute<S: StorageBackend>(
         &changes,
     );
     desc.table_status = "DELETING".to_string();
-    // DynamoDB describes the table it is deleting without its global
-    // secondary indexes (eu-west-2, 29 November 2026).
+    // DynamoDB describes the table it is deleting with its name, id, ARN and
+    // status, zero counts, its throughput, both billing summaries and
+    // `DeletionProtectionEnabled`, and with none of the members cleared here.
+    // That is what it answered for an on-demand table with a global and a
+    // local secondary index (eu-west-2 and us-east-1, 9 October 2026), for
+    // one that had a vector index as well (eu-west-2, filed 10 October 2026)
+    // and, for the global secondary indexes, on 29 November 2026 in
+    // eu-west-2. Leaving them out for every other table is an extension of
+    // that. What it answers for a provisioned table, and whether it keeps the
+    // stream, encryption, table class and on-demand throughput members,
+    // wasn't captured: those are answered as they were.
+    desc.key_schema = Vec::new();
+    desc.attribute_definitions = Vec::new();
+    desc.creation_date_time = None;
     desc.global_secondary_indexes = None;
+    desc.local_secondary_indexes = None;
+    desc.vector_indexes = None;
 
     // With strict timing on, the name stays held as DELETING, with this
     // answer as its description, until it has been described twice, deleted

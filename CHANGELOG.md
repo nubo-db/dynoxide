@@ -380,14 +380,15 @@ The next crate release is `dynoxide-rs` 5.0.0.
   isn't a string. `category < :c` gets the Number message with no `=` on the
   HASH attribute beside it too. Either comparison keeps its message when it's
   written through a `#name`, inside brackets, or beside further `=`
-  conditions. When several comparisons are at fault, one on the HASH
-  attribute is reported first. Failing that it's the first written that gets
-  the Number message, so swapping two that both get it changes which one is
-  named. All of this is inferred from the two captured requests. Everything
+  conditions. When several comparisons would each get one of the messages,
+  one on the HASH attribute is reported first. Failing that it's the first
+  written, so swapping two that both get the Number message changes which one
+  is named. All of this is inferred from the two captured requests. Everything
   else keeps the old message: a range operator on a Number INLINE_FILTER
   attribute, `<>` on an INLINE_FILTER attribute, a comparison on an attribute
-  outside the SearchSchema, one written value first (`:t < tenant`), `=` and
-  a second operator on the same attribute, and any comparison in a search
+  outside the SearchSchema, any of those three beside a comparison that would
+  get one of the new messages, one written value first (`:t < tenant`), `=`
+  and a second operator on the same attribute, and any comparison in a search
   whose table or index doesn't exist.
 - **A SearchVectors comparison that gets one of those two messages is
   reported after the index is resolved.** Both messages name something only
@@ -397,16 +398,17 @@ The next crate release is `dynoxide-rs` 5.0.0.
   `=` condition, an undefined value in an `=` condition written after the
   comparison, or a faulty `ProjectionExpression`. Each of those used to lose
   to the generic comparator message. An undefined `#name` in the condition,
-  and a fault in an `=` condition written before the comparison, were already
-  reported first and still are. This order is inferred from what the messages
-  need, not captured: no capture pairs one of these comparisons with a second
-  fault. Against the SearchSchema checks that come after it, one thing was
-  captured: the HASH message is reported ahead of `SearchConditionExpression
-  must be provided when SearchSchema has a HASH key`. That the Number message
-  comes ahead of that one too, and that both come ahead of an `=` on an
-  attribute outside the SearchSchema and a HASH value that is empty or of the
-  wrong type, is inferred. A comparison that keeps the generic message is
-  refused where it always was, ahead of all of these.
+  and an undefined value in an `=` condition written before the comparison,
+  were already reported first and still are. This order is inferred from what
+  the messages need, not captured: no capture pairs one of these comparisons
+  with a second fault. Against the SearchSchema checks that come after it, one
+  thing was captured: the HASH message is reported ahead of
+  `SearchConditionExpression must be provided when SearchSchema has a HASH
+  key`. That the Number message comes ahead of that one too, and that both
+  come ahead of an `=` on an attribute outside the SearchSchema and a HASH
+  value that is empty or of the wrong type, is inferred. A comparison that
+  keeps the generic message is refused where it always was, ahead of all of
+  these.
 - **Scan's refusal of a vector index ends with a full stop.** It's now `Scan
   operation not supported on this index type.`, as Query's already was and as
   DynamoDB answered in eu-west-2 on 29 November 2026. It had no full stop when

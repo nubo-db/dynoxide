@@ -741,11 +741,14 @@ fn range_operator(op: &CompOp) -> Option<&'static str> {
 /// - The Number wording with no `=` on the HASH element beside it (a bare
 ///   `category < :c`), where it is reported ahead of the
 ///   missing-HASH-condition message, and on an index with no HASH element.
-/// - The same comparison beside further `=` conditions.
-/// - Which comparison is worded when there are several. One on the HASH
-///   element comes first. Failing that it is the first written that earns the
-///   Number wording, so of two that both earn it, swapping them changes which
-///   is named.
+/// - Either comparison written through a `#name`, inside brackets, or beside
+///   further `=` conditions.
+/// - Which comparison is worded when there are several and each earns a
+///   message by itself. One on the HASH element comes first. Failing that it
+///   is the first written, so of two that both earn the Number wording,
+///   swapping them changes which is named. An expression where any of them
+///   earns no message by itself keeps [`invalid_comparator`]: see
+///   [`holds_other_comparisons`].
 fn specific_comparison_error(
     others: &[OtherComparison],
     vix: &crate::types::VectorIndex,
@@ -786,26 +789,35 @@ fn specific_comparison_error(
 /// restriction pass, ahead of the table lookup. `vix` is the index the search
 /// names, read early for this decision.
 ///
+/// An expression is held when [`ComparisonSurvey::may_hold`] allows it and
+/// every one of those comparisons earns a specific message by itself. One
+/// that pairs such a comparison with another that earns none (a range
+/// operator on a Number element, `<>` on an INLINE_FILTER element, anything on
+/// an attribute outside the SearchSchema) is not held: nothing says which of
+/// the two DynamoDB reports, so it keeps the generic message it had.
+///
 /// The two specific messages name the index's HASH attribute or an attribute's
 /// declared type, so DynamoDB can't raise them before it has the index. An
 /// expression that earns one is therefore held, and a fault the handler checks
-/// on its way to the index is reported first: a fault in an `=` condition
-/// written after it, a nested or repeated `=` condition, an unused name or
-/// value, a faulty ProjectionExpression, the index's build window and the
-/// vector's dimension. That order is inferred from what the messages need. No
-/// capture pairs one of these comparisons with a second fault.
+/// on its way to the index is reported first: an undefined value in an `=`
+/// condition written after it, a nested or repeated `=` condition, an unused
+/// name or value, a faulty ProjectionExpression, the index's build window and
+/// the vector's dimension. That order is inferred from what the messages
+/// need. No capture pairs one of these comparisons with a second fault.
 ///
 /// Everything else is refused where it always was, so its answer is
-/// unchanged: an expression that earns neither message, one
-/// [`ComparisonSurvey::may_hold`] rules out, and any search whose table or
-/// index can't be read, since with no index nothing says which message a
-/// comparison would have earned.
+/// unchanged: an expression that isn't held, and any search whose table or
+/// index can't be read. Nothing was captured for a comparison on a missing
+/// table or index, so the answer it had stands.
 fn holds_other_comparisons(
     survey: &ComparisonSurvey,
     vix: &crate::types::VectorIndex,
     attr_defs: &[crate::types::AttributeDefinition],
 ) -> bool {
-    survey.may_hold() && specific_comparison_error(&survey.others, vix, attr_defs).is_some()
+    survey.may_hold()
+        && survey.others.iter().all(|other| {
+            specific_comparison_error(std::slice::from_ref(other), vix, attr_defs).is_some()
+        })
 }
 
 /// One `attribute = :value` conjunct of a SearchConditionExpression.

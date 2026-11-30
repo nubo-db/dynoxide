@@ -1103,13 +1103,14 @@ async fn the_captured_comparisons_keep_their_wording_when_respelt() {
     }
 }
 
-/// Which of several comparisons is worded. One on the HASH element comes
-/// first, wherever it is written. Failing that it is the first written that
-/// earns the Number wording, so swapping two that both earn it changes which
-/// is named, while a comparison that earns neither doesn't hide one that
-/// does. A range operator on a Number element, alone, keeps the generic
-/// message. None of this is captured: the two captured requests held one
-/// comparison each.
+/// Which of several comparisons is worded, when each earns a specific message
+/// by itself. One on the HASH element comes first, wherever it is written.
+/// Failing that it is the first written, so swapping two that both earn the
+/// Number wording changes which is named. None of this is captured: the two
+/// captured requests held one comparison each.
+///
+/// An expression that pairs such a comparison with one that earns no specific
+/// message by itself keeps the generic message it had, in either order.
 #[tokio::test(flavor = "current_thread")]
 async fn of_several_comparisons_the_hash_one_is_worded_then_the_first_written() {
     let storage = Storage::memory().unwrap();
@@ -1126,21 +1127,23 @@ async fn of_several_comparisons_the_hash_one_is_worded_then_the_first_written() 
             "tenant = :t AND digest >= :c AND category < :c",
             digest_is_not_a_number,
         ),
+        ("category < :c AND tenant < :t", HASH_MUST_USE_EQUALS),
+        ("tenant < :t AND category < :c", HASH_MUST_USE_EQUALS),
+        ("tenant <> :t AND tenant < :t", HASH_MUST_USE_EQUALS),
         (
             "tenant = :t AND price < :p AND category < :c",
-            CATEGORY_IS_NOT_A_NUMBER,
+            GENERIC_COMPARATOR,
         ),
         (
             "tenant = :t AND category < :c AND price < :p",
-            CATEGORY_IS_NOT_A_NUMBER,
+            GENERIC_COMPARATOR,
         ),
         (
-            "tenant = :t AND category <> :c AND category < :c",
-            CATEGORY_IS_NOT_A_NUMBER,
+            "tenant = :t AND category <> :c AND digest < :c",
+            GENERIC_COMPARATOR,
         ),
-        ("category < :c AND tenant < :t", HASH_MUST_USE_EQUALS),
-        ("tenant < :t AND category < :c", HASH_MUST_USE_EQUALS),
-        ("price < :p AND tenant < :t", HASH_MUST_USE_EQUALS),
+        ("price < :p AND tenant < :t", GENERIC_COMPARATOR),
+        ("tenant < :t AND shade > :c", GENERIC_COMPARATOR),
         ("tenant = :t AND price < :p", GENERIC_COMPARATOR),
     ];
     for (expression, expected) in cases {

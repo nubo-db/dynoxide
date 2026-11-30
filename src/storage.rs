@@ -286,6 +286,9 @@ pub struct Storage {
     /// which a database recorded before schema version 13 lacks until the
     /// open's step adds them. Decides the column list metadata reads select.
     physical_name_columns: Cell<bool>,
+    /// Whether the open transaction added those columns, so a rollback that
+    /// undoes it has to ask again whether they are there.
+    columns_added_in_transaction: Cell<bool>,
     /// Wall-clock used by stream / TTL paths. Defaults to [`SystemClock`].
     clock: Arc<dyn Clock>,
     /// Countdown to a forced GSI insert failure, for tests that need a write
@@ -341,6 +344,7 @@ impl Storage {
             conn,
             metadata_cache: RefCell::new(HashMap::new()),
             physical_name_columns: Cell::new(false),
+            columns_added_in_transaction: Cell::new(false),
             #[cfg(test)]
             gsi_insert_fault: RefCell::new(None),
             #[cfg(test)]
@@ -463,6 +467,7 @@ impl Storage {
             conn,
             metadata_cache: RefCell::new(HashMap::new()),
             physical_name_columns: Cell::new(false),
+            columns_added_in_transaction: Cell::new(false),
             #[cfg(test)]
             gsi_insert_fault: RefCell::new(None),
             #[cfg(test)]
@@ -486,6 +491,7 @@ impl Storage {
             conn: Connection::open(path)?,
             metadata_cache: RefCell::new(HashMap::new()),
             physical_name_columns: Cell::new(false),
+            columns_added_in_transaction: Cell::new(false),
             gsi_insert_fault: RefCell::new(None),
             item_size_fault: RefCell::new(None),
             schema_change_fault: RefCell::new(None),
@@ -503,6 +509,7 @@ impl Storage {
             conn,
             metadata_cache: RefCell::new(HashMap::new()),
             physical_name_columns: Cell::new(false),
+            columns_added_in_transaction: Cell::new(false),
             #[cfg(test)]
             gsi_insert_fault: RefCell::new(None),
             #[cfg(test)]
@@ -800,6 +807,7 @@ impl Storage {
     /// leaving one that is already there alone (see
     /// `StorageBackend::add_physical_name_columns`).
     pub(crate) fn add_physical_name_columns(&self) -> Result<()> {
+        self.columns_added_in_transaction.set(true);
         self.add_column(sql_builders::ADD_PHYSICAL_NAME_COLUMN)?;
         self.add_column(sql_builders::ADD_INDEX_TABLES_COLUMN)
     }
@@ -1633,6 +1641,7 @@ impl Storage {
     /// Commit the current transaction.
     pub fn commit(&self) -> Result<()> {
         self.conn.execute_batch(sql_builders::COMMIT)?;
+        self.columns_added_in_transaction.set(false);
         Ok(())
     }
 
@@ -1642,13 +1651,14 @@ impl Storage {
         // undoes, so the cache forgets every row rather than keep one that
         // names tables no longer there.
         self.forget_metadata();
-        self.conn.execute_batch(sql_builders::ROLLBACK)?;
-        // The physical name columns may have been added inside the
-        // transaction and seen by a read there, so ask again whether they are
-        // there now it is undone.
-        if self.physical_name_columns.get() {
+        let rolled_back = self.conn.execute_batch(sql_builders::ROLLBACK);
+        // The transaction added the physical name columns, and a read inside
+        // it may have seen them, so ask again whether they are there now it
+        // is undone, even when SQLite had already ended it.
+        if self.columns_added_in_transaction.replace(false) {
             self.reload_metadata_columns()?;
         }
+        rolled_back?;
         Ok(())
     }
 
@@ -2159,6 +2169,7 @@ impl Storage {
             conn: Connection::open("")?,
             metadata_cache: RefCell::new(HashMap::new()),
             physical_name_columns: Cell::new(false),
+            columns_added_in_transaction: Cell::new(false),
             // A countdown armed on this database fires in the migration that
             // stands in for it.
             #[cfg(test)]
@@ -3264,6 +3275,7 @@ mod tests {
             conn,
             metadata_cache: RefCell::new(HashMap::new()),
             physical_name_columns: Cell::new(false),
+            columns_added_in_transaction: Cell::new(false),
             gsi_insert_fault: RefCell::new(None),
             item_size_fault: RefCell::new(None),
             schema_change_fault: RefCell::new(None),
@@ -4276,6 +4288,7 @@ mod tests {
             conn: Connection::open(path)?,
             metadata_cache: RefCell::new(HashMap::new()),
             physical_name_columns: Cell::new(false),
+            columns_added_in_transaction: Cell::new(false),
             gsi_insert_fault: RefCell::new(gsi_insert),
             item_size_fault: RefCell::new(item_size),
             schema_change_fault: RefCell::new(None),
@@ -4297,6 +4310,7 @@ mod tests {
             conn: Connection::open(path)?,
             metadata_cache: RefCell::new(HashMap::new()),
             physical_name_columns: Cell::new(false),
+            columns_added_in_transaction: Cell::new(false),
             gsi_insert_fault: RefCell::new(None),
             item_size_fault: RefCell::new(None),
             schema_change_fault: RefCell::new(schema_change),

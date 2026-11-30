@@ -2438,7 +2438,11 @@ pub struct TableInfoEntry {
 /// Note: The `tags` column is intentionally excluded. Tags are not on the hot
 /// path for item operations and are accessed via separate `get_tags`/`set_tags`
 /// methods to keep the metadata cache lean.
+///
+/// Non-exhaustive, so a column added later is not a breaking change: read it
+/// from [`Storage::get_table_metadata`] rather than building one.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct TableMetadata {
     pub table_name: String,
     pub key_schema: String,

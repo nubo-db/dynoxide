@@ -1040,7 +1040,6 @@ fn an_insert_that_is_not_well_formed_is_refused_for_that_ahead_of_an_oversized_i
         db.batch_execute_statement(BatchExecuteStatementRequest {
             statements: vec![member],
             return_consumed_capacity: Some("TOTAL".to_string()),
-            ..Default::default()
         })
         .unwrap()
     };
@@ -1060,11 +1059,15 @@ fn an_insert_that_is_not_well_formed_is_refused_for_that_ahead_of_an_oversized_i
         serde_json::to_value(&fits.consumed_capacity).unwrap()
     );
 
-    let mut sound = ParameterizedStatement::default();
-    sound.statement = format!("INSERT INTO \"{TABLE}\" VALUE {{'pk': 'sound', 'sk': 's'}}");
-    let mut both = ParameterizedStatement::default();
-    both.statement = insert.clone();
-    both.parameters = Some(vec![dynoxide::AttributeValue::S(oversized.clone())]);
+    let sound = ParameterizedStatement {
+        statement: format!("INSERT INTO \"{TABLE}\" VALUE {{'pk': 'sound', 'sk': 's'}}"),
+        ..Default::default()
+    };
+    let both = ParameterizedStatement {
+        statement: insert.clone(),
+        parameters: Some(vec![dynoxide::AttributeValue::S(oversized.clone())]),
+        ..Default::default()
+    };
     let outcome = db.execute_transaction(ExecuteTransactionRequest {
         transact_statements: vec![sound, both],
         ..Default::default()

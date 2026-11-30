@@ -33,13 +33,19 @@ The crate moves to `dynoxide-rs` 5.0.0: see Breaking (Rust API).
   releases keep the SQLite names they have, so a large file needs no copying
   on upgrade.
 
-  When several processes share a file, a request made through a table's
-  details from before another process deleted, recreated or changed it can
-  get `ResourceNotFoundException`. That request changes nothing, and the next
-  one sees the table as it now is. DeleteTable and UpdateTable read the
-  table's details again under the write lock, and go ahead only if its id,
-  keys, attribute definitions, indexes and stored names are unchanged.
-  DeleteTable also checks deletion protection again there.
+  When several processes share a file, an item read or write made through a
+  table's details from before another process deleted or recreated it can
+  get `ResourceNotFoundException`, and the next request sees the table as it
+  now is. A single-item request that gets it changes nothing, and neither
+  does the item of a batch that gets it, but a BatchWriteItem may already
+  have written its items for other tables in the request. DeleteTable and
+  UpdateTable read the table's details again under the write lock instead.
+  DeleteTable deletes the table as it now is, after checking deletion
+  protection and vector indexes still being created against those details.
+  UpdateTable goes ahead only if the table's id, keys, attribute
+  definitions, indexes and stored names are unchanged, and otherwise gets
+  `ResourceInUseException`, which the SDKs retry. Both get
+  `ResourceNotFoundException` only when the table has gone.
 
 - **Database files move to schema version 13 on their first writable open.**
   1.3.0 to 1.8.x refuse a file once this release has opened it, and leave it

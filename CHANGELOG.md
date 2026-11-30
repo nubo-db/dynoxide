@@ -641,7 +641,9 @@ The crate moves to `dynoxide-rs` 5.0.0: see Breaking (Rust API).
     Eight items of 300,000 bytes come back four to a page, where their
     entries fit on one.
   - An unkeyed PartiQL `SELECT` from the index already returned these items
-    and reported this capacity, and the two now agree.
+    and reported this capacity, and the two now agree on a read that fits
+    one page. They differ on the page: the PartiQL read is not cut at 1 MB,
+    so it returns the eight large items at once.
 
   A Scan that reads the index alone is charged as it was: its entries are
   reported as a `Table` figure with no `LocalSecondaryIndexes` arm, where a

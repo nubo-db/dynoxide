@@ -148,15 +148,17 @@ The crate moves to `dynoxide-rs` 5.0.0: see Breaking (Rust API).
   about 390 KB each were all returned. The request is now refused with
   `Payload in response is too large.`, as DynamoDB refused it in eu-west-2 on
   29 November 2026. The size is measured on the items as returned, after any
-  projection.
+  projection. Whether DynamoDB lets through a projection that brings a larger
+  read under the limit has not been captured.
 - **A TransactWriteItems `ClientRequestToken` is matched on the return options
   too.** A replay that changed `ReturnConsumedCapacity`, or added
   `ReturnItemCollectionMetrics`, was answered from the first call's result. It
   is now an `IdempotentParameterMismatchException`, as DynamoDB answered in
   eu-west-2 on 29 November 2026 for `TOTAL` then `NONE` and for `SIZE` added.
-  An option left out counts as `NONE`. ExecuteTransaction still leaves
-  `ReturnConsumedCapacity` out of the match: what DynamoDB does there has not
-  been captured.
+  Any other change of either option is treated the same way, and an option
+  left out is taken to be `NONE`; neither of those has been captured.
+  ExecuteTransaction still leaves `ReturnConsumedCapacity` out of the match:
+  what DynamoDB does there has not been captured.
 
 ### Changed
 
@@ -252,7 +254,10 @@ The next crate release is `dynoxide-rs` 5.0.0.
   `ReturnItemCollectionMetrics: SIZE`, a committed transaction now reports
   each item collection its Puts, Updates and Deletes wrote to, for tables with
   a local secondary index, under the table's name. The field was always left
-  out. A same-token replay returns the first call's metrics. (#344)
+  out. DynamoDB's answer was captured for one Put, in eu-west-2 on 29 November
+  2026. Updates and Deletes are counted as BatchWriteItem counts its writes,
+  a ConditionCheck is left out, and a same-token replay returns the first
+  call's metrics; none of those three has been captured. (#344)
 - **A reused `ClientRequestToken` is refused in DynamoDB's words.** The
   `IdempotentParameterMismatchException` from TransactWriteItems and
   ExecuteTransaction now reads `Specified idempotent token was used with

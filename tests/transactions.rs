@@ -2891,3 +2891,169 @@ fn test_transact_key_schema_mismatch_blanks_the_other_reasons() {
         assert!(resp.item.is_none(), "{pk} was written");
     }
 }
+
+// ---------------------------------------------------------------------------
+// ItemCollectionMetrics
+// ---------------------------------------------------------------------------
+
+/// A table keyed on `pk` and `sk` with one local secondary index on `alt`.
+fn create_lsi_table(db: &Database, name: &str) {
+    let req: serde_json::Value = json!({
+        "TableName": name,
+        "KeySchema": [
+            {"AttributeName": "pk", "KeyType": "HASH"},
+            {"AttributeName": "sk", "KeyType": "RANGE"}
+        ],
+        "AttributeDefinitions": [
+            {"AttributeName": "pk", "AttributeType": "S"},
+            {"AttributeName": "sk", "AttributeType": "S"},
+            {"AttributeName": "alt", "AttributeType": "S"}
+        ],
+        "LocalSecondaryIndexes": [{
+            "IndexName": "alt-index",
+            "KeySchema": [
+                {"AttributeName": "pk", "KeyType": "HASH"},
+                {"AttributeName": "alt", "KeyType": "RANGE"}
+            ],
+            "Projection": {"ProjectionType": "ALL"}
+        }]
+    });
+    db.create_table(serde_json::from_value(req).unwrap())
+        .unwrap();
+}
+
+fn lsi_put(table: &str, pk: &str, sk: &str) -> serde_json::Value {
+    json!({"Put": {
+        "TableName": table,
+        "Item": {"pk": {"S": pk}, "sk": {"S": sk}, "alt": {"S": "a"}}
+    }})
+}
+
+/// The `ItemCollectionMetrics` of a response as JSON, each table's entries
+/// sorted by their key.
+fn collection_metrics(
+    resp: &dynoxide::actions::transact_write_items::TransactWriteItemsResponse,
+) -> serde_json::Value {
+    let mut value = serde_json::to_value(resp).unwrap();
+    let Some(metrics) = value.get_mut("ItemCollectionMetrics") else {
+        return serde_json::Value::Null;
+    };
+    for entries in metrics.as_object_mut().unwrap().values_mut() {
+        entries
+            .as_array_mut()
+            .unwrap()
+            .sort_by_key(|entry| entry["ItemCollectionKey"].to_string());
+    }
+    metrics.clone()
+}
+
+fn collection(pk: &str) -> serde_json::Value {
+    json!({"ItemCollectionKey": {"pk": {"S": pk}}, "SizeEstimateRangeGB": [0.0, 1.0]})
+}
+
+#[test]
+fn test_transact_write_returns_item_collection_metrics_for_a_table_with_an_lsi() {
+    // Run on DynamoDB in eu-west-2, 2026-11-29: a committed Put into a table
+    // with a local secondary index, asked for SIZE, reports the collection it
+    // wrote to under the table's name, and three write units with INDEXES.
+    let db = Database::memory().unwrap();
+    create_lsi_table(&db, "Lsi");
+    let req = json!({
+        "ReturnConsumedCapacity": "INDEXES",
+        "ReturnItemCollectionMetrics": "SIZE",
+        "TransactItems": [lsi_put("Lsi", "free", "v1")]
+    });
+    let resp = db
+        .transact_write_items(serde_json::from_value(req).unwrap())
+        .unwrap();
+    assert_eq!(
+        collection_metrics(&resp),
+        json!({"Lsi": [collection("free")]})
+    );
+    let capacity = &resp.consumed_capacity.as_ref().unwrap()[0];
+    assert_eq!(capacity.write_capacity_units, Some(3.0));
+}
+
+#[test]
+fn test_transact_write_item_collection_metrics_are_per_table_and_per_collection() {
+    // As BatchWriteItem builds them: one entry for each collection written
+    // to, however many actions wrote to it, under its table; nothing for a
+    // table with no local secondary index, and nothing unless SIZE is asked
+    // for. Which actions count is not captured: a ConditionCheck writes
+    // nothing, so it is left out.
+    let db = Database::memory().unwrap();
+    create_lsi_table(&db, "Lsi");
+    create_lsi_table(&db, "Lsi2");
+    create_test_table(&db, "Plain");
+    put_item(&db, "Plain", "seen", "v");
+    let actions = json!([
+        lsi_put("Lsi", "a", "1"),
+        lsi_put("Lsi", "a", "2"),
+        lsi_put("Lsi", "b", "1"),
+        {"Delete": {"TableName": "Lsi2", "Key": {"pk": {"S": "c"}, "sk": {"S": "1"}}}},
+        {"Update": {
+            "TableName": "Lsi2",
+            "Key": {"pk": {"S": "d"}, "sk": {"S": "1"}},
+            "UpdateExpression": "SET alt = :a",
+            "ExpressionAttributeValues": {":a": {"S": "x"}}
+        }},
+        {"ConditionCheck": {
+            "TableName": "Lsi2",
+            "Key": {"pk": {"S": "e"}, "sk": {"S": "1"}},
+            "ConditionExpression": "attribute_not_exists(pk)"
+        }},
+        {"Put": {"TableName": "Plain", "Item": {"pk": {"S": "p"}}}}
+    ]);
+    let with_size = json!({"ReturnItemCollectionMetrics": "SIZE", "TransactItems": actions});
+    let resp = db
+        .transact_write_items(serde_json::from_value(with_size).unwrap())
+        .unwrap();
+    assert_eq!(
+        collection_metrics(&resp),
+        json!({
+            "Lsi": [collection("a"), collection("b")],
+            "Lsi2": [collection("c"), collection("d")]
+        })
+    );
+
+    for mode in [json!("NONE"), serde_json::Value::Null] {
+        let mut req = json!({"TransactItems": [lsi_put("Lsi", "z", "1")]});
+        if !mode.is_null() {
+            req["ReturnItemCollectionMetrics"] = mode;
+        }
+        let resp = db
+            .transact_write_items(serde_json::from_value(req).unwrap())
+            .unwrap();
+        assert!(resp.item_collection_metrics.is_none());
+    }
+    let plain = json!({
+        "ReturnItemCollectionMetrics": "SIZE",
+        "TransactItems": [{"Put": {"TableName": "Plain", "Item": {"pk": {"S": "q"}}}}]
+    });
+    let resp = db
+        .transact_write_items(serde_json::from_value(plain).unwrap())
+        .unwrap();
+    assert!(resp.item_collection_metrics.is_none());
+}
+
+#[test]
+fn test_transact_write_replay_returns_the_first_calls_item_collection_metrics() {
+    let db = Database::memory().unwrap();
+    create_lsi_table(&db, "Lsi");
+    let req = json!({
+        "ClientRequestToken": "icm-replay",
+        "ReturnItemCollectionMetrics": "SIZE",
+        "TransactItems": [lsi_put("Lsi", "free", "v1")]
+    });
+    let first = db
+        .transact_write_items(serde_json::from_value(req.clone()).unwrap())
+        .unwrap();
+    let replay = db
+        .transact_write_items(serde_json::from_value(req).unwrap())
+        .unwrap();
+    assert_eq!(
+        collection_metrics(&first),
+        json!({"Lsi": [collection("free")]})
+    );
+    assert_eq!(collection_metrics(&replay), collection_metrics(&first));
+}

@@ -148,8 +148,9 @@ pub struct TransactConditionCheck {
 pub struct TransactWriteItemsResponse {
     #[serde(rename = "ConsumedCapacity", skip_serializing_if = "Option::is_none")]
     pub consumed_capacity: Option<Vec<crate::types::ConsumedCapacity>>,
-    /// Item collection metrics per table. Currently always `None`: full metrics
-    /// computation for transactional writes is deferred to a future release.
+    /// Item collection metrics per table, when the request asks for `SIZE`
+    /// and a Put, Update or Delete addressed a table with a local secondary
+    /// index: one entry for each item collection written to.
     #[serde(
         rename = "ItemCollectionMetrics",
         skip_serializing_if = "Option::is_none"
@@ -486,18 +487,24 @@ pub(crate) async fn execute_cached<S: StorageBackend>(
         )));
     }
 
-    // All actions run inside one SQLite transaction (all-or-nothing).
+    // All actions run inside one SQLite transaction (all-or-nothing), and so
+    // do the reads the item collection metrics are sized from.
     let capacity_mode = request.return_consumed_capacity.as_deref();
-    let capacity = helpers::with_write_transaction(
+    let (capacity, item_collection_metrics) = helpers::with_write_transaction(
         storage,
-        execute_within_transaction(storage, items, capacity_mode),
+        execute_within_transaction(
+            storage,
+            items,
+            capacity_mode,
+            &request.return_item_collection_metrics,
+        ),
     )
     .await?;
 
     Ok(CachedWrite {
         response: TransactWriteItemsResponse {
             consumed_capacity: build_write_capacity(&capacity, &request.return_consumed_capacity),
-            item_collection_metrics: None,
+            item_collection_metrics,
         },
         #[cfg(any(feature = "native-sqlite", feature = "_has-encryption"))]
         replay_sizes: replay_sizes(&capacity),
@@ -571,10 +578,11 @@ pub(crate) fn replay_response(cached: &CachedWrite, mode: &Option<String>) -> Ca
     }
 }
 
-/// Run every action, returning what each contributed to `ConsumedCapacity`.
+/// Run every action, returning what each contributed to `ConsumedCapacity`
+/// and the item collection metrics, when the request asks for them.
 ///
-/// The records are only meaningful when the whole transaction commits; a
-/// cancellation returns an error and reports no capacity at all.
+/// Both are only meaningful when the whole transaction commits; a
+/// cancellation returns an error and reports neither.
 ///
 /// Every action runs even after one has failed, so the cancellation gives a
 /// reason for each. A failure of the storage itself (a full disk, an I/O
@@ -592,7 +600,8 @@ async fn execute_within_transaction<S: StorageBackend>(
     storage: &S,
     items: &[TransactWriteItem],
     capacity_mode: Option<&str>,
-) -> Result<Vec<WriteCapacity>> {
+    return_item_collection_metrics: &Option<String>,
+) -> Result<(Vec<WriteCapacity>, Option<CollectionMetrics>)> {
     let mut cancellation_reasons: Vec<CancellationReason> = Vec::with_capacity(items.len());
     let mut capacity: Vec<WriteCapacity> = Vec::with_capacity(items.len());
     let mut has_failure = false;
@@ -663,7 +672,78 @@ async fn execute_within_transaction<S: StorageBackend>(
         ));
     }
 
-    Ok(capacity)
+    let metrics = item_collection_metrics(storage, items, return_item_collection_metrics).await?;
+    Ok((capacity, metrics))
+}
+
+/// `ItemCollectionMetrics` as the response carries them: per table, one entry
+/// for each item collection.
+type CollectionMetrics = HashMap<String, Vec<crate::types::ItemCollectionMetrics>>;
+
+/// The item collection metrics of a transaction whose actions have all run,
+/// built as BatchWriteItem builds them: asked for with `SIZE`, for tables
+/// with a local secondary index, one entry per collection written to however
+/// many actions wrote to it, under the table's name (run on DynamoDB in
+/// eu-west-2, 2026-11-29, for one Put). `None` when there is nothing to
+/// report.
+///
+/// A Put, an Update and a Delete each count for the collection their key
+/// names. A ConditionCheck writes nothing and is left out; whether DynamoDB
+/// reports its collection is not captured.
+///
+/// Read inside the write transaction, so the sizes are those the transaction
+/// leaves behind and nothing else can write between it and the read.
+async fn item_collection_metrics<S: StorageBackend>(
+    storage: &S,
+    items: &[TransactWriteItem],
+    return_item_collection_metrics: &Option<String>,
+) -> Result<Option<CollectionMetrics>> {
+    if return_item_collection_metrics.as_deref() != Some("SIZE") {
+        return Ok(None);
+    }
+    let mut metrics = CollectionMetrics::new();
+    let mut seen: HashSet<(&str, String)> = HashSet::new();
+    for item in items {
+        let (table_name, key_source) = if let Some(ref put) = item.put {
+            (put.table_name.as_str(), &put.item)
+        } else if let Some(ref update) = item.update {
+            (update.table_name.as_str(), &update.key)
+        } else if let Some(ref delete) = item.delete {
+            (delete.table_name.as_str(), &delete.key)
+        } else {
+            continue;
+        };
+        let meta = helpers::require_table(storage, table_name).await?;
+        if meta.lsi_definitions.is_none() {
+            continue;
+        }
+        let key_schema = helpers::parse_key_schema(&meta)?;
+        let Some(pk_value) = key_source.get(&key_schema.partition_key) else {
+            continue;
+        };
+        let Some(pk) = pk_value.to_key_string() else {
+            continue;
+        };
+        if !seen.insert((table_name, pk.clone())) {
+            continue;
+        }
+        if let Some(entry) = helpers::build_item_collection_metrics(
+            storage,
+            &meta,
+            &pk,
+            &key_schema.partition_key,
+            pk_value,
+            return_item_collection_metrics,
+        )
+        .await?
+        {
+            metrics
+                .entry(table_name.to_string())
+                .or_default()
+                .push(entry);
+        }
+    }
+    Ok((!metrics.is_empty()).then_some(metrics))
 }
 
 async fn execute_single_action<S: StorageBackend>(

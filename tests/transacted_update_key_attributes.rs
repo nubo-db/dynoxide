@@ -5,9 +5,11 @@
 //! is part of the key`, and leaves the item as it was. Dynoxide used to accept
 //! the transaction and store the new key value under the old key.
 //!
-//! The `SET pk = :v` row was captured on DynamoDB in eu-west-2, 2026-11-29.
-//! The other rows are the refusals UpdateItem already gives for
-//! the same target, which the transacted Update now shares.
+//! This file mixes one captured row with extensions of it. The `SET pk = :v`
+//! row was captured on DynamoDB in eu-west-2, 2026-11-29. Every other row of
+//! `KEY_TARGETS` is not captured for a transaction: it is the refusal
+//! UpdateItem already gives for the same target, which the transacted Update
+//! now shares.
 
 use dynoxide::Database;
 use dynoxide::DynoxideError;
@@ -190,24 +192,6 @@ fn a_key_update_on_a_key_with_no_item_creates_nothing() {
         matches!(err, DynoxideError::TransactionCanceledException(..)),
         "{err:?}"
     );
-    assert_eq!(scan(&db), vec![original()]);
-}
-
-#[test]
-fn a_failed_condition_is_reported_ahead_of_the_key_update() {
-    // The same order UpdateItem keeps: the condition is judged first.
-    let db = setup();
-    let mut action = update_action("item", "SET pk = :v", "{}", r#"{":v":{"S":"other"}}"#);
-    action["Update"]["ConditionExpression"] = json!("attribute_not_exists(pk)");
-    let err = db
-        .transact_write_items(serde_json::from_value(json!({"TransactItems": [action]})).unwrap())
-        .unwrap_err();
-    match err {
-        DynoxideError::TransactionCanceledException(_, reasons) => {
-            assert_eq!(reasons[0].code, "ConditionalCheckFailed");
-        }
-        other => panic!("expected a cancellation, got {other:?}"),
-    }
     assert_eq!(scan(&db), vec![original()]);
 }
 

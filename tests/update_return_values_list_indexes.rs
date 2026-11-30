@@ -12,7 +12,8 @@
 //! under UPDATED_NEW whichever element moved down into the index it named.
 //!
 //! Captured on DynamoDB in eu-west-2 and us-west-2, 2026-11-29, with the same
-//! answers in both.
+//! answers in both. This file mixes those captured rows with an extension of
+//! them, which says "Not captured" where it stands.
 
 use dynoxide::Database;
 use serde_json::{Value, json};

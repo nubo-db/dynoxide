@@ -8,6 +8,11 @@
 //! and us-west-2, 2026-11-29, with the same answers in both. The first three
 //! rows, and the parentheses and `if_not_exists` that are accepted, were
 //! captured in eu-west-2 the same day.
+//!
+//! This file mixes those captured rows with extensions of them: the same
+//! whitespace in a condition and a projection, and the same grammar in the
+//! Update of a transaction. Each extension says "Not captured" where it
+//! stands.
 
 use dynoxide::Database;
 use serde_json::{Value, json};

@@ -11,6 +11,10 @@
 //!   key that other refused values carry;
 //! - a legacy `AttributeUpdates` ADD of a Binary value is refused inside that
 //!   envelope too.
+//!
+//! This file mixes those captured rows with extensions of them: the overflow
+//! at other depths of an expression, and on the legacy ADD and transacted
+//! Update routes. Each extension says "Not captured" where it stands.
 
 use dynoxide::Database;
 use serde_json::{Value, json};

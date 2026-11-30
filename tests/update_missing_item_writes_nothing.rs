@@ -12,6 +12,11 @@
 //!
 //! Captured on DynamoDB in eu-west-2 and us-west-2, 2026-11-29, with the same
 //! answers in both. Dynoxide used to write an item holding only the key.
+//!
+//! This file mixes captured rows with extensions of them. Each extension says
+//! "Not captured" where it stands. The index and stream counts are extensions
+//! too: a capture sees that no item was created, and Dynoxide's own entries
+//! and records follow from that.
 
 use dynoxide::Database;
 use dynoxide::DynoxideError;
@@ -49,6 +54,75 @@ fn db() -> Database {
     db
 }
 
+/// A composite-key table with a stream, a local secondary index and a global
+/// secondary index. Both indexes are keyed on the table's own key attributes,
+/// so an item holding only its key has an entry in each.
+fn keyed_table_request() -> Value {
+    json!({
+        "TableName": "Keyed",
+        "KeySchema": [
+            {"AttributeName": "pk", "KeyType": "HASH"},
+            {"AttributeName": "sk", "KeyType": "RANGE"}
+        ],
+        "AttributeDefinitions": [
+            {"AttributeName": "pk", "AttributeType": "S"},
+            {"AttributeName": "sk", "AttributeType": "S"}
+        ],
+        "LocalSecondaryIndexes": [{
+            "IndexName": "local",
+            "KeySchema": [
+                {"AttributeName": "pk", "KeyType": "HASH"},
+                {"AttributeName": "sk", "KeyType": "RANGE"}
+            ],
+            "Projection": {"ProjectionType": "ALL"}
+        }],
+        "GlobalSecondaryIndexes": [{
+            "IndexName": "global",
+            "KeySchema": [
+                {"AttributeName": "sk", "KeyType": "HASH"},
+                {"AttributeName": "pk", "KeyType": "RANGE"}
+            ],
+            "Projection": {"ProjectionType": "ALL"}
+        }],
+        "StreamSpecification": {"StreamEnabled": true, "StreamViewType": "NEW_AND_OLD_IMAGES"},
+        "BillingMode": "PAY_PER_REQUEST"
+    })
+}
+
+fn keyed_db() -> Database {
+    let db = Database::memory().unwrap();
+    db.create_table(request(keyed_table_request())).unwrap();
+    db
+}
+
+/// UpdateItem on the `Keyed` table's key `k`/`s`, with `extra` merged in: its
+/// `Attributes` and its `ConsumedCapacity`.
+fn update_keyed(db: &Database, extra: &Value) -> (Option<Value>, Option<Value>) {
+    let mut body = json!({"TableName": "Keyed", "Key": {"pk": {"S": "k"}, "sk": {"S": "s"}}});
+    for (name, value) in extra.as_object().unwrap() {
+        body[name] = value.clone();
+    }
+    let response = db.update_item(request(body)).unwrap();
+    (
+        response
+            .attributes
+            .map(|a| serde_json::to_value(a).unwrap()),
+        response
+            .consumed_capacity
+            .map(|c| serde_json::to_value(c).unwrap()),
+    )
+}
+
+/// How many items a scan of the table, or of one of its indexes, returns.
+fn scan_count(db: &Database, table: &str, index: Option<&str>) -> usize {
+    let mut body = json!({"TableName": table});
+    match index {
+        Some(index) => body["IndexName"] = json!(index),
+        None => body["ConsistentRead"] = json!(true),
+    }
+    db.scan(request(body)).unwrap().count
+}
+
 fn key(pk: &str) -> Value {
     json!({"pk": {"S": pk}})
 }
@@ -79,20 +153,20 @@ fn update(db: &Database, pk: &str, extra: Value) -> Result<Option<Value>, String
 }
 
 fn table_item_count(db: &Database) -> usize {
-    db.scan(request(json!({"TableName": "Tbl", "ConsistentRead": true})))
-        .unwrap()
-        .count
+    scan_count(db, "Tbl", None)
 }
 
 fn index_item_count(db: &Database) -> usize {
-    db.scan(request(json!({"TableName": "Tbl", "IndexName": "by-g"})))
-        .unwrap()
-        .count
+    scan_count(db, "Tbl", Some("by-g"))
 }
 
 fn stream_record_count(db: &Database) -> usize {
+    stream_records_of(db, "Tbl")
+}
+
+fn stream_records_of(db: &Database, table: &str) -> usize {
     let arn = db
-        .list_streams(request(json!({"TableName": "Tbl"})))
+        .list_streams(request(json!({"TableName": table})))
         .unwrap()
         .streams[0]
         .stream_arn
@@ -185,7 +259,54 @@ fn several_remove_and_delete_clauses_create_nothing_nor_does_a_condition_that_ho
 }
 
 #[test]
+fn nothing_reaches_an_index_on_the_tables_own_key_or_the_stream() {
+    // Every index here is keyed on attributes the key alone supplies, so the
+    // key-only item Dynoxide used to write had an entry in both, and a stream
+    // record beside it.
+    let set = json!({":v": {"SS": ["x"]}});
+    for extra in [
+        json!({"UpdateExpression": "REMOVE a"}),
+        json!({"UpdateExpression": "DELETE a :v", "ExpressionAttributeValues": set}),
+        json!({"AttributeUpdates": {"a": {"Action": "DELETE"}}}),
+        json!({"AttributeUpdates": {"a": {"Action": "DELETE", "Value": {"SS": ["x"]}}}}),
+    ] {
+        let db = keyed_db();
+        let (attributes, _) = update_keyed(&db, &extra);
+        assert_eq!(attributes, None, "{extra}");
+        assert_eq!(scan_count(&db, "Keyed", None), 0, "{extra}: an item");
+        assert_eq!(
+            scan_count(&db, "Keyed", Some("local")),
+            0,
+            "{extra}: a local index entry"
+        );
+        assert_eq!(
+            scan_count(&db, "Keyed", Some("global")),
+            0,
+            "{extra}: a global index entry"
+        );
+        assert_eq!(
+            stream_records_of(&db, "Keyed"),
+            0,
+            "{extra}: a stream record"
+        );
+    }
+
+    // The same table does take an entry in each index, and a record, from an
+    // update with something to store.
+    let db = keyed_db();
+    update_keyed(
+        &db,
+        &json!({"UpdateExpression": "SET a = :v", "ExpressionAttributeValues": {":v": {"S": "v"}}}),
+    );
+    assert_eq!(scan_count(&db, "Keyed", None), 1);
+    assert_eq!(scan_count(&db, "Keyed", Some("local")), 1);
+    assert_eq!(scan_count(&db, "Keyed", Some("global")), 1);
+    assert_eq!(stream_records_of(&db, "Keyed"), 1);
+}
+
+#[test]
 fn a_condition_that_fails_is_still_reported() {
+    // Not captured on a missing key: the condition is judged as it always was.
     let db = db();
     let err = db
         .update_item(request(json!({
@@ -204,6 +325,7 @@ fn a_condition_that_fails_is_still_reported() {
 
 #[test]
 fn a_remove_of_a_key_attribute_is_still_refused() {
+    // Not captured on a missing key: the refusal an item that exists gets.
     let db = db();
     let message = update(&db, "k", json!({"UpdateExpression": "REMOVE pk"})).unwrap_err();
     assert_eq!(
@@ -241,8 +363,11 @@ fn a_delete_whose_operand_is_not_a_set_is_refused_and_creates_nothing() {
 
 #[test]
 fn the_same_delete_names_adds_type_set_once_the_key_holds_an_item() {
-    // The refusal's last word follows the item: ADD's type set when there is
-    // one (eu-west-2, 2026-10-18), DELETE's own when there is none (above).
+    // Two captures, each matched for its own request: a stored item holding
+    // the set named ADD's type set (eu-west-2, 2026-10-18), and a key with no
+    // item named DELETE's own (above). That the item decides it is inferred
+    // from the pair. Not captured: the `absent` row, a stored item without
+    // the attribute, which follows the stored item here.
     let db = db();
     db.put_item(request(
         json!({"TableName": "Tbl", "Item": {"pk": {"S": "k"}, "a": {"SS": ["x"]}}}),
@@ -460,6 +585,7 @@ fn a_legacy_add_or_put_creates_the_item_with_its_key_and_the_value() {
 
 #[test]
 fn a_legacy_delete_of_a_key_attribute_is_still_refused() {
+    // Not captured on a missing key: the refusal an item that exists gets.
     let db = db();
     let message = update(
         &db,
@@ -477,18 +603,18 @@ fn a_legacy_delete_of_a_key_attribute_is_still_refused() {
 #[test]
 fn an_update_that_stores_nothing_is_still_charged_one_write_unit() {
     // Not captured: DynamoDB's charge for this request was not recorded. One
-    // unit is what Dynoxide charges a DeleteItem that finds no item.
-    let db = db();
-    let response = db
-        .update_item(request(json!({
-            "TableName": "Tbl",
-            "Key": key("k"),
-            "UpdateExpression": "REMOVE a",
-            "ReturnConsumedCapacity": "TOTAL"
-        })))
-        .unwrap();
-    let capacity = serde_json::to_value(response.consumed_capacity.unwrap()).unwrap();
-    assert_eq!(capacity, json!({"TableName": "Tbl", "CapacityUnits": 1.0}));
+    // unit is what Dynoxide charges a DeleteItem that finds no item. The
+    // table's indexes are keyed on its own key, so the key-only item Dynoxide
+    // used to write was charged to each index as well, three units in all.
+    let db = keyed_db();
+    let (_, capacity) = update_keyed(
+        &db,
+        &json!({"UpdateExpression": "REMOVE a", "ReturnConsumedCapacity": "INDEXES"}),
+    );
+    assert_eq!(
+        capacity,
+        Some(json!({"TableName": "Keyed", "CapacityUnits": 1.0, "Table": {"CapacityUnits": 1.0}}))
+    );
 }
 
 #[test]

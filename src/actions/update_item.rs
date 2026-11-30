@@ -855,6 +855,11 @@ async fn execute_inner<S: StorageBackend>(
                     (None, None) => false,
                 };
                 if stores_nothing {
+                    // Nothing else refuses this update either, so its
+                    // condition's operands do.
+                    if let Some(fault) = operand_fault.take() {
+                        return Err(fault);
+                    }
                     return Ok((None, HashMap::new(), HashMap::new(), HashMap::new()));
                 }
             }

@@ -694,3 +694,41 @@ fn an_action_that_cannot_be_run_stops_a_transaction_ahead_of_an_operand_rule() {
     }
     assert_eq!(checked, 3 * (4 * 3 + 3 * 2 + 2));
 }
+
+/// An update of a key that holds no item, made only of REMOVE and DELETE
+/// clauses, stores nothing and is answered as a success. Its condition's
+/// operands are still checked: nothing else stops it, so the operand rule is
+/// what refuses it, on UpdateItem and on a transaction's Update alike.
+#[test]
+fn an_update_that_would_store_nothing_is_refused_for_its_operands() {
+    let db = db();
+    let absent_key = json!({"pk": {"S": "q"}, "sk": {"S": "9"}});
+    // `attribute_not_exists(score)` holds for the absent item, so the
+    // condition holds when it is run.
+    let condition = "attribute_not_exists(score) OR score = score";
+    let detail = "The first operand must be distinct from the remaining operands for this \
+                  operator or function; operator: =, first operand: [score]";
+    let mut checked = 0;
+    for clauses in ["REMOVE tag", "DELETE tags :s", "REMOVE tag DELETE tags :s"] {
+        let mut body = json!({
+            "TableName": "Tbl", "Key": absent_key,
+            "UpdateExpression": clauses, "ConditionExpression": condition
+        });
+        if clauses.contains(":s") {
+            body["ExpressionAttributeValues"] = json!({":s": {"SS": ["x"]}});
+        }
+        for operation in ["UpdateItem", "Update"] {
+            assert_eq!(
+                answer(&db, operation, body.clone()),
+                expression_fault(operation, detail),
+                "{operation} {clauses}"
+            );
+            checked += 1;
+        }
+    }
+    assert_eq!(checked, 6);
+    let got = db
+        .get_item(request(json!({"TableName": "Tbl", "Key": absent_key})))
+        .unwrap();
+    assert!(got.item.is_none());
+}

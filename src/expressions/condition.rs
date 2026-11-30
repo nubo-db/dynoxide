@@ -407,21 +407,35 @@ fn evaluate_term(
         }
 
         ConditionExpr::In { operand, values } => {
-            let val = resolve_operand(operand, item, tracker)?;
-            match val {
-                Some(v) => {
-                    for candidate in values {
-                        let cv = resolve_operand(candidate, item, tracker)?;
-                        if let Some(c) = cv
-                            && compare_values(&v, &CompOp::Eq, &c)
-                        {
-                            return Ok(true);
-                        }
-                    }
-                    Ok(false)
-                }
-                None => Ok(false),
+            let Some(v) = resolve_operand(operand, item, tracker)? else {
+                return Ok(false);
+            };
+            // Only a legacy filter's list can be longer than an expression's
+            // own limit, and it may hold tens of thousands of values. This
+            // runs once for each item read, so the names of such a list are
+            // looked up once for the request.
+            if values.len() > MAX_IN_OPERANDS
+                && let Some(found) =
+                    tracker.any_listed_value(values, |c| compare_values(&v, &CompOp::Eq, c))
+            {
+                return Ok(found);
             }
+            for candidate in values {
+                let found = match candidate {
+                    // A value is compared where it is, not copied first.
+                    Operand::ValueRef(name) => {
+                        compare_values(&v, &CompOp::Eq, tracker.resolve_value(name)?)
+                    }
+                    Operand::Path(_) | Operand::Size(_) => {
+                        resolve_operand(candidate, item, tracker)?
+                            .is_some_and(|c| compare_values(&v, &CompOp::Eq, &c))
+                    }
+                };
+                if found {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
         }
 
         ConditionExpr::AttributeExists(path) => {

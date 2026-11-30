@@ -89,6 +89,68 @@ fn a_query_filter_in_with_27500_values_runs() {
     assert_eq!((query.count, query.scanned_count), (2, 5));
 }
 
+/// Two IN lists of the same length in one filter, each longer than an
+/// expression's IN may be. A read looks a long list's values up once and
+/// keeps them for the items after, so each list has to be kept as its own.
+#[test]
+fn two_long_in_lists_in_one_legacy_filter_each_keep_their_own_values() {
+    let db = db();
+    // `tag` is one of t1 and t3; `sk` is one of 1 and 2.
+    let tags = in_list(150);
+    let mut sort_keys: Vec<Value> = (0..148)
+        .map(|n| json!({"S": format!("absent-{n}")}))
+        .collect();
+    sort_keys.push(json!({"S": "1"}));
+    sort_keys.push(json!({"S": "2"}));
+    let filter = |operator: &str| {
+        json!({
+            "TableName": "Tbl",
+            "ScanFilter": {
+                "tag": {"ComparisonOperator": "IN", "AttributeValueList": tags},
+                "sk": {"ComparisonOperator": "IN", "AttributeValueList": sort_keys}
+            },
+            "ConditionalOperator": operator
+        })
+    };
+    let matching = |operator: &str| {
+        let scan = db.scan(request(filter(operator))).unwrap();
+        assert_eq!(scan.scanned_count, 5);
+        let mut keys: Vec<String> = scan
+            .items
+            .unwrap_or_default()
+            .iter()
+            .map(|item| {
+                serde_json::to_value(&item["sk"]).unwrap()["S"]
+                    .as_str()
+                    .unwrap()
+                    .to_string()
+            })
+            .collect();
+        keys.sort();
+        keys
+    };
+    assert_eq!(matching("AND"), ["1"]);
+    assert_eq!(matching("OR"), ["1", "2", "3"]);
+
+    // The same lists through a QueryFilter, which may not name the sort key:
+    // `tag` twice over is refused by the map, so one list is on `tag` and the
+    // other on an attribute no item has.
+    let query = db
+        .query(request(json!({
+            "TableName": "Tbl",
+            "KeyConditions": {
+                "pk": {"ComparisonOperator": "EQ", "AttributeValueList": [{"S": "p"}]}
+            },
+            "QueryFilter": {
+                "tag": {"ComparisonOperator": "IN", "AttributeValueList": tags},
+                "missing": {"ComparisonOperator": "IN", "AttributeValueList": sort_keys}
+            },
+            "ConditionalOperator": "OR"
+        })))
+        .unwrap();
+    assert_eq!((query.count, query.scanned_count), (2, 5));
+}
+
 #[test]
 fn an_expected_in_with_many_values_is_checked_on_every_write() {
     let db = db();

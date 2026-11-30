@@ -475,12 +475,13 @@ fn equivalent_partition_parameters_use_the_same_keyed_read() {
         // (#271).
         assert!(page.next_token.is_none(), "{source}");
     }
-    // A filter on an attribute the index does not carry is refused beside a
-    // key condition, not inside OR branches that each pin the key: there it
-    // reads as absent and matches nothing (run on DynamoDB in eu-west-2,
-    // 2026-11-29, on a local index; see `partiql_index_filter_scope.rs`).
+    // A global index that does not carry `x`, with its key pinned only inside
+    // the OR branches. Neither answer is captured: on a local index DynamoDB
+    // ran the like statement (see `partiql_index_filter_scope.rs`), and
+    // nothing was run on a global one, so the refusal Dynoxide always gave
+    // here is kept.
     let db = setup("KEYS_ONLY");
-    let page = db
+    let err = db
         .execute_statement(ExecuteStatementRequest {
             statement:
                 "SELECT * FROM \"OrReads\".\"g-keys\" WHERE (g = ? AND sk = 'row-1' AND x = 1) OR (g = ? AND sk = 'row-2' AND x = 2)"
@@ -488,8 +489,12 @@ fn equivalent_partition_parameters_use_the_same_keyed_read() {
             parameters: Some(vec![dynoxide::types::AttributeValue::S("k".into()); 2]),
             ..Default::default()
         })
-        .unwrap();
-    assert_eq!(page.items.unwrap(), Vec::new());
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("does not project one or more filter attributes: [x]"),
+        "{err}"
+    );
 }
 
 #[test]

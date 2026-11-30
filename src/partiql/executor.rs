@@ -2364,7 +2364,7 @@ async fn execute_select<S: StorageBackend>(
             }
         }
 
-        if keys_index(where_clause, read_pk, parameters) {
+        if keys_index(where_clause, read_pk, parameters, idx.is_lsi) {
             let missing: Vec<String> = where_attributes(where_clause)
                 .into_iter()
                 .filter(|attr| !idx.projects(attr, table_key_schema))
@@ -3857,21 +3857,32 @@ fn translate_sk_conditions(
 /// refused as `g IN ['k', 'a'] AND x = 1` is).
 ///
 /// In each of those the partition key is pinned beside the OR, joined to it
-/// by AND. Pinned only inside the branches it is not a key condition beside
-/// the filter, and the filter is not refused:
-/// `(pk = 'P' AND lsk = 1 AND x = 1) OR (pk = 'P' AND lsk = 3 AND y = 2)`
-/// runs on a local index that does not carry `x`, which reads as absent (run
-/// on DynamoDB in eu-west-2, 2026-11-29).
+/// by AND. On a local index, pinned only inside the branches it is not a key
+/// condition beside the filter, and the filter is not refused:
+/// `(pk = 'P' AND lsk = 1 AND x = 'a') OR (pk = 'P' AND lsk = 3 AND y = 'b')`
+/// runs on a local index that does not carry `x`. The first branch is tested
+/// against the index's copy of the row, where `x` is absent, and matches
+/// nothing though the table's item holds `x = 'a'` (run on DynamoDB in
+/// eu-west-2, 2026-11-29). Every other clause that pins a local index's
+/// partition key only inside its branches is taken to follow, and none was
+/// run: both branches filtering on what the index lacks, three branches, a
+/// range on the index's sort key in a branch, an OR nested in a branch, and a
+/// test that passes for an absent attribute (`attribute_not_exists(x)`,
+/// `x IS MISSING`, `x <> 'a'`), which then returns the row.
+///
+/// On a global index neither answer was captured for the branches-only
+/// clause, and it is refused as it always was.
 fn keys_index(
     where_clause: Option<&WhereClause>,
     pk_name: &str,
     parameters: &[AttributeValue],
+    is_lsi: bool,
 ) -> bool {
     let Some(wc) = where_clause else {
         return false;
     };
     if wc.groups.len() != 1 {
-        let pinned_beside_the_or =
+        let pinned_beside_the_or = || {
             top_level_conditions(&wc.written)
                 .into_iter()
                 .any(|c| match &**c {
@@ -3880,10 +3891,11 @@ fn keys_index(
                     }
                     WhereCondition::In(path, _) => names_attribute(path, pk_name),
                     _ => false,
-                });
-        return pinned_beside_the_or
-            && (pk_in_every_group(wc, pk_name, parameters).is_some()
-                || same_partitions_in_every_group(wc, pk_name, parameters));
+                })
+        };
+        return (pk_in_every_group(wc, pk_name, parameters).is_some()
+            || same_partitions_in_every_group(wc, pk_name, parameters))
+            && (!is_lsi || pinned_beside_the_or());
     }
     wc.groups[0].iter().any(|c| match &**c {
         WhereCondition::Comparison(cond) => {

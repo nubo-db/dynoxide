@@ -1122,11 +1122,18 @@ The next crate release is `dynoxide-rs` 5.0.0.
   when the key is named inside each OR branch.** `(pk = 'P' AND lsk = 1 AND
   not_projected = 'a') OR (pk = 'P' AND lsk = 3 AND projected = 'b')` on a
   local index was refused with `Secondary index lsi1 does not project one or
-  more filter attributes`. It now runs, and the branch that filters on the
-  missing attribute matches nothing, as on DynamoDB in eu-west-2 on 29
-  November 2026. The refusal stands when the index's partition key is beside
-  the filter, joined to the rest of the clause by AND. A global index is
-  treated the same way, which is not captured.
+  more filter attributes`. It now runs, as on DynamoDB in eu-west-2 on 29
+  November 2026. The branch that filters on the missing attribute is tested
+  against the index's copy of the row, where the attribute is absent: it
+  matched nothing there though the table's item held the value it asked for.
+  The refusal stands when the index's partition key is beside the filter,
+  joined to the rest of the clause by AND. That one statement is what was
+  captured. Other clauses that pin a local index's key only inside their
+  branches run the same way and were not: both branches filtering on what the
+  index lacks, three branches, a range on the index's sort key in a branch, an
+  OR nested in a branch, and a test an absent attribute passes
+  (`attribute_not_exists`, `IS MISSING`, `<>`), which returns the row. On a
+  global index nothing was captured, and the statement is refused as it was.
 - **A SELECT list naming attributes a global index doesn't carry is refused
   with them in DynamoDB's order.** `Global secondary index gsi-keys does not
   project [...]` listed the attributes in the order the statement named them.

@@ -515,12 +515,13 @@ The next crate release is `dynoxide-rs` 5.0.0.
   - The refusal for another account's ARN was captured on GetItem, PutItem
     and DescribeTable. The other operations follow those three. Where it
     falls when the request has a second fault wasn't captured.
-  - Every fault was sent to GetItem, PutItem and DescribeTable. Five of them
-    (another region, an unknown resource type, an index's ARN, a stream's ARN
-    and an empty service) were also sent to UpdateItem, DeleteItem, Query,
-    Scan, the batch operations, the transactions, UpdateTable and
-    DescribeTimeToLive. The other faults are worded on each of those the way
-    it worded the five. CreateTable, UpdateTimeToLive and DeleteTable were
+  - Every fault but one was sent to GetItem, PutItem and DescribeTable. The
+    one is a table name of more than 255 characters, which wasn't captured
+    and is worded after the too-short one. Five of the faults (another
+    region, an unknown resource type, an index's ARN, a stream's ARN and an
+    empty service) were also sent to UpdateItem, DeleteItem, Query, Scan, the
+    batch operations, the transactions, UpdateTable and DescribeTimeToLive.
+    The other faults are worded on each of those the way it worded the five. CreateTable, UpdateTimeToLive and DeleteTable were
     captured taking a sound ARN (DeleteTable also refusing another region's,
     in us-west-2 only), and word a faulty one as DescribeTable does.
     SearchVectors wasn't captured with an ARN at all, and words a faulty one

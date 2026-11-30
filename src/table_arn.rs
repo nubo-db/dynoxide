@@ -10,13 +10,15 @@
 //! [`read`] is the one reader. It checks the ARN a segment at a time and names
 //! the first fault as DynamoDB words it. The wording, and which faults are
 //! validation errors, were captured on DynamoDB in eu-west-2 and us-west-2 on
-//! 2026-11-29, one fault to an ARN. Every fault was sent to GetItem, PutItem
-//! and DescribeTable. Five of them (another region, an unknown resource
-//! type, an index's ARN, a stream's ARN and an empty vendor) were also sent
-//! to UpdateItem, DeleteItem, Query, Scan, the batch operations, the
-//! transactions, UpdateTable and DescribeTimeToLive, and the rest are worded
-//! on each of those the way it worded the five. CreateTable,
-//! UpdateTimeToLive and DeleteTable were captured taking a sound ARN
+//! 2026-11-29, one fault to an ARN. Every fault but one was sent to GetItem,
+//! PutItem and DescribeTable: a table name of more than 255 characters was
+//! sent to nothing, and is worded after the too-short one. Five of the
+//! faults (another region, an unknown resource type, an index's ARN, a
+//! stream's ARN and an empty vendor) were also sent to UpdateItem,
+//! DeleteItem, Query, Scan, the batch operations, the transactions,
+//! UpdateTable and DescribeTimeToLive, and the rest are worded on each of
+//! those the way it worded the five. CreateTable, UpdateTimeToLive and
+//! DeleteTable were captured taking a sound ARN
 //! (DeleteTable also refusing another region's, in us-west-2) and word a
 //! faulty one as DescribeTable does. SearchVectors was not captured with an
 //! ARN at all and words a faulty one as GetItem does. The order the segments
@@ -230,9 +232,10 @@ pub(crate) fn validation_error(value: &str, path: &str, plane: Plane) -> Option<
 /// [`resolve`], at the top of each handler, ahead of the handler's own
 /// checks. For a request built in code those are all the checks there are,
 /// but for TransactWriteItems, which is checked before its token is looked
-/// up and so before its handler runs. A request read from a body has also
-/// been through whichever checks that operation's decoder makes as it reads,
-/// and those come first.
+/// up and so before its handler runs, and for a batch with another key that
+/// is not usable, which is refused for that key. A request read from a body
+/// has also been through whichever checks that operation's decoder makes as
+/// it reads, and those come first.
 fn other_account(plane: Plane) -> DynoxideError {
     DynoxideError::AccessDeniedException(
         match plane {

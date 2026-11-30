@@ -14,13 +14,14 @@
 //!
 //! - Another account's ARN was captured refused on GetItem, PutItem and
 //!   DescribeTable; the other operations follow those.
-//! - Every fault in an ARN was sent to GetItem, PutItem and DescribeTable.
-//!   Five (another region, an unknown resource type, an index's ARN, a
-//!   stream's ARN, an empty vendor) were also sent to the other item
-//!   operations, the batch operations, the transactions, UpdateTable and
-//!   DescribeTimeToLive. CreateTable, UpdateTimeToLive and DeleteTable were
-//!   captured taking a sound ARN (DeleteTable also refusing another region's,
-//!   in us-west-2), and SearchVectors was not captured with an ARN at all.
+//! - Every fault in an ARN tested here was sent to GetItem, PutItem and
+//!   DescribeTable. Five (another region, an unknown resource type, an
+//!   index's ARN, a stream's ARN, an empty vendor) were also sent to the
+//!   other item operations, the batch operations, the transactions,
+//!   UpdateTable and DescribeTimeToLive. CreateTable, UpdateTimeToLive and
+//!   DeleteTable were captured taking a sound ARN (DeleteTable also refusing
+//!   another region's, in us-west-2), and SearchVectors was not captured
+//!   with an ARN at all.
 //! - A batch's `UnprocessedKeys`, `UnprocessedItems` and
 //!   `ItemCollectionMetrics` were only ever captured empty, so nothing shows
 //!   how DynamoDB keys them for a table named by ARN.

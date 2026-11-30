@@ -24,10 +24,9 @@
 //!   then and stored as it stored it, and now stops at the ceiling in
 //!   [`CEILINGS`], worked out from the rule above apart from the engine: 78
 //!   stop later than on 9 October, and 12 were held by the finished item then
-//!   as now. [`MEASURED_AGAIN`] lists the 32 whose form was sent again on
-//!   30 November 2026, so were measured again then. For the other 54 sent
-//!   as an UpdateExpression, the ceiling follows from the rule measured on
-//!   30 November. The 4 sent as AttributeUpdates were held by the finished
+//!   as now. [`MEASURED_AGAIN`] lists the 22 whose form was sent again on
+//!   30 November 2026. For the other 64 sent as an UpdateExpression, the
+//!   ceiling follows from the rule measured on 30 November. The 4 sent as AttributeUpdates were held by the finished
 //!   item alone then and still are.
 //! - The limits measured on 21 November 2026 still hold under the rule.
 //!
@@ -162,9 +161,9 @@ const CEILINGS: &[(&str, usize)] = &[
 
 /// The cases of 9 October whose form was sent again on 30 November 2026,
 /// each with the case of `update_item_size_rule.json` that has it: the same
-/// kinds of clause, each target at the same depth and each value of the same
-/// type, with the padding in a plain SET. Names, sizes, the order of the
-/// clauses and whether a target was already there may differ.
+/// kinds of clause, each target at the same depth, already stored or not as
+/// in the capture, and each value of the same type, with the padding in a
+/// plain SET. Names, sizes and the order of the clauses may differ.
 const MEASURED_AGAIN: &[(&str, &str)] = &[
     ("C0", "A1"),
     ("C1", "A3"),
@@ -172,17 +171,10 @@ const MEASURED_AGAIN: &[(&str, &str)] = &[
     ("P1s", "L2"),
     ("P1t", "L2"),
     ("P1b", "B1"),
-    ("P2", "B2"),
-    ("P7r", "K7"),
     ("P3", "J2"),
     ("P3s", "J2"),
-    ("P3n", "J2"),
     ("M4", "J2"),
     ("RM1", "E3"),
-    ("P5", "H2"),
-    ("P5s", "H2"),
-    ("D1", "H2"),
-    ("D3", "H2"),
     ("P6", "G2"),
     ("P6s", "G2"),
     ("P6n", "F3"),
@@ -191,12 +183,9 @@ const MEASURED_AGAIN: &[(&str, &str)] = &[
     ("P7g", "I2"),
     ("P7h", "I2"),
     ("P7k", "I2"),
-    ("P9s", "C4"),
-    ("T4", "C4"),
     ("T1", "D5"),
     ("T2", "D5"),
     ("T6", "D5"),
-    ("TY6", "D5"),
     ("L1", "J4"),
 ];
 
@@ -503,10 +492,10 @@ fn every_case_of_9_october_stops_where_the_rule_of_30_november_puts_it() {
     assert_eq!(
         rulings,
         HashMap::from([
-            ((Ruling::MeasuredAgain, true), 27),
-            ((Ruling::MeasuredAgain, false), 5),
-            ((Ruling::FollowsFromTheRule, true), 51),
-            ((Ruling::FollowsFromTheRule, false), 3),
+            ((Ruling::MeasuredAgain, true), 18),
+            ((Ruling::MeasuredAgain, false), 4),
+            ((Ruling::FollowsFromTheRule, true), 60),
+            ((Ruling::FollowsFromTheRule, false), 4),
             ((Ruling::Legacy, false), 4),
         ])
     );

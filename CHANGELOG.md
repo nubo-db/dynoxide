@@ -938,17 +938,18 @@ The crate moves to `dynoxide-rs` 5.0.0: see Breaking (Rust API).
   fault as well, from an unused value to a failing condition, is still
   answered for that fault.
 - **An import refuses an item over 400 KB.** An item over 409,600 bytes was
-  imported and stored as it was, and every later write to it was refused. An
-  import now refuses it with `Item size has exceeded the maximum allowed
-  size`, PutItem's words, as it already refuses an item over the limit with
-  its local secondary index entries, and fails whole. An import has no
-  DynamoDB counterpart, so none of this was captured. `--continue-on-error`
-  does not skip just the refused item: the flag works by the batch of up to
-  10,000 items of one table, for this refusal as for any other, so the batch
-  holding the item is dropped whole, sound items with it, and the summary
-  reports `Batch import error for '<table>': Item size has exceeded the
-  maximum allowed size`. A small import can therefore finish with an empty
-  table and exit 0.
+  imported and stored as it was, and any later update that left it over the
+  limit was refused. An import (the `import` command, `Database::import_items`
+  and the MCP `bulk_put_items` tool) now refuses it with `Item size has
+  exceeded the maximum allowed size`, PutItem's words, as it already refuses
+  an item over the limit with its local secondary index entries, and fails
+  whole. An import has no DynamoDB counterpart, so none of this was captured.
+  `--continue-on-error` does not skip just the refused item: the flag works by
+  the batch of up to 10,000 items of one table, for this refusal as for any
+  other, so the batch holding the item is dropped whole, sound items with it,
+  and the summary reports `Batch import error for '<table>': Item size has
+  exceeded the maximum allowed size`. A small import can therefore finish with
+  an empty table and exit 0.
 - **`if_not_exists` can no longer fall back to a `list_append`.**
   `SET c = if_not_exists(c, list_append(:a, :b))` was accepted. It is now
   refused with `1 validation error detected: Invalid UpdateExpression: The
@@ -1015,7 +1016,8 @@ The next crate release is `dynoxide-rs` 5.0.0.
   for each SET clause and more for each function, with the key left out. So
   `SET b = :v` at a one-byte key stopped at a finished item of 409,581 bytes.
   DynamoDB was measured again in eu-west-2 and us-west-2 on 30 November 2026,
-  over 196 statements, and the two regions agreed on every one. It holds an
+  in 196 cases (97 statements, each at one or more key sizes), and the two
+  regions agreed on every one. It holds an
   update to two limits, and Dynoxide now does the same:
   - The finished item, key included, may be at most 409,600 bytes. Nothing is
     added for the statement.
@@ -1050,11 +1052,15 @@ The next crate release is `dynoxide-rs` 5.0.0.
     item with `Nesting Levels have exceeded supported limits`.
 
   A value nested 33 levels is still refused in the request-validation
-  envelope, as is an AttributeUpdates PUT of a 32-level value. Not captured:
-  an UpdateItem that would store a 32-level value and also has a condition
-  that fails, or names a missing table, is answered for that fault, because
-  the depth is found only when the finished item is built. GetItem, Query
-  and Scan are unchanged.
+  envelope, as is an AttributeUpdates PUT of a 32-level value. A request
+  with a 32-level value and another fault, such as an unused value, a syntax
+  error, a missing table or a failing condition, is now answered for that
+  fault on all three operations, where it was answered for the depth. Only
+  UpdateItem's failing condition and missing table were captured; the rest
+  follows from the value no longer being refused. An UpdateItem that would
+  store the value is answered for those faults too, because the depth is
+  found only when the finished item is built. GetItem, Query and Scan are
+  unchanged.
 
 - **A list index in an UpdateExpression may have whitespace inside its
   brackets.** `SET l[ 1 ] = :v` was a syntax error and is now read as

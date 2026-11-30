@@ -595,12 +595,10 @@ fn an_import_holds_an_item_with_no_index_entry_to_400kb() {
 fn an_item_over_the_limit_with_its_entry_and_another_fault_is_answered_for_the_fault() {
     // Not captured. Each request is answered as it is with an item of
     // 200,000 bytes, which fits beside its entry. When the limit was checked
-    // earlier, PutItem with a wrong-typed index key or a failing condition and
-    // BatchWriteItem with a later item missing its sort key were answered for
-    // the limit instead. The other cases got their present answer then too:
-    // UpdateItem, the transactions and PartiQL already checked the limit after
-    // those faults, and an import did not check it. They guard against a
-    // regression only.
+    // earlier, PutItem with no sort key, a wrong-typed index key or a failing
+    // condition and BatchWriteItem with a later item missing its sort key were
+    // answered for the limit instead. The other cases got their present
+    // answer then too, so they guard against a regression only.
     type Case = (&'static str, fn(&Database, usize) -> String);
     let cases: Vec<Case> = vec![
         ("PutItem with no sort key", |db, bytes| {

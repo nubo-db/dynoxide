@@ -148,7 +148,10 @@ pub async fn execute<S: StorageBackend>(
             event_name: raw.event_name.clone(),
             event_version: "1.1".to_string(),
             event_source: "aws:dynamodb".to_string(),
-            // The region the request reading the record was signed for.
+            // The region the request reading the record was signed for. A
+            // record stores no region, and DynamoDB's was captured with the
+            // writer and the reader in one region, so giving the reader's
+            // where the two differ is Dynoxide's choice.
             aws_region: crate::region::with_current(str::to_string),
             dynamodb: StreamRecord {
                 keys,

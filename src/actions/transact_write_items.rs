@@ -477,6 +477,11 @@ pub(crate) async fn execute_cached<S: StorageBackend>(
     // operations on one item. The answer's ConsumedCapacity names each table
     // the way the request did, and so does a same-token replay's, which is
     // billed from the sizes kept here.
+    //
+    // The token is keyed on the items as sent, before any of this, so a
+    // retry of one token that switches a table between its ARN and its name
+    // is a different request and gets IdempotentParameterMismatchException.
+    // What DynamoDB does with that retry is not captured.
     let spellings =
         crate::table_arn::Spellings::resolve_each(&mut request.transact_items, |item| {
             if let Some(put) = item.put.as_mut() {

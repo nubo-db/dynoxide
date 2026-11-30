@@ -59,9 +59,11 @@ pub(crate) fn same_stream(arn: &str, other: &str) -> bool {
 /// the same region as the table's on every answer. A key ARN the caller
 /// supplied in full is returned as supplied.
 ///
-/// Releases up to 1.8.1 stored a generated key as a whole ARN in the fixed
+/// Earlier releases stored a generated key as a whole ARN in the fixed
 /// region, `arn:aws:kms:dynoxide:000000000000:key/<id>`. That form is read
-/// as its key id, so a table created by one of them is answered the same way.
+/// as its key id, so a table created by one of them is answered the same
+/// way. The store does not say who wrote the value, so an ARN of exactly
+/// that form supplied by a caller is read the same way too.
 pub fn kms_key_arn(key: &str) -> String {
     let stored_by_an_earlier_release = format!("arn:aws:kms:{LOCAL_REGION}:{LOCAL_ACCOUNT}:key/");
     let key_id = key

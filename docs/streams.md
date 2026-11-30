@@ -47,11 +47,15 @@ Over HTTP, a stream's ARN and each record's `awsRegion` carry the region the
 request was signed for, as they do on DynamoDB: `us-east-1` above if that is
 the region the CLI is configured with. The account is always `000000000000`.
 Data isn't split by region, so a client signing for another region reads the
-same stream and sees its own region in the ARN. A stream ARN is matched on its
-table and label alone, so one carrying a different region still works,
-including the `arn:aws:dynamodb:dynoxide:...` ARNs that releases before 1.9.0
-returned to every caller. The Rust API, the MCP tools and the wasm build sign
-nothing, and still use the region `dynoxide`.
+same stream and sees its own region in the ARN. A record stores no region, so
+its `awsRegion` is the region of the request that reads it.
+
+DescribeStream and GetShardIterator read the table name from a stream ARN and
+nothing else, so one carrying a different region still works, including the
+`arn:aws:dynamodb:dynoxide:...` ARNs that releases before 1.9.0 returned to
+every caller. DescribeStream echoes the ARN as it was sent. ListStreams matches
+`ExclusiveStartStreamArn` on its table and stream label. The Rust API, the MCP
+tools and the wasm build sign nothing, and still use the region `dynoxide`.
 
 Each stream has one shard. Its ID has DynamoDB's shape, such as
 `shardId-00000001795697354493-ebb9c0b7`, and stays the same for the life of the

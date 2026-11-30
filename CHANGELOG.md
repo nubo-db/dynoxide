@@ -361,24 +361,44 @@ The crate moves to `dynoxide-rs` 5.0.0: see Breaking (Rust API).
   It is the index's `f32` copy, as from an index that projects it.
 
 - **ARNs and stream records carry the region the request was signed for.**
-  Over HTTP, every ARN Dynoxide returned (`TableArn`, `IndexArn`,
-  `LatestStreamArn`, `StreamArn`, the generated `KMSMasterKeyArn`) and each
-  stream record's `awsRegion` held the fixed region `dynoxide`. They now hold
-  the region in the request's SigV4 credential scope, as DynamoDB's do: a
-  client configured for `eu-west-2` gets
-  `arn:aws:dynamodb:eu-west-2:000000000000:table/Users` (a stream record read
-  in eu-west-2 on 2026-11-29 carried its reader's region). Code that compares
-  an ARN with a literal `arn:aws:dynamodb:dynoxide:...` needs updating. The
+  Over HTTP, the ARNs Dynoxide builds (`TableArn`, `IndexArn`,
+  `LatestStreamArn`, the `StreamArn` of each stream ListStreams lists, the
+  generated `KMSMasterKeyArn`) and each stream record's `awsRegion` held the
+  fixed region `dynoxide`. They now hold the region in the request's SigV4
+  credential scope, as DynamoDB's do: a client configured for `eu-west-2` gets
+  `arn:aws:dynamodb:eu-west-2:000000000000:table/Users`. Code that compares an
+  ARN with a literal `arn:aws:dynamodb:dynoxide:...` needs updating. The
   account is still `000000000000`, and data still isn't split by region: two
   clients signing for different regions see the same tables, each with its own
-  region in the ARNs. A request with no usable region keeps `dynoxide`: the
-  Rust API, the MCP tools, the wasm build, a request signed in its query
-  string, and a header whose credential scope isn't
-  `<key>/<date>/<region>/<service>/aws4_request`. Nothing new is refused.
-  DescribeStream, GetShardIterator, ListStreams' `ExclusiveStartStreamArn` and
-  the tag operations match an ARN on its table and stream label, not its
-  region, so an ARN from an earlier release or from a client in another region
-  still resolves.
+  region in the ARNs.
+  - **The generated KMS key.** A table created with encryption on and no key
+    gets a generated one. Its ARN is built for each answer, so it names the
+    same region as the `TableArn` beside it, on tables an earlier release
+    created too. A key ARN supplied in full comes back as supplied, unless it
+    has the form earlier releases stored for a generated key
+    (`arn:aws:kms:dynoxide:000000000000:key/<id>`), which is read as one.
+  - **`awsRegion` is the reader's region.** A stream record stores no region,
+    so it carries the region of the request that reads it. That is Dynoxide's
+    choice: the record captured on DynamoDB (eu-west-2, 2026-11-29) was
+    written and read in one region, which doesn't show which of the two
+    DynamoDB reports.
+  - **Requests with no usable region keep `dynoxide`.** That is the Rust API,
+    the MCP tools, the wasm build, a request signed in its query string, a
+    header whose credential scope isn't
+    `<key>/<date>/<region>/<service>/aws4_request`, and a scope whose region
+    is longer than 64 characters or has a character outside `a-z`, `0-9` and
+    `-` (`EU-WEST-2`, `local_dev`). No request is refused for its scope. A
+    client in that last group that builds a table ARN from its own region is
+    refused with `Invalid AWS region`, though, because the ARN doesn't name
+    `dynoxide`; the ARNs Dynoxide gave it work.
+  - **An ARN passed to a stream or tag operation isn't held to a region.**
+    DescribeStream and GetShardIterator read the table name from the ARN and
+    nothing else, and the tag operations check the ARN's shape and table name
+    without comparing its region or account, all as they did before. An ARN
+    from an earlier release or from a client in another region still
+    resolves. DescribeStream echoes `StreamArn` as it was sent, so an ARN
+    passed with another region comes back with that region. ListStreams
+    matches `ExclusiveStartStreamArn` on its table and stream label.
 
 ### Changed
 
@@ -474,21 +494,50 @@ The next crate release is `dynoxide-rs` 5.0.0.
   BatchWriteItem, TransactGetItems, TransactWriteItems, CreateTable,
   DescribeTable, UpdateTable, DeleteTable, DescribeTimeToLive and
   UpdateTimeToLive, over HTTP, through the Rust API and the MCP tools, and in
-  the wasm build for the operations it serves. The ARN must name the request's own region (the one it was
-  signed for, or `dynoxide` where there is no signature) and the account
-  `000000000000`. `ConsumedCapacity.TableName` and the keys of a batch's
-  `Responses`, `UnprocessedKeys` and `UnprocessedItems` spell the table the way
-  the request did, and a table description gives the bare name. A transaction
-  naming one item by ARN and by name is refused as two operations on one item.
-  A batch naming one table both ways works on one of the two entries and drops
-  the other, as DynamoDB's does; DynamoDB's choice between them varied from
-  call to call, and Dynoxide keeps the ARN's. A faulty ARN is refused in
-  DynamoDB's words for the part at fault (`Invalid AWS region`,
-  `Invalid resource type`, the ARN format for an index or stream ARN), an ARN
-  for another account with `AccessDeniedException`, and the batch operations
-  with the one message they give any unusable ARN. A value that doesn't start
-  `arn:` is held to the table-name rules as before. Captured on DynamoDB in
-  eu-west-2 and us-west-2 on 2026-11-29.
+  the wasm build for the operations it serves. The ARN must name the request's
+  own region (the one it was signed for, or `dynoxide` where there is no
+  usable one) and the account `000000000000`. `ConsumedCapacity.TableName` and
+  the keys of a batch's `Responses`, `UnprocessedKeys`, `UnprocessedItems` and
+  `ItemCollectionMetrics` spell the table the way the request did, and a table
+  description gives the bare name. A transaction naming one item by ARN and by
+  name is refused as two operations on one item. A batch naming one table both
+  ways works on one of the two entries and drops the other, as DynamoDB's
+  does; DynamoDB's choice between them varied from call to call, and Dynoxide
+  keeps the ARN's. A faulty ARN is refused in DynamoDB's words for the part at
+  fault (`Invalid AWS region`, `Invalid resource type`, the ARN format for an
+  index or stream ARN), an ARN for another account with
+  `AccessDeniedException`, and the batch operations with the one message they
+  give any unusable ARN. A value that doesn't start `arn:` is held to the
+  table-name rules as before.
+
+  Most of this was captured on DynamoDB in eu-west-2 and us-west-2 on
+  2026-11-29, and some of it follows from what was:
+  - The refusal for another account's ARN was captured on GetItem, PutItem
+    and DescribeTable. The other operations follow those three. Where it
+    falls when the request has a second fault wasn't captured.
+  - Every fault was sent to GetItem, PutItem and DescribeTable. Five of them
+    (another region, an unknown resource type, an index's ARN, a stream's ARN
+    and an empty service) were also sent to UpdateItem, DeleteItem, Query,
+    Scan, the batch operations, the transactions, UpdateTable and
+    DescribeTimeToLive. The other faults are worded on each of those the way
+    it worded the five. CreateTable, UpdateTimeToLive and DeleteTable were
+    captured taking a sound ARN (DeleteTable also refusing another region's,
+    in us-west-2 only), and word a faulty one as DescribeTable does.
+    SearchVectors wasn't captured with an ARN at all, and words a faulty one
+    as GetItem does.
+  - `UnprocessedKeys`, `UnprocessedItems` and a batch's
+    `ItemCollectionMetrics` only ever came back empty, so keying them by the
+    request's spelling follows `Responses`, which was captured with items in
+    it.
+  - A TransactWriteItems retry that reuses a `ClientRequestToken` and
+    switches a table between its ARN and its name is an
+    `IdempotentParameterMismatchException`, because the request is compared
+    as sent. DynamoDB's answer to that retry wasn't captured.
+
+  In the Rust API, `validation::validate_table_name` and
+  `validation::table_name_constraint_errors` now pass a usable table ARN and
+  report a faulty one in the ARN's wording, reading the region of the request
+  in hand, and `AuthMaterial::signing_region` is new.
 - **A PartiQL statement naming its table by ARN gets DynamoDB's refusal.** A
   statement holds its table to the table-name rules, so
   `SELECT * FROM "arn:aws:dynamodb:..."` is a `ValidationException` saying

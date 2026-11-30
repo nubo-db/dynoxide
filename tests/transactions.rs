@@ -2793,3 +2793,101 @@ fn test_transact_put_with_values_and_no_condition_is_accepted() {
     .unwrap();
     assert_eq!(get_val(&db, "Table1", "u24"), Some("w".to_string()));
 }
+
+// ---------------------------------------------------------------------------
+// A key that does not match the schema blanks the other actions' reasons
+// ---------------------------------------------------------------------------
+
+const KEY_SCHEMA_MISMATCH: &str = "The provided key element does not match the schema";
+
+/// Each reason of a cancelled transaction as `(code, message)`.
+fn cancellation_reasons(err: DynoxideError) -> Vec<(String, Option<String>)> {
+    match err {
+        DynoxideError::TransactionCanceledException(_, reasons) => reasons
+            .into_iter()
+            .map(|reason| (reason.code, reason.message))
+            .collect(),
+        other => panic!("expected a cancellation, got {other:?}"),
+    }
+}
+
+fn reason(code: &str, message: &str) -> (String, Option<String>) {
+    (code.to_string(), Some(message.to_string()))
+}
+
+fn no_reason() -> (String, Option<String>) {
+    ("None".to_string(), None)
+}
+
+/// Run on DynamoDB in eu-west-2, 2026-11-29, against a table keyed on a string
+/// `pk`: a Delete whose key is a number cancels the transaction with the
+/// schema-mismatch reason, and every other action is reported `None`, before
+/// it or after it, even one whose own condition fails or whose update is
+/// refused. Without such a key each of those keeps its own reason.
+#[test]
+fn test_transact_key_schema_mismatch_blanks_the_other_reasons() {
+    let db = Database::memory().unwrap();
+    create_test_table(&db, "Table1");
+    put_item(&db, "Table1", "typed", "not-a-number");
+
+    let failing_check = json!({"ConditionCheck": {
+        "TableName": "Table1",
+        "Key": {"pk": {"S": "absent-target"}},
+        "ConditionExpression": "attribute_exists(pk)"
+    }});
+    let refused_update = json!({"Update": {
+        "TableName": "Table1",
+        "Key": {"pk": {"S": "typed"}},
+        "UpdateExpression": "ADD val :inc",
+        "ExpressionAttributeValues": {":inc": {"N": "1"}}
+    }});
+    let wrong_key_delete = json!({"Delete": {"TableName": "Table1", "Key": {"pk": {"N": "1"}}}});
+    let plain_put = json!({"Put": {"TableName": "Table1", "Item": {"pk": {"S": "baseline"}}}});
+    let cancelled = |actions: Vec<&serde_json::Value>| {
+        let req = json!({"TransactItems": actions});
+        cancellation_reasons(
+            db.transact_write_items(serde_json::from_value(req).unwrap())
+                .unwrap_err(),
+        )
+    };
+    let condition_failed = reason("ConditionalCheckFailed", "The conditional request failed");
+    let type_error = reason(
+        "ValidationError",
+        "An operand in the update expression has an incorrect data type",
+    );
+    let mismatch = reason("ValidationError", KEY_SCHEMA_MISMATCH);
+
+    // Without a mismatched key, each failure carries its own reason.
+    assert_eq!(
+        cancelled(vec![&failing_check, &plain_put]),
+        [condition_failed, no_reason()]
+    );
+    assert_eq!(
+        cancelled(vec![&refused_update, &plain_put]),
+        [type_error, no_reason()]
+    );
+
+    assert_eq!(
+        cancelled(vec![&failing_check, &wrong_key_delete]),
+        [no_reason(), mismatch.clone()]
+    );
+    assert_eq!(
+        cancelled(vec![&wrong_key_delete, &failing_check]),
+        [mismatch.clone(), no_reason()]
+    );
+    assert_eq!(
+        cancelled(vec![&refused_update, &wrong_key_delete]),
+        [no_reason(), mismatch]
+    );
+
+    // Nothing was written by any of them.
+    assert_eq!(
+        get_val(&db, "Table1", "typed"),
+        Some("not-a-number".to_string())
+    );
+    for pk in ["absent-target", "baseline"] {
+        let get: serde_json::Value = json!({"TableName": "Table1", "Key": {"pk": {"S": pk}}});
+        let resp = db.get_item(serde_json::from_value(get).unwrap()).unwrap();
+        assert!(resp.item.is_none(), "{pk} was written");
+    }
+}

@@ -582,6 +582,12 @@ pub(crate) fn replay_response(cached: &CachedWrite, mode: &Option<String>) -> Ca
 /// stops the transaction there and is returned as it is: SQLite may already
 /// have rolled the whole transaction back for it, and an action run after
 /// that would commit on its own.
+///
+/// An action whose key does not match its table's schema cancels the
+/// transaction with that reason and every other action is reported `None`,
+/// one whose own condition fails or whose update is refused included, before
+/// it or after it (run on DynamoDB in eu-west-2, 2026-11-29, for a Delete key
+/// of the wrong type beside a failing ConditionCheck and a refused Update).
 async fn execute_within_transaction<S: StorageBackend>(
     storage: &S,
     items: &[TransactWriteItem],
@@ -628,6 +634,21 @@ async fn execute_within_transaction<S: StorageBackend>(
     }
 
     if has_failure {
+        let is_key_mismatch = |reason: &CancellationReason| {
+            reason.code == "ValidationError"
+                && reason.message.as_deref() == Some(helpers::KEY_SCHEMA_MISMATCH)
+        };
+        if cancellation_reasons.iter().any(is_key_mismatch) {
+            for reason in &mut cancellation_reasons {
+                if !is_key_mismatch(reason) {
+                    *reason = CancellationReason {
+                        code: "None".to_string(),
+                        message: None,
+                        item: None,
+                    };
+                }
+            }
+        }
         let codes: Vec<&str> = cancellation_reasons
             .iter()
             .map(|r| r.code.as_str())

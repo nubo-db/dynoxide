@@ -522,6 +522,9 @@ pub fn validate_updated_index_keys(
     super::vector_index::validate_updated_vector_attributes(before, after, meta)
 }
 
+/// DynamoDB's one refusal of a key that does not fit its table's schema.
+pub(crate) const KEY_SCHEMA_MISMATCH: &str = "The provided key element does not match the schema";
+
 /// Validate that a Key map has exactly the key attributes (for GetItem/DeleteItem/UpdateItem).
 ///
 /// DynamoDB returns a single generic error for all key schema mismatches:
@@ -532,16 +535,14 @@ pub fn validate_key_only(key: &HashMap<String, AttributeValue>, schema: &KeySche
     // Wrong number of key attributes
     if key.len() != expected_count {
         return Err(DynoxideError::ValidationException(
-            "The provided key element does not match the schema".to_string(),
+            KEY_SCHEMA_MISMATCH.to_string(),
         ));
     }
 
     // Partition key must be present and have correct type
-    let pk_val = key.get(&schema.partition_key).ok_or_else(|| {
-        DynoxideError::ValidationException(
-            "The provided key element does not match the schema".to_string(),
-        )
-    })?;
+    let pk_val = key
+        .get(&schema.partition_key)
+        .ok_or_else(|| DynoxideError::ValidationException(KEY_SCHEMA_MISMATCH.to_string()))?;
     validate_key_type_for_key_op(pk_val, &schema.partition_key, &schema.partition_key_type)?;
 
     // Validate hash key size (max 2048 bytes)
@@ -554,11 +555,9 @@ pub fn validate_key_only(key: &HashMap<String, AttributeValue>, schema: &KeySche
 
     // Sort key must be present and have correct type (if table has one)
     if let Some(ref sk_name) = schema.sort_key {
-        let sk_val = key.get(sk_name).ok_or_else(|| {
-            DynoxideError::ValidationException(
-                "The provided key element does not match the schema".to_string(),
-            )
-        })?;
+        let sk_val = key
+            .get(sk_name)
+            .ok_or_else(|| DynoxideError::ValidationException(KEY_SCHEMA_MISMATCH.to_string()))?;
         if let Some(ref sk_type) = schema.sort_key_type {
             validate_key_type_for_key_op(sk_val, sk_name, sk_type)?;
         }
@@ -629,9 +628,9 @@ fn validate_key_type(
                      {attr_name} expected: {expected:?} actual: {actual_type}"
                 ))
             }
-            TableKeyTypeError::SchemaMismatch => DynoxideError::ValidationException(
-                "The provided key element does not match the schema".to_string(),
-            ),
+            TableKeyTypeError::SchemaMismatch => {
+                DynoxideError::ValidationException(KEY_SCHEMA_MISMATCH.to_string())
+            }
         });
     }
 
@@ -683,7 +682,7 @@ fn validate_key_type_for_key_op(
 
     if !matches {
         return Err(DynoxideError::ValidationException(
-            "The provided key element does not match the schema".to_string(),
+            KEY_SCHEMA_MISMATCH.to_string(),
         ));
     }
 
@@ -2474,7 +2473,7 @@ pub fn validate_esk_count_and_index_keys(
                 && !attr_value_matches_scalar_type(val, &def.attribute_type)
             {
                 return Err(DynoxideError::ValidationException(
-                    "The provided key element does not match the schema".to_string(),
+                    KEY_SCHEMA_MISMATCH.to_string(),
                 ));
             }
         }

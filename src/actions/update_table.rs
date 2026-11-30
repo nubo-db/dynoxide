@@ -1802,16 +1802,19 @@ fn validate_update_request(request: &UpdateTableRequest) -> Result<()> {
         )));
     }
 
-    // TableClass enum validation (mirrors CreateTable)
+    // A table class DynamoDB doesn't have, `standard` and an empty string
+    // among them, gets CreateTable's sentence, with the value left out, on a
+    // table that exists and on one that doesn't (eu-west-2 and us-west-2,
+    // 30 November 2026).
     if let Some(ref tc) = request.table_class
         && tc != "STANDARD"
         && tc != "STANDARD_INFREQUENT_ACCESS"
     {
-        return Err(DynoxideError::ValidationException(format!(
-            "1 validation error detected: Value '{tc}' at 'tableClass' failed to satisfy \
-                 constraint: Member must satisfy enum value set: \
-                 [STANDARD, STANDARD_INFREQUENT_ACCESS]"
-        )));
+        return Err(DynoxideError::ValidationException(
+            "Invalid table-class parameter provided. Please try again with a valid \
+             table-class value: [STANDARD, STANDARD_INFREQUENT_ACCESS]."
+                .to_string(),
+        ));
     }
 
     // BillingMode PAY_PER_REQUEST with ProvisionedThroughput is not allowed.

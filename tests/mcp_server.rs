@@ -1805,9 +1805,8 @@ fn test_update_table_invalid_table_class_rejected() {
     );
     assert_validation_tool_error(
         &resp,
-        "1 validation error detected: Value 'EXPRESS' at 'tableClass' failed to satisfy \
-         constraint: Member must satisfy enum value set: \
-         [STANDARD, STANDARD_INFREQUENT_ACCESS]",
+        "Invalid table-class parameter provided. Please try again with a valid table-class \
+         value: [STANDARD, STANDARD_INFREQUENT_ACCESS].",
     );
 
     drop(child.stdin.take());

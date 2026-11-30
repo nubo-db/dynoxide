@@ -78,6 +78,29 @@ fn limit_exceeded() -> Refusal {
     ("LimitExceededException".to_string(), LIMIT.to_string())
 }
 
+const INVALID_TABLE_CLASS: &str = "Invalid table-class parameter provided. Please try again with \
+     a valid table-class value: [STANDARD, STANDARD_INFREQUENT_ACCESS].";
+
+/// A class DynamoDB doesn't have, in lower case or empty included, gets
+/// CreateTable's sentence, and the table keeps its class. A table that doesn't
+/// exist gets it too: the class is checked before the table is looked up.
+#[test]
+fn a_class_it_doesnt_have_is_refused_ahead_of_a_missing_table() {
+    let db = Database::memory().unwrap();
+    let refused = (
+        "ValidationException".to_string(),
+        INVALID_TABLE_CLASS.to_string(),
+    );
+    for class in ["BOGUS", "standard", ""] {
+        assert_eq!(change_class(&db, class), Err(refused.clone()), "{class:?}");
+    }
+    create_table(&db);
+    for class in ["BOGUS", "standard", ""] {
+        assert_eq!(change_class(&db, class), Err(refused.clone()), "{class:?}");
+    }
+    assert_eq!(summary(&db), Value::Null);
+}
+
 #[test]
 fn a_third_change_is_refused_and_leaves_the_class_as_it_was() {
     let db = strict(Database::memory().unwrap());
@@ -492,6 +515,28 @@ mod over_http {
             described["Table"]["TableClassSummary"]["TableClass"],
             "STANDARD_INFREQUENT_ACCESS"
         );
+    }
+
+    #[tokio::test]
+    async fn a_class_it_doesnt_have_reaches_a_client_as_a_validation_error() {
+        let url = start_server(false).await;
+        for table_exists in [false, true] {
+            if table_exists {
+                create_table_over_http(&url).await;
+            }
+            let (status, answer) = send(
+                &url,
+                "UpdateTable",
+                json!({"TableName": TABLE, "TableClass": "standard"}),
+            )
+            .await;
+            assert_eq!(status, 400, "{answer}");
+            assert_eq!(
+                answer["__type"],
+                "com.amazon.coral.validate#ValidationException"
+            );
+            assert_eq!(answer["message"], INVALID_TABLE_CLASS);
+        }
     }
 
     #[tokio::test]

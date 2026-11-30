@@ -872,8 +872,7 @@ pub async fn execute<S: StorageBackend>(
         // The SQLite tables the table's indexes are stored in, read again from
         // `_tables` under the write lock and edited as indexes are added and
         // dropped, then recorded with the rest of the row. The update is
-        // refused unless the row is still the one it was checked against (see
-        // `require_unchanged_table`).
+        // refused unless the row is still the one it was checked against.
         let mut names = IndexNames::read(storage, &meta).await?;
         if let Some(ref updates) = request.global_secondary_index_updates {
             for update in updates {
@@ -1534,7 +1533,18 @@ impl IndexNames {
         storage: &S,
         validated: &crate::storage::TableMetadata,
     ) -> Result<Self> {
-        let meta = helpers::require_unchanged_table(storage, validated).await?;
+        let meta = helpers::require_current_table(storage, &validated.table_name).await?;
+        // The update was checked against `validated`, and its definitions and
+        // names are built from it, so a row another process has changed since
+        // can't take them. ResourceInUseException, which SDKs retry, and the
+        // retry is checked against the row as it now is.
+        if !helpers::same_table_and_indexes(validated, &meta) {
+            return Err(DynoxideError::ResourceInUseException(format!(
+                "Attempt to change a resource which is still in use: Table {} was changed \
+                 by another request while this one was being processed",
+                validated.table_name
+            )));
+        }
         let tables = match meta.index_tables.as_deref() {
             Some(json) => serde_json::from_str(json).map_err(|e| {
                 DynoxideError::InternalServerError(format!("Bad index_tables JSON: {e}"))

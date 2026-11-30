@@ -358,6 +358,7 @@ fn child_recreate() {
     let db = Database::new(&path).unwrap();
     match std::env::var("DYNOXIDE_TEST_CHILD_ACTION").as_deref() {
         Ok("add-gsi") => add_gsi(&db, &table, "byV").unwrap(),
+        Ok("delete") => delete(&db, &table),
         Ok("protect") => {
             db.update_table(from(json!({
                 "TableName": table,
@@ -376,8 +377,8 @@ fn child_recreate() {
 
 /// Run `action` on `table` in the file at `path` from another process running
 /// this test binary: `recreate` deletes the table, creates it again and puts
-/// one item (`b0`); `add-gsi` adds the GSI `byV` on `v`; `protect` turns on
-/// deletion protection.
+/// one item (`b0`); `add-gsi` adds the GSI `byV` on `v`; `delete` deletes it;
+/// `protect` turns on deletion protection.
 fn in_child(path: &str, table: &str, action: &str) {
     let output = std::process::Command::new(std::env::current_exe().unwrap())
         .args([
@@ -417,6 +418,15 @@ fn add_gsi(db: &Database, table: &str, index: &str) -> crate::Result<()> {
     .map(|_| ())
 }
 
+/// Whether `result` is the ResourceInUseException an UpdateTable gets when
+/// the table changed while it was being processed.
+fn is_changed_meanwhile(result: crate::Result<()>) -> bool {
+    matches!(
+        result,
+        Err(crate::DynoxideError::ResourceInUseException(ref m)) if m.contains("changed")
+    )
+}
+
 fn is_not_found(result: crate::Result<()>) -> bool {
     matches!(
         result,
@@ -425,8 +435,9 @@ fn is_not_found(result: crate::Result<()>) -> bool {
 }
 
 /// UpdateTable deleting a GSI through a row cached before another process
-/// recreated the table is refused, and leaves the new table, its names and
-/// its items as they were. The request after it reaches the new table.
+/// recreated the table is refused with ResourceInUseException, as for a table
+/// that changed while the request was processed, and leaves the new table,
+/// its names and its items as they were. The retry reaches the new table.
 #[test]
 fn a_stale_update_table_deleting_a_gsi_leaves_the_recreated_table_alone() {
     let (_dir, path) = temp_path();
@@ -443,7 +454,7 @@ fn a_stale_update_table_deleting_a_gsi_leaves_the_recreated_table_alone() {
         })))
         .map(|_| ())
     };
-    assert!(is_not_found(drop_by_g()));
+    assert!(is_changed_meanwhile(drop_by_g()));
     assert_eq!(stored_names(&path, "Users"), before);
     let other = Database::new(&path).unwrap();
     assert_eq!(scan_v(&other, "Users"), ["from the other process"]);
@@ -458,8 +469,8 @@ fn a_stale_update_table_deleting_a_gsi_leaves_the_recreated_table_alone() {
 }
 
 /// UpdateTable adding a GSI through a row cached before another process added
-/// one is refused rather than writing definitions and names that leave the
-/// other index out. The request after it keeps both.
+/// one is refused with ResourceInUseException rather than writing definitions
+/// and names that leave the other index out. The retry keeps both.
 #[test]
 fn a_stale_update_table_adding_a_gsi_keeps_the_one_another_process_added() {
     let (_dir, path) = temp_path();
@@ -468,7 +479,7 @@ fn a_stale_update_table_adding_a_gsi_keeps_the_one_another_process_added() {
     assert_eq!(scan_v(&db, "Users").len(), 3);
     in_child(&path, "Users", "add-gsi");
 
-    assert!(is_not_found(add_gsi(&db, "Users", "byV2")));
+    assert!(is_changed_meanwhile(add_gsi(&db, "Users", "byV2")));
     assert_eq!(index_tables(&path, "Users").len(), 1);
     add_gsi(&db, "Users", "byV2").unwrap();
 
@@ -493,31 +504,63 @@ fn a_stale_update_table_adding_a_gsi_keeps_the_one_another_process_added() {
 }
 
 /// DeleteTable through a row cached before another process recreated the
-/// table is refused and leaves the new table and its items. A DeleteTable
-/// after that drops every table the new row records, so the name can be
-/// created again.
+/// table deletes the table as it now is: every table its current row records
+/// is dropped, nothing is left behind, and the name can be created again.
 #[test]
-fn a_stale_delete_table_leaves_the_recreated_table_and_its_name_reusable() {
+fn a_stale_delete_table_deletes_the_recreated_table_and_leaves_nothing() {
     let (_dir, path) = temp_path();
     write_pre_19_file(&path, 12, &[gsi_table("Users", 3)]);
     let db = Database::new(&path).unwrap();
     assert_eq!(scan_v(&db, "Users").len(), 3);
     recreate_in_child(&path, "Users");
+    assert!(sqlite_tables(&path).iter().any(|t| t.starts_with("t::")));
+    let current_id: String = rusqlite::Connection::open(&path)
+        .unwrap()
+        .query_row(
+            "SELECT table_id FROM _tables WHERE table_name = 'Users'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
 
-    let delete_users = || {
-        db.delete_table(from(json!({"TableName": "Users"})))
-            .map(|_| ())
-    };
-    assert!(is_not_found(delete_users()));
+    let described = db
+        .delete_table(from(json!({"TableName": "Users"})))
+        .unwrap();
+    // The response describes the table that was deleted.
+    assert_eq!(described.table_description.table_id, Some(current_id));
     let other = Database::new(&path).unwrap();
-    assert_eq!(scan_v(&other, "Users"), ["from the other process"]);
-    assert_eq!(query_g(&other, "Users"), ["from the other process"]);
-
-    delete_users().unwrap();
-    assert!(sqlite_tables(&path).iter().all(|t| !t.starts_with("t::")));
+    assert!(
+        other
+            .list_tables(from(json!({})))
+            .unwrap()
+            .table_names
+            .is_empty()
+    );
+    assert_eq!(
+        sqlite_tables(&path)
+            .into_iter()
+            .filter(|t| !t.starts_with('_') && !t.starts_with("sqlite_"))
+            .collect::<Vec<_>>(),
+        Vec::<String>::new()
+    );
     create(&db, "Users");
     put(&db, "Users", "k0", "new").unwrap();
     assert_eq!(scan_v(&other, "Users"), ["new"]);
+}
+
+/// DeleteTable through a row cached before another process deleted the table
+/// finds it gone and answers ResourceNotFoundException.
+#[test]
+fn a_stale_delete_table_of_a_table_another_process_deleted_is_not_found() {
+    let (_dir, path) = temp_path();
+    write_pre_19_file(&path, 12, &[gsi_table("Users", 3)]);
+    let db = Database::new(&path).unwrap();
+    assert_eq!(scan_v(&db, "Users").len(), 3);
+    in_child(&path, "Users", "delete");
+    assert!(is_not_found(
+        db.delete_table(from(json!({"TableName": "Users"})))
+            .map(|_| ())
+    ));
 }
 
 /// Another process deletes and recreates pre-1.9 tables this process has

@@ -65,70 +65,63 @@ pub async fn execute<S: StorageBackend>(
     // Validate table name format before checking existence (DynamoDB validates input first)
     crate::validation::validate_control_table_name(&request.table_name)?;
 
-    // Get metadata before deletion (for the response)
-    let meta = storage
-        .get_table_metadata(&request.table_name)
-        .await?
-        .ok_or_else(|| {
-            DynoxideError::ResourceNotFoundException(format!(
-                "Requested resource not found: Table: {} not found",
-                request.table_name
-            ))
-        })?;
-
-    refuse_if_protected(&meta)?;
-
-    // A table cannot be dropped underneath an index that is still being
-    // created, and it refuses for as long as the index is creating rather than
-    // for a fixed number of calls: the documented readiness pattern polls
-    // DescribeTable an unbounded number of times. Sits after the deletion
-    // protection check so a protected table still answers its own message
-    // first. Only indexes the table still defines are considered, so a stale
-    // entry for one that has gone cannot refuse a delete.
-    //
-    // Definitions that will not parse read as no indexes, the way every other
-    // reader of this column treats them: build_table_description reports none,
-    // and the drop loop below has always skipped them. A table whose metadata
-    // has become unreadable should stay deletable rather than be pinned by a
-    // guard nothing can now satisfy.
-    let vector_indexes: Vec<crate::types::VectorIndex> = meta
-        .vector_index_definitions
-        .as_ref()
-        .and_then(|json| serde_json::from_str(json).ok())
-        .unwrap_or_default();
-    let vector_phases = lifecycle.phases_of(
-        storage,
-        &request.table_name,
-        vector_indexes.iter().map(|v| v.index_name.as_str()),
-    );
-    if vector_phases.any_creating() {
-        return Err(DynoxideError::ResourceInUseException(
-            "Attempt to change a resource which is still in use: Cannot delete table while \
-             indexes are being created, updated, or deleted."
-                .to_string(),
-        ));
-    }
-
-    // Forget the entries here rather than after the drops below: the guard has
-    // just proved every one of them has settled, so none can affect an answer,
-    // and any of the drops can fail and return early. Left until the end, a
-    // half-finished delete would leak an entry per attempt.
-    lifecycle.forget_table(&request.table_name);
-
-    // Drop every table the row records, then the row, in one transaction so a
-    // failure part way leaves the table as it was. The row is read again from
-    // `_tables` under the write lock, and the delete is refused unless it is
-    // still the row checked above (see `require_unchanged_table`), so the
-    // names dropped are the ones it holds now. Each
-    // drop allows for a table that isn't there, as one an interrupted create
-    // in an earlier release can have left without its tables. An index whose
-    // definition can't be read, or whose stored name is missing, is skipped
-    // rather than dropped under the name an earlier release gave it, which may
-    // belong to another table; skipping it keeps a damaged row deletable.
-    super::helpers::with_write_transaction(storage, async {
-        let current = super::helpers::require_unchanged_table(storage, &meta).await?;
-        // Another process may have turned deletion protection on since.
+    // Every check and every drop runs in one write transaction, against the
+    // row read from `_tables` under the write lock rather than from this
+    // process's cache: another process sharing the file can have deleted the
+    // table, created it again under other names, changed its indexes or
+    // turned on deletion protection since this process cached it. The table
+    // deleted is the one the name holds now, and a failure part way leaves it
+    // as it was.
+    let (current, vector_phases) = super::helpers::with_write_transaction(storage, async {
+        let current = super::helpers::require_current_table(storage, &request.table_name).await?;
         refuse_if_protected(&current)?;
+
+        // A table cannot be dropped underneath an index that is still being
+        // created, and it refuses for as long as the index is creating rather
+        // than for a fixed number of calls: the documented readiness pattern
+        // polls DescribeTable an unbounded number of times. Sits after the
+        // deletion protection check so a protected table still answers its
+        // own message first. Only indexes the table still defines are
+        // considered, so a stale entry for one that has gone cannot refuse a
+        // delete.
+        //
+        // Definitions that will not parse read as no indexes, the way every
+        // other reader of this column treats them: build_table_description
+        // reports none, and the drop loop below has always skipped them. A
+        // table whose metadata has become unreadable should stay deletable
+        // rather than be pinned by a guard nothing can now satisfy.
+        let vector_indexes: Vec<crate::types::VectorIndex> = current
+            .vector_index_definitions
+            .as_ref()
+            .and_then(|json| serde_json::from_str(json).ok())
+            .unwrap_or_default();
+        let vector_phases = lifecycle.phases_of(
+            storage,
+            &request.table_name,
+            vector_indexes.iter().map(|v| v.index_name.as_str()),
+        );
+        if vector_phases.any_creating() {
+            return Err(DynoxideError::ResourceInUseException(
+                "Attempt to change a resource which is still in use: Cannot delete table \
+                 while indexes are being created, updated, or deleted."
+                    .to_string(),
+            ));
+        }
+
+        // Every check has passed, so the delete goes ahead. Forget the
+        // entries here rather than after the drops below: the guard has just
+        // proved every one of them has settled, so none can affect an answer,
+        // and any of the drops can fail and return early. Left until the end,
+        // a half-finished delete would leak an entry per attempt.
+        lifecycle.forget_table(&request.table_name);
+
+        // Drop every table the row records, then the row. Each drop allows
+        // for a table that isn't there, as one an interrupted create in an
+        // earlier release can have left without its tables. An index whose
+        // definition can't be read, or whose stored name is missing, is
+        // skipped rather than dropped under the name an earlier release gave
+        // it, which may belong to another table; skipping it keeps a damaged
+        // row deletable.
         let gsis = super::gsi::parse_gsi_defs(&current).unwrap_or_default();
         for gsi in gsis {
             if let Ok(index) = current.index_table(IndexKind::Gsi, &gsi.index_name) {
@@ -149,13 +142,13 @@ pub async fn execute<S: StorageBackend>(
         }
         storage.drop_data_table(current.data_table()).await?;
         storage.delete_table_metadata(&request.table_name).await?;
-        Ok(())
+        Ok((current, vector_phases))
     })
     .await?;
 
     // Build response with DELETING status. The guard above ruled out a creating
     // index, so every phase in the set reports ACTIVE.
-    let mut desc = build_table_description(&meta, Some(0), Some(0), &vector_phases);
+    let mut desc = build_table_description(&current, Some(0), Some(0), &vector_phases);
     desc.table_status = "DELETING".to_string();
 
     Ok(DeleteTableResponse {

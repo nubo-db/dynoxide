@@ -4492,6 +4492,41 @@ fn the_table_cannot_be_deleted_while_its_index_is_creating() {
 }
 
 #[test]
+fn a_protected_table_refused_while_its_index_is_creating_keeps_the_index_creating() {
+    // Deletion protection answers first. That refusal must not forget the
+    // creating index, or the next delete, once protection is off, would drop
+    // the table underneath it.
+    let clock = ManualClock::new(ARMED);
+    let db = db_with_manual_clock(&clock);
+    table_with_an_index_added_afterwards(&db, "VecGuarded");
+    let protect = |on: bool| {
+        let req: UpdateTableRequest = serde_json::from_value(json!({
+            "TableName": "VecGuarded",
+            "DeletionProtectionEnabled": on
+        }))
+        .unwrap();
+        db.update_table(req).unwrap();
+    };
+    let delete = || {
+        db.delete_table(DeleteTableRequest {
+            table_name: "VecGuarded".to_string(),
+        })
+        .unwrap_err()
+    };
+    protect(true);
+    assert!(
+        matches!(delete(), dynoxide::DynoxideError::ValidationException(_)),
+        "deletion protection answers first"
+    );
+    protect(false);
+    assert!(matches!(
+        delete(),
+        dynoxide::DynoxideError::ResourceInUseException(_)
+    ));
+    assert_eq!(only_vix(&db, "VecGuarded").index_status, "CREATING");
+}
+
+#[test]
 fn the_refusal_survives_any_number_of_describes() {
     // The documented readiness pattern polls DescribeTable until ACTIVE, which
     // is unbounded. A refusal that ran out after a fixed number of looks would

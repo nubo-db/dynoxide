@@ -2717,7 +2717,7 @@ impl McpServer {
     // -----------------------------------------------------------------------
 
     #[tool(
-        description = "List DynamoDB Streams, optionally filtered by table name. A table's disabled streams are listed beside the one it has enabled; describe_stream says which is which."
+        description = "List DynamoDB Streams, optionally filtered by table name. Every stream a table has had is listed, newest first: disabled ones and a deleted table's too; describe_stream says which is enabled."
     )]
     fn list_streams(
         &self,

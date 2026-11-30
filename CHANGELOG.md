@@ -8,7 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 The first writable open by this release moves a database to schema version
-13, which 1.3.0 to 1.8.x refuse: see the first entry under Behaviour changes.
+14, which 1.3.0 to 1.8.x refuse: see the second entry under Behaviour changes.
 The crate moves to `dynoxide-rs` 5.0.0: see Breaking (Rust API).
 
 ### Behaviour changes
@@ -47,18 +47,21 @@ The crate moves to `dynoxide-rs` 5.0.0: see Breaking (Rust API).
   `ResourceInUseException`, which the SDKs retry. Both get
   `ResourceNotFoundException` only when the table has gone.
 
-- **Database files move to schema version 13 on their first writable open.**
+- **Database files move to schema version 14 on their first writable open.**
   1.3.0 to 1.8.x refuse a file once this release has opened it, and leave it
   as it is. 1.2.x and earlier don't check the version, so they must not open
-  it. A healthy file gains two columns in `_tables` and nothing else. A file
+  it. A healthy file gains two columns in `_tables` and one table,
+  `_dynoxide::streams`, which records each table's stream (see the entry on
+  disabled streams below), and nothing else. A file
   with a table that a CreateTable before 1.8.1 left listed without a table of
   its own gets new, empty tables for it: the items written to it back then
   went into the table whose name it collided with, and stay there, because
   they can't be told apart from that table's own. Two indexes whose names
   differ only in case and shared one SQLite table before 1.8.1 are each
-  rebuilt from the base table. A read-only open of a healthy file reads it as
-  it is; a read-only open of a damaged one is refused until the file has been
-  opened writable once. [installation.md](docs/installation.md#upgrading-to-190)
+  rebuilt from the base table. A read-only open of a healthy file with no
+  stream reads it as it is; a read-only open of a damaged one, or of one with
+  a table that has or had a stream, is refused until the file has been opened
+  writable once, and is left as it was. [installation.md](docs/installation.md#upgrading-to-190)
   has the upgrade steps.
 
 - **A Query or Scan page cut by the 1 MB limit ends on the item that takes it
@@ -756,12 +759,16 @@ The crate moves to `dynoxide-rs` 5.0.0: see Breaking (Rust API).
   It is now a `ValidationException`, `One or more parameter values were
   invalid: Limit cannot be greater than the maximum allowed size: 100`, as on
   DynamoDB (eu-west-2, 2026-11-29).
-- **A disabled stream stays, and enabling a stream again makes a second
-  one.** UpdateTable with `StreamEnabled: false` made the stream vanish:
-  DescribeStream and GetShardIterator answered `ResourceNotFoundException`,
-  ListStreams stopped listing it and DescribeTable lost `LatestStreamArn`.
-  Enabling a stream again gave the table a new ARN, and the stream under it
-  returned every record the earlier one held. Now, as on DynamoDB (eu-west-2,
+- **A disabled stream stays, enabling a stream again makes a second one,
+  and each stream holds only its own records.** UpdateTable with
+  `StreamEnabled: false` made the stream vanish: DescribeStream and
+  GetShardIterator answered `ResourceNotFoundException`, ListStreams stopped
+  listing it and DescribeTable lost `LatestStreamArn`. Enabling a stream
+  again gave the table a new ARN, and the stream under it returned every
+  record the table had ever produced, and so did an old stream's ARN, which
+  described the current stream
+  ([#363](https://github.com/nubo-db/dynoxide/issues/363)). Deleting a table
+  deleted its streams. Now, as on DynamoDB (eu-west-2, 2026-11-26 and
   2026-11-29):
   - DescribeStream reports the disabled stream as `DISABLED`, with the view
     type and the shard it had, and the shard has an `EndingSequenceNumber`.
@@ -770,48 +777,57 @@ The crate moves to `dynoxide-rs` 5.0.0: see Breaking (Rust API).
   - The stream's records can still be read, and the read ends: a page comes
     back with no `NextShardIterator`. A read past the end of an open shard
     still returns one with its empty page.
-  - Enabling a stream again makes a new stream with a new ARN. The first
-    stays `DISABLED` with its own view type, and ListStreams lists both.
+  - Enabling a stream again makes a new stream with a new ARN, which starts
+    empty. The first stays `DISABLED` with its own view type and its own
+    records, and an iterator handed out on it before the disable reads only
+    those.
+  - ListStreams lists every stream a table has had, newest first.
+  - Deleting a table keeps its streams: the one it had enabled is listed and
+    described as `DISABLED`. A table created again under the name gets a new
+    stream, and ListStreams then lists all three.
 
   The rest wasn't captured and follows from the above:
   - Each stream returns the records written while it was enabled and no
-    others, so a new stream starts empty, and each has a shard of its own.
+    others, and each has a shard of its own. A record's `StreamViewType` is
+    its stream's, not the table's current one.
   - A closed shard ends at its last record's sequence number, where
-    DynamoDB's end was at or after it. The page with no `NextShardIterator`
-    is the first one short of its `Limit`, so a full page is followed by an
-    empty last one. A read from `LATEST` on a closed shard ends at once, and
-    an iterator handed out before the stream was disabled ends as one handed
-    out after does.
+    DynamoDB's end was at or after it, and a stream that took no record ends
+    where it starts. The page with no `NextShardIterator` is the one that
+    reaches the end. A read from `LATEST` on a closed shard ends at once.
+  - `TRIM_HORIZON` starts at the stream's own start, and every iterator
+    names the stream it reads. An iterator from an earlier release names
+    none: it reads the stream whose sequence numbers hold its position, or,
+    from the start, the table's current stream. The `ShardId` forms from
+    earlier releases (`shardId-00000001-<table>`, and the form an import
+    used before 1.5.0) name the table's current stream only.
   - ListStreams lists a disabled stream that is the only one its table has.
-    Tables come in name order and a table's streams oldest first.
+    With no `TableName`, tables come in name order.
   - `LatestStreamLabel` stays with `LatestStreamArn`, and UpdateTable answers
     the disabling request with the description DescribeTable then gives.
-  - Deleting a table deletes its streams, and a table created again under
-    the name gets a stream that starts empty. Two cases still return an
-    earlier table's records (#363): an iterator handed out before the table
-    was deleted and used once it exists again, and a stream in a database
-    file where an earlier release deleted the table and created it again.
+  - A deleted table's streams can still be read through their ARNs, and the
+    table created again under the name starts after their last record.
 
-  A database file from an earlier release needs no migration. An open adds
-  one table to it, `_dynoxide::streams`, and an earlier release can still
-  open the file afterwards. A stream that release disabled, which it answered
-  as missing, is now listed and described as `DISABLED`, can be read, and
-  shows as its table's `LatestStreamArn`. Dynoxide keeps a disabled stream
-  for as long as its table exists, where DynamoDB documents that a stream's
-  records go after 24 hours.
+  The open that moves a file to schema version 14 records each table's
+  stream from `_tables`, and that stream holds every record stored before.
+  A stream an earlier release disabled, which it answered as missing, is now
+  listed and described as `DISABLED`, can be read, and shows as its table's
+  `LatestStreamArn`. In a file where an earlier release deleted a table and
+  created it again, the table gets one stream, holding the records of both,
+  since they can't be told apart. Dynoxide keeps every stream and its
+  records, where DynamoDB documents that a stream's records go after 24
+  hours.
 
   The MCP tools follow. `describe_table`'s `stream_enabled` says whether a
   stream is enabled now, `list_streams` takes `exclusive_start_stream_arn`
-  and `describe_stream` takes `exclusive_start_shard_id`. In the Rust API,
-  `storage::TableStream` and `Storage::table_streams`,
-  `Storage::tables_with_streams`, `Storage::set_stream_tags`,
-  `Storage::remove_stream_tags` and `Storage::delete_table_streams` are new.
+  and `describe_stream` takes `exclusive_start_shard_id`.
 - **An open shard has a start and no end.** DescribeStream gave a shard no
   `SequenceNumberRange` members until its first record, and from then on its
   first and last records' numbers. A shard now has a `StartingSequenceNumber`
   from the moment its stream is enabled, below its first record's number, and
   no `EndingSequenceNumber` until the stream is disabled, as on DynamoDB
-  (eu-west-2, 2026-11-29).
+  (eu-west-2, 2026-11-29). A table's first stream starts at
+  `100000000000000000000`. `AT_SEQUENCE_NUMBER` and `AFTER_SEQUENCE_NUMBER`
+  accept a shard's `StartingSequenceNumber`, and read from its first record.
 - **A stream ARN names one stream of its table.** DescribeStream and
   GetShardIterator read only the table name from a stream ARN, so any label
   reached the table's stream. A table can now have several streams, so the
@@ -1100,7 +1116,26 @@ The next crate release is `dynoxide-rs` 5.0.0.
 - `sql_builders::escape_table_name` and `sql_builders::TABLE_NAME_TAKEN` are
   removed, `sql_builders::get_table_metadata` takes a second argument,
   `physical_names: bool`, saying whether to select the two new columns, and
-  `sql_builders::SCHEMA_VERSION` is 13.
+  `sql_builders::SCHEMA_VERSION` is 14.
+- `sql_builders::INIT_SCHEMA` creates `_dynoxide::streams` as well, and is
+  what an open runs on a new database. An open of an existing one runs the
+  new `sql_builders::METADATA_SCHEMA`, which leaves that table to the step to
+  schema version 14. `sql_builders::OWN_TABLES` has four entries.
+- `actions::describe_stream::StreamDescription` has a new public field,
+  `key_schema`. Code that builds one with a struct literal needs to set it or
+  add `..Default::default()`.
+- `Storage::enable_stream` keeps the table's earlier streams. It ends a
+  stream the table already has enabled and starts another, which starts
+  empty. Given a label the table name has already had, it takes the next one
+  free. `Storage::disable_stream` keeps the stream, as the table's latest.
+- `storage::TableStream`, `Storage::table_streams`, `Storage::all_streams`,
+  `Storage::close_stream`, `Storage::set_stream_tags` and
+  `Storage::remove_stream_tags` are new, and `StorageBackend` gains them too,
+  with `get_stream_records_between`, `streams_to_record` and
+  `record_stream_history`.
+- `TableDescription::latest_stream_arn` and `latest_stream_label` are set on
+  a table whose stream is disabled. Read `stream_specification` to tell
+  whether a stream is enabled.
 - SQL run through `Storage::conn()`, or on the file directly, that names a
   table's data table as `"TableName"` no longer reaches a table created from
   this release, which is stored under its encoded name. Read the name from
@@ -1680,20 +1715,6 @@ The next crate release is `dynoxide-rs` 5.0.0.
 - **GetRecords words an unreadable iterator as DynamoDB does.** The
   `ValidationException` said `Invalid shard iterator`. It now says `Invalid
   ShardIterator` (eu-west-2, 2026-11-29).
-
-#### Breaking (Rust API)
-
-- `actions::describe_stream::StreamDescription` has a new public field,
-  `key_schema`. Code that builds one with a struct literal needs to set it or
-  add `..Default::default()`.
-- `Storage::enable_stream` and `Storage::disable_stream` keep the table's
-  earlier streams. `enable_stream` given a new label closes a stream the
-  table already has enabled and starts another. Given the label of the
-  table's latest stream it opens that stream again, and it returns an error
-  for a label one of the earlier streams has.
-- `TableDescription::latest_stream_arn` and `latest_stream_label` are set on
-  a table whose stream is disabled. Read `stream_specification` to tell
-  whether a stream is enabled.
 
 ## [1.8.2] - 2026-12-03
 

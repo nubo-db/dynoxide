@@ -61,12 +61,15 @@ still use the region `dynoxide`.
 Each stream has one shard. Its ID has DynamoDB's shape, such as
 `shardId-00000001795697354493-ebb9c0b7`, and stays the same for the life of the
 stream. Releases before 1.8.1 returned `shardId-00000001-` followed by the table
-name, and GetShardIterator still accepts that form. Any other ID is refused with
-`ResourceNotFoundException`, as DynamoDB refuses it.
+name, and GetShardIterator still accepts that form through the ARN of the
+table's current stream. Any other ID, an earlier stream's shard asked for through
+a later stream's ARN included, is refused with `ResourceNotFoundException`, as
+DynamoDB refuses it.
 
 A shard has a `StartingSequenceNumber` from the moment its stream is enabled,
 below the number of the first record written to it, and no
-`EndingSequenceNumber` while the stream is enabled.
+`EndingSequenceNumber` while the stream is enabled. `TRIM_HORIZON` starts there,
+and `AT_SEQUENCE_NUMBER` and `AFTER_SEQUENCE_NUMBER` accept that number too.
 
 ## Disabling a stream and enabling another
 
@@ -77,29 +80,36 @@ DynamoDB.
 A disabled stream stays, as it does on DynamoDB:
 
 - DescribeStream reports it as `DISABLED`, with the view type and shard it had.
-  The shard is closed: it has an `EndingSequenceNumber`.
+  The shard is closed: it has an `EndingSequenceNumber`, the number of its last
+  record, or its `StartingSequenceNumber` if it took none.
 - DescribeTable has no `StreamSpecification` and keeps the stream's ARN as
   `LatestStreamArn`.
 - Its records can still be read. GetRecords returns no `NextShardIterator` on
-  the page that ends the shard, which is the first page with fewer records than
-  its `Limit`. A reader that stops when it gets no `NextShardIterator` has read
-  everything. An open shard always returns one, with an empty page too.
+  the page that reaches the end of the shard, so a reader that stops when it
+  gets no `NextShardIterator` has read everything. An open shard always returns
+  one, with an empty page too.
 - Enabling a stream again makes a second stream, with its own ARN, shard and
   view type. It starts empty, and the first stream keeps the records written
-  while it was enabled. ListStreams lists both, the older first.
+  while it was enabled, each with that stream's view type. An iterator handed
+  out on the first stream reads only its records, however long it is kept.
+- ListStreams lists every stream a table has had, newest first.
 
-Dynoxide keeps a disabled stream and its records for as long as the table
-exists. Deleting the table deletes its streams, and a table created again under
-the name starts with none.
+Deleting a table keeps its streams, as on DynamoDB. The one it had enabled is
+`DISABLED` from then on, and its records can still be read through its ARN. A
+table created again under the name gets a new stream, which starts after the
+deleted table's last record, and ListStreams lists it first, before the deleted
+table's.
 
-Two cases still return an earlier table's records
-([#363](https://github.com/nubo-db/dynoxide/issues/363)): an iterator handed out
-before a table was deleted, used once a table of that name exists again, and a
-stream in a database file where a release before 1.9.0 deleted a table and
-created it again.
+Dynoxide keeps every stream and its records. DynamoDB removes a stream's
+records after 24 hours.
 
-A database file from a release before 1.9.0 needs no migration. A stream that
-release disabled was answered as missing, and is now listed as `DISABLED`.
+The first writable open by 1.9.0 of a database file from an earlier release
+records each table's stream, enabled or disabled, and that stream holds every
+record stored before. A stream an earlier release disabled was answered as
+missing, and is now listed as `DISABLED`. In a file where an earlier release
+deleted a table and created it again, that table has one stream holding the
+records of both. An iterator handed out by an earlier release reads the stream
+that holds its position, or, from the start, the table's current stream.
 
 ## Tags on a stream
 

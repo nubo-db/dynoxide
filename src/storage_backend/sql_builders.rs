@@ -322,8 +322,8 @@ macro_rules! metadata_schema {
 }
 
 /// The stream history table and its index, as [`INIT_SCHEMA`] creates them
-/// and as the open that brings a file to schema version 14 creates them. See
-/// [`STREAM_HISTORY_SCHEMA`].
+/// and as the open that brings a file to schema version 14 creates them (see
+/// [`RECREATE_STREAM_HISTORY`] and [`STREAMS_TABLE`]).
 macro_rules! stream_history_schema {
     () => {
         "CREATE TABLE IF NOT EXISTS \"_dynoxide::streams\" (
@@ -393,9 +393,6 @@ pub const BACKFILL_STREAM_EVENT_IDS: &str =
 /// The name has `::` in it, which no DynamoDB table name can, so it never
 /// meets a table a caller created.
 pub const STREAMS_TABLE: &str = "_dynoxide::streams";
-
-/// Create the stream history table and its index where they are missing.
-pub const STREAM_HISTORY_SCHEMA: &str = stream_history_schema!();
 
 /// What SQLite says when the stream history table isn't there, as on a file
 /// below schema version 14 opened read-only.

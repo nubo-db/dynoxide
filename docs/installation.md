@@ -85,7 +85,7 @@ dynoxide-rs = { version = "4.2", default-features = false, features = ["native-s
 
 ## Upgrading to 1.9.0
 
-**Database files move to schema version 13 when 1.9.0 first opens them
+**Database files move to schema version 14 when 1.9.0 first opens them
 writable.** After that, 1.3.0 to 1.8.x refuse them and leave them as they
 are. 1.2.x and earlier don't check a file's schema version at all, so they
 must not open it.
@@ -99,15 +99,18 @@ Before upgrading:
 2. Copy the file (and its `-wal` file, if there is one) if you might need to
    go back to an older release.
 
-On a healthy file the upgrade adds two columns to `_tables` and nothing else,
-however many tables it holds. Only a file damaged by a CreateTable before
+On a healthy file the upgrade adds two columns to `_tables` and one table,
+`_dynoxide::streams`, which records each table's stream, and nothing else,
+however many tables it holds. Stream records are left as they are. Only a file
+damaged by a CreateTable before
 1.8.1 that failed half way gets more: new, empty tables for the table that was
 left listed, and rebuilt indexes where two indexes whose names differ only in
 case shared one SQLite table.
 
 A file opened read-only, such as one bundled with an app or kept as a CI
-fixture, opens as it is if it's healthy. A damaged one is refused with a
-message saying to open it writable once. For that writable open, the `-wal` and
+fixture, opens as it is if it's healthy and no table in it has or had a
+stream. A damaged one, or one with a stream, is refused with a message saying
+to open it writable once. For that writable open, the `-wal` and
 `-shm` files beside the database need to be writable too.
 
 **Depending on the `dynoxide-rs` crate?** It's now 5.0.0. The storage layer

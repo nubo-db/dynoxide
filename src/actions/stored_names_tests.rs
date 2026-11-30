@@ -541,3 +541,50 @@ fn a_row_with_no_stored_names_is_read_under_its_own_name() {
     assert_eq!(scan_v(&db, "Late"), ["Old 0", "Old 1"]);
     assert_eq!(query_g(&db, "Late"), ["Old 0", "Old 1"]);
 }
+
+/// A snapshot an earlier build wrote, with a `users` left half made beside
+/// `Users` before 1.8.1, restored into a database that has its own encoded
+/// `Users` cached. The restore brings the copy up to date before it replaces
+/// anything, so `users` gets tables of its own, `Users` keeps the snapshot's
+/// items under its old name, and the snapshot file itself is not changed.
+#[test]
+fn a_restored_pre_19_snapshot_is_brought_up_to_date_on_the_copy() {
+    let (_dir, snapshot) = temp_path();
+    write_pre_19_file(
+        &snapshot,
+        12,
+        &[gsi_table("Users", 3), gsi_table("users", 2)],
+    );
+    let (_live_dir, live) = temp_path();
+    let db = Database::new(&live).unwrap();
+    create(&db, "Users");
+    put(&db, "Users", "live", "live").unwrap();
+    assert_eq!(scan_v(&db, "Users"), ["live"]);
+
+    db.restore_from(&snapshot).unwrap();
+
+    let users = scan_v(&db, "Users");
+    assert_eq!(users.len(), 3);
+    assert!(!users.contains(&"live".to_string()), "{users:?}");
+    assert_eq!(query_g(&db, "Users"), users);
+    assert!(scan_v(&db, "users").is_empty());
+    put(&db, "users", "k0", "lower").unwrap();
+    assert_eq!(scan_v(&db, "users"), ["lower"]);
+    assert_eq!(scan_v(&db, "Users"), users);
+    drop(db);
+
+    assert_eq!(
+        crate::actions::pre_19_files::recorded(&live).as_deref(),
+        Some("13")
+    );
+    assert_eq!(stored_names(&live, "Users"), (None, None));
+    assert_eq!(
+        stored_names(&live, "users").0,
+        Some(encoded_table_name("users"))
+    );
+    assert_eq!(assert_physical_names_hold(&live), 4);
+    assert_eq!(
+        crate::actions::pre_19_files::recorded(&snapshot).as_deref(),
+        Some("12")
+    );
+}

@@ -979,11 +979,33 @@ async fn execute_by_name<S: StorageBackend>(
     //   - A FilterExpression naming one is refused on either kind. A Scan
     //     accepts the same filter and matches nothing.
     //
-    // Two requests were not captured. A legacy QueryFilter naming such an
-    // attribute is answered as it was. A filter naming one on a local index
-    // whose items are fetched from the table reads the fetched item, as it
-    // already did under Select ALL_ATTRIBUTES. Where the fetch is for a named
-    // attribute, that filter used to read the entry and match nothing.
+    // Not captured, and answered as follows until it is:
+    //
+    //   - A Query of a local index that both fetches and filters on an
+    //     attribute the index does not hold. The filter is let through and
+    //     reads the fetched item, as it already did under Select
+    //     ALL_ATTRIBUTES. So whether that filter is refused depends on what
+    //     the Query projects: `dropped = :d` is refused beside a projection
+    //     of what the index holds, and matches beside a projection of
+    //     `dropped`, where it used to read the entry and match nothing. The
+    //     PartiQL statement that selects and filters on the attribute is
+    //     refused, so the two disagree.
+    //   - A legacy QueryFilter naming such an attribute. It is never refused
+    //     and reads what the Query read: the entry, matching nothing, when
+    //     the index answers alone, and the fetched item when an
+    //     AttributesToGet or Select ALL_ATTRIBUTES makes a local index fetch.
+    //     The AttributesToGet case used to match nothing.
+    //   - Where the two refusals fall among the other checks. They come
+    //     after the starting key's checks, the key condition's, the refusal
+    //     of a filter on a key and of ConsistentRead on a global index, and
+    //     before any entry is read, so an empty partition gets them too. A
+    //     request owed both gets the projection's.
+    //   - The order of a list of two or more. A projection's keeps the order
+    //     asked for. A filter's is alphabetical, where a PartiQL statement's
+    //     follows the statement. DynamoDB's refusal of a PartiQL projection
+    //     naming two followed neither the statement nor the alphabet
+    //     (captured eu-west-2 and us-east-1, 2026-11-14), so neither order
+    //     here is likely to be DynamoDB's for every pair.
     if let Some(ref index) = index_def {
         let table_pk = table_key_schema.partition_key.as_str();
         let table_sk = table_key_schema.sort_key.as_deref();
@@ -1154,8 +1176,13 @@ async fn execute_by_name<S: StorageBackend>(
     // table, where both contribute to ConsumedCapacity. Each item fetched is
     // charged rounded up to 4KB on its own, at the request's consistency:
     // items of 1,024, 5,120 and 9,216 bytes cost the table 1 + 2 + 3 units,
-    // not the 4 their summed bytes come to (captured eu-west-2 and us-west-2,
-    // 2026-11-29). The index entries are still added up and rounded once.
+    // not the 4 their summed bytes come to (captured eu-west-2, 2026-11-29).
+    // The index entries are still added up and rounded once.
+    //
+    // A fetched item also counts at its own size toward the 1MB page, whether
+    // the fetch is by Select ALL_ATTRIBUTES or by name, so a page of small
+    // entries is cut by the items behind them. Where that cut falls was not
+    // captured.
     let consistent = request.consistent_read.unwrap_or(false);
     let mut base_table_units = 0f64;
     let mut index_cumulative_size = 0usize;

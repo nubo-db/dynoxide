@@ -552,34 +552,76 @@ The crate moves to `dynoxide-rs` 5.0.0: see Breaking (Rust API).
   `AttributesToGet` naming one used to return each item without it. It is now
   refused with `One or more parameter values were invalid: Global secondary
   index gsi1 does not project [dropped]`. The index keys and the table keys
-  are always held. Three things follow without a capture of their own:
-  `AttributesToGet` on a Scan, a path such as `dropped.a`, which counts as
-  `dropped`, and the order of the list when it names more than one attribute,
-  which is the order they were asked for.
+  are always held. Captured in eu-west-2 on 2026-11-29, for a
+  `ProjectionExpression` on both operations and for `AttributesToGet` on a
+  Query. These follow without a capture of their own:
+  - `AttributesToGet` on a Scan, and a path such as `dropped.a`, which counts
+    as `dropped`.
+  - The order of the list when it names more than one attribute, which is the
+    order they were asked for. DynamoDB's refusal of a PartiQL statement
+    naming two listed them in an order that followed neither the statement
+    nor the alphabet, and was the same for both orders of the statement
+    (captured 2026-11-14). If a Query's list is built the same way, the order
+    asked for is wrong for one of the two orders a pair can be asked in.
+  - Where the refusal falls among the other checks. On a Scan it comes ahead
+    of the checks on `ExclusiveStartKey`, beside the refusal of
+    `Select: ALL_ATTRIBUTES`, which was captured there on 20 October 2026. A
+    Scan with such a projection and a malformed or wrongly typed start key
+    used to be answered for the key and is now answered for the projection.
+    On a Query it comes after the checks on the start key and the key
+    condition, after the refusal of a filter on a key attribute and after the
+    refusal of `ConsistentRead` on a global secondary index. Both operations
+    refuse before anything is read, so a Query of a partition holding nothing
+    is refused too.
 - **A Query of an index refuses a filter on an attribute the index doesn't
   hold.** `FilterExpression: dropped = :d` used to match nothing. On a global
   or a local secondary index it is now `One or more parameter values were
   invalid: Secondary index gsi1 does not project one or more filter
   attributes: [dropped]`. A Scan of the index still accepts the filter and
-  matches nothing, as DynamoDB's does. Two requests were not captured. A
-  legacy `QueryFilter` naming such an attribute is answered as before. A
-  filter on a Query that fetches its items from the table (next entry) reads
-  the fetched item, as it did under `Select: ALL_ATTRIBUTES`; where the fetch
-  is for a named attribute, that filter used to match nothing.
+  matches nothing, as DynamoDB's does. Captured in eu-west-2 on 2026-11-29.
+  These were not captured:
+  - A Query of a local secondary index that reads its items from the table
+    (next entry) and filters on an attribute the index doesn't hold. The
+    filter is let through and reads the item, as it did under
+    `Select: ALL_ATTRIBUTES`. So what the Query projects decides whether the
+    filter is refused: `dropped = :d` is refused beside
+    `ProjectionExpression: kept`, and beside `ProjectionExpression: dropped`
+    it returns the matching item, where it used to match nothing. The PartiQL
+    statement that selects `dropped` and filters on it is refused, so Query
+    and PartiQL disagree. Nothing captured covers a request that both selects
+    and filters on such an attribute.
+  - A legacy `QueryFilter` naming such an attribute. It is never refused, and
+    reads what the Query read. On a global secondary index, and on a local
+    one that reads the index alone, it matches nothing, as before. Where
+    `AttributesToGet` names an attribute a local secondary index doesn't hold,
+    it now reads the item from the table and can match, where it used to
+    match nothing.
+  - The order of the list when the filter names more than one attribute. It
+    is alphabetical, where the same refusal of a PartiQL statement lists them
+    in the statement's order.
+  - Where the refusal falls among the other checks: after the same checks as
+    the projection's refusal above, and after that refusal when a Query is
+    owed both.
 - **A Query of a local secondary index reads an attribute the index doesn't
   hold from the table.** A `ProjectionExpression` naming one used to return
   each item without it and charge the index alone. Each item is now read from
   the table, as `Select: ALL_ATTRIBUTES` already did, and the reads are
   charged to the `Table` arm of `ConsumedCapacity`. Naming only what the index
-  holds still reads the index alone. `AttributesToGet` does the same without a
-  capture of its own.
+  holds still reads the index alone. Captured in eu-west-2 on 2026-11-29.
+  `AttributesToGet` does the same without a capture of its own. Where a page
+  ends moves with the fetch, and was not captured either: the page is cut at
+  1 MB on the bytes of the items read from the table, as it already was under
+  `Select: ALL_ATTRIBUTES`. Eight items of 300,000 bytes read with
+  `ProjectionExpression: payload` used to come back on one page and now come
+  back four and four. Three hundred items of 299 bytes still come back on one
+  page, for 300 read units on the `Table` arm of a strongly consistent read.
 - **Each item a local secondary index Query reads from the table is charged
   rounded up to 4 KB on its own.** The items' bytes used to be added up and
   rounded once. Items of 1,024, 5,120 and 9,216 bytes now cost the table
   1 + 2 + 3 = 6 read units under `Select: ALL_ATTRIBUTES`, where they cost 4,
   and 3 on a read that isn't strongly consistent. The index arm is unchanged:
-  its entries are still added up and rounded once. Captured in eu-west-2 and
-  us-west-2 on 2026-11-29.
+  its entries are still added up and rounded once. Captured in eu-west-2 on
+  2026-11-29.
 - **A Scan of a local secondary index reads what the index doesn't hold from
   the table.** A `ProjectionExpression` or `AttributesToGet` naming an
   attribute the index doesn't hold used to return each item without it, and

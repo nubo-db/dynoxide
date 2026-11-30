@@ -27,7 +27,8 @@
 //!   table, a request served as it would be on an active one (a tag, time to
 //!   live or stream read request); for a deleted table, any request answered
 //!   as though the table is not there (everything but `DescribeTable` and
-//!   `DeleteTable`, and a `ListTables` that leaves it out).
+//!   `DeleteTable`, including a `ListStreams` that names it, and a
+//!   `ListTables` that leaves it out).
 //!
 //! The request that uses up the last count is answered as though the change
 //! were finished, and so is everything after it, so answers never go
@@ -42,6 +43,16 @@
 //!
 //! A request counts once against a table however many of its items name it,
 //! and the request that arms a change does not count against it.
+//!
+//! A change belongs to the table it was armed on, known by its table id, and
+//! an index build to the index's key schema and projection as well as its
+//! name. Another engine on the same file can delete the table and make a new
+//! one of the same name, or replace the index. When a request finds a table
+//! that isn't the one a change was armed on, the change is dropped, and a
+//! deleted name is let go once a lookup finds a table under it. Switching
+//! strict timing off makes every reading come back empty at once, and an arm
+//! that was waiting on the lock checks the setting again before it holds
+//! anything.
 //!
 //! An index build and a vector index's creation are held apart. A vector
 //! index can be created or deleted while a global secondary index is being

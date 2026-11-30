@@ -1414,6 +1414,23 @@ The crate moves to `dynoxide-rs` 5.0.0: see Breaking (Rust API).
   does. A request naming the class the table already has isn't counted or
   refused. How DynamoDB counts the 30 days, and its answer to such a request,
   weren't captured.
+- **UpdateTimeToLive refuses a second change within an hour of the first.**
+  Enabling time to live and then disabling it used to work straight away. The
+  second call now gets `ValidationException` with `Time to live has been
+  modified multiple times within a fixed interval` and leaves time to live as
+  it was. DynamoDB answered a disable that way in eu-west-2 on 29 November
+  2026, after DescribeTimeToLive had reported the enable as `ENABLED`, so
+  describing the table doesn't end the wait. The capture doesn't show how long
+  the wait is. The hour comes from DynamoDB's API reference for
+  UpdateTimeToLive, which also says any further call for the table inside it
+  is refused, so a repeat of the same enable is refused too. The time comes
+  from the database's clock and is stored in the database, so a restart
+  doesn't end the wait. A test that changes time to live twice on one table
+  can open it with `Database::memory_with_clock` and move a `ManualClock`
+  forward an hour, and over HTTP a new table has no wait. A call that leaves
+  time to live as it is, such as a disable where it is already off, is still
+  accepted and starts no wait. Enabling a second attribute still gets
+  `TimeToLive is active on a different AttributeName`, inside the hour too.
 
 ### Changed
 

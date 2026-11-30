@@ -2320,7 +2320,7 @@ impl McpServer {
     // -----------------------------------------------------------------------
 
     #[tool(
-        description = "[WRITE] Update a table: add/remove GSIs, change stream settings, switch BillingMode, ProvisionedThroughput or OnDemandThroughput, change TableClass, or toggle DeletionProtectionEnabled. A GSI added here is ready at once unless the server runs with --strict-timing. With it, the GSI is reported CREATING and can't be queried or scanned until describe_table has been called for the table twice: the first call reports it CREATING and the second ACTIVE. Without describe_table the wait ends only at the eighth other call about the table. Until then no other GSI can be created or deleted and delete_table is refused, and a second ProvisionedThroughput change is refused until describe_table has been called once."
+        description = "[WRITE] Update a table: add/remove GSIs, change stream settings, switch BillingMode, ProvisionedThroughput or OnDemandThroughput, change TableClass, or toggle DeletionProtectionEnabled. A GSI added here is ready at once unless the server runs with --strict-timing. With it, the GSI is reported CREATING and can't be queried or scanned until describe_table has been called for the table twice: the first call reports it CREATING and the second ACTIVE. Without describe_table the wait ends only at the eighth other call about the table. Until then no other GSI can be created or deleted and delete_table is refused, and a second ProvisionedThroughput change is refused until describe_table has been called once. TableClass can change twice in 30 days; a third change is refused, and no other call lifts that."
     )]
     fn update_table(
         &self,
@@ -2599,7 +2599,7 @@ impl McpServer {
     // -----------------------------------------------------------------------
 
     #[tool(
-        description = "[WRITE] Enable or disable Time to Live (TTL) on a table. Specify the attribute that holds the expiration timestamp."
+        description = "[WRITE] Enable or disable Time to Live (TTL) on a table. Specify the attribute that holds the expiration timestamp. A table's TTL can be turned on or off once an hour: a second change inside the hour is refused, and no other call shortens the wait."
     )]
     fn update_time_to_live(
         &self,

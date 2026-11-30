@@ -602,12 +602,16 @@ mod sweep_tests {
 
     #[test]
     fn disabling_ttl_mid_sweep_stops_that_table() {
-        let db = Database::memory().unwrap();
+        // On a clock the test can move: time to live can't be disabled until
+        // an hour after it was enabled.
+        let clock = crate::storage_backend::ManualClock::new(1_800_000_000);
+        let db = Database::memory_with_clock(clock.arc()).unwrap();
         ttl_table(&db, "tbl", false);
         fill(&db, "tbl", 0..3 * P);
 
         let mut sweep = begin(&db);
         assert!(page(&db, &mut sweep));
+        clock.tick(std::time::Duration::from_secs(60 * 60));
         set_ttl(&db, "tbl", false);
 
         assert_eq!(finish(&db, sweep), P);

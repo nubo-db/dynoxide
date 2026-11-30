@@ -66,7 +66,10 @@ Conformance fixes ship as patch releases (minor releases up to 1.8.0), so behavi
   - UpdateTimeToLive with an attribute name longer than 255 characters;
   - UpdateTable changing a table's class for the third time in 30 days
     (`LimitExceededException`). The changes are stored with the table, so a
-    restart doesn't clear them.
+    restart doesn't clear them;
+  - UpdateTimeToLive within an hour of the last change to the table's time to
+    live, so a disable straight after an enable is refused. The hour runs on
+    the database's clock and survives a restart.
 - **Error codes and messages change.** UpdateTable deleting or updating a
   global secondary index the table doesn't have answers
   `ResourceNotFoundException` naming the index and the table. The Update used

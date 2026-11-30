@@ -1,3 +1,5 @@
+use crate::actions::helpers;
+use crate::actions::setting_changes::{self, SettingChanges};
 use crate::errors::{DynoxideError, Result};
 use crate::storage_backend::StorageBackend;
 use serde::{Deserialize, Serialize};
@@ -84,19 +86,38 @@ pub async fn execute<S: StorageBackend>(
         )));
     }
 
-    let attr_name = if request.time_to_live_specification.enabled {
-        Some(request.time_to_live_specification.attribute_name.as_str())
-    } else {
-        None
-    };
+    // One change to time to live holds off the next. DynamoDB refused a
+    // disable sent after the enable had been described as ENABLED (eu-west-2,
+    // 29 November 2026), so describing the table doesn't end the wait, and
+    // its API reference gives the wait as an hour, which is what is kept
+    // here. Checked after the refusal above, which DynamoDB gave straight
+    // after an enable.
+    let mut changes = SettingChanges::load(storage, &meta).await?;
+    let now = setting_changes::now(storage);
+    if changes.time_to_live_change_in_progress(now) {
+        return Err(DynoxideError::ValidationException(
+            "Time to live has been modified multiple times within a fixed interval".to_string(),
+        ));
+    }
 
-    storage
-        .update_ttl_config(
-            &request.table_name,
-            attr_name,
-            request.time_to_live_specification.enabled,
-        )
-        .await?;
+    let enabled = request.time_to_live_specification.enabled;
+    let attr_name = enabled.then_some(request.time_to_live_specification.attribute_name.as_str());
+
+    // Only a call that turns time to live on or off starts the hour. One that
+    // leaves it as it is is still accepted, as it was before, and DynamoDB's
+    // answer to one wasn't captured.
+    let changes_setting = meta.ttl_enabled != enabled;
+    helpers::with_write_transaction(storage, async {
+        storage
+            .update_ttl_config(&request.table_name, attr_name, enabled)
+            .await?;
+        if changes_setting {
+            changes.record_time_to_live_change(now);
+            changes.store(storage, &request.table_name).await?;
+        }
+        Ok(())
+    })
+    .await?;
 
     Ok(UpdateTimeToLiveResponse {
         time_to_live_specification: request.time_to_live_specification,

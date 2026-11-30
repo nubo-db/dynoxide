@@ -1,9 +1,9 @@
 //! When a table's settings were last changed.
 //!
 //! DynamoDB limits how often some settings can change and reports when some
-//! of them last did: a table's class can change twice in 30 days, and the
-//! table description carries the time of the last class change and of the
-//! last switch to on-demand billing. All of that has
+//! of them last did: a table's class can change twice in 30 days, time to
+//! live once an hour, and the table description carries the time of the last
+//! class change and of the last switch to on-demand billing. All of that has
 //! to outlive the process, so it is stored with the database rather than held
 //! in memory the way [`pending_changes`](super::pending_changes) is.
 //!
@@ -27,6 +27,12 @@ pub(crate) const TABLE_CLASS_CHANGES_ALLOWED: usize = 2;
 
 /// The length of that window, in days.
 pub(crate) const TABLE_CLASS_WINDOW_DAYS: u32 = 30;
+
+/// How long one time to live change holds off the next. DynamoDB's API
+/// reference for UpdateTimeToLive gives it as one hour: "Any additional
+/// UpdateTimeToLive calls for the same table during this one hour duration
+/// result in a ValidationException."
+pub(crate) const TIME_TO_LIVE_INTERVAL_SECS: f64 = 60.0 * 60.0;
 
 const SECS_PER_DAY: f64 = 24.0 * 60.0 * 60.0;
 
@@ -63,6 +69,14 @@ pub(crate) struct SettingChanges {
         skip_serializing_if = "Option::is_none"
     )]
     last_update_to_pay_per_request: Option<f64>,
+
+    /// When time to live was last enabled or disabled.
+    #[serde(
+        rename = "TimeToLiveChange",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    time_to_live_change: Option<f64>,
 }
 
 impl SettingChanges {
@@ -142,6 +156,18 @@ impl SettingChanges {
     pub(crate) fn last_update_to_pay_per_request(&self) -> Option<f64> {
         self.last_update_to_pay_per_request
     }
+
+    /// Whether a time to live change is recent enough that another at `now`
+    /// is refused.
+    pub(crate) fn time_to_live_change_in_progress(&self, now: f64) -> bool {
+        self.time_to_live_change
+            .is_some_and(|changed| now - changed < TIME_TO_LIVE_INTERVAL_SECS)
+    }
+
+    /// Record a time to live change at `now`.
+    pub(crate) fn record_time_to_live_change(&mut self, now: f64) {
+        self.time_to_live_change = Some(now);
+    }
 }
 
 /// The backend clock's time, to the millisecond DynamoDB reports times in.
@@ -219,6 +245,16 @@ mod tests {
         assert!(changes.table_class_limit_reached(30.0 * DAY + 1.0));
         assert_eq!(changes.table_class_last_update(), Some(30.0 * DAY));
         assert_eq!(changes.table_class_changes, vec![DAY, 30.0 * DAY]);
+    }
+
+    #[test]
+    fn a_time_to_live_change_holds_off_the_next_for_an_hour() {
+        let mut changes = SettingChanges::default();
+        assert!(!changes.time_to_live_change_in_progress(0.0));
+        changes.record_time_to_live_change(100.0);
+        assert!(changes.time_to_live_change_in_progress(100.0));
+        assert!(changes.time_to_live_change_in_progress(3699.0));
+        assert!(!changes.time_to_live_change_in_progress(3700.0));
     }
 
     #[test]

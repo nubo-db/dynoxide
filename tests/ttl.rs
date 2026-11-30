@@ -434,13 +434,17 @@ fn test_ttl_deletion_no_stream_when_disabled() {
 
 #[test]
 fn test_disable_ttl_stops_expiry() {
-    let db = Database::memory().unwrap();
+    // On a clock the test can move: a disable is refused for an hour after
+    // the enable, as DynamoDB refuses it.
+    let clock = dynoxide::storage_backend::ManualClock::new(1_800_000_000);
+    let db = Database::memory_with_clock(clock.arc()).unwrap();
     create_test_table(&db, "TestTable");
     enable_ttl(&db, "TestTable", "ttl");
 
     put_item_with_ttl(&db, "TestTable", "item1", 1000);
 
     // Disable TTL before sweep
+    clock.tick(std::time::Duration::from_secs(60 * 60));
     disable_ttl(&db, "TestTable", "ttl");
 
     let deleted = db.sweep_ttl().unwrap();

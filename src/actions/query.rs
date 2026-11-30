@@ -109,6 +109,13 @@ pub(crate) fn select_rejection(select: &str) -> Option<String> {
     ))
 }
 
+/// An `AttributesToGet` list with nothing in it. Dynoxide accepted it and
+/// returned whole items (captured on a Query of a global secondary index on
+/// DynamoDB in eu-west-2, 2026-11-29). Its place ahead of a `Limit` below 1,
+/// when a request has both faults, is a guess.
+const EMPTY_ATTRIBUTES_TO_GET: &str = "Value at 'AttributesToGet' failed to satisfy constraint: \
+     Member must have length greater than or equal to 1";
+
 impl<'de> serde::Deserialize<'de> for QueryRequest {
     fn deserialize<D: serde::Deserializer<'de>>(
         deserializer: D,
@@ -196,6 +203,9 @@ impl<'de> serde::Deserialize<'de> for QueryRequest {
             }
         }
         let mut first_pass = Vec::new();
+        if raw.attributes_to_get.as_ref().is_some_and(Vec::is_empty) {
+            first_pass.push(EMPTY_ATTRIBUTES_TO_GET.to_string());
+        }
         if limit_too_small.is_some() {
             first_pass.push(
                 "Value at 'Limit' failed to satisfy constraint: \
@@ -304,6 +314,13 @@ async fn execute_by_name<S: StorageBackend>(
     // first, then any other table-name error, as the wire path reports them
     // when it reads the body; a request built in code gets the same answer.
     let mut first_pass = Vec::new();
+    if request
+        .attributes_to_get
+        .as_ref()
+        .is_some_and(Vec::is_empty)
+    {
+        first_pass.push(EMPTY_ATTRIBUTES_TO_GET.to_string());
+    }
     if request.limit == Some(0) {
         first_pass.push(
             "Value at 'Limit' failed to satisfy constraint: \

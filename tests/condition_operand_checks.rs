@@ -366,13 +366,6 @@ fn unordered_operand_cases() -> Vec<(&'static str, Value, &'static str, &'static
             "BETWEEN",
             "NS",
         ),
-        // The operand's type is reported ahead of bounds of two types.
-        (
-            "tag BETWEEN :lo AND :hi",
-            json!({":lo": {"BOOL": true}, ":hi": {"S": "z"}}),
-            "BETWEEN",
-            "BOOL",
-        ),
     ]
 }
 

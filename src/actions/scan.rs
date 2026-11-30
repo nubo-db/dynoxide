@@ -530,17 +530,11 @@ async fn execute_by_name<S: StorageBackend>(
                     "Invalid FilterExpression: {e}"
                 )));
             }
-            expressions::condition::validate_static(
+            expressions::condition::validate_operand_semantics(
                 &parsed_fe,
+                &request.expression_attribute_names,
                 &request.expression_attribute_values,
             )
-            .and_then(|()| {
-                expressions::condition::validate_operand_semantics(
-                    &parsed_fe,
-                    &request.expression_attribute_names,
-                    &request.expression_attribute_values,
-                )
-            })
             .map_err(|e| {
                 DynoxideError::ValidationException(format!("Invalid FilterExpression: {e}"))
             })?;
@@ -836,6 +830,16 @@ async fn execute_by_name<S: StorageBackend>(
                 "Key attributes must be scalars; \
                  list random access '[]' and map lookup '.' are not allowed: {prefix}: {attr}"
             )));
+        }
+        // BETWEEN's bounds and the operand rules added with them are applied
+        // to the caller's own filter here, where it is about to be run over
+        // the items, however many there are (see `validate_filter_operands`).
+        if !generated_filter {
+            helpers::validate_filter_operands(
+                filter,
+                &request.expression_attribute_names,
+                &request.expression_attribute_values,
+            )?;
         }
     }
 

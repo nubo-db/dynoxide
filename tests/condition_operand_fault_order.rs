@@ -1,0 +1,539 @@
+//! Which fault a request is refused for when it has two and one of them is an
+//! operand rule: a comparison with a value that has no order, an operand
+//! compared with itself, a type name DynamoDB doesn't have, or a filter's
+//! BETWEEN bounds.
+//!
+//! None of this was captured. DynamoDB was asked about each operand rule in a
+//! request with nothing else wrong, so nothing says which fault it reports
+//! when there is a second. Dynoxide reported the other fault before it had
+//! these rules, and still does: they are applied last, where the condition or
+//! filter is about to be evaluated. The one exception is a transaction, which
+//! applies them just before it starts, and is noted where it is tested.
+
+use dynoxide::Database;
+use serde_json::{Value, json};
+
+fn request<T: serde::de::DeserializeOwned>(value: Value) -> T {
+    serde_json::from_value(value).unwrap()
+}
+
+/// `Tbl` and `Empty`, both keyed on string `pk` and `sk`. `Tbl` holds one
+/// item, at `p`/`1`; `Empty` holds none.
+fn db() -> Database {
+    let db = Database::memory().unwrap();
+    for table in ["Tbl", "Empty"] {
+        db.create_table(request(json!({
+            "TableName": table,
+            "KeySchema": [
+                {"AttributeName": "pk", "KeyType": "HASH"},
+                {"AttributeName": "sk", "KeyType": "RANGE"}
+            ],
+            "AttributeDefinitions": [
+                {"AttributeName": "pk", "AttributeType": "S"},
+                {"AttributeName": "sk", "AttributeType": "S"}
+            ],
+            "BillingMode": "PAY_PER_REQUEST"
+        })))
+        .unwrap();
+    }
+    db.put_item(request(json!({
+        "TableName": "Tbl",
+        "Item": {"pk": {"S": "p"}, "sk": {"S": "1"}, "score": {"N": "15"}, "tag": {"S": "t"}}
+    })))
+    .unwrap();
+    db
+}
+
+/// The three single-item writes, the two reads, and the four kinds of action
+/// a TransactWriteItems takes (sent as a transaction of that one action).
+const OPERATIONS: [&str; 9] = [
+    "PutItem",
+    "UpdateItem",
+    "DeleteItem",
+    "Scan",
+    "Query",
+    "Put",
+    "Update",
+    "Delete",
+    "ConditionCheck",
+];
+
+fn stored_key() -> Value {
+    json!({"pk": {"S": "p"}, "sk": {"S": "1"}})
+}
+
+/// The body of `operation` on `table` with `expr` as its condition or filter.
+fn build(
+    operation: &str,
+    table: &str,
+    key: &Value,
+    expr: &str,
+    names: &Value,
+    values: &Value,
+) -> Value {
+    let mut values = if values.is_null() {
+        json!({})
+    } else {
+        values.clone()
+    };
+    let mut body = match operation {
+        "PutItem" | "Put" => json!({"TableName": table, "Item": key, "ConditionExpression": expr}),
+        "UpdateItem" | "Update" => {
+            values[":written"] = json!({"S": "w"});
+            json!({
+                "TableName": table, "Key": key,
+                "UpdateExpression": "SET written = :written",
+                "ConditionExpression": expr
+            })
+        }
+        "DeleteItem" | "Delete" | "ConditionCheck" => {
+            json!({"TableName": table, "Key": key, "ConditionExpression": expr})
+        }
+        "Scan" => json!({"TableName": table, "FilterExpression": expr}),
+        "Query" => {
+            values[":partition"] = json!({"S": "p"});
+            json!({
+                "TableName": table,
+                "KeyConditionExpression": "pk = :partition",
+                "FilterExpression": expr
+            })
+        }
+        other => panic!("no such operation: {other}"),
+    };
+    if !names.is_null() {
+        body["ExpressionAttributeNames"] = names.clone();
+    }
+    if values.as_object().is_some_and(|map| !map.is_empty()) {
+        body["ExpressionAttributeValues"] = values;
+    }
+    body
+}
+
+/// What `operation` answers `body` with: `accepted`, or the error's type and
+/// message.
+fn answer(db: &Database, operation: &str, body: Value) -> String {
+    let result = match operation {
+        "PutItem" => db.put_item(request(body)).map(drop),
+        "UpdateItem" => db.update_item(request(body)).map(drop),
+        "DeleteItem" => db.delete_item(request(body)).map(drop),
+        "Scan" => db.scan(request(body)).map(drop),
+        "Query" => db.query(request(body)).map(drop),
+        action => transaction(db, json!([{action: body}])),
+    };
+    described(result)
+}
+
+fn transaction(db: &Database, actions: Value) -> Result<(), dynoxide::DynoxideError> {
+    db.transact_write_items(request(json!({"TransactItems": actions})))
+        .map(drop)
+}
+
+fn described(result: Result<(), dynoxide::DynoxideError>) -> String {
+    match result {
+        Ok(()) => "accepted".to_string(),
+        Err(err) => {
+            let kind = err.error_type();
+            format!("{}: {err}", kind.rsplit('#').next().unwrap_or(kind))
+        }
+    }
+}
+
+/// `message` as `operation` words a refusal made from the request alone: the
+/// three single-item writes put it in the request-validation envelope.
+fn worded(operation: &str, message: &str) -> String {
+    match operation {
+        "PutItem" | "UpdateItem" | "DeleteItem" => {
+            format!("ValidationException: 1 validation error detected: {message}")
+        }
+        _ => format!("ValidationException: {message}"),
+    }
+}
+
+/// A fault in the expression itself, which a read calls its FilterExpression
+/// and everything else its ConditionExpression.
+fn expression_fault(operation: &str, detail: &str) -> String {
+    let member = if matches!(operation, "Scan" | "Query") {
+        "FilterExpression"
+    } else {
+        "ConditionExpression"
+    };
+    worded(operation, &format!("Invalid {member}: {detail}"))
+}
+
+/// (expression, values, what the operand rule says of it). The stored item's
+/// `score` is a number and its `tag` a string.
+fn operand_faults() -> Vec<(&'static str, Value, &'static str)> {
+    vec![
+        (
+            "score < :b",
+            json!({":b": {"BOOL": true}}),
+            "Incorrect operand type for operator or function; operator or function: <, operand \
+             type: BOOL",
+        ),
+        (
+            "score = score",
+            json!(null),
+            "The first operand must be distinct from the remaining operands for this operator or \
+             function; operator: =, first operand: [score]",
+        ),
+        (
+            "attribute_type(score, :b)",
+            json!({":b": {"S": "STRING"}}),
+            "Invalid attribute type name found; type: STRING, valid types: \
+             {S,SS,N,NS,B,BS,BOOL,NULL,L,M}",
+        ),
+    ]
+}
+
+/// The faults above are faults: alone in a request, each is what the request
+/// is refused for, whether or not the table holds anything for the condition
+/// to be evaluated against.
+#[test]
+fn an_operand_rule_alone_refuses_the_request_whatever_the_table_holds() {
+    let db = db();
+    let absent_key = json!({"pk": {"S": "q"}, "sk": {"S": "9"}});
+    let mut checked = 0;
+    for (expr, values, detail) in operand_faults() {
+        for operation in OPERATIONS {
+            for (table, key) in [
+                ("Tbl", stored_key()),
+                ("Tbl", absent_key.clone()),
+                ("Empty", stored_key()),
+            ] {
+                let body = build(operation, table, &key, expr, &json!(null), &values);
+                assert_eq!(
+                    answer(&db, operation, body),
+                    expression_fault(operation, detail),
+                    "{operation} on {table} at {key}: {expr}"
+                );
+                checked += 1;
+            }
+        }
+    }
+    assert_eq!(checked, 3 * 9 * 3);
+    // Nothing was written by a refused write.
+    let scan = db.scan(request(json!({"TableName": "Empty"}))).unwrap();
+    assert_eq!(scan.count, 0);
+    let stored = db
+        .get_item(request(json!({"TableName": "Tbl", "Key": stored_key()})))
+        .unwrap();
+    let item = serde_json::to_value(stored.item.unwrap()).unwrap();
+    assert_eq!(item["score"], json!({"N": "15"}));
+    assert!(item.get("written").is_none(), "{item}");
+}
+
+#[test]
+fn a_name_or_value_the_request_gets_wrong_is_reported_ahead_of_an_operand_rule() {
+    let db = db();
+    let mut checked = 0;
+    for (expr, values, _) in operand_faults() {
+        let mut with_unused = if values.is_null() {
+            json!({})
+        } else {
+            values.clone()
+        };
+        with_unused[":x"] = json!({"S": "y"});
+        let undefined_name = format!("{expr} AND #u = score");
+        let undefined_value = format!("{expr} AND tag = :u");
+        for operation in OPERATIONS {
+            let send = |expr: &str, names: Value, values: &Value| {
+                let body = build(operation, "Tbl", &stored_key(), expr, &names, values);
+                answer(&db, operation, body)
+            };
+            assert_eq!(
+                send(expr, json!({"#x": "y"}), &values),
+                worded(
+                    operation,
+                    "Value provided in ExpressionAttributeNames unused in expressions: keys: {#x}"
+                ),
+                "{operation}: {expr} with a name nothing uses"
+            );
+            assert_eq!(
+                send(expr, json!(null), &with_unused),
+                worded(
+                    operation,
+                    "Value provided in ExpressionAttributeValues unused in expressions: keys: {:x}"
+                ),
+                "{operation}: {expr} with a value nothing uses"
+            );
+            assert_eq!(
+                send(&undefined_name, json!(null), &values),
+                expression_fault(
+                    operation,
+                    "An expression attribute name used in the document path is not defined; \
+                     attribute name: #u"
+                ),
+                "{operation}: {undefined_name}"
+            );
+            assert_eq!(
+                send(&undefined_value, json!(null), &values),
+                expression_fault(
+                    operation,
+                    "An expression attribute value used in expression is not defined; attribute \
+                     value: :u"
+                ),
+                "{operation}: {undefined_value}"
+            );
+            checked += 4;
+        }
+    }
+    assert_eq!(checked, 3 * 9 * 4);
+}
+
+/// The name nobody defined is the operand the rule would be about.
+#[test]
+fn an_operand_nobody_defined_is_reported_as_that() {
+    let db = db();
+    let undefined = "An expression attribute name used in the document path is not defined; \
+                     attribute name: #u";
+    for (expr, values) in [
+        ("#u = #u", json!(null)),
+        ("attribute_type(#u, #u)", json!(null)),
+        ("#u < :b", json!({":b": {"BOOL": true}})),
+    ] {
+        for operation in OPERATIONS {
+            let body = build(operation, "Tbl", &stored_key(), expr, &json!(null), &values);
+            assert_eq!(
+                answer(&db, operation, body),
+                expression_fault(operation, undefined),
+                "{operation}: {expr}"
+            );
+        }
+    }
+}
+
+/// `begins_with` with a value that is no string, and BETWEEN with bounds of
+/// two types, are rules Dynoxide already had. Each is reported ahead of a
+/// newer rule the same expression breaks.
+#[test]
+fn an_older_operand_rule_is_reported_ahead_of_a_newer_one() {
+    let db = db();
+    for (expr, values, detail) in [
+        (
+            "tag = tag AND begins_with(tag, :n)",
+            json!({":n": {"N": "1"}}),
+            "Incorrect operand type for operator or function; operator or function: begins_with, \
+             operand type: N",
+        ),
+        (
+            "tag BETWEEN :lo AND :hi",
+            json!({":lo": {"BOOL": true}, ":hi": {"S": "z"}}),
+            "The BETWEEN operator requires same data type for lower and upper bounds; lower \
+             bound operand: AttributeValue: {BOOL:true}, upper bound operand: AttributeValue: \
+             {S:z}",
+        ),
+    ] {
+        for operation in OPERATIONS {
+            let body = build(operation, "Tbl", &stored_key(), expr, &json!(null), &values);
+            assert_eq!(
+                answer(&db, operation, body),
+                expression_fault(operation, detail),
+                "{operation}: {expr}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_missing_table_is_reported_ahead_of_an_operand_rule() {
+    let db = db();
+    for (expr, values, _) in operand_faults() {
+        for operation in OPERATIONS {
+            let body = build(
+                operation,
+                "Nope",
+                &stored_key(),
+                expr,
+                &json!(null),
+                &values,
+            );
+            assert_eq!(
+                answer(&db, operation, body),
+                "ResourceNotFoundException: Requested resource not found",
+                "{operation}: {expr}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_key_that_does_not_fit_the_table_is_reported_ahead_of_an_operand_rule() {
+    let db = db();
+    let mismatch = "ValidationException: The provided key element does not match the schema";
+    let wrong_type = json!({"pk": {"N": "1"}, "sk": {"S": "1"}});
+    let no_sort_key = json!({"pk": {"S": "p"}});
+    for (expr, values, _) in operand_faults() {
+        for (operation, key, message) in [
+            (
+                "PutItem",
+                &wrong_type,
+                "ValidationException: One or more parameter values were invalid: Type mismatch \
+                 for key pk expected: S actual: N",
+            ),
+            (
+                "PutItem",
+                &no_sort_key,
+                "ValidationException: One or more parameter values were invalid: Missing the key \
+                 sk in the item",
+            ),
+            ("UpdateItem", &wrong_type, mismatch),
+            ("UpdateItem", &no_sort_key, mismatch),
+            ("DeleteItem", &wrong_type, mismatch),
+            ("DeleteItem", &no_sort_key, mismatch),
+        ] {
+            let body = build(operation, "Tbl", key, expr, &json!(null), &values);
+            assert_eq!(
+                answer(&db, operation, body),
+                message,
+                "{operation} {key}: {expr}"
+            );
+        }
+    }
+}
+
+#[test]
+fn what_else_a_read_refuses_is_reported_ahead_of_an_operand_rule() {
+    let db = db();
+    for (expr, values, _) in operand_faults() {
+        for operation in ["Scan", "Query"] {
+            let with = |change: &dyn Fn(&mut Value)| {
+                let mut body = build(operation, "Tbl", &stored_key(), expr, &json!(null), &values);
+                change(&mut body);
+                answer(&db, operation, body)
+            };
+            assert_eq!(
+                with(&|body| body["ExclusiveStartKey"] = json!({"zz": {"S": "a"}})),
+                "ValidationException: The provided starting key is invalid",
+                "{operation}: {expr}"
+            );
+            assert_eq!(
+                with(&|body| body["IndexName"] = json!("nope")),
+                "ValidationException: The table does not have the specified index: nope",
+                "{operation}: {expr}"
+            );
+            assert_eq!(
+                with(&|body| body["ProjectionExpression"] = json!("a,,b")),
+                "ValidationException: Invalid ProjectionExpression: Syntax error; token: \",\", \
+                 near: \",,b\"",
+                "{operation}: {expr}"
+            );
+        }
+        // A filter may not test a key attribute's inside on a Scan, or a key
+        // attribute at all on a Query.
+        let scan = build(
+            "Scan",
+            "Tbl",
+            &stored_key(),
+            &format!("{expr} AND attribute_exists(pk.a)"),
+            &json!(null),
+            &values,
+        );
+        assert_eq!(
+            answer(&db, "Scan", scan),
+            "ValidationException: Key attributes must be scalars; list random access '[]' and \
+             map lookup '.' are not allowed: Key: pk",
+            "{expr}"
+        );
+        let query = build(
+            "Query",
+            "Tbl",
+            &stored_key(),
+            &format!("{expr} AND sk = :partition"),
+            &json!(null),
+            &values,
+        );
+        assert_eq!(
+            answer(&db, "Query", query),
+            "ValidationException: Filter Expression can only contain non-primary key attributes: \
+             Primary key attribute: sk",
+            "{expr}"
+        );
+        let mut query = build("Query", "Tbl", &stored_key(), expr, &json!(null), &values);
+        query["KeyConditionExpression"] = json!("zz = :partition");
+        assert_eq!(
+            answer(&db, "Query", query),
+            "ValidationException: Query condition missed key schema element: pk",
+            "{expr}"
+        );
+    }
+}
+
+/// A transaction applies the operand rules to each action in turn once every
+/// check it makes before it starts has passed, so another action's fault of
+/// that kind is the one reported, whichever comes first in the request.
+///
+/// What DynamoDB was shown to do is the last pair here: an action with an
+/// operand fault beside one with nothing wrong, or one whose condition merely
+/// fails, is a ValidationException for the whole request, not a cancellation
+/// (captured in eu-west-2, 2026-11-29, for `n > :v` with a BOOL).
+#[test]
+fn another_actions_fault_is_reported_ahead_of_an_operand_rule_in_a_transaction() {
+    let db = db();
+    let other_key = json!({"pk": {"S": "q"}, "sk": {"S": "9"}});
+    for (expr, values, detail) in operand_faults() {
+        let faulty = json!({"ConditionCheck": build(
+            "ConditionCheck", "Tbl", &stored_key(), expr, &json!(null), &values
+        )});
+        let operand_rule = format!("ValidationException: Invalid ConditionExpression: {detail}");
+        let cases = [
+            (
+                json!({"ConditionCheck": {
+                    "TableName": "Tbl", "Key": other_key, "ConditionExpression": "tag = = tag"
+                }}),
+                "ValidationException: Invalid ConditionExpression: Syntax error; token: \"=\", \
+                 near: \"= = tag\""
+                    .to_string(),
+            ),
+            (
+                json!({"Put": {"TableName": "Nope", "Item": other_key}}),
+                "ResourceNotFoundException: Requested resource not found".to_string(),
+            ),
+            (
+                json!({"Put": {"TableName": "Tbl", "Item": stored_key()}}),
+                "ValidationException: Transaction request cannot include multiple operations on \
+                 one item"
+                    .to_string(),
+            ),
+            (
+                json!({"Put": {
+                    "TableName": "Tbl", "Item": other_key,
+                    "ConditionExpression": "attribute_exists(tag)",
+                    "ExpressionAttributeValues": {":x": {"S": "y"}}
+                }}),
+                "ValidationException: Value provided in ExpressionAttributeValues unused in \
+                 expressions: keys: {:x}"
+                    .to_string(),
+            ),
+            (
+                json!({"Put": {
+                    "TableName": "Tbl", "Item": other_key,
+                    "ConditionExpression": "attribute_exists(tag)"
+                }}),
+                operand_rule.clone(),
+            ),
+            (
+                json!({"Put": {"TableName": "Tbl", "Item": other_key}}),
+                operand_rule.clone(),
+            ),
+        ];
+        for (other, message) in cases {
+            for actions in [
+                json!([faulty.clone(), other.clone()]),
+                json!([other.clone(), faulty.clone()]),
+            ] {
+                assert_eq!(
+                    described(transaction(&db, actions.clone())),
+                    message,
+                    "{expr}: {actions}"
+                );
+            }
+        }
+    }
+    // No refused transaction wrote its other action.
+    let got = db
+        .get_item(request(json!({
+            "TableName": "Tbl", "Key": {"pk": {"S": "q"}, "sk": {"S": "9"}}
+        })))
+        .unwrap();
+    assert!(got.item.is_none());
+}

@@ -505,17 +505,11 @@ async fn execute_by_name<S: StorageBackend>(
                     "Invalid FilterExpression: {e}"
                 )));
             }
-            expressions::condition::validate_static(
+            expressions::condition::validate_operand_semantics(
                 &parsed_fe,
+                &request.expression_attribute_names,
                 &request.expression_attribute_values,
             )
-            .and_then(|()| {
-                expressions::condition::validate_operand_semantics(
-                    &parsed_fe,
-                    &request.expression_attribute_names,
-                    &request.expression_attribute_values,
-                )
-            })
             .map_err(|e| {
                 DynoxideError::ValidationException(format!("Invalid FilterExpression: {e}"))
             })?;
@@ -1039,6 +1033,18 @@ async fn execute_by_name<S: StorageBackend>(
         .map(|expr| expressions::condition::parse_text(expr, generated_filter))
         .transpose()
         .map_err(DynoxideError::ValidationException)?;
+    // BETWEEN's bounds and the operand rules added with them are applied to
+    // the caller's own filter here, where it is about to be run over the
+    // items, however many there are (see `validate_filter_operands`).
+    if let Some(ref filter) = filter_expr
+        && !generated_filter
+    {
+        helpers::validate_filter_operands(
+            filter,
+            &request.expression_attribute_names,
+            &request.expression_attribute_values,
+        )?;
+    }
 
     // The ProjectionExpression checked before the lookup, or the legacy
     // AttributesToGet.

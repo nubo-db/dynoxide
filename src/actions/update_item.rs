@@ -750,6 +750,25 @@ async fn execute_inner<S: StorageBackend>(
         }
     }
 
+    // The operand rules added later are applied to the caller's own condition
+    // here, where it is about to be evaluated, whatever the table holds (see
+    // `validate_operand_rules`).
+    if let Some(ref cond_expr) = request.condition_expression
+        && !generated_condition
+    {
+        crate::expressions::condition::parse(cond_expr)
+            .and_then(|parsed| {
+                crate::expressions::condition::validate_operand_rules(
+                    &parsed,
+                    &request.expression_attribute_names,
+                    &request.expression_attribute_values,
+                )
+            })
+            .map_err(|e| {
+                DynoxideError::EnvelopedValidation(format!("Invalid ConditionExpression: {e}"))
+            })?;
+    }
+
     // Wrap the condition check, base write and the GSI/LSI fan-out in a single
     // transaction so a mid-fan-out failure rolls the whole update back, leaving
     // no torn index. Unconditional because the atomicity guarantee applies to

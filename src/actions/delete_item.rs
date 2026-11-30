@@ -419,6 +419,21 @@ async fn execute_inner<S: StorageBackend>(
             crate::expressions::condition::parse_text(cond_expr, generated_condition)
     {
         tracker.track_condition_expr(&parsed);
+        // The operand rules added later are applied to the caller's own
+        // condition here, where it is about to be evaluated, whatever the
+        // table holds (see `validate_operand_rules`).
+        if !generated_condition {
+            crate::expressions::condition::validate_operand_rules(
+                &parsed,
+                &request.expression_attribute_names,
+                &request.expression_attribute_values,
+            )
+            .map_err(|e| {
+                DynoxideError::ValidationException(crate::validation::envelope_message(&format!(
+                    "Invalid ConditionExpression: {e}"
+                )))
+            })?;
+        }
     }
 
     // Wrap the condition check, base delete and the GSI/LSI fan-out in a single

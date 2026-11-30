@@ -212,6 +212,7 @@ pub fn load_and_validate(
         validate_value_refs(&condition, &values, i + 1)?;
         condition::validate_static(&condition, &values)
             .and_then(|()| condition::validate_operand_semantics(&condition, &names, &values))
+            .and_then(|()| condition::validate_operand_rules(&condition, &names, &values))
             .map_err(|e| {
                 format!(
                     "Rule {}: invalid match expression '{}': {e}",
@@ -947,6 +948,7 @@ values = { ":a" = "x" }
         validate_value_refs(&condition, &values, 1)?;
         condition::validate_static(&condition, &values)?;
         condition::validate_operand_semantics(&condition, &names, &values)?;
+        condition::validate_operand_rules(&condition, &names, &values)?;
         Ok(ValidatedRule {
             tables: scoped_tables(&rule.tables, 1)?,
             condition,

@@ -1228,18 +1228,76 @@ const ATTRIBUTE_TYPE_NAMES: [&str; 10] =
 /// does. Returns the raw reason; callers add the `Invalid <X>Expression:`
 /// prefix.
 ///
-/// - A comparison, `begins_with`, `contains` or `attribute_type` whose
-///   operands are the same document path: the first operand must be distinct
-///   from the rest.
-/// - `<`, `<=`, `>` or `>=` given a value with no order: a BOOL, a NULL, a
-///   set, a list or a map. Dynoxide used to run these, failing a write's
-///   condition and returning nothing from a read.
+/// - `contains` given the same operand twice: the first operand must be
+///   distinct from the rest.
 /// - `begins_with` given a value that is not a string or binary.
+///
+/// These two are the rules Dynoxide has long applied. The ones added since
+/// are in [`validate_operand_rules`], which runs later.
+pub fn validate_operand_semantics(
+    expr: &ConditionExpr,
+    names: &Option<HashMap<String, String>>,
+    values: &Option<HashMap<String, AttributeValue>>,
+) -> Result<(), String> {
+    try_each_term(expr, |term| match term {
+        ConditionExpr::Contains(first, rest) if first == rest => {
+            Err(not_distinct("contains", first, names))
+        }
+        ConditionExpr::BeginsWith(_, Operand::ValueRef(prefix)) => {
+            match values.as_ref().and_then(|m| m.get(prefix.as_str())) {
+                Some(value) if !matches!(value, AttributeValue::S(_) | AttributeValue::B(_)) => {
+                    Err(incorrect_operand_type("begins_with", value))
+                }
+                _ => Ok(()),
+            }
+        }
+        _ => Ok(()),
+    })
+}
+
+/// The operand rules added to the two in [`validate_operand_semantics`] and
+/// the two on BETWEEN's bounds in [`validate_static`]. Returns the raw
+/// reason; callers add the `Invalid <X>Expression:` prefix.
+///
+/// - A comparison, `begins_with`, `contains` or `attribute_type` whose
+///   operands are the same document path once its `#names` are resolved: the
+///   first operand must be distinct from the rest.
+/// - `<`, `<=`, `>`, `>=` or BETWEEN given a value with no order: a BOOL, a
+///   NULL, a set, a list or a map. Dynoxide used to run these, failing a
+///   write's condition and returning nothing from a read.
 /// - `attribute_type` given a type name DynamoDB doesn't have.
 ///
-/// Every rule but the ones for `contains` and `begins_with`'s value was
-/// captured on DynamoDB in eu-west-2, 2026-11-29.
-pub fn validate_operand_semantics(
+/// What was captured on DynamoDB (eu-west-2, 2026-11-29), each as the only
+/// fault in its request:
+///
+/// - the distinct-operand rule for `=` and `begins_with` on a DeleteItem
+///   condition and for `<>`, `>`, `begins_with` and `attribute_type` on a Scan
+///   filter, with a top-level attribute, a nested one (`[info, label]`) and
+///   ones given through `#names`;
+/// - the operand type for the four ordering comparisons with a BOOL, a NULL,
+///   a set, a list and a map on PutItem and on a Scan filter, with a BOOL or
+///   a NULL on a Query filter, and for `>` with a BOOL on UpdateItem,
+///   DeleteItem and each TransactWriteItems action; for BETWEEN, with two
+///   BOOL bounds on PutItem and with set bounds on a Scan filter;
+/// - the type name on DeleteItem, a Query filter and a ConditionCheck.
+///
+/// Everything else here follows from those without a capture of its own: each
+/// rule on the operations it wasn't captured on, the distinct-operand rule
+/// for the other comparisons, for `contains` under two spellings of one path
+/// and for a path that ends in a list index (rendered `[l, [0]]`), and
+/// BETWEEN with a bound of any other unordered type.
+///
+/// An operation runs this once, at the point where it is about to evaluate
+/// the caller's condition or filter, and whether or not there is an item to
+/// evaluate it against. Every other refusal it can make of the request has
+/// been made by then: a missing table, a key that doesn't fit the schema, a
+/// bad starting key. Where a request has one of these faults and another
+/// fault besides, nothing captured says which DynamoDB reports, so the other
+/// fault, which Dynoxide already reported, still is. For the same reason
+/// every older rule is checked across the whole expression before any of
+/// these, and BETWEEN's bounds of two types are reported as that, not as an
+/// unordered type.
+pub fn validate_operand_rules(
     expr: &ConditionExpr,
     names: &Option<HashMap<String, String>>,
     values: &Option<HashMap<String, AttributeValue>>,
@@ -1264,8 +1322,16 @@ pub fn validate_operand_semantics(
             }
             Ok(())
         }
+        ConditionExpr::Between { operand, lo, hi } => {
+            for value in [operand, lo, hi].into_iter().filter_map(value_of) {
+                if !has_an_order(value) {
+                    return Err(incorrect_operand_type("BETWEEN", value));
+                }
+            }
+            Ok(())
+        }
         ConditionExpr::Contains(first, rest) => {
-            if first == rest || same_path(first, rest, names) {
+            if same_path(first, rest, names) {
                 return Err(not_distinct("contains", first, names));
             }
             Ok(())
@@ -1273,11 +1339,6 @@ pub fn validate_operand_semantics(
         ConditionExpr::BeginsWith(first, prefix) => {
             if same_path(first, prefix, names) {
                 return Err(not_distinct("begins_with", first, names));
-            }
-            if let Some(value) = value_of(prefix)
-                && !matches!(value, AttributeValue::S(_) | AttributeValue::B(_))
-            {
-                return Err(incorrect_operand_type("begins_with", value));
             }
             Ok(())
         }
@@ -1296,8 +1357,7 @@ pub fn validate_operand_semantics(
             }
             Ok(())
         }
-        ConditionExpr::Between { .. }
-        | ConditionExpr::In { .. }
+        ConditionExpr::In { .. }
         | ConditionExpr::AttributeExists(_)
         | ConditionExpr::AttributeNotExists(_)
         | ConditionExpr::And(..)
@@ -1383,23 +1443,24 @@ fn render_operand_name(op: &Operand, names: &Option<HashMap<String, String>>) ->
 
 /// Statically validate a condition expression against ExpressionAttributeValues.
 ///
-/// Checks BETWEEN operands for:
-/// - A type with an order: a BOOL, a NULL, a set, a list or a map is refused
-///   as an incorrect operand type, ahead of the two checks on the bounds
+/// Checks BETWEEN bounds for:
 /// - Same data type (lower and upper bound must have the same type)
 /// - Correct ordering (lower bound must not be greater than upper bound)
 ///
 /// This validation happens before table lookup, matching DynamoDB behaviour.
 /// Returns the raw reason; callers add the `Invalid <X>Expression:` prefix, so
 /// a FilterExpression on Query or Scan names itself rather than a
-/// ConditionExpression (captured on DynamoDB in eu-west-2,
-/// 2026-11-29).
+/// ConditionExpression (both rules were captured on a Scan filter on DynamoDB
+/// in eu-west-2, 2026-11-29: binary bounds the wrong way round, and a number
+/// with a string).
+///
+/// A bound of a type with no order is [`validate_operand_rules`]'s to refuse.
 pub fn validate_static(
     expr: &ConditionExpr,
     values: &Option<HashMap<String, AttributeValue>>,
 ) -> Result<(), String> {
     try_each_term(expr, |term| match term {
-        ConditionExpr::Between { operand, lo, hi } => {
+        ConditionExpr::Between { operand: _, lo, hi } => {
             let Some(vals) = values else {
                 return Ok(());
             };
@@ -1407,11 +1468,6 @@ pub fn validate_static(
                 Operand::ValueRef(name) => vals.get(name.as_str()),
                 Operand::Path(_) | Operand::Size(_) => None,
             };
-            for value in [operand, lo, hi].into_iter().filter_map(value_of) {
-                if !has_an_order(value) {
-                    return Err(incorrect_operand_type("BETWEEN", value));
-                }
-            }
             // The bounds are compared only when both are values.
             if let (Some(lo_v), Some(hi_v)) = (value_of(lo), value_of(hi)) {
                 // Check same data type

@@ -1975,6 +1975,27 @@ pub(crate) fn validate_read_expressions(
     Ok(projection)
 }
 
+/// The checks a Query or Scan makes on the operands of the caller's own
+/// FilterExpression: BETWEEN's bounds, then the operand rules added with
+/// them. A read makes them once, at the point where it is about to run the
+/// filter over the items, and makes them whether or not there are any.
+///
+/// Both are newer than every check a read makes ahead of that point, the
+/// table's existence, the index and the starting key among them. DynamoDB was
+/// asked about each of these faults alone, so nothing says which it reports
+/// when a request has another fault besides, and the one a read already
+/// reported is still the one it reports.
+pub(crate) fn validate_filter_operands(
+    filter: &crate::expressions::condition::ConditionExpr,
+    names: &Option<HashMap<String, String>>,
+    values: &Option<HashMap<String, AttributeValue>>,
+) -> Result<()> {
+    use crate::expressions::condition;
+    condition::validate_static(filter, values)
+        .and_then(|()| condition::validate_operand_rules(filter, names, values))
+        .map_err(|e| DynoxideError::ValidationException(format!("Invalid FilterExpression: {e}")))
+}
+
 /// The request's own `ExpressionAttributeNames` and `ExpressionAttributeValues`,
 /// which a legacy condition's generated placeholders are merged into and so
 /// must never share a key with.

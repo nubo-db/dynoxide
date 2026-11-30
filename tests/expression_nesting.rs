@@ -115,7 +115,7 @@ fn with_values(mut body: Value, expr: &str) -> Value {
 }
 
 /// The routes that take a condition and evaluate it against the item.
-const CONDITION_ROUTES: [&str; 8] = [
+const CONDITION_ROUTES: [&str; 9] = [
     "Scan FilterExpression",
     "Query FilterExpression",
     "PutItem ConditionExpression",
@@ -124,6 +124,14 @@ const CONDITION_ROUTES: [&str; 8] = [
     "TransactWriteItems ConditionCheck",
     "TransactWriteItems Put",
     "TransactWriteItems Update",
+    "TransactWriteItems Delete",
+];
+
+/// The two routes that delete. Each adds a guard to the condition it is
+/// given, so that the item is still there for the route after it.
+const DELETE_ROUTES: [&str; 2] = [
+    "DeleteItem ConditionExpression",
+    "TransactWriteItems Delete",
 ];
 
 fn run_condition(db: &Database, route: &str, expr: &str) -> Outcome {
@@ -228,6 +236,18 @@ fn run_condition(db: &Database, route: &str, expr: &str) -> Outcome {
                 Err(e) => refused(e),
             }
         }
+        "TransactWriteItems Delete" => {
+            // Guarded as the DeleteItem route is.
+            let guarded = format!("{expr} AND attribute_not_exists(pk)");
+            let action = with_values(
+                json!({"TableName": "Tbl", "Key": key, "ConditionExpression": guarded}),
+                expr,
+            );
+            match request(json!({"TransactItems": [{"Delete": action}]})) {
+                Ok(r) => outcome(db.transact_write_items(r), |_| true),
+                Err(e) => refused(e),
+            }
+        }
         other => panic!("no such route: {other}"),
     }
 }
@@ -282,10 +302,11 @@ fn conditions_of(operators: usize) -> Vec<(&'static str, String, bool)> {
     ]
 }
 
-/// 300 operators is the most DynamoDB documents for an expression. That an
-/// expression of exactly 300 runs is from the documentation: the capture
-/// (eu-west-2, 2026-11-29) is of a Scan filter of 150 comparisons joined by
-/// AND, which is 299, running, and of one clause more, 301, being refused.
+/// 300 operators is the most DynamoDB documents for an expression, and the
+/// most each route here takes. That an expression of exactly 300 runs is from
+/// the documentation, not a capture: the capture (eu-west-2, 2026-11-29) is
+/// of a Scan filter of 150 comparisons joined by AND, which is 299, running,
+/// and of one clause more, 301, being refused.
 #[test]
 fn a_condition_of_300_operators_runs_however_it_nests() {
     let checked = on_a_small_stack(|| {
@@ -294,9 +315,9 @@ fn a_condition_of_300_operators_runs_however_it_nests() {
         for route in CONDITION_ROUTES {
             for (shape, expr, holds) in conditions_of(MAX_OPERATORS) {
                 assert!(expr.len() <= 4096, "{shape} is {} bytes", expr.len());
-                // The delete is guarded by a condition that never holds, which
+                // A delete is guarded by a condition that never holds, which
                 // costs it two more operators than this test is about.
-                if route == "DeleteItem ConditionExpression" {
+                if DELETE_ROUTES.contains(&route) {
                     continue;
                 }
                 let expected = if holds {
@@ -312,28 +333,30 @@ fn a_condition_of_300_operators_runs_however_it_nests() {
                 checked += 1;
             }
         }
-        // The delete route's guard is an AND and a function, two operators,
-        // so 298 here make exactly 300 and 299 make 301.
-        for (shape, expr, _) in conditions_of(MAX_OPERATORS - 2) {
-            assert_eq!(
-                run_condition(&db, "DeleteItem ConditionExpression", &expr),
-                Outcome::DidNotHold,
-                "DeleteItem ConditionExpression: {shape}"
-            );
-            checked += 1;
-        }
-        for (shape, expr, _) in conditions_of(MAX_OPERATORS - 1) {
-            match run_condition(&db, "DeleteItem ConditionExpression", &expr) {
-                Outcome::Refused(message) => assert!(
-                    message.ends_with(TOO_MANY_OPERATORS),
-                    "DeleteItem ConditionExpression: {shape}: {message}"
-                ),
-                other => panic!("DeleteItem ConditionExpression: {shape}: {other:?}"),
+        // A delete route's guard is an AND and a function, two operators, so
+        // 298 here make exactly 300 and 299 make 301.
+        for route in DELETE_ROUTES {
+            for (shape, expr, _) in conditions_of(MAX_OPERATORS - 2) {
+                assert_eq!(
+                    run_condition(&db, route, &expr),
+                    Outcome::DidNotHold,
+                    "{route}: {shape}"
+                );
+                checked += 1;
+            }
+            for (shape, expr, _) in conditions_of(MAX_OPERATORS - 1) {
+                match run_condition(&db, route, &expr) {
+                    Outcome::Refused(message) => assert!(
+                        message.ends_with(TOO_MANY_OPERATORS),
+                        "{route}: {shape}: {message}"
+                    ),
+                    other => panic!("{route}: {shape}: {other:?}"),
+                }
             }
         }
         checked
     });
-    assert_eq!(checked, 8 * 5);
+    assert_eq!(checked, 9 * 5);
 }
 
 /// One operator past the limit is refused with the count, on every route and
@@ -363,7 +386,7 @@ fn a_condition_of_more_than_300_operators_is_refused_however_it_nests() {
             ));
             for (shape, expr, _) in shapes {
                 assert!(expr.len() <= 4096, "{shape} is {} bytes", expr.len());
-                if route == "DeleteItem ConditionExpression" && expr.len() > 4060 {
+                if DELETE_ROUTES.contains(&route) && expr.len() > 4060 {
                     // The guard this route adds would take it past 4,096 bytes.
                     continue;
                 }
@@ -379,7 +402,7 @@ fn a_condition_of_more_than_300_operators_is_refused_however_it_nests() {
         }
         checked
     });
-    assert_eq!(checked, 8 * 8 - 3);
+    assert_eq!(checked, 9 * 8 - 2 * 3);
 }
 
 /// Text that opens more than it closes is a syntax error at its end, whatever
@@ -422,7 +445,7 @@ fn text_that_never_closes_is_a_syntax_error_at_any_length() {
         for route in CONDITION_ROUTES {
             for (expr, at) in &shapes {
                 assert!(expr.len() <= 4096);
-                if route == "DeleteItem ConditionExpression" {
+                if DELETE_ROUTES.contains(&route) {
                     // Its guard changes what follows the text.
                     continue;
                 }

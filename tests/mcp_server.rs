@@ -652,6 +652,38 @@ fn all_old_reaches_the_batch_and_transaction_tools_as_over_http() {
         json!([{"Code": "None"}, failed])
     );
 
+    // An `EXISTS(SELECT ...)` whose condition is false carries no item even
+    // with `ALL_OLD`, where the UPDATE above carries one for the same item
+    // (captured eu-west-2 and us-east-1, 2026-10-10).
+    let resp = call_tool(
+        &mut child,
+        6,
+        "execute_transaction_partiql",
+        json!({"transact_statements": [
+            {
+                "Statement": r#"EXISTS(SELECT * FROM "Guarded" WHERE pk = 'a' AND v = 9)"#,
+                "ReturnValuesOnConditionCheckFailure": "ALL_OLD"
+            },
+            {"Statement": r#"INSERT INTO "Guarded" VALUE {'pk': 'd'}"#}
+        ]}),
+    );
+    assert_eq!(
+        tool_error(&resp),
+        (
+            "TransactionCanceledException".to_string(),
+            "Transaction cancelled, please refer cancellation reasons for specific reasons \
+             [ConditionalCheckFailed, None]"
+                .to_string()
+        )
+    );
+    assert_eq!(
+        tool_content(&resp)["cancellation_reasons"],
+        json!([
+            {"Code": "ConditionalCheckFailed", "Message": "The conditional request failed"},
+            {"Code": "None"}
+        ])
+    );
+
     drop(child.stdin.take());
     let _ = child.wait();
 }

@@ -5,10 +5,11 @@
 //! that exists hands back the whole item: on that statement's cancellation
 //! reason, on a batch member's `Error`, or on `ExecuteStatement`'s
 //! `ConditionalCheckFailedException`. Nothing comes back for `NONE`, for a
-//! missing item, for a duplicate INSERT, or for a statement without a
-//! condition. A transaction lists every statement that failed, and a DELETE
-//! with a condition on an item that isn't there fails only when something
-//! else cancels the transaction.
+//! missing item, for a duplicate INSERT, for a statement without a condition,
+//! or for an `EXISTS(SELECT ...)` whose condition is false, which carries no
+//! item whatever the mode. A transaction lists every statement that failed,
+//! and a DELETE with a condition on an item that isn't there fails only when
+//! something else cancels the transaction.
 //!
 //! Every expected answer was captured against DynamoDB in eu-west-2 and
 //! us-east-1 on 10 October 2026, the two regions identical; the case labels
@@ -340,6 +341,25 @@ async fn reads_and_statements_without_a_condition_accept_the_mode() {
     assert_eq!(
         cancelled(&url, vec![plain, update_fails("t2", None)]).await,
         vec![none(), failed(None)]
+    );
+}
+
+#[tokio::test]
+async fn a_failed_exists_carries_no_item_whatever_the_mode() {
+    // R16 with `ALL_OLD`, R16b with the mode left out. The item is there and
+    // its `v` is 2, so the check is false on an item it could have returned.
+    let url = seeded().await;
+    let exists = "EXISTS(SELECT * FROM T WHERE pk = 't2' AND v = 99)";
+    for mode in [Some(ALL_OLD), None] {
+        assert_eq!(
+            cancelled(&url, vec![stmt(exists, mode), update_ok("t3")]).await,
+            vec![failed(None), none()],
+            "{mode:?}"
+        );
+    }
+    assert_eq!(
+        get(&url, "t3").await,
+        Some(json!({"pk": {"S": "t3"}, "v": {"N": "3"}}))
     );
 }
 

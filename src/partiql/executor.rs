@@ -2128,7 +2128,6 @@ pub(crate) async fn execute_written_page<S: StorageBackend>(
                 where_clause.as_ref(),
                 parameters,
                 resolved,
-                old_on_condition_failure,
             )
             .await?;
             Ok(StatementPage {
@@ -4455,17 +4454,23 @@ async fn execute_delete<S: StorageBackend>(
 /// Run an `EXISTS(SELECT ...)`: read the one item its key names and hold it
 /// to the WHERE clause. It fails as a condition does when the item does not
 /// meet the clause (run on DynamoDB in eu-west-2, 2026-11-29) and, taken from
-/// what the statement asks, when there is no such item. It writes nothing, so
-/// it leaves no index entry and no stream record, and is charged as a
-/// TransactWriteItems ConditionCheck is, on the item it read; DynamoDB's
-/// charge for one is not captured.
+/// what the statement asks, when there is no such item.
+///
+/// The failure never carries the item, whatever
+/// `ReturnValuesOnConditionCheckFailure` the statement asks for: with
+/// `ALL_OLD` and the item there, DynamoDB's reason held a code and a message
+/// and no `Item` (captured eu-west-2 and us-east-1, 2026-10-10). So the mode
+/// is not passed in.
+///
+/// It writes nothing, so it leaves no index entry and no stream record, and
+/// is charged as a TransactWriteItems ConditionCheck is, on the item it read;
+/// DynamoDB's charge for one is not captured.
 async fn execute_exists<S: StorageBackend>(
     storage: &S,
     table_name: &str,
     where_clause: Option<&WhereClause>,
     parameters: &[AttributeValue],
     resolved: Option<&ResolvedTable>,
-    old_on_condition_failure: bool,
 ) -> Result<WriteCapacity> {
     let owned;
     let resolved = match resolved {
@@ -4478,22 +4483,22 @@ async fn execute_exists<S: StorageBackend>(
     let wc = where_clause
         .ok_or_else(|| DynoxideError::ValidationException(EXISTS_NOT_ONE_ITEM.to_string()))?;
     let (pk_str, sk_str) = single_item_key(wc, &resolved.key_schema, parameters)?;
-    let failed = |item: Option<Item>| {
+    let failed = || {
         DynoxideError::ConditionalCheckFailedException(
             "The conditional request failed".to_string(),
-            item,
+            None,
         )
     };
     let Some(json) = storage
         .get_item(resolved.meta.data_table(), &pk_str, &sk_str)
         .await?
     else {
-        return Err(failed(None));
+        return Err(failed());
     };
     let existing: Item = serde_json::from_str(&json)
         .map_err(|e| DynoxideError::InternalServerError(format!("Bad item JSON: {e}")))?;
     if !matches_where(&existing, where_clause, parameters) {
-        return Err(failed(old_on_condition_failure.then_some(existing)));
+        return Err(failed());
     }
     Ok(WriteCapacity::condition_check(
         table_name,

@@ -1452,6 +1452,37 @@ fn an_exists_statement_lets_the_transaction_commit_or_cancels_it() {
     assert_eq!(target_v(&db), "1");
 }
 
+/// A failed `EXISTS(SELECT ...)` carries no item on its reason, even when it
+/// asks for `ALL_OLD` and the item it read is there (captured eu-west-2 and
+/// us-east-1, 2026-10-10, on a table keyed on a partition key alone).
+#[test]
+fn a_failed_exists_statement_returns_no_item_with_all_old() {
+    let db = exists_fixture();
+    let mut check = with_parameters(EXISTS_CHECK, &["sentinel", "s1", "no"]);
+    check.return_values_on_condition_check_failure = Some("ALL_OLD".to_string());
+    let err = transaction(
+        &db,
+        vec![
+            check,
+            with_parameters(TARGET_UPDATE, &["2", "target", "s1"]),
+        ],
+    )
+    .unwrap_err();
+    let DynoxideError::TransactionCanceledException(message, reasons) = err else {
+        panic!("expected TransactionCanceledException, got {err:?}");
+    };
+    assert_eq!(message, CHECK_FAILED);
+    assert_eq!(reasons.len(), 2);
+    assert_eq!(reasons[0].code, "ConditionalCheckFailed");
+    assert_eq!(
+        reasons[0].message.as_deref(),
+        Some("The conditional request failed")
+    );
+    assert!(reasons[0].item.is_none(), "{:?}", reasons[0].item);
+    assert_eq!(reasons[1].code, "None");
+    assert_eq!(target_v(&db), "0");
+}
+
 /// An `EXISTS(SELECT ...)` naming the key and nothing more is refused, with
 /// the statement's index, and nothing beside it is written (captured
 /// eu-west-2, us-east-1, eu-west-1 and us-west-2, October 2026, on a table

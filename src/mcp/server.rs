@@ -3401,9 +3401,8 @@ mod tool_operation_tests {
     ];
 
     /// The tools whose operation reads values on the older layer.
-    const ON_THE_OLDER_LAYER: [&str; 5] = [
+    const ON_THE_OLDER_LAYER: [&str; 4] = [
         "batch_write_item",
-        "transact_get_items",
         "execute_partiql",
         "batch_execute_partiql",
         "execute_transaction_partiql",
@@ -3427,7 +3426,7 @@ mod tool_operation_tests {
     }
 
     #[test]
-    fn the_batch_transaction_and_partiql_tools_read_on_the_older_layer() {
+    fn the_batch_write_and_partiql_tools_read_on_the_older_layer() {
         use crate::validation::ValueLayer;
         for (tool, _) in OPERATIONS {
             let layer = tool_operation(tool).map(ValueLayer::for_operation);

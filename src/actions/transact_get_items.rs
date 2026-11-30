@@ -268,17 +268,26 @@ pub async fn execute<S: StorageBackend>(
         crate::value_nesting::check_key(&transact_item.get.key)?;
     }
 
-    // So does a key set that is empty or repeats a member, in the older
-    // layer's words (us-east-1, eu-west-1 and us-west-2, 2026-10-09;
-    // eu-west-2 uses the current layer's).
+    // So does a key number DynamoDB can't store, and a key set that is empty
+    // or repeats a member, in the current layer's words and bare, as GetItem
+    // gives them (31 of 33 regions on 2026-11-13, and eu-west-2 on
+    // 2026-11-29; us-east-1, eu-west-1 and us-west-2 were on the older layer
+    // on 2026-10-09).
+    let layer = crate::validation::ValueLayer::Current;
     for transact_item in &request.transact_items {
         let key = &transact_item.get.key;
         let mut names: Vec<&String> = key.keys().collect();
         names.sort();
         for name in names {
-            if let Some(message) =
-                crate::validation::find_set_error(&key[name], crate::validation::ValueLayer::Older)
-            {
+            let numbers: &[String] = match &key[name] {
+                AttributeValue::N(n) => std::slice::from_ref(n),
+                AttributeValue::NS(set) => set,
+                _ => &[],
+            };
+            for number in numbers {
+                layer.check_number(number)?;
+            }
+            if let Some(message) = crate::validation::find_set_error(&key[name], layer) {
                 return Err(DynoxideError::ValidationException(message));
             }
         }

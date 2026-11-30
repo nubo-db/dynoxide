@@ -1555,13 +1555,14 @@ fn validate_key_attr_value(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ValueLayer {
     /// PutItem, UpdateItem and DeleteItem (inside the envelope), and GetItem,
-    /// BatchGetItem, Query, Scan and TransactWriteItems (bare). Numbers by the
-    /// stored-number rule, an empty one ending `: `; duplicates quoted, in the
-    /// order described at [`duplicate_set_message`]; expression values with no
+    /// BatchGetItem, Query, Scan, TransactWriteItems and TransactGetItems
+    /// (bare). Numbers by the stored-number rule, an empty one ending `: `;
+    /// duplicates quoted, in the order described at
+    /// [`duplicate_set_message`]; expression values with no
     /// `ExpressionAttributeValues contains invalid value` wrapper.
     Current,
-    /// BatchWriteItem, TransactGetItems and the PartiQL operations. Numbers as
-    /// Java's `BigDecimal` reads them, an empty one with no colon; duplicates
+    /// BatchWriteItem and the PartiQL operations. Numbers as Java's
+    /// `BigDecimal` reads them, an empty one with no colon; duplicates
     /// unquoted, as sent.
     Older,
 }
@@ -1575,7 +1576,9 @@ impl ValueLayer {
     /// eu-west-1 and us-west-2) still read them on the older one and named a
     /// refused expression value's key; on 11 November 2026 eu-west-2,
     /// us-east-1, eu-west-1 and us-west-2 all answered bare, by the
-    /// stored-number rule.
+    /// stored-number rule. TransactGetItems reads its keys on the current
+    /// layer too: 31 of 33 regions did on 2026-11-13, and eu-west-2 on
+    /// 2026-11-29.
     #[cfg(any(
         feature = "http-server",
         feature = "mcp-server",
@@ -1585,7 +1588,6 @@ impl ValueLayer {
     pub(crate) fn for_operation(operation: &str) -> Self {
         match operation {
             "BatchWriteItem"
-            | "TransactGetItems"
             | "ExecuteStatement"
             | "BatchExecuteStatement"
             | "ExecuteTransaction" => Self::Older,

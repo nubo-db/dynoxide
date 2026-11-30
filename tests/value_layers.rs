@@ -4,16 +4,18 @@
 //!
 //! The current layer (PutItem, UpdateItem and DeleteItem inside the
 //! `1 validation error detected: ` envelope; GetItem, BatchGetItem, Query,
-//! Scan and TransactWriteItems bare) reads numbers by the stored-number rule,
-//! ends an empty one with `: `, quotes duplicated members in a particular
-//! order and never wraps an expression value. The older layer (BatchWriteItem,
-//! TransactGetItems and PartiQL) reads numbers as Java's `BigDecimal` does and
+//! Scan, TransactWriteItems and TransactGetItems bare) reads numbers by the
+//! stored-number rule, ends an empty one with `: `, quotes duplicated members
+//! in a particular order and never wraps an expression value. The older layer
+//! (BatchWriteItem and PartiQL) reads numbers as Java's `BigDecimal` does and
 //! prints members as sent. Captured in eu-west-2, us-east-1, eu-west-1 and
 //! us-west-2, 2026-10-09; where the regions split (eu-west-2 ran the current
 //! layer on the transactions), Dynoxide follows the majority. Scan was one of
 //! those until 20 October 2026, when 19 of 33 regions read its values on the
 //! current layer, and TransactWriteItems' numbers until 11 November 2026, when
-//! all four regions read them, and its sets, on the current layer. A request
+//! all four regions read them, and its sets, on the current layer.
+//! TransactGetItems followed: 31 of 33 regions read its keys on the current
+//! layer on 13 November 2026, and eu-west-2 still did on 29 November. A request
 //! that holds a null where a value belongs is read on the older layer, a
 //! transaction's expression values named by key (see
 //! tests/null_attribute_values.rs).
@@ -312,7 +314,9 @@ async fn scan_values_use_the_current_words_with_no_wrapper() {
 /// TransactWriteItems refuses a repeated set member in any action before it
 /// runs one, in the current layer's words with no wrapper on an expression
 /// value (captured eu-west-2, us-east-1, eu-west-1 and us-west-2, 2026-11-11,
-/// eighth round rows 3 to 6). TransactGetItems is still on the older layer.
+/// eighth round rows 3 to 6). TransactGetItems does the same for its keys
+/// (31 of 33 regions on 2026-11-13, and eu-west-2 on 2026-11-29; it was on
+/// the older layer in three of four regions on 2026-10-09).
 #[tokio::test]
 async fn transactions_check_every_actions_sets_up_front() {
     let url = start().await;
@@ -346,7 +350,10 @@ async fn transactions_check_every_actions_sets_up_front() {
             "Key": {"pk": {"NS": ["2", "1", "2"]}}}}]}),
     )
     .await;
-    assert_eq!(get, "Input collection contains duplicates");
+    assert_eq!(
+        get,
+        format!("{INVALID}Input collection contains duplicates.")
+    );
     // Nothing was written by the good action.
     let (_, item) = send(
         &url,
@@ -355,6 +362,79 @@ async fn transactions_check_every_actions_sets_up_front() {
     )
     .await;
     assert!(item.get("Item").is_none(), "{item}");
+}
+
+/// TransactGetItems reads a key's number by the stored-number rule and
+/// answers bare, with no cancellation reasons, as GetItem does (31 of 33
+/// regions on 2026-11-13; eu-west-2 on 2026-11-29).
+#[tokio::test]
+async fn transact_get_items_refuses_a_keys_number_in_the_current_words() {
+    let url = start().await;
+    for (text, message) in [
+        (
+            "abc",
+            "The parameter cannot be converted to a numeric value: abc",
+        ),
+        ("", "The parameter cannot be converted to a numeric value: "),
+        ("1e126", OVERFLOW),
+        ("1e2147483647", OVERFLOW),
+    ] {
+        let (status, resp) = send(
+            &url,
+            "TransactGetItems",
+            json!({"TransactItems": [{"Get": {"TableName": "Vlt", "Key": {"pk": n(text)}}}]}),
+        )
+        .await;
+        assert_eq!(status, 400, "{text:?}: {resp}");
+        assert_eq!(resp["message"], message, "{text:?}");
+        assert!(resp.get("CancellationReasons").is_none(), "{resp}");
+    }
+}
+
+/// And a key's repeated set member in the current layer's words, in a later
+/// Get as in the first (31 of 33 regions on 2026-11-13; eu-west-2 on
+/// 2026-11-29, where `{"SS": ["f", "f"]}` in a second Get gave the quoted
+/// form).
+#[tokio::test]
+async fn transact_get_items_refuses_a_keys_duplicates_in_the_current_words() {
+    let url = start().await;
+    for (set, message) in [
+        (
+            json!({"SS": ["b", "a", "b"]}),
+            format!(r#"{INVALID}Input collection ["a", "b", "b"] contains duplicates."#),
+        ),
+        (
+            json!({"BS": ["/w==", "AA==", "AA=="]}),
+            format!(
+                r#"{INVALID}Input collection ["AA==","/w==","AA=="]of type BS contains duplicates."#
+            ),
+        ),
+        (
+            json!({"NS": ["2", "1", "2"]}),
+            format!("{INVALID}Input collection contains duplicates."),
+        ),
+    ] {
+        let got = refusal(
+            &url,
+            "TransactGetItems",
+            json!({"TransactItems": [{"Get": {"TableName": "Vlt", "Key": {"pk": set}}}]}),
+        )
+        .await;
+        assert_eq!(got, message);
+    }
+    let second = refusal(
+        &url,
+        "TransactGetItems",
+        json!({"TransactItems": [
+            {"Get": {"TableName": "Vlt", "Key": {"pk": {"S": "a"}}}},
+            {"Get": {"TableName": "Vlt", "Key": {"pk": {"SS": ["f", "f"]}}}}
+        ]}),
+    )
+    .await;
+    assert_eq!(
+        second,
+        format!(r#"{INVALID}Input collection ["f", "f"] contains duplicates."#)
+    );
 }
 
 #[tokio::test]

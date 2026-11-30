@@ -206,9 +206,10 @@ async fn a_tables_key_arn_follows_the_request_unless_the_caller_gave_a_whole_arn
 
 #[tokio::test]
 async fn a_generated_key_stored_by_an_earlier_release_follows_the_request_too() {
-    // Releases up to 1.8.1 stored a generated key as a whole ARN in the fixed
-    // region `dynoxide`, in the same field a caller's key is stored in. A
-    // table holding that form is answered like one created today.
+    // Earlier releases stored a generated key as a whole ARN in the fixed
+    // region `dynoxide`, in the field a caller's key is stored in. Giving
+    // that ARN as the key puts the same value in the store, and a table
+    // holding it is answered like one created today.
     let (url, _db) = start_server().await;
     let stored = "arn:aws:kms:dynoxide:000000000000:key/0f8fad5b-d9cb-469f-a165-70867728950e";
     let [here, there] = key_arns_seen_from_two_regions(&url, "Earlier", Some(stored)).await;

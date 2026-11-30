@@ -8,10 +8,26 @@
 //! did; one that describes a table gives the bare name. A PartiQL statement
 //! takes no ARN.
 //!
-//! The answers here were captured on DynamoDB in eu-west-2 and us-west-2 on
-//! 2026-11-29, against a table keyed on a partition key alone. The HTTP tests
-//! sign for eu-west-2; the typed API has no signature, so its region is
-//! `dynoxide`.
+//! Most of the answers here were captured on DynamoDB in eu-west-2 and
+//! us-west-2 on 2026-11-29, against a table keyed on a partition key alone.
+//! The ones that were not follow a captured one:
+//!
+//! - Another account's ARN was captured refused on GetItem, PutItem and
+//!   DescribeTable; the other operations follow those.
+//! - Every fault in an ARN was sent to GetItem, PutItem and DescribeTable.
+//!   Five (another region, an unknown resource type, an index's ARN, a
+//!   stream's ARN, an empty vendor) were also sent to the other item
+//!   operations, the batch operations, the transactions, UpdateTable and
+//!   DescribeTimeToLive. CreateTable, UpdateTimeToLive and DeleteTable were
+//!   captured taking a sound ARN (DeleteTable also refusing another region's,
+//!   in us-west-2), and SearchVectors was not captured with an ARN at all.
+//! - A batch's `UnprocessedKeys`, `UnprocessedItems` and
+//!   `ItemCollectionMetrics` were only ever captured empty, so nothing shows
+//!   how DynamoDB keys them for a table named by ARN.
+//! - A test marked "Not captured" pins what Dynoxide does today.
+//!
+//! The HTTP tests sign for eu-west-2; the typed API has no signature, so its
+//! region is `dynoxide`.
 
 #![cfg(feature = "http-server")]
 
@@ -356,7 +372,14 @@ async fn an_item_operation_names_the_faulty_part_of_an_arn() {
 
 #[tokio::test]
 async fn a_value_that_does_not_start_arn_is_held_to_the_table_name_rules() {
+    // A guard: these values got these answers before an ARN was taken, and
+    // taking one must not move them. The ARN they are each one edit away
+    // from is taken by the same server.
     let (url, _db) = server_with_orders().await;
+    for (operation, body) in item_requests(ARN) {
+        let (status, answer) = send(&url, operation, &body).await;
+        assert_eq!(status, 200, "{operation}: {answer}");
+    }
 
     for bad in not_arns(ARN) {
         for (operation, body) in item_requests(&bad) {
@@ -796,6 +819,32 @@ async fn a_transaction_takes_the_arn_in_every_action() {
 }
 
 #[tokio::test]
+async fn a_retried_transaction_that_respells_its_table_is_a_different_request() {
+    // Not captured. A ClientRequestToken is checked against the request as
+    // it was sent, so a retry that names the table by its ARN where the
+    // first try gave its name, or the other way round, does not match the
+    // first try. This pins what Dynoxide does today; what DynamoDB does with
+    // such a retry is not known.
+    let (url, _db) = server_with_orders().await;
+
+    for (n, (first, retry)) in [(ARN, TABLE), (TABLE, ARN)].into_iter().enumerate() {
+        let pk = format!("retried-{n}");
+        let transaction = |table: &str| {
+            json!({
+                "TransactItems": [{"Put": {"TableName": table, "Item": item(&pk, "first")}}],
+                "ClientRequestToken": format!("respelled-{n}")
+            })
+        };
+        call(&url, "TransactWriteItems", transaction(first)).await;
+        // The first spelling again is the same request, and is not refused.
+        call(&url, "TransactWriteItems", transaction(first)).await;
+        let (name, _) = refused(&url, "TransactWriteItems", transaction(retry)).await;
+        assert_eq!(name, "IdempotentParameterMismatchException", "{first}");
+        assert_eq!(read(&url, &pk).await, item(&pk, "first"));
+    }
+}
+
+#[tokio::test]
 async fn a_transaction_naming_one_item_by_arn_and_by_name_names_it_twice() {
     let (url, _db) = server_with_orders().await;
 
@@ -1186,132 +1235,304 @@ fn a_request_built_in_code_gets_the_same_refusals() {
     assert!(stored.item.is_none());
 }
 
+/// Run one table operation built in code. `body` names a table plainly, and
+/// `table` is put in its place after the request is built, so nothing but
+/// `execute` checks it. The answer, or the refusal.
+fn run_table_operation(
+    db: &Database,
+    operation: &str,
+    body: Value,
+    table: &str,
+) -> Result<Value, (String, String)> {
+    fn answer<R: serde::Serialize>(result: dynoxide::Result<R>) -> Result<Value, (String, String)> {
+        match result {
+            Ok(answer) => Ok(serde_json::to_value(&answer).unwrap()),
+            Err(error) => Err(refusal::<()>(Err(error))),
+        }
+    }
+    match operation {
+        "DescribeTable" => {
+            let mut built: dynoxide::actions::describe_table::DescribeTableRequest = request(body);
+            built.table_name = table.to_string();
+            answer(db.describe_table(built))
+        }
+        "CreateTable" => {
+            let mut built: dynoxide::actions::create_table::CreateTableRequest = request(body);
+            built.table_name = table.to_string();
+            answer(db.create_table(built))
+        }
+        "UpdateTable" => {
+            let mut built: dynoxide::actions::update_table::UpdateTableRequest = request(body);
+            built.table_name = table.to_string();
+            answer(db.update_table(built))
+        }
+        "DeleteTable" => {
+            let mut built: dynoxide::actions::delete_table::DeleteTableRequest = request(body);
+            built.table_name = table.to_string();
+            answer(db.delete_table(built))
+        }
+        "DescribeTimeToLive" => {
+            let mut built: dynoxide::actions::describe_time_to_live::DescribeTimeToLiveRequest =
+                request(body);
+            built.table_name = table.to_string();
+            answer(db.describe_time_to_live(built))
+        }
+        "UpdateTimeToLive" => {
+            let mut built: dynoxide::actions::update_time_to_live::UpdateTimeToLiveRequest =
+                request(body);
+            built.table_name = table.to_string();
+            answer(db.update_time_to_live(built))
+        }
+        other => panic!("{other}"),
+    }
+}
+
 #[test]
 fn the_table_operations_built_in_code_take_the_arn() {
     let db = database_with_orders();
 
-    let mut describe: dynoxide::actions::describe_table::DescribeTableRequest =
-        request(json!({"TableName": TABLE}));
-    describe.table_name = LOCAL_ARN.to_string();
-    let described = serde_json::to_value(db.describe_table(describe).unwrap()).unwrap();
+    let described =
+        run_table_operation(&db, "DescribeTable", json!({"TableName": TABLE}), LOCAL_ARN).unwrap();
     assert_eq!(described["Table"]["TableName"], TABLE);
     assert_eq!(described["Table"]["TableArn"], LOCAL_ARN);
 
     let carts = with_segment(LOCAL_ARN, 5, "table/Carts");
-    let mut create: dynoxide::actions::create_table::CreateTableRequest =
-        request(orders_table("Carts"));
-    create.table_name = carts.clone();
-    let created = serde_json::to_value(db.create_table(create).unwrap()).unwrap();
+    let created = run_table_operation(&db, "CreateTable", orders_table("Other"), &carts).unwrap();
     assert_eq!(created["TableDescription"]["TableName"], "Carts");
+    assert_eq!(created["TableDescription"]["TableArn"], carts);
 
-    db.update_time_to_live(request(json!({
-        "TableName": carts,
-        "TimeToLiveSpecification": {"Enabled": true, "AttributeName": "ttl"}
-    })))
+    let updated = run_table_operation(
+        &db,
+        "UpdateTable",
+        json!({
+            "TableName": "Other",
+            "StreamSpecification": {"StreamEnabled": true, "StreamViewType": "KEYS_ONLY"}
+        }),
+        &carts,
+    )
     .unwrap();
-    let mut ttl: dynoxide::actions::describe_time_to_live::DescribeTimeToLiveRequest =
-        request(json!({"TableName": "Carts"}));
-    ttl.table_name = carts.clone();
-    let ttl = serde_json::to_value(db.describe_time_to_live(ttl).unwrap()).unwrap();
+    assert_eq!(updated["TableDescription"]["TableName"], "Carts");
+    assert_eq!(
+        updated["TableDescription"]["StreamSpecification"]["StreamEnabled"],
+        true
+    );
+
+    run_table_operation(
+        &db,
+        "UpdateTimeToLive",
+        json!({
+            "TableName": "Other",
+            "TimeToLiveSpecification": {"Enabled": true, "AttributeName": "ttl"}
+        }),
+        &carts,
+    )
+    .unwrap();
+    let ttl = run_table_operation(
+        &db,
+        "DescribeTimeToLive",
+        json!({"TableName": "Other"}),
+        &carts,
+    )
+    .unwrap();
     assert_eq!(ttl["TimeToLiveDescription"]["AttributeName"], "ttl");
 
-    // A fault in the ARN, worded as the table operations word it.
+    let deleted =
+        run_table_operation(&db, "DeleteTable", json!({"TableName": "Other"}), &carts).unwrap();
+    assert_eq!(deleted["TableDescription"]["TableName"], "Carts");
+    let listed = db.list_tables(request(json!({}))).unwrap();
+    assert_eq!(listed.table_names, vec![TABLE.to_string()]);
+}
+
+#[test]
+fn the_table_operations_built_in_code_get_the_same_refusals() {
+    let db = database_with_orders();
+
+    // Another region's ARN, another account's, and a sound one for no table,
+    // each given to every table operation in place of the name it was built
+    // with.
     let elsewhere = with_segment(LOCAL_ARN, 3, "eu-west-2");
-    let mut describe: dynoxide::actions::describe_table::DescribeTableRequest =
-        request(json!({"TableName": TABLE}));
-    describe.table_name = elsewhere.clone();
+    let other_account = with_segment(LOCAL_ARN, 4, "123456789012");
+    let absent = with_segment(LOCAL_ARN, 5, "table/Absent");
+    for (operation, body) in table_requests(TABLE) {
+        assert_eq!(
+            run_table_operation(&db, operation, body.clone(), &elsewhere),
+            Err(validation(format!(
+                "1 validation error detected: Invalid AWS region in '{elsewhere}'"
+            ))),
+            "{operation}"
+        );
+        assert_eq!(
+            run_table_operation(&db, operation, body.clone(), &other_account),
+            Err((
+                "AccessDeniedException".to_string(),
+                "Access is denied".to_string()
+            )),
+            "{operation}"
+        );
+        if operation != "CreateTable" {
+            assert_eq!(
+                run_table_operation(&db, operation, body, &absent),
+                Err((
+                    "ResourceNotFoundException".to_string(),
+                    "Requested resource not found: Table: Absent not found".to_string()
+                )),
+                "{operation}"
+            );
+        }
+    }
+
+    // Nothing was created, changed or deleted.
+    let listed = db.list_tables(request(json!({}))).unwrap();
+    assert_eq!(listed.table_names, vec![TABLE.to_string()]);
+    let described =
+        run_table_operation(&db, "DescribeTable", json!({"TableName": TABLE}), TABLE).unwrap();
+    assert_eq!(described["Table"]["TableClassSummary"], Value::Null);
+    let ttl = run_table_operation(
+        &db,
+        "DescribeTimeToLive",
+        json!({"TableName": TABLE}),
+        TABLE,
+    )
+    .unwrap();
+    assert_eq!(ttl["TimeToLiveDescription"]["TimeToLiveStatus"], "DISABLED");
+}
+
+#[test]
+fn a_vector_search_built_in_code_takes_the_arn() {
+    let db = Database::memory().unwrap();
+    let mut table = orders_table(TABLE);
+    table["VectorIndexes"] = json!([{
+        "IndexName": "cosine",
+        "VectorAttribute": {"AttributeName": "embedding"},
+        "Dimensions": 3,
+        "DistanceFunction": "COSINE",
+        "Projection": {"ProjectionType": "ALL"}
+    }]);
+    db.create_table(request(table)).unwrap();
+    for (pk, vector) in [("a", ["1", "0", "0"]), ("b", ["0", "1", "0"])] {
+        db.put_item(request(json!({"TableName": TABLE, "Item": {
+            "pk": {"S": pk},
+            "embedding": {"L": vector.map(|n| json!({"N": n})).to_vec()}
+        }})))
+        .unwrap();
+    }
+
+    // The request is a plain struct, so the ARN in it meets `execute` and
+    // nothing else.
+    let search = |table: &str| dynoxide::actions::search_vectors::SearchVectorsRequest {
+        table_name: table.to_string(),
+        index_name: "cosine".to_string(),
+        search_vector: request(json!([{"N": "1"}, {"N": "0"}, {"N": "0"}])),
+        top_k: 10,
+        ..Default::default()
+    };
+    let found = |table: &str| serde_json::to_value(db.search_vectors(search(table)).unwrap());
+    let by_name = found(TABLE).unwrap();
+    assert_eq!(by_name["SearchResults"].as_array().unwrap().len(), 2);
+    assert_eq!(found(LOCAL_ARN).unwrap(), by_name);
+
+    // DynamoDB's answers to these are not captured for this operation. A
+    // faulty ARN gets the item operations' wording, bare, as this operation
+    // reports a malformed table name.
     assert_eq!(
-        refusal(db.describe_table(describe)),
+        refusal(db.search_vectors(search(ARN))),
         validation(format!(
-            "1 validation error detected: Invalid AWS region in '{elsewhere}'"
+            "Value '{ARN}' at 'tableName' failed to satisfy constraint: Invalid AWS region"
         )),
     );
-    let mut create: dynoxide::actions::create_table::CreateTableRequest =
-        request(orders_table("Elsewhere"));
-    create.table_name = elsewhere.clone();
     assert_eq!(
-        refusal(db.create_table(create)),
-        validation(format!(
-            "1 validation error detected: Invalid AWS region in '{elsewhere}'"
-        )),
-    );
-    let mut ttl: dynoxide::actions::update_time_to_live::UpdateTimeToLiveRequest = request(json!({
-        "TableName": TABLE,
-        "TimeToLiveSpecification": {"Enabled": true, "AttributeName": "ttl"}
-    }));
-    ttl.table_name = with_segment(LOCAL_ARN, 4, "123456789012");
-    assert_eq!(
-        refusal(db.update_time_to_live(ttl)),
+        refusal(db.search_vectors(search(&with_segment(LOCAL_ARN, 4, "123456789012")))),
         (
             "AccessDeniedException".to_string(),
-            "Access is denied".to_string()
+            "The caller is not authorized to access the specified resource.".to_string()
         ),
     );
+    assert_eq!(
+        refusal(db.search_vectors(search(&with_segment(LOCAL_ARN, 5, "table/Absent")))),
+        (
+            "ResourceNotFoundException".to_string(),
+            "Requested resource not found".to_string()
+        ),
+    );
+}
 
-    let mut delete: dynoxide::actions::delete_table::DeleteTableRequest =
-        request(json!({"TableName": "Carts"}));
-    delete.table_name = carts;
-    let deleted = serde_json::to_value(db.delete_table(delete).unwrap()).unwrap();
-    assert_eq!(deleted["TableDescription"]["TableName"], "Carts");
+/// Name the one table `by_table` is keyed by as `table`, after the request
+/// holding the map is built.
+fn rekeyed<V>(
+    mut by_table: std::collections::HashMap<String, V>,
+    table: &str,
+) -> std::collections::HashMap<String, V> {
+    assert_eq!(by_table.len(), 1);
+    let (_, entry) = by_table.drain().next().unwrap();
+    std::collections::HashMap::from([(table.to_string(), entry)])
 }
 
 #[test]
 fn batches_and_transactions_built_in_code_take_the_arn() {
+    use dynoxide::actions::{
+        batch_get_item, batch_write_item, transact_get_items, transact_write_items,
+    };
     let db = database_with_orders();
 
-    let written = serde_json::to_value(
-        db.batch_write_item(request(json!({
-            "RequestItems": {LOCAL_ARN: [{"PutRequest": {"Item": item("one", "1")}}]},
+    // Each request is built naming the table plainly, and the ARN is put in
+    // afterwards, so nothing but `execute` reads it.
+    let batch_write = |pk: &str, table: &str| {
+        let mut built: batch_write_item::BatchWriteItemRequest = request(json!({
+            "RequestItems": {TABLE: [{"PutRequest": {"Item": item(pk, "1")}}]},
             "ReturnConsumedCapacity": "TOTAL"
-        })))
-        .unwrap(),
-    )
-    .unwrap();
+        }));
+        built.request_items = rekeyed(built.request_items, table);
+        built
+    };
+    let batch_get = |table: &str| {
+        let mut built: batch_get_item::BatchGetItemRequest =
+            request(json!({"RequestItems": {TABLE: {"Keys": [key("one")]}}}));
+        built.request_items = rekeyed(built.request_items, table);
+        built
+    };
+    let transact_write = |pk: &str, table: &str| {
+        let mut built: transact_write_items::TransactWriteItemsRequest = request(json!({
+            "TransactItems": [{"Put": {"TableName": TABLE, "Item": item(pk, "2")}}],
+            "ReturnConsumedCapacity": "TOTAL"
+        }));
+        built.transact_items[0].put.as_mut().unwrap().table_name = table.to_string();
+        built
+    };
+    let transact_get = |table: &str| {
+        let mut built: transact_get_items::TransactGetItemsRequest = request(json!({
+            "TransactItems": [{"Get": {"TableName": TABLE, "Key": key("two")}}],
+            "ReturnConsumedCapacity": "TOTAL"
+        }));
+        built.transact_items[0].get.table_name = table.to_string();
+        built
+    };
+
+    let written =
+        serde_json::to_value(db.batch_write_item(batch_write("one", LOCAL_ARN)).unwrap()).unwrap();
     assert_eq!(written["ConsumedCapacity"][0]["TableName"], LOCAL_ARN);
 
-    let got = serde_json::to_value(
-        db.batch_get_item(request(json!({
-            "RequestItems": {LOCAL_ARN: {"Keys": [key("one")]}}
-        })))
-        .unwrap(),
-    )
-    .unwrap();
+    let got = serde_json::to_value(db.batch_get_item(batch_get(LOCAL_ARN)).unwrap()).unwrap();
     assert_eq!(got["Responses"], json!({LOCAL_ARN: [item("one", "1")]}));
 
-    let (_, message) = refusal(db.batch_get_item(request(json!({
-        "RequestItems": {ARN: {"Keys": [key("one")]}}
-    }))));
+    let (_, message) = refusal(db.batch_get_item(batch_get(ARN)));
     assert!(message.ends_with(BATCH_ARN_KEY), "{message}");
-    let (_, message) = refusal(db.batch_write_item(request(json!({
-        "RequestItems": {ARN: [{"PutRequest": {"Item": item("never", "1")}}]}
-    }))));
+    let (_, message) = refusal(db.batch_write_item(batch_write("never", ARN)));
     assert!(message.ends_with(BATCH_ARN_KEY), "{message}");
 
     let transacted = serde_json::to_value(
-        db.transact_write_items(request(json!({
-            "TransactItems": [{"Put": {"TableName": LOCAL_ARN, "Item": item("two", "2")}}],
-            "ReturnConsumedCapacity": "TOTAL"
-        })))
-        .unwrap(),
+        db.transact_write_items(transact_write("two", LOCAL_ARN))
+            .unwrap(),
     )
     .unwrap();
     assert_eq!(transacted["ConsumedCapacity"][0]["TableName"], LOCAL_ARN);
 
-    let read = serde_json::to_value(
-        db.transact_get_items(request(json!({
-            "TransactItems": [{"Get": {"TableName": LOCAL_ARN, "Key": key("two")}}],
-            "ReturnConsumedCapacity": "TOTAL"
-        })))
-        .unwrap(),
-    )
-    .unwrap();
+    let read =
+        serde_json::to_value(db.transact_get_items(transact_get(LOCAL_ARN)).unwrap()).unwrap();
     assert_eq!(read["Responses"], json!([{"Item": item("two", "2")}]));
     assert_eq!(read["ConsumedCapacity"][0]["TableName"], LOCAL_ARN);
 
     assert_eq!(
-        refusal(db.transact_write_items(request(json!({
-            "TransactItems": [{"Put": {"TableName": ARN, "Item": item("never", "1")}}]
-        })))),
+        refusal(db.transact_write_items(transact_write("never", ARN))),
         validation(format!(
             "1 validation error detected: Value '{ARN}' at \
              'transactItems.1.member.put.tableName' failed to satisfy constraint: \
@@ -1319,9 +1540,7 @@ fn batches_and_transactions_built_in_code_take_the_arn() {
         )),
     );
     assert_eq!(
-        refusal(db.transact_get_items(request(json!({
-            "TransactItems": [{"Get": {"TableName": ARN, "Key": key("two")}}]
-        })))),
+        refusal(db.transact_get_items(transact_get(ARN))),
         validation(format!(
             "1 validation error detected: Value '{ARN}' at \
              'transactItems.1.member.get.tableName' failed to satisfy constraint: \
@@ -1329,6 +1548,34 @@ fn batches_and_transactions_built_in_code_take_the_arn() {
         )),
     );
 
+    // Another account's ARN is refused by each of the four.
+    let other_account = with_segment(LOCAL_ARN, 4, "123456789012");
+    let denied = (
+        "AccessDeniedException".to_string(),
+        "The caller is not authorized to access the specified resource.".to_string(),
+    );
+    assert_eq!(
+        refusal(db.batch_get_item(batch_get(&other_account))),
+        denied
+    );
+    assert_eq!(
+        refusal(db.batch_write_item(batch_write("never", &other_account))),
+        denied
+    );
+    assert_eq!(
+        refusal(db.transact_get_items(transact_get(&other_account))),
+        denied
+    );
+    assert_eq!(
+        refusal(db.transact_write_items(transact_write("never", &other_account))),
+        denied
+    );
+    let stored = db
+        .get_item(request(json!({"TableName": TABLE, "Key": key("never")})))
+        .unwrap();
+    assert!(stored.item.is_none());
+
+    // A statement is a string, so there is nothing to build around.
     assert_eq!(
         refusal(db.execute_statement(request(json!({
             "Statement": format!("SELECT * FROM \"{LOCAL_ARN}\" WHERE pk = 'one'")

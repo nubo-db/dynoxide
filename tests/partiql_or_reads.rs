@@ -102,6 +102,26 @@ fn positive_or_pairs_naming_the_sort_key_run_however_many_there_are() {
             .unwrap_or_else(|e| panic!("{count} pairs: {e}"));
         assert_eq!(page.items.unwrap(), Vec::new(), "{count} pairs");
     }
+
+    // Nine pairs one row passes: the whole clause still filters what the
+    // partition holds. Not captured.
+    let pairs = (1..=9)
+        .map(|n| format!("(sk = 'row-{n}' OR x = 1)"))
+        .collect::<Vec<_>>()
+        .join(" AND ");
+    let page = db
+        .execute_statement(ExecuteStatementRequest {
+            statement: format!("SELECT sk FROM \"OrReads\" WHERE pk = 'k' AND {pairs}"),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(
+        page.items.unwrap(),
+        vec![std::collections::HashMap::from([(
+            "sk".to_string(),
+            dynoxide::types::AttributeValue::S("row-1".to_string())
+        )])]
+    );
 }
 
 #[test]

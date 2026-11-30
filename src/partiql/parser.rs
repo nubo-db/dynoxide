@@ -4353,7 +4353,9 @@ pub(crate) fn to_dnf(tree: &ConditionTree) -> Result<Groups, String> {
 /// For a clause too wide to flatten whose answer one of its early groups
 /// decides. `None` when no group visited answers: the tree ran out, or
 /// `MAX_OR_GROUPS` of them were visited, which is as many as a flattened
-/// clause may have.
+/// clause may have. The arms taken are capped too, at `MAX_OR_SLOTS`, far
+/// more than that many groups need, so a search through paths that end at an
+/// alternation with no arms, and so make no group, ends as well.
 pub(crate) fn find_in_dnf<T>(
     tree: &ConditionTree,
     mut visit: impl FnMut(&[Arc<WhereCondition>]) -> Option<T>,
@@ -4371,6 +4373,7 @@ pub(crate) fn find_in_dnf<T>(
     let mut group: Vec<Arc<WhereCondition>> = Vec::new();
     let mut choices: Vec<Choice> = Vec::new();
     let mut visited = 0usize;
+    let mut taken = 0usize;
     loop {
         let mut whole = true;
         while let Some(term) = todo.pop() {
@@ -4402,6 +4405,10 @@ pub(crate) fn find_in_dnf<T>(
         loop {
             let choice = choices.last_mut()?;
             if let Some(arm) = choice.arms.get(choice.next) {
+                taken += 1;
+                if taken > MAX_OR_SLOTS {
+                    return None;
+                }
                 choice.next += 1;
                 group.truncate(choice.held);
                 todo = choice.todo.clone();
@@ -6771,6 +6778,17 @@ mod tests {
                 .collect::<Vec<_>>()
         );
         assert_eq!(count, 3);
+    }
+
+    /// A path that ends at an alternation with no arms makes no group, so the
+    /// cap on groups never stops a search through paths that all end at one.
+    /// The cap on arms taken does.
+    #[test]
+    fn a_search_that_reaches_no_group_still_ends() {
+        let pair = || ConditionTree::Or(vec![leaf("a"), leaf("b")]);
+        let mut terms = vec![pair(); 40];
+        terms.push(ConditionTree::Or(Vec::new()));
+        assert!(visited(&ConditionTree::And(terms)).is_empty());
     }
 
     /// An alternation's arms are each held to the per-product slot budget, and

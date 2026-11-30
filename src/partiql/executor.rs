@@ -2639,7 +2639,7 @@ async fn evaluate_window<S: StorageBackend>(
                     }
                 }
             }
-            // An ordered read keeps the plan it had.
+            // An ordered read is read as it was.
             if order.is_none() && typed_key(&value, read_pk, read_pk_type).is_err() {
                 Some(None)
             } else {
@@ -3683,10 +3683,10 @@ fn translate_sk_conditions(
 ///
 /// In each of those the partition key is pinned beside the OR, joined to it
 /// by AND. Pinned only inside the branches it is not a key condition beside
-/// the filter, and the filter is not refused: `(pk = 'P' AND lsk = 1 AND x =
-/// 1) OR (pk = 'P' AND lsk = 3 AND y = 2)` runs on a local index that does
-/// not carry `x`, which reads as absent (run on DynamoDB in eu-west-2,
-/// 2026-11-29).
+/// the filter, and the filter is not refused:
+/// `(pk = 'P' AND lsk = 1 AND x = 1) OR (pk = 'P' AND lsk = 3 AND y = 2)`
+/// runs on a local index that does not carry `x`, which reads as absent (run
+/// on DynamoDB in eu-west-2, 2026-11-29).
 fn keys_index(
     where_clause: Option<&WhereClause>,
     pk_name: &str,

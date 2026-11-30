@@ -105,6 +105,37 @@ fn a_larger_table_costs_more_than_the_least_a_whole_table_read_costs() {
     assert_eq!(empty_read_units(&db, &clause, false), consistent / 2.0);
 }
 
+/// Under a `Limit` the statement is paged as a scan is: each page reads that
+/// many rows, finds nothing, and hands back a token until the table is done.
+/// Not captured; it follows from the read being a scan.
+#[test]
+fn under_a_limit_the_read_is_paged_to_the_end_of_the_table_and_finds_nothing() {
+    let db = db(on_demand(), 3, 0);
+    let mut token = None;
+    let mut pages = 0;
+    loop {
+        let page = db
+            .execute_statement(ExecuteStatementRequest {
+                statement: format!(
+                    "SELECT * FROM \"Unkeyable\" WHERE pk = true AND {}",
+                    RANGES[0]
+                ),
+                limit: Some(1),
+                next_token: token,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(page.items.unwrap_or_default(), Vec::new());
+        pages += 1;
+        assert!(pages <= 4, "the walk did not end");
+        token = page.next_token;
+        if token.is_none() {
+            break;
+        }
+    }
+    assert!(pages >= 3, "{pages} pages for three rows");
+}
+
 /// A provisioned table is spread over `ceil(RCU / 3000 + WCU / 1000)`
 /// partitions, each costing at least half a unit to read (captured for Scan
 /// in eu-west-2 and us-east-1, 6 November 2026). This statement was not run

@@ -178,6 +178,10 @@ fn test_create_table_missing_key_in_definitions() {
             attribute_name: "pk".to_string(),
             attribute_type: ScalarAttributeType::S,
         }],
+        // On demand, so the key schema is the request's only fault: with no
+        // billing mode and no throughput the missing throughput is reported
+        // ahead of it.
+        billing_mode: Some("PAY_PER_REQUEST".to_string()),
         ..Default::default()
     };
 

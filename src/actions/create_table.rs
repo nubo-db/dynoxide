@@ -133,15 +133,18 @@ pub async fn execute<S: StorageBackend>(
         )));
     }
 
+    // A table class DynamoDB doesn't have gets a sentence of its own rather
+    // than the enum fault, with the value left out (eu-west-2, 29 November
+    // 2026).
     if let Some(ref tc) = request.table_class
         && tc != "STANDARD"
         && tc != "STANDARD_INFREQUENT_ACCESS"
     {
-        return Err(DynoxideError::ValidationException(format!(
-            "1 validation error detected: Value '{tc}' at 'tableClass' failed to satisfy \
-                 constraint: Member must satisfy enum value set: \
-                 [STANDARD, STANDARD_INFREQUENT_ACCESS]"
-        )));
+        return Err(DynoxideError::ValidationException(
+            "Invalid table-class parameter provided. Please try again with a valid \
+             table-class value: [STANDARD, STANDARD_INFREQUENT_ACCESS]."
+                .to_string(),
+        ));
     }
 
     // OnDemandThroughput is only valid alongside PAY_PER_REQUEST billing, and
@@ -469,7 +472,8 @@ fn ve(msg: String) -> DynoxideError {
 /// The validation order matches DynamoDB's actual behaviour (as verified by the Dynalite
 /// conformance suite):
 ///
-/// 1. Table name (missing, length, pattern)
+/// 1. Table name (missing, length, pattern), then the lengths of the key
+///    schema's and the attribute definitions' names
 /// 2. BillingMode + ProvisionedThroughput consistency
 /// 3. ProvisionedThroughput out-of-bounds
 /// 4. Missing ProvisionedThroughput (default PROVISIONED billing)
@@ -516,6 +520,28 @@ fn validate_typed_request(request: &CreateTableRequest) -> Result<()> {
         )));
     }
 
+    // Attribute names over the length limit, as the body is checked when it
+    // is read: the key schema's, then the definitions'.
+    let key_names = (request.key_schema.iter().enumerate()).filter_map(|(i, key)| {
+        attribute_name_length_error(&key.attribute_name, &format!("keySchema.{}", i + 1))
+    });
+    let defined_names =
+        (request.attribute_definitions.iter().enumerate()).filter_map(|(i, definition)| {
+            attribute_name_length_error(
+                &definition.attribute_name,
+                &format!("attributeDefinitions.{}", i + 1),
+            )
+        });
+    let name_errors: Vec<String> = key_names.chain(defined_names).take(10).collect();
+    if !name_errors.is_empty() {
+        return Err(DynoxideError::ValidationException(format!(
+            "{} validation error{} detected: {}",
+            name_errors.len(),
+            if name_errors.len() == 1 { "" } else { "s" },
+            name_errors.join("; ")
+        )));
+    }
+
     // BillingMode + ProvisionedThroughput consistency
     let billing_mode_str = request.billing_mode.as_deref().unwrap_or("PROVISIONED");
     if billing_mode_str == "PAY_PER_REQUEST" && request.provisioned_throughput.is_some() {
@@ -549,17 +575,33 @@ fn validate_typed_request(request: &CreateTableRequest) -> Result<()> {
     // For the programmatic API, when BillingMode is not specified we default to
     // PAY_PER_REQUEST for convenience. The HTTP/JSON path (validate_raw_and_build)
     // applies the stricter DynamoDB default of PROVISIONED.
-    if request.billing_mode.is_some()
-        && billing_mode_str == "PROVISIONED"
-        && request.provisioned_throughput.is_none()
-    {
-        return Err(DynoxideError::ValidationException(
+    let throughput_missing = || {
+        DynoxideError::ValidationException(
             "One or more parameter values were invalid: ReadCapacityUnits and \
              WriteCapacityUnits must both be specified when BillingMode is PROVISIONED"
                 .to_string(),
-        ));
+        )
+    };
+    let no_throughput =
+        billing_mode_str == "PROVISIONED" && request.provisioned_throughput.is_none();
+    if request.billing_mode.is_some() && no_throughput {
+        return Err(throughput_missing());
     }
 
+    // A request with no BillingMode is PROVISIONED to DynamoDB, which refuses
+    // it for its missing throughput before it looks at the key schema
+    // (eu-west-2, 29 November 2026). Dynoxide takes such a request when the
+    // rest of it is in order, so the missing throughput is reported only when
+    // a later check refuses the request: the refusal is then DynamoDB's.
+    match validate_keys_and_indexes(request) {
+        Err(_) if no_throughput => Err(throughput_missing()),
+        result => result,
+    }
+}
+
+/// The checks of [`validate_typed_request`] that follow the throughput's:
+/// steps 5 to 12 of its list.
+fn validate_keys_and_indexes(request: &CreateTableRequest) -> Result<()> {
     // Key attribute definition checks (before key schema structure)
     validate_key_attrs_in_defs(&request.key_schema, &request.attribute_definitions).map_err(ve)?;
 
@@ -979,6 +1021,24 @@ fn validate_raw_and_build(raw: RawRequest) -> std::result::Result<CreateTableReq
 
 // ---- Multi-field constraint error collectors ----
 
+/// The longest name an attribute of the table's key schema, or one of its
+/// attribute definitions, can have.
+const MAX_ATTRIBUTE_NAME_LENGTH: usize = 255;
+
+/// The fault for the attribute name of the list member at `member`, such as
+/// `keySchema.1`, when it is over the limit. A 256-character key attribute is
+/// listed once for the key schema and once for its definition (eu-west-2,
+/// 29 November 2026). The length is counted as the table name's is, which no
+/// capture settles for a name outside ASCII.
+fn attribute_name_length_error(name: &str, member: &str) -> Option<String> {
+    (crate::validation::length_in_utf16_units(name) > MAX_ATTRIBUTE_NAME_LENGTH).then(|| {
+        format!(
+            "Value '{name}' at '{member}.member.attributeName' failed to satisfy constraint: \
+             Member must have length less than or equal to {MAX_ATTRIBUTE_NAME_LENGTH}"
+        )
+    })
+}
+
 fn collect_pt_errors(pt_val: &Option<serde_json::Value>, errors: &mut Vec<String>) {
     if let Some(v) = pt_val
         && let Some(obj) = v.as_object()
@@ -1032,6 +1092,11 @@ fn collect_ks_elem_errors(elem: &serde_json::Value, idx: usize, errors: &mut Vec
             || obj.get("AttributeName") == Some(&serde_json::Value::Null)
         {
             errors.push(format!("Value null at 'keySchema.{}.member.attributeName' failed to satisfy constraint: Member must not be null", idx));
+        } else if let Some(name) = obj.get("AttributeName").and_then(|v| v.as_str()) {
+            errors.extend(attribute_name_length_error(
+                name,
+                &format!("keySchema.{idx}"),
+            ));
         }
         let kt = obj.get("KeyType");
         if kt.is_none() || kt == Some(&serde_json::Value::Null) {
@@ -1079,6 +1144,12 @@ fn collect_ad_errors(ad_val: &Option<serde_json::Value>, errors: &mut Vec<String
                             || obj.get("AttributeName") == Some(&serde_json::Value::Null)
                         {
                             errors.push(format!("Value null at 'attributeDefinitions.{}.member.attributeName' failed to satisfy constraint: Member must not be null", i + 1));
+                        } else if let Some(name) = obj.get("AttributeName").and_then(|v| v.as_str())
+                        {
+                            errors.extend(attribute_name_length_error(
+                                name,
+                                &format!("attributeDefinitions.{}", i + 1),
+                            ));
                         }
                         let at = obj.get("AttributeType");
                         if at.is_none() || at == Some(&serde_json::Value::Null) {

@@ -69,6 +69,7 @@ fn test_create_table_with_more_than_5_lsis_fails() {
     let db = Database::memory().unwrap();
     let req: serde_json::Value = serde_json::json!({
         "TableName": "TooManyLSI",
+        "BillingMode": "PAY_PER_REQUEST",
         "KeySchema": [
             {"AttributeName": "pk", "KeyType": "HASH"},
             {"AttributeName": "sk", "KeyType": "RANGE"}
@@ -103,6 +104,7 @@ fn test_create_table_lsi_pk_must_match_table_pk() {
     let db = Database::memory().unwrap();
     let req: serde_json::Value = serde_json::json!({
         "TableName": "BadLSI",
+        "BillingMode": "PAY_PER_REQUEST",
         "KeySchema": [
             {"AttributeName": "pk", "KeyType": "HASH"},
             {"AttributeName": "sk", "KeyType": "RANGE"}
@@ -548,6 +550,7 @@ fn test_create_table_duplicate_index_names_rejected() {
     let db = Database::memory().unwrap();
     let req: serde_json::Value = serde_json::json!({
         "TableName": "DupIdx",
+        "BillingMode": "PAY_PER_REQUEST",
         "KeySchema": [
             {"AttributeName": "pk", "KeyType": "HASH"},
             {"AttributeName": "sk", "KeyType": "RANGE"}

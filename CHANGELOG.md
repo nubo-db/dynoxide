@@ -1394,6 +1394,16 @@ The crate moves to `dynoxide-rs` 5.0.0: see Breaking (Rust API).
   'timeToLiveSpecification.attributeName' failed to satisfy constraint: Member
   must have length less than or equal to 255` and leaves time to live as it
   was, as eu-west-2 answered on 29 November 2026. A name of 255 is accepted.
+- **CreateTable refuses a key attribute name longer than 255 characters.** It
+  used to create the table. A 256-character name is now listed once for the
+  key schema and once for its definition: `2 validation errors detected: Value
+  '<name>' at 'keySchema.1.member.attributeName' failed to satisfy constraint:
+  Member must have length less than or equal to 255; Value '<name>' at
+  'attributeDefinitions.1.member.attributeName' failed to satisfy constraint:
+  Member must have length less than or equal to 255`, as eu-west-2 answered on
+  29 November 2026. A name of 255 is accepted. The names in an index's key
+  schema aren't checked on their own account, because that wasn't captured,
+  but an index key has to be defined, and its definition is checked.
 
 ### Changed
 
@@ -1819,6 +1829,20 @@ The next crate release is `dynoxide-rs` 5.0.0.
   different AttributeName: current AttributeName is <attribute>`, as eu-west-2
   did on 29 November 2026. It is still a `ValidationException`, and time to
   live stays on the first attribute.
+- **CreateTable's answers to an unknown table class and to missing throughput
+  match DynamoDB's.** Both as eu-west-2 answered on 29 November 2026:
+  - A `TableClass` DynamoDB doesn't have answers `Invalid table-class
+    parameter provided. Please try again with a valid table-class value:
+    [STANDARD, STANDARD_INFREQUENT_ACCESS].` It used to answer with the `1
+    validation error detected` message for an enum, which UpdateTable still
+    gives: DynamoDB's answer there wasn't captured.
+  - A request with no `BillingMode` and no `ProvisionedThroughput` that also
+    has a fault in its key schema or indexes answers `One or more parameter
+    values were invalid: ReadCapacityUnits and WriteCapacityUnits must both be
+    specified when BillingMode is PROVISIONED`. It used to report the later
+    fault, such as `Invalid KeySchema: Some index key attribute have no
+    definition`. Dynoxide still creates the table when the missing throughput
+    is the request's only fault, which DynamoDB refuses.
 - **An `EXISTS(SELECT ...)` statement works in ExecuteTransaction.** Every one
   was refused with `EXISTS can only be used in ExecuteTransaction write
   requests.` A statement such as `EXISTS(SELECT * FROM "t" WHERE pk = ? AND sk

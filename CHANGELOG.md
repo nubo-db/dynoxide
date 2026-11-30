@@ -572,7 +572,7 @@ The crate moves to `dynoxide-rs` 5.0.0: see Breaking (Rust API).
   the table, as `Select: ALL_ATTRIBUTES` already did, and the reads are
   charged to the `Table` arm of `ConsumedCapacity`. Naming only what the index
   holds still reads the index alone. `AttributesToGet` does the same without a
-  capture of its own. A Scan of a local secondary index is left as it was.
+  capture of its own.
 - **Each item a local secondary index Query reads from the table is charged
   rounded up to 4 KB on its own.** The items' bytes used to be added up and
   rounded once. Items of 1,024, 5,120 and 9,216 bytes now cost the table
@@ -580,6 +580,30 @@ The crate moves to `dynoxide-rs` 5.0.0: see Breaking (Rust API).
   and 3 on a read that isn't strongly consistent. The index arm is unchanged:
   its entries are still added up and rounded once. Captured in eu-west-2 and
   us-west-2 on 2026-11-29.
+- **A Scan of a local secondary index reads what the index doesn't hold from
+  the table.** A `ProjectionExpression` or `AttributesToGet` naming an
+  attribute the index doesn't hold used to return each item without it, and
+  `Select: ALL_ATTRIBUTES` used to return only what the index holds. Each item
+  is now read from the table, as on a Query. None of this was captured on
+  DynamoDB for a Scan. It follows the API reference, which says under `Select`
+  that a Query or Scan of a local secondary index fetches such attributes from
+  the table, and the Query capture above for what the fetch costs:
+  - Each item read is charged to the `Table` arm of `ConsumedCapacity`,
+    rounded up to 4 KB on its own, and the entries are added up and rounded
+    once on the index's arm. Every entry the Scan walks is fetched and
+    charged, whatever a filter goes on to keep.
+  - A filter still reads the index entry, so one on an attribute the index
+    doesn't hold matches nothing whatever the Scan projects. A Query differs:
+    see the filter entry above.
+  - A page is cut at 1 MB on the bytes of the items read from the table.
+    Eight items of 300,000 bytes come back four to a page, where their
+    entries fit on one.
+  - An unkeyed PartiQL `SELECT` from the index already returned these items
+    and reported this capacity, and the two now agree.
+
+  A Scan that reads the index alone is charged as it was: its entries are
+  reported as a `Table` figure with no `LocalSecondaryIndexes` arm, where a
+  Query reports them on the index's arm. That has not been captured either.
 
 ### Changed
 

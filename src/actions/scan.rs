@@ -687,10 +687,15 @@ async fn execute_by_name<S: StorageBackend>(
     }
 
     // A ProjectionExpression naming an attribute a global index does not hold
-    // is refused (captured eu-west-2, 2026-11-29), and so is AttributesToGet,
-    // by extension from Query, where both were captured. A filter naming one
-    // is accepted and matches nothing, where a Query refuses it. A Scan of a
-    // local index was not captured and is answered from its entries as before.
+    // is refused (captured eu-west-2, 2026-11-29). So is AttributesToGet, which
+    // was captured on a Query the same day and not on a Scan. A filter naming
+    // one is accepted and matches nothing, where a Query refuses it.
+    //
+    // The refusal sits beside the Select ALL_ATTRIBUTES one above, which was
+    // captured ahead of the starting key's checks, so a request with an
+    // unheld projection and a malformed or wrongly typed ExclusiveStartKey is
+    // answered for the projection. Where this refusal itself falls among the
+    // checks was not captured.
     if let Some(ref index_name) = request.index_name
         && !is_lsi
         && (projection_expr.is_some() || request.attributes_to_get.is_some())
@@ -712,6 +717,45 @@ async fn execute_by_name<S: StorageBackend>(
             }
         }
     }
+
+    // A local index asked for more than it holds reads each item from the
+    // table: under Select ALL_ATTRIBUTES when it does not project everything,
+    // and when a ProjectionExpression or AttributesToGet names an attribute it
+    // does not hold. Not captured for Scan. DynamoDB's API reference says it
+    // under `Select` ("If you query or scan a local secondary index ... If any
+    // of the requested attributes are not projected into the local secondary
+    // index, DynamoDB fetches each of these attributes from the parent
+    // table"), and a Query was captured doing it (eu-west-2, 2026-11-29). A
+    // Scan used to answer these from the entry alone.
+    let select_all = request.select.as_deref() == Some("ALL_ATTRIBUTES");
+    let fetch_from_base_table = match request.index_name {
+        Some(ref index_name)
+            if is_lsi
+                && (select_all
+                    || projection_expr.is_some()
+                    || request.attributes_to_get.is_some()) =>
+        {
+            let named = helpers::named_attributes(
+                projection_expr.as_ref(),
+                request.attributes_to_get.as_ref(),
+                &request.expression_attribute_names,
+            );
+            super::lsi::parse_lsi_defs(&meta)?
+                .iter()
+                .find(|lsi| lsi.index_name == *index_name)
+                .is_some_and(|lsi| {
+                    (select_all && lsi.projection_type != crate::types::ProjectionType::ALL)
+                        || !lsi
+                            .unprojected(
+                                &named,
+                                &table_key_schema.partition_key,
+                                table_key_schema.sort_key.as_deref(),
+                            )
+                            .is_empty()
+                })
+        }
+        _ => false,
+    };
 
     // ---- Validate ExclusiveStartKey structure against key schema ----
     // Stage 1+2: count check + index key type check
@@ -921,6 +965,16 @@ async fn execute_by_name<S: StorageBackend>(
     let vector_defs = super::vector_index::parse_vector_defs(&meta)?;
     let mut billed_cumulative_size = 0usize;
 
+    // A local index Scan that fetches from the table is charged on two arms.
+    // Each item fetched costs the table its own bytes rounded up to 4KB, at
+    // the request's consistency, which is the rule captured for a Query
+    // (eu-west-2, 2026-11-29). The entries are added up and rounded once on
+    // the index's arm. Neither figure was captured for a Scan. An unkeyed
+    // PartiQL read of the index is charged the same way.
+    let consistent = request.consistent_read.unwrap_or(false);
+    let mut base_table_units = 0f64;
+    let mut index_cumulative_size = 0usize;
+
     for (_pk, _sk, item_json) in &rows {
         // The page ends on the item that took the data read to 1MB, as
         // DynamoDB's does (captured eu-west-2 and us-west-2, 2026-11-29; the
@@ -937,14 +991,57 @@ async fn execute_by_name<S: StorageBackend>(
 
         scanned_count += 1;
 
+        // The item behind a local index entry, for a Scan asked for more than
+        // the entry holds. Every entry walked is fetched and charged, whatever
+        // the filter goes on to keep. An entry whose item is gone answers for
+        // itself.
+        let fetched: Option<Item> = if fetch_from_base_table {
+            index_cumulative_size += crate::types::item_size(&item);
+            let base_pk = item
+                .get(&table_key_schema.partition_key)
+                .and_then(|v| v.to_key_string())
+                .unwrap_or_default();
+            let base_sk = table_key_schema
+                .sort_key
+                .as_ref()
+                .and_then(|sk_name| item.get(sk_name))
+                .and_then(|v| v.to_key_string())
+                .unwrap_or_default();
+            match storage
+                .get_item(meta.data_table(), &base_pk, &base_sk)
+                .await?
+            {
+                Some(full_json) => {
+                    let full_item: Item = serde_json::from_str(&full_json).map_err(|e| {
+                        DynoxideError::InternalServerError(format!("Bad item JSON in storage: {e}"))
+                    })?;
+                    base_table_units += crate::types::read_capacity_units_with_consistency(
+                        crate::types::billed_item_size(&full_item, &vector_defs),
+                        consistent,
+                    );
+                    Some(full_item)
+                }
+                None => None,
+            }
+        } else {
+            None
+        };
+
         // Sized BEFORE filtering - DynamoDB counts all evaluated data towards
-        // the 1MB page limit, not just items that pass the filter.
-        cumulative_size += crate::types::item_size(&item);
+        // the 1MB page limit, not just items that pass the filter. A fetched
+        // item counts at its own size, as on a Query, so a page of small
+        // entries is cut by the items behind them (not captured).
+        cumulative_size += crate::types::item_size(fetched.as_ref().unwrap_or(&item));
         if request.index_name.is_none() {
             billed_cumulative_size += crate::types::billed_item_size(&item, &vector_defs);
         }
 
-        // Apply filter
+        // Apply filter. It reads the entry even when the item was fetched: the
+        // fetch serves the projection. A filter on an attribute the index
+        // does not hold therefore matches nothing on a Scan whatever it
+        // projects, as captured on a global index, and as an unkeyed PartiQL
+        // read of a local one answers. A Query differs: it refuses the filter,
+        // or reads the fetched item when it fetches.
         if let Some(ref filter) = filter_expr {
             let passes = expressions::condition::evaluate(filter, &item, &loop_tracker)
                 .map_err(DynoxideError::ValidationException)?;
@@ -958,12 +1055,13 @@ async fn execute_by_name<S: StorageBackend>(
 
         // Apply projection -- do NOT auto-include key attributes when the
         // user explicitly specified ProjectionExpression or AttributesToGet.
+        let source = fetched.as_ref().unwrap_or(&item);
         let result_item = if let Some(ref proj) = projection {
             let no_keys: &[String] = &[];
-            expressions::projection::apply(&item, proj, &loop_tracker, no_keys)
+            expressions::projection::apply(source, proj, &loop_tracker, no_keys)
                 .map_err(DynoxideError::ValidationException)?
         } else {
-            item.clone()
+            source.clone()
         };
 
         last_evaluated_item = Some(item);
@@ -1027,7 +1125,6 @@ async fn execute_by_name<S: StorageBackend>(
 
     // Attribute read capacity to the GSI if scanning one
     let is_gsi = is_gsi_scan;
-    let consistent = request.consistent_read.unwrap_or(false);
     let consumed_capacity = if is_gsi {
         let mut gsi_units = std::collections::HashMap::new();
         gsi_units.insert(
@@ -1040,7 +1137,24 @@ async fn execute_by_name<S: StorageBackend>(
             &gsi_units,
             &request.return_consumed_capacity,
         )
+    } else if fetch_from_base_table {
+        let mut lsi_units = std::collections::HashMap::new();
+        lsi_units.insert(
+            request.index_name.clone().unwrap_or_default(),
+            crate::types::read_capacity_units_with_consistency(index_cumulative_size, consistent),
+        );
+        crate::types::consumed_capacity_with_secondary_indexes(
+            &request.table_name,
+            base_table_units,
+            &std::collections::HashMap::new(),
+            &lsi_units,
+            &request.return_consumed_capacity,
+        )
     } else {
+        // A table Scan, and a local index Scan that fetched nothing. The
+        // second reports its entries as a `Table` figure with no index arm,
+        // where a Query reports them on the index's arm. Nothing was captured
+        // for a Scan of a local index, so that is left as it was.
         crate::types::consumed_capacity(
             &request.table_name,
             crate::types::read_capacity_units_with_consistency(

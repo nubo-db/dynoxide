@@ -245,7 +245,7 @@ the ones worth knowing.
 | **LSI projection ALL / KEYS_ONLY / INCLUDE** | Supported |
 | **LSI Query routing** | Supported |
 | **LSI Scan routing** | Supported |
-| **Per-LSI ConsumedCapacity (INDEXES mode)** | Supported |
+| **Per-LSI ConsumedCapacity (INDEXES mode)** | Supported on writes, `Query` and PartiQL reads. A `Scan` reports the index's arm only when it fetches from the table; one that reads the index alone reports a `Table` figure |
 | **Vector index on CreateTable** | Supported |
 | **Vector index add/remove via UpdateTable** | Supported (with backfill) |
 | **Vector index projection ALL / KEYS_ONLY / INCLUDE** | Supported |
@@ -462,7 +462,12 @@ charged on the image it read. A same-token replay is charged against those same
 images at 4KB read granularity.
 
 A PartiQL `SELECT` served from an index is charged against that index's arm with
-the table arm at zero, matching `Query` and `Scan`.
+the table arm at zero, matching `Query` of either kind of index and `Scan` of a
+GSI. A `Scan` of an LSI that reads the index alone does not match: it reports the
+entries it read as a `Table` figure, with no `LocalSecondaryIndexes` arm. What
+DynamoDB reports for that `Scan` has not been captured. A `Scan` of an LSI that
+fetches from the table, because it names an attribute the index does not carry or
+asks for `Select: ALL_ATTRIBUTES`, reports both arms as the PartiQL read does.
 
 One read-side gap remains, and it is not specific to indexes: a PartiQL read with
 no key condition is charged on the rows it returns, where DynamoDB charges a flat
@@ -488,7 +493,7 @@ Supports `SELECT`, `INSERT`, `UPDATE`, `DELETE` with full WHERE clause support:
 - **Transactions:** `ExecuteTransaction` with all-or-nothing semantics. An `EXISTS(SELECT ...)` statement naming one item by its whole key and a further condition is a condition check beside the writes: the transaction is cancelled with `ConditionalCheckFailed` when the item does not meet it, and that reason carries no item whatever `ReturnValuesOnConditionCheckFailure` asks for. One naming the key and nothing more is refused. The rest of what an EXISTS does here has not been captured: an item that isn't there fails the check, a partial key is refused as a key alone is, a read of an index is refused, and the check is charged as a `TransactWriteItems` ConditionCheck is. A cancelled transaction lists a reason for every statement that failed, not only the first. A key of the wrong type on any statement is reported alone, with `None` for every other statement. A `DELETE` with a condition, of an item that isn't there, does nothing when the transaction commits and is reported as a failed condition when it is cancelled. Captured against eu-west-2 and us-east-1
 - **Index qualifier:** `SELECT * FROM "table"."index"` is served from the named GSI or LSI. The read follows the index, so items the index does not hold are absent and a `KEYS_ONLY` or `INCLUDE` projection returns only what it projects. An unknown index name, a path of more than two components, an empty path component and a strongly consistent read of a GSI are each rejected with DynamoDB's own wording. A GSI rejects a projection naming an attribute it does not carry; either kind rejects a filter on one when the read is keyed on the index partition key, and matches nothing when it is not. `INSERT` rejects a qualifier at parse, `UPDATE` and `DELETE` reject it in execution. Captured against eu-west-2
 
-  An index-qualified `SELECT` inside `ExecuteTransaction` is rejected, as it is on DynamoDB. An LSI serves a projection naming an unprojected attribute from the base table, as a Query of one does
+  An index-qualified `SELECT` inside `ExecuteTransaction` is rejected, as it is on DynamoDB. An LSI serves a projection naming an unprojected attribute from the base table, as a Query or a Scan of one does
 
 Parameter placeholders (`?`) supported in all positions including nested list/map values.
 

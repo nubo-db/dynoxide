@@ -672,6 +672,488 @@ fn a_local_index_query_refuses_a_filter_on_an_attribute_it_does_not_hold() {
 }
 
 // ---------------------------------------------------------------------------
+// A Scan of a local secondary index
+// ---------------------------------------------------------------------------
+//
+// None of this was captured for Scan. DynamoDB's API reference says, under
+// `Select`, that a Query or Scan of a local secondary index asked for an
+// attribute the index does not hold fetches it from the table. What the fetch
+// costs the table follows the rule captured for Query: each item rounded up to
+// 4 KB on its own. Dynoxide used to answer these Scans from the entry alone.
+
+/// The sized table with one more item in the sized partition. It has no `lsk`,
+/// so no local index holds it.
+fn scanned() -> Database {
+    let db = sized();
+    let outside = json!({
+        "pk": {"S": "idx"}, "sk": {"S": "9"}, "kept": {"S": "outside"},
+        "payload": {"S": "in no local index"}
+    });
+    db.put_item(request(json!({"TableName": SIZED, "Item": outside})))
+        .unwrap();
+    db
+}
+
+/// A strongly consistent Scan of a local index, with `extra` set on it.
+fn scan_of_local(index: &str, extra: Value) -> Value {
+    with(
+        json!({
+            "TableName": SIZED, "IndexName": index, "ConsistentRead": true,
+            "ReturnConsumedCapacity": "INDEXES"
+        }),
+        extra,
+    )
+}
+
+/// What GetItem returns for the table key in `entry`, with `projection` set
+/// on the request.
+fn got(db: &Database, entry: &Value, projection: &Value) -> Value {
+    let body = with(
+        json!({
+            "TableName": SIZED, "ConsistentRead": true,
+            "Key": {"pk": entry["pk"], "sk": entry["sk"]}
+        }),
+        projection.clone(),
+    );
+    let answer = serde_json::to_value(db.get_item(request(body)).unwrap()).unwrap();
+    match &answer["Item"] {
+        Value::Null => json!({}),
+        item => item.clone(),
+    }
+}
+
+/// The table keys of a local index's entries, in the order a Scan walks them.
+fn entries_of(db: &Database, index: &str) -> Vec<Value> {
+    let keys = scan(
+        db,
+        scan_of_local(index, json!({"ProjectionExpression": "pk, sk"})),
+    );
+    keys["Items"].as_array().unwrap().clone()
+}
+
+/// What a Scan of the four entries of `index` is charged when it fetches each
+/// item: the three sized items and the small one, and the entries themselves.
+fn scan_charged(index: &str, table: f64, entries: f64) -> Value {
+    json!({
+        "TableName": SIZED,
+        "CapacityUnits": table + entries,
+        "Table": {"CapacityUnits": table},
+        "LocalSecondaryIndexes": {index: {"CapacityUnits": entries}}
+    })
+}
+
+#[test]
+fn a_local_index_scan_fetches_what_it_does_not_hold_from_the_table() {
+    let db = scanned();
+    let projections = [
+        (
+            "an attribute alone",
+            json!({"ProjectionExpression": "payload"}),
+        ),
+        (
+            "beside what the index holds",
+            json!({"ProjectionExpression": "sk, kept, dropped"}),
+        ),
+        (
+            "through a placeholder",
+            json!({
+                "ProjectionExpression": "#p, lsk",
+                "ExpressionAttributeNames": {"#p": "payload"}
+            }),
+        ),
+        (
+            "a path inside the attribute",
+            json!({"ProjectionExpression": "kept, dropped.part[0]"}),
+        ),
+        (
+            "an attribute no item has",
+            json!({"ProjectionExpression": "unheld"}),
+        ),
+        (
+            "AttributesToGet",
+            json!({"AttributesToGet": ["payload", "kept"]}),
+        ),
+    ];
+    for index in ["lsi-keys", "lsi-inc"] {
+        let entries = entries_of(&db, index);
+        assert_eq!(entries.len(), 4, "{index}");
+        for (case, projection) in &projections {
+            let scanned = scan(&db, scan_of_local(index, projection.clone()));
+            let expected: Vec<Value> = entries
+                .iter()
+                .map(|entry| got(&db, entry, projection))
+                .collect();
+            assert_eq!(scanned["Items"], Value::from(expected), "{index}: {case}");
+            assert_eq!(
+                (&scanned["Count"], &scanned["ScannedCount"]),
+                (&json!(4), &json!(4)),
+                "{index}: {case}"
+            );
+        }
+
+        // Select ALL_ATTRIBUTES is the whole item.
+        let whole = scan(
+            &db,
+            scan_of_local(index, json!({"Select": "ALL_ATTRIBUTES"})),
+        );
+        let expected: Vec<Value> = entries
+            .iter()
+            .map(|entry| got(&db, entry, &json!({})))
+            .collect();
+        assert_eq!(whole["Items"], Value::from(expected), "{index}");
+        assert!(
+            whole["Items"]
+                .as_array()
+                .unwrap()
+                .contains(&sized_items()[2]),
+            "{index}"
+        );
+    }
+}
+
+#[test]
+fn a_local_index_scan_charges_the_table_for_each_item_it_fetches() {
+    let db = scanned();
+    for (index, request) in [
+        ("lsi-keys", json!({"ProjectionExpression": "payload"})),
+        ("lsi-keys", json!({"AttributesToGet": ["payload"]})),
+        ("lsi-keys", json!({"Select": "ALL_ATTRIBUTES"})),
+        ("lsi-inc", json!({"ProjectionExpression": "kept, dropped"})),
+        ("lsi-inc", json!({"Select": "ALL_ATTRIBUTES"})),
+    ] {
+        // The sized items are 1 + 2 + 3 blocks and the small one is 1, each
+        // rounded up on its own. The four entries are a block between them.
+        let strong = scan(&db, scan_of_local(index, request.clone()));
+        assert_eq!(
+            strong["ConsumedCapacity"],
+            scan_charged(index, 7.0, 1.0),
+            "{index}: {request}"
+        );
+
+        // Half a unit a block when the read is not strongly consistent, on
+        // both arms.
+        let eventual = with(request.clone(), json!({"ConsistentRead": false}));
+        let eventual = scan(&db, scan_of_local(index, eventual));
+        assert_eq!(
+            eventual["ConsumedCapacity"],
+            scan_charged(index, 3.5, 0.5),
+            "{index}: {request}"
+        );
+
+        let total = with(request.clone(), json!({"ReturnConsumedCapacity": "TOTAL"}));
+        let total = scan(&db, scan_of_local(index, total));
+        assert_eq!(
+            total["ConsumedCapacity"],
+            json!({"TableName": SIZED, "CapacityUnits": 8.0}),
+            "{index}: {request}"
+        );
+
+        let none = with(request.clone(), json!({"ReturnConsumedCapacity": "NONE"}));
+        let none = scan(&db, scan_of_local(index, none));
+        assert_eq!(none["ConsumedCapacity"], Value::Null, "{index}: {request}");
+        assert_eq!(none["Items"], strong["Items"], "{index}: {request}");
+    }
+}
+
+#[test]
+fn a_local_index_scan_filters_on_the_entry_and_fetches_for_the_projection() {
+    // The fetch serves the projection. The filter still reads the entry, so
+    // one on an attribute the index does not hold matches nothing, as it does
+    // when nothing is fetched and as it was captured doing on a global index.
+    // An unkeyed PartiQL read of the index answers the same way. A Query
+    // differs: its filter reads the item it fetched.
+    let db = scanned();
+    let on_unheld = scan(
+        &db,
+        scan_of_local(
+            "lsi-inc",
+            json!({
+                "ProjectionExpression": "dropped",
+                "FilterExpression": "dropped = :d",
+                "ExpressionAttributeValues": {":d": {"S": "dropped-value"}}
+            }),
+        ),
+    );
+    assert_eq!(on_unheld["Items"], json!([]));
+    assert_eq!(
+        (&on_unheld["Count"], &on_unheld["ScannedCount"]),
+        (&json!(0), &json!(4))
+    );
+    // Every entry walked is fetched and charged, whatever the filter keeps.
+    assert_eq!(
+        on_unheld["ConsumedCapacity"],
+        scan_charged("lsi-inc", 7.0, 1.0)
+    );
+
+    let on_held = scan(
+        &db,
+        scan_of_local(
+            "lsi-inc",
+            json!({
+                "ProjectionExpression": "dropped",
+                "FilterExpression": "kept = :k",
+                "ExpressionAttributeValues": {":k": {"S": "kept-value"}}
+            }),
+        ),
+    );
+    assert_eq!(
+        on_held["Items"],
+        json!([{"dropped": {"S": "dropped-value"}}])
+    );
+    assert_eq!(
+        (&on_held["Count"], &on_held["ScannedCount"]),
+        (&json!(1), &json!(4))
+    );
+
+    let statement = json!({
+        "Statement": "SELECT dropped FROM \"sized\".\"lsi-inc\" WHERE dropped = 'dropped-value'",
+        "ConsistentRead": true, "ReturnConsumedCapacity": "INDEXES"
+    });
+    let selected = serde_json::to_value(db.execute_statement(request(statement)).unwrap()).unwrap();
+    assert_eq!(selected["Items"], on_unheld["Items"]);
+    assert_eq!(selected["ConsumedCapacity"], on_unheld["ConsumedCapacity"]);
+}
+
+#[test]
+fn a_local_index_scan_returns_what_an_unkeyed_partiql_read_of_it_does() {
+    let db = scanned();
+    for (index, columns) in [
+        ("lsi-keys", "payload"),
+        ("lsi-keys", "sk, payload"),
+        ("lsi-inc", "sk, dropped"),
+    ] {
+        for consistent in [true, false] {
+            let statement = json!({
+                "Statement": format!("SELECT {columns} FROM \"sized\".\"{index}\""),
+                "ConsistentRead": consistent, "ReturnConsumedCapacity": "INDEXES"
+            });
+            let selected =
+                serde_json::to_value(db.execute_statement(request(statement)).unwrap()).unwrap();
+            let scanned = scan(
+                &db,
+                scan_of_local(
+                    index,
+                    json!({"ProjectionExpression": columns, "ConsistentRead": consistent}),
+                ),
+            );
+            assert_eq!(
+                scanned["Items"], selected["Items"],
+                "{index} {columns} {consistent}"
+            );
+            assert_eq!(
+                scanned["ConsumedCapacity"], selected["ConsumedCapacity"],
+                "{index} {columns} {consistent}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_local_index_scan_fetches_only_the_items_the_index_holds() {
+    let db = scanned();
+    // The table has five items in two partitions, and one of them has no
+    // `lsk`. It is in no local index, so it is neither fetched nor charged.
+    let table = scan(&db, json!({"TableName": SIZED}));
+    assert_eq!(table["Count"], json!(5));
+
+    let fetched = scan(
+        &db,
+        scan_of_local("lsi-keys", json!({"ProjectionExpression": "sk, payload"})),
+    );
+    assert_eq!(fetched["Count"], json!(4));
+    let items = fetched["Items"].as_array().unwrap();
+    assert!(items.iter().all(|item| item["sk"] != json!({"S": "9"})));
+    assert!(items.contains(&json!({"sk": {"S": "2"}, "payload": sized_items()[2]["payload"]})));
+    // The one item without a payload comes back with what it has.
+    assert_eq!(
+        items
+            .iter()
+            .filter(|item| **item == json!({"sk": {"S": "0"}}))
+            .count(),
+        1
+    );
+    assert_eq!(
+        fetched["ConsumedCapacity"],
+        scan_charged("lsi-keys", 7.0, 1.0)
+    );
+}
+
+#[test]
+fn a_local_index_scan_that_fetches_pages_to_the_end() {
+    let db = scanned();
+    let projection = json!({"ProjectionExpression": "pk, sk, payload"});
+    let whole = scan(&db, scan_of_local("lsi-keys", projection.clone()));
+    assert_eq!(whole["Count"], json!(4));
+    assert_eq!(whole["LastEvaluatedKey"], Value::Null);
+
+    for limit in [1, 2, 3] {
+        let mut items = Vec::new();
+        let mut table_units = 0.0;
+        let mut start: Option<Value> = None;
+        let mut pages = 0;
+        loop {
+            let mut body = with(projection.clone(), json!({"Limit": limit}));
+            if let Some(key) = start.take() {
+                body["ExclusiveStartKey"] = key;
+            }
+            let page = scan(&db, scan_of_local("lsi-keys", body));
+            pages += 1;
+            assert!(pages <= 6, "limit {limit}");
+            let returned = page["Items"].as_array().unwrap();
+            assert!(returned.len() <= limit, "limit {limit}");
+            // A page is charged for the items it fetched and no others.
+            let page_units = page["ConsumedCapacity"]["Table"]["CapacityUnits"]
+                .as_f64()
+                .unwrap();
+            let fetched_units: f64 = returned
+                .iter()
+                .map(|item| match item["payload"]["S"].as_str() {
+                    Some(payload) => (payload.len() + FIXED_BYTES).div_ceil(4096) as f64,
+                    None => 1.0,
+                })
+                .sum();
+            assert_eq!(page_units, fetched_units, "limit {limit}, page {pages}");
+            table_units += page_units;
+            items.extend(returned.iter().cloned());
+            match &page["LastEvaluatedKey"] {
+                Value::Null => break,
+                key => {
+                    // The key is the entry's: the index keys and the table's.
+                    let mut names: Vec<&String> = key.as_object().unwrap().keys().collect();
+                    names.sort();
+                    assert_eq!(names, ["lsk", "pk", "sk"], "limit {limit}");
+                    start = Some(key.clone());
+                }
+            }
+        }
+        assert_eq!(Value::from(items), whole["Items"], "limit {limit}");
+        assert_eq!(table_units, 7.0, "limit {limit}");
+    }
+}
+
+#[test]
+fn a_parallel_scan_of_a_local_index_fetches_in_every_segment() {
+    let db = scanned();
+    let projection = json!({"ProjectionExpression": "pk, sk, payload"});
+    let whole = scan(&db, scan_of_local("lsi-keys", projection.clone()));
+    let mut expected = whole["Items"].as_array().unwrap().clone();
+    assert!(expected.contains(&json!({
+        "pk": {"S": "idx"}, "sk": {"S": "2"}, "payload": sized_items()[2]["payload"]
+    })));
+    let mut found = Vec::new();
+    for segment in 0..3 {
+        let part = with(
+            projection.clone(),
+            json!({"Segment": segment, "TotalSegments": 3}),
+        );
+        let part = scan(&db, scan_of_local("lsi-keys", part));
+        found.extend(part["Items"].as_array().unwrap().iter().cloned());
+    }
+    let order = |item: &Value| item.to_string();
+    expected.sort_by_key(order);
+    found.sort_by_key(order);
+    assert_eq!(found, expected);
+}
+
+/// Eight items of 300,000 bytes and a little more in one partition of the
+/// sized table: four of them pass 1 MB, three do not.
+fn eight_large_items() -> Database {
+    let db = Database::memory().unwrap();
+    db.create_table(request(sized_table())).unwrap();
+    for n in 0..8 {
+        let item = json!({
+            "pk": {"S": "big"}, "sk": {"S": n.to_string()}, "lsk": {"S": n.to_string()},
+            "payload": {"S": "x".repeat(300_000)}
+        });
+        db.put_item(request(json!({"TableName": SIZED, "Item": item})))
+            .unwrap();
+    }
+    db
+}
+
+#[test]
+fn a_local_index_scan_page_is_cut_on_the_bytes_of_the_items_it_fetched() {
+    // Not captured. The entries are a few bytes each, and all eight fit on a
+    // page when nothing is fetched. A fetch reads 300 KB an item, and the page
+    // ends on the fourth, the item that takes the data read past 1 MB, as a
+    // Query's does. A Scan page that reached 1 MB hands back a key even when
+    // nothing is behind it, so the walk ends on an empty third page.
+    let db = eight_large_items();
+    let alone = scan(
+        &db,
+        scan_of_local("lsi-keys", json!({"ProjectionExpression": "sk"})),
+    );
+    assert_eq!(alone["Count"], json!(8));
+    assert_eq!(alone["LastEvaluatedKey"], Value::Null);
+
+    for request in [
+        json!({"ProjectionExpression": "sk, payload"}),
+        json!({"Select": "ALL_ATTRIBUTES"}),
+    ] {
+        let mut counts = Vec::new();
+        let mut seen = Vec::new();
+        let mut start: Option<Value> = None;
+        loop {
+            let mut body = request.clone();
+            if let Some(key) = start.take() {
+                body["ExclusiveStartKey"] = key;
+            }
+            let page = scan(&db, scan_of_local("lsi-keys", body));
+            counts.push(page["Count"].as_u64().unwrap());
+            assert!(counts.len() <= 4, "{request}");
+            for item in page["Items"].as_array().unwrap() {
+                assert_eq!(item["payload"]["S"].as_str().unwrap().len(), 300_000);
+                seen.push(item["sk"]["S"].as_str().unwrap().to_string());
+            }
+            match &page["LastEvaluatedKey"] {
+                Value::Null => break,
+                key => start = Some(key.clone()),
+            }
+        }
+        assert_eq!(counts, [4, 4, 0], "{request}");
+        assert_eq!(seen, ["0", "1", "2", "3", "4", "5", "6", "7"], "{request}");
+    }
+}
+
+#[test]
+fn a_local_index_scan_that_fetches_nothing_is_charged_as_it_was() {
+    // Not captured, and not moved: a Scan of a local index that reads the
+    // index alone reports its entries' bytes as a `Table` figure, with no
+    // `LocalSecondaryIndexes` arm. A Query of the same index reports them on
+    // the index's arm with the table at zero, which is what DynamoDB was
+    // captured doing for a Query.
+    let db = scanned();
+    let table_figure = |units: f64| json!({"TableName": SIZED, "CapacityUnits": units, "Table": {"CapacityUnits": units}});
+    for (index, request, units) in [
+        ("lsi-keys", json!({}), 1.0),
+        (
+            "lsi-keys",
+            json!({"ProjectionExpression": "pk, sk, lsk"}),
+            1.0,
+        ),
+        ("lsi-keys", json!({"Select": "COUNT"}), 1.0),
+        (
+            "lsi-keys",
+            json!({"Select": "ALL_PROJECTED_ATTRIBUTES"}),
+            1.0,
+        ),
+        ("lsi-inc", json!({"ProjectionExpression": "kept"}), 1.0),
+        // An index holding everything has nothing to fetch: 15,360 bytes and
+        // the small item are four blocks.
+        ("lsi-all", json!({"Select": "ALL_ATTRIBUTES"}), 4.0),
+        ("lsi-all", json!({"ProjectionExpression": "payload"}), 4.0),
+    ] {
+        let scanned = scan(&db, scan_of_local(index, request.clone()));
+        assert_eq!(scanned["Count"], json!(4), "{index}: {request}");
+        assert_eq!(
+            scanned["ConsumedCapacity"],
+            table_figure(units),
+            "{index}: {request}"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Not captured
 // ---------------------------------------------------------------------------
 
@@ -718,22 +1200,6 @@ fn requests_nothing_was_captured_for() {
     assert_eq!(
         fetched_by_name["Items"],
         json!([{"dropped": {"S": "dropped-value"}}])
-    );
-
-    // A Scan of a local index naming an attribute it does not hold is
-    // answered as it always was, from the entries, with nothing fetched.
-    let scanned = scan(
-        &sized,
-        json!({
-            "TableName": SIZED, "IndexName": "lsi-keys",
-            "ProjectionExpression": "sk, payload",
-            "FilterExpression": "pk = :p",
-            "ExpressionAttributeValues": {":p": {"S": "idx"}}
-        }),
-    );
-    assert_eq!(
-        scanned["Items"],
-        json!([{"sk": {"S": "0"}}, {"sk": {"S": "1"}}, {"sk": {"S": "2"}}])
     );
 }
 
@@ -839,6 +1305,25 @@ mod over_http {
 
         let all = json!({"Select": "ALL_ATTRIBUTES"});
         let (status, selected) = send(&url, "Query", &of_local("lsi-keys", all)).await;
+        assert_eq!(status, 200, "{selected}");
+        assert_eq!(selected["Items"], Value::from(sized_items()));
+        assert_eq!(selected["ConsumedCapacity"], charged(6.0, 1.0));
+    }
+
+    #[tokio::test]
+    async fn a_local_index_scan_sent_over_http_fetches_from_the_table() {
+        // Not captured for Scan: see the Scan section above.
+        let url = start_server().await;
+        seed(&url, sized_table(), sized_items()).await;
+
+        let projection = json!({"ProjectionExpression": "payload"});
+        let (status, fetched) = send(&url, "Scan", &scan_of_local("lsi-keys", projection)).await;
+        assert_eq!(status, 200, "{fetched}");
+        assert_eq!(fetched["Items"], payloads());
+        assert_eq!(fetched["ConsumedCapacity"], charged(6.0, 1.0));
+
+        let all = json!({"Select": "ALL_ATTRIBUTES"});
+        let (status, selected) = send(&url, "Scan", &scan_of_local("lsi-keys", all)).await;
         assert_eq!(status, 200, "{selected}");
         assert_eq!(selected["Items"], Value::from(sized_items()));
         assert_eq!(selected["ConsumedCapacity"], charged(6.0, 1.0));

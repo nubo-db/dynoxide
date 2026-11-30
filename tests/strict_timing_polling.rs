@@ -344,6 +344,34 @@ fn a_deleted_table_not_found_by_update_table_or_whose_stream_is_described_is_not
     assert_eq!(describe(&db, "Gone"), Err(table_not_found("Gone")));
 }
 
+fn list_streams(db: &Database, table: &str) -> Value {
+    answer(db.list_streams(serde_json::from_value(json!({"TableName": table})).unwrap())).unwrap()
+}
+
+/// A deleted table's stream is still listed, and the listing is a request
+/// about the table, which lets its name go.
+#[test]
+fn a_deleted_table_whose_streams_are_listed_is_not_described_again() {
+    let db = strict();
+    create_active(&db, "Gone");
+    delete_table(&db, "Gone").unwrap();
+
+    let streams = list_streams(&db, "Gone")["Streams"].clone();
+    assert_eq!(streams.as_array().map(Vec::len), Some(1));
+    assert_eq!(streams[0]["TableName"], "Gone");
+    assert_eq!(describe(&db, "Gone"), Err(table_not_found("Gone")));
+}
+
+#[test]
+fn a_new_table_polled_with_list_streams_is_active_after_the_eighth() {
+    let db = strict();
+    create(&db, "Made");
+    for _ in 0..=SEEN_BY {
+        assert_eq!(list_streams(&db, "Made")["Streams"][0]["TableName"], "Made");
+    }
+    assert_eq!(status(&db, "Made"), "ACTIVE");
+}
+
 #[test]
 fn a_deleted_table_left_out_of_list_tables_is_not_described_again() {
     let db = strict();

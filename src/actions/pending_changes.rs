@@ -196,8 +196,9 @@ struct Deleted {
 /// What a request about a table is, for counting it against what is pending.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Request {
-    /// A request a change can refuse or answer differently: an item
-    /// operation, `UpdateTable`, `DeleteTable`.
+    /// A request a change can refuse or answer differently (an item
+    /// operation, `UpdateTable`, `DeleteTable`), or a `ListStreams` naming
+    /// the table.
     Other,
     /// A `DescribeStream` of the table's stream: a describe for a new table,
     /// and another request for everything else.
@@ -776,7 +777,8 @@ pub(crate) fn count_describe(meta: &TableMetadata) -> PendingOn {
 /// Count this request against what is pending on a table it names, and
 /// return what is still pending afterwards. Every route that looks a table up
 /// for an item operation, `UpdateTable` or `DeleteTable` calls it once the
-/// lookup is done, with what the lookup found. A deleted table's name is let
+/// lookup is done, with what the lookup found, and so does a `ListStreams`
+/// that names a table. A deleted table's name is let
 /// go whether or not a table was found.
 pub(crate) fn request_about(table_name: &str, found: Option<&TableMetadata>) -> PendingOn {
     counted(table_name, found, Request::Other)

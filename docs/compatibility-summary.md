@@ -619,8 +619,9 @@ The request that uses up a count is answered as though the state were over, and
 so is everything after it. The first `DescribeTable` of a new table reports it
 `CREATING` and the second `ACTIVE`; seven `PutItem` calls sent to it straight
 after `CreateTable` are refused and the eighth is written. The other requests
-counted are the item operations, `UpdateTable`, `DeleteTable`, `DescribeStream`
-and the tag, time to live and stream read operations. Each counts once, however
+counted are the item operations, `UpdateTable`, `DeleteTable`, `DescribeStream`,
+a `ListStreams` that names the table, and the tag, time to live and stream read
+operations. Each counts once, however
 many of its items name the table, and the request that starts a state doesn't
 count against it. `ListTables`, `CreateTable` and requests about other tables
 don't count. A restart or a restore ends every state.

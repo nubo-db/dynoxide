@@ -1201,7 +1201,8 @@ The crate moves to `dynoxide-rs` 5.0.0: see Breaking (Rust API).
   client that sends a refused request again gets through after at most seven
   refusals, as it would once DynamoDB finished the work. That count is
   Dynoxide's own. The item operations, UpdateTable, DeleteTable,
-  DescribeStream and the tag, time to live and stream read operations count,
+  DescribeStream, a ListStreams that names the table, and the tag, time to
+  live and stream read operations count,
   each once however many of its items name the table. ListTables, CreateTable
   and the request that started the state don't. A restart or a restore ends
   every state, because the states are kept in memory.

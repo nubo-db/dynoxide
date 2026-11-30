@@ -65,6 +65,17 @@ pub async fn execute<S: StorageBackend>(
         )));
     }
 
+    // With strict timing on, a request that names a table counts against
+    // what is pending on it, as one more request about the table, and a
+    // table that has been deleted and is still held as DELETING has its name
+    // let go. The table is looked up only for that.
+    if let Some(ref table_name) = request.table_name
+        && crate::actions::pending_changes::strict_timing()
+    {
+        let table = storage.get_table_metadata(table_name).await?;
+        crate::actions::pending_changes::request_about(table_name, table.as_ref());
+    }
+
     // Every stream of every table name, a table's disabled streams beside
     // the one it has enabled, and a deleted table's streams too, newest first
     // within a table (eu-west-2, 26 and 29 November 2026). The order across

@@ -479,9 +479,11 @@ pub(crate) async fn execute_cached<S: StorageBackend>(
     // Validate: aggregate item size must not exceed 4MB
     let total_size: usize = items.iter().map(|i| get_action_table_and_size(i).1).sum();
     if total_size > 4 * 1024 * 1024 {
-        return Err(DynoxideError::ValidationException(
-            "Collection size of items exceeded, which can also be caused by the aggregate size of the items in the transaction exceeding the 4MB limit".to_string(),
-        ));
+        // Run on DynamoDB in eu-west-2, 2026-11-29: eleven Puts of 399,372
+        // bytes give `Payload Size: 4393092`.
+        return Err(DynoxideError::ValidationException(format!(
+            "Transaction payload size cannot exceed 4MB. Payload Size: {total_size}"
+        )));
     }
 
     // All actions run inside one SQLite transaction (all-or-nothing).
@@ -671,9 +673,10 @@ async fn execute_single_action<S: StorageBackend>(
 /// reason, so nothing is written even when an earlier action was fine. The
 /// actions are taken in request order (see [`check_actions`]) and the first
 /// failure wins, ahead of a missing table, a duplicate target or an empty key
-/// value anywhere in the request. Captured in us-east-1, us-east-2, us-west-2, sa-east-1, eu-west-1,
-/// eu-central-1, ap-northeast-1 and ap-southeast-2, 2026-10-08, and in
-/// us-east-1 again for the order within an action, 2026-10-09.
+/// value anywhere in the request. Captured in us-east-1, us-east-2, us-west-2,
+/// sa-east-1, eu-west-1, eu-central-1, ap-northeast-1 and ap-southeast-2,
+/// 2026-10-08, and in us-east-1 again for the order within an action,
+/// 2026-10-09.
 ///
 /// Within one action the `ExpressionAttributeValues` depth comes first, then a
 /// Put's item depth, its condition size and its item size, or an Update's

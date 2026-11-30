@@ -421,6 +421,42 @@ fn test_transact_write_exceeds_4mb_aggregate_size() {
 }
 
 #[test]
+fn test_transact_write_over_4mb_reports_the_payload_size() {
+    // Run on DynamoDB in eu-west-2, 2026-11-29: eleven Puts of 399,372 bytes
+    // each are refused with the total in the message, and nothing is written.
+    let db = Database::memory().unwrap();
+    create_test_table(&db, "Table1");
+    let filler = "x".repeat(390 * 1024);
+    let items: Vec<serde_json::Value> = (0..11)
+        .map(|i| {
+            json!({"Put": {
+                "TableName": "Table1",
+                "Item": {"pk": {"S": format!("big-{i:02}")}, "data": {"S": filler}}
+            }})
+        })
+        .collect();
+    let req: serde_json::Value = json!({"TransactItems": items});
+    let err = db
+        .transact_write_items(serde_json::from_value(req).unwrap())
+        .unwrap_err();
+    match err {
+        DynoxideError::ValidationException(message) => assert_eq!(
+            message,
+            "Transaction payload size cannot exceed 4MB. Payload Size: 4393092"
+        ),
+        other => panic!("expected a ValidationException, got {other:?}"),
+    }
+    assert_eq!(get_val(&db, "Table1", "big-00"), None);
+    let get: serde_json::Value = json!({"TableName": "Table1", "Key": {"pk": {"S": "big-00"}}});
+    assert!(
+        db.get_item(serde_json::from_value(get).unwrap())
+            .unwrap()
+            .item
+            .is_none()
+    );
+}
+
+#[test]
 fn test_transact_write_just_under_4mb_succeeds() {
     let db = Database::memory().unwrap();
     create_test_table(&db, "Table1");

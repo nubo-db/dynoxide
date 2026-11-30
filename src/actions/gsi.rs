@@ -306,6 +306,12 @@ pub fn parse_gsi_defs(meta: &TableMetadata) -> Result<Vec<GsiDef>> {
 /// a name the table has never had (eu-west-2, 29 November 2026). A PartiQL
 /// read is held to the same rule, in its own wording, without a capture of
 /// its own.
+///
+/// A check that Query and Scan make before they look the index up still
+/// answers first. One asking for `ConsistentRead` gets the refusal every
+/// global secondary index gives to that, and a PartiQL read of an index with
+/// a multi-attribute key gets the refusal for those. DynamoDB was not asked
+/// which comes first during a build.
 pub(crate) fn find_readable_gsi(meta: &TableMetadata, index_name: &str) -> Result<Option<GsiDef>> {
     Ok(parse_gsi_defs(meta)?
         .into_iter()

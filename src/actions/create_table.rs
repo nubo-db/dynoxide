@@ -618,6 +618,9 @@ fn validate_typed_request(request: &CreateTableRequest) -> Result<()> {
     .map_err(ve)?;
 
     // The budget of projected attributes the table's secondary indexes share.
+    // DynamoDB's refusal was captured for a table whose global secondary
+    // indexes went over it (eu-west-2, 29 November 2026). Counting a local
+    // secondary index's attributes against the same budget is an extension.
     let projected = (request.global_secondary_indexes.iter().flatten())
         .map(|g| &g.projection)
         .chain((request.local_secondary_indexes.iter().flatten()).map(|l| &l.projection))

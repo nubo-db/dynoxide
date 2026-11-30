@@ -24,6 +24,11 @@
 //! has to describe the table, which the SDK waiters do and a bare retry loop
 //! does not. That is the price of having no clock, and the changelog says so.
 //!
+//! An index build and a vector index's creation are held apart. A vector
+//! index can be created or deleted while a global secondary index is being
+//! built, and the reverse, which DynamoDB was not asked about. Either holds a
+//! DeleteTable off.
+//!
 //! The registry only decides what is reported and what is refused. The data is
 //! already in its final state when a change is armed, so settling one is a
 //! decrement and nothing else, and a restart, which loses the registry,

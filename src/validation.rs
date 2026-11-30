@@ -1305,7 +1305,8 @@ const MAX_PROJECTED_ATTRIBUTES: usize = 100;
 /// 100 non-key attributes between them, or `None` when `projected` is within
 /// the budget. `projected` is the sum of every index's `NonKeyAttributes`
 /// count, global and local, so a name projected into two indexes counts
-/// twice (CreateTable, eu-west-2, 29 November 2026).
+/// twice (CreateTable with global secondary indexes, eu-west-2, 29 November
+/// 2026; the local indexes' share was not captured).
 pub(crate) fn projected_attribute_budget_error(projected: usize) -> Option<String> {
     (projected > MAX_PROJECTED_ATTRIBUTES).then(|| {
         format!(

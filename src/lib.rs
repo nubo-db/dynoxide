@@ -2042,7 +2042,11 @@ mod tests {
         // The update doesn't touch g, and the stored set in its old order has
         // to read as untouched: the refusal is the one for a key the update
         // keeps at the wrong type, where a key it had changed would be named
-        // as a type mismatch against the index.
+        // as a type mismatch against the index. DynamoDB gave that refusal
+        // for a number kept under a string key (eu-west-2, 29 November 2026).
+        // A set kept under one was not sent, so the message asserted here is
+        // an extension of the capture; what the test is for is the set
+        // reading as unchanged.
         let err = db
             .update_item(
                 serde_json::from_value(serde_json::json!({

@@ -120,9 +120,11 @@ With a OneTable data model for single-table designs:
 
 ## Adding a GSI to a live table
 
-A GSI added through `update_table` is reported `CREATING`, and a `query` or `scan` of it answers `The table does not have the specified index: <name>` until `describe_table` has been called for the table. One call is enough: it settles the index, and reads work from then on. Only one GSI can be created or deleted at a time, so call `describe_table` before the next index change as well. A GSI created as part of `create_table` needs none of this.
+A GSI added through `update_table` is reported `CREATING`, and a `query` or `scan` of it answers `The table does not have the specified index: <name>` until `describe_table` has been called for the table twice. The first call shows the index with `index_status` `CREATING` and the table `UPDATING`, and the second shows both `ACTIVE`. Reads work from then on.
 
-A change to a table's provisioned throughput is held the same way: a second one answers `Table IOPS are currently being updated` until `describe_table` has been called.
+Until that second call, no other GSI can be created or deleted, the new one can't be deleted, and `delete_table` answers `Cannot delete table while indexes are being created, updated, or deleted.` Nothing but `describe_table` ends the wait, so retrying a refused call never succeeds: call `describe_table` twice, then make the call. A GSI created as part of `create_table` needs none of this.
+
+A change to a table's provisioned throughput is held in a similar way: a second one answers `Table IOPS are currently being updated` until `describe_table` has been called once.
 
 ## Vector indexes
 

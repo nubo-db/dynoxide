@@ -1101,31 +1101,76 @@ The crate moves to `dynoxide-rs` 5.0.0: see Breaking (Rust API).
   too because it shares the parser, which was not captured.
 
 - **A global secondary index added by UpdateTable is `CREATING` until the
-  table is next described.** It used to be `ACTIVE` and readable as soon as
-  UpdateTable returned. UpdateTable now answers with the table `UPDATING` and
-  the index `CREATING`, with `Backfilling` false and an `ItemCount` of 0, as
-  DynamoDB did in eu-west-2 on 29 November 2026. The index is still built
-  inside the request, and no timer is involved: the first DescribeTable for
-  the table reports the index `ACTIVE`, and it is active from then on. An SDK
-  waiter for the table makes that call, so code that waits before reading the
-  index needs no change. Code that reads the index straight after UpdateTable
-  needs one DescribeTable first. Until then:
+  table has been described twice.** It used to be `ACTIVE` and readable as
+  soon as UpdateTable returned. UpdateTable now answers with the table
+  `UPDATING` and the index `CREATING`, with `Backfilling` false and an
+  `ItemCount` of 0, and the first DescribeTable after it shows the same, as
+  DynamoDB did in eu-west-2 on 29 November 2026. The second DescribeTable
+  reports the index `ACTIVE`, and it is active from then on. The index is
+  still built inside the request and no timer is involved. Until that second
+  DescribeTable:
   - Query and Scan of the index get `ValidationException` with `The table
-    does not have the specified index: <index>`.
+    does not have the specified index: <index>`. A PartiQL `SELECT` from the
+    index gets `The table does not have the specified index`, as it does for
+    a name the table never had.
   - Creating the same index again gets `ResourceInUseException` with `Attempt
     to change a resource which is still in use: Index is being created.`,
     then two spaces and `Table: <table> Index: <index>`.
   - Creating another index, or deleting another one, gets the
-    `LimitExceededException` for one index change at a time. A delete of the
-    index being created is accepted and cancels it; DynamoDB's answer to that
-    wasn't captured.
+    `LimitExceededException` for one index change at a time.
+  - Deleting the index being created gets `ResourceInUseException` with
+    `Attempt to change a resource which is still in use: Index creation is in
+    resource allocation phase. Retry deletion during backfilling phase or
+    when the index is active. Table: <table> Index: <index>`.
+  - DeleteTable gets `ResourceInUseException` with `Attempt to change a
+    resource which is still in use: Cannot delete table while indexes are
+    being created, updated, or deleted.`
   - A write whose key for the new index is of the wrong type is accepted, and
     the item is left out of the index.
 
+  **Only a DescribeTable of that table ends the window, and it takes two.**
+  On DynamoDB the build finishes by itself, so a client that meets one of
+  these refusals and sends the request again gets through in the end. Here it
+  never does, however often it retries, and `LimitExceededException` is one
+  the SDKs retry themselves before your code sees it. An SDK waiter for the
+  table describes it until the index is `ACTIVE`, so code that waits needs no
+  change. Code written against 1.8.x that doesn't wait needs the waiter, or
+  two DescribeTable calls, in three places: before it reads an index it has
+  just added, between one index change and the next when it adds several
+  indexes in a row, and before a DeleteTable that follows an index create,
+  which is usually a test's teardown. A restart or a restore ends every
+  window, because they are kept in memory.
+
   This holds for the HTTP server, the MCP tools, the wasm build and the
-  embedded `Database`, whose clones share it. It is kept in memory, so a
-  restart or a restore leaves every index active. An index created with its
-  table is active at once, as before.
+  embedded `Database`, whose clones share it. An index created with its table
+  is active at once, as before. A table that is itself `CREATING` or
+  `DELETING` is not covered: CreateTable and DeleteTable still finish inside
+  the request, so the answers DynamoDB gives to a change sent to such a table
+  aren't reproduced.
+
+  What DynamoDB was seen to do, and what is inferred. Its answers to
+  UpdateTable, to a DescribeTable sent straight after it, to Query and Scan,
+  to a second create of the same index and to the wrong-type write are from
+  eu-west-2 on 29 November 2026, and the DeleteTable refusal is from
+  us-west-2 on the same day. The refusal of another index create was seen
+  that day too, in a run that failed at a later step. The rest is inferred:
+  - A delete of another index, and a delete naming an index the table
+    doesn't have, weren't sent to DynamoDB during a build. They follow the
+    vector index family, which refuses both this way.
+  - DynamoDB was seen to refuse a delete of the index being created while it
+    was in its resource allocation phase, but its code and message weren't
+    recorded. The ones used are those captured for a vector index in that
+    phase (eu-west-2, 23 August 2026). DynamoDB accepts the delete later in
+    a build, to cancel it. Dynoxide's window has no later phase, so it
+    refuses throughout.
+  - The PartiQL answer follows Query and Scan.
+  - A Query or Scan of the index with `ConsistentRead: true` gets the
+    consistent-read refusal every global secondary index gives, ahead of
+    the missing-index one.
+  - A write that gives the new index's key an empty string is refused during
+    the build as it is after it. Only a key of the wrong type is let through.
+  - A vector index can be created or deleted while a global secondary index
+    is being built, and the reverse. The two windows don't hold each other.
 - **A new index's backfill leaves out items whose key is of the wrong type.**
   An item holding a number where the new index declares a string used to be
   indexed under the number. It is now left out of the index and kept in the
@@ -1136,10 +1181,16 @@ The crate moves to `dynoxide-rs` 5.0.0: see Breaking (Rust API).
   attribute as it is gets `ValidationException` with `The update expression
   attempted to update the secondary index key to unsupported type`, and one
   that sets the attribute to a value of the declared type is accepted
-  (eu-west-2, 29 November 2026). These updates used to be accepted. An update
-  that removes the attribute is accepted too, and a TransactWriteItems Update
-  and a PartiQL `UPDATE` follow the same rule; DynamoDB's answers for those
-  three weren't captured. A database written by an earlier release can hold
+  (eu-west-2, 29 November 2026). These updates used to be accepted. What was
+  captured is an UpdateItem `SET` of another attribute on an item holding a
+  number under a string key. The rest follows from it without a capture: an
+  update that removes the attribute is accepted; a key of any other wrong
+  type, the legacy `AttributeUpdates` form, an index with two key attributes
+  of which one stays mistyped, a TransactWriteItems Update and a PartiQL
+  `UPDATE` all get the same refusal; and an update that writes the attribute
+  itself, even to the wrong-typed value it already holds, gets the `Type
+  mismatch for Index Key` message any write of that value gets. A database
+  written by an earlier release can hold
   such an item with an entry in the index, because the backfill used to index
   it. The entry stays where it is and stays readable, and the item is refused
   the same updates until its key is fixed.
@@ -1149,11 +1200,19 @@ The crate moves to `dynoxide-rs` 5.0.0: see Breaking (Rust API).
   `ResourceInUseException` with `Attempt to change a resource which is still
   in use: Table IOPS are currently being updated. Table: <table>`, as DynamoDB
   answered in eu-west-2 on 29 November 2026, until a DescribeTable for the
-  table has reported it `ACTIVE`. An UpdateTable that changes no throughput is
-  still accepted meanwhile, which DynamoDB may not do: that wasn't captured.
+  table has reported it `ACTIVE`. One DescribeTable is enough here, and as
+  with a new index nothing else ends the wait, so a retry without a describe
+  is refused every time. What was captured is a second change of the table's
+  throughput sent straight after the first. The edges are Dynoxide's own
+  reading: any accepted request carrying `ProvisionedThroughput` starts the
+  wait, a switch to `PROVISIONED` included; a throughput Update for one index,
+  a switch to `PAY_PER_REQUEST` and an UpdateTable that changes no throughput
+  are accepted meanwhile; and a request for the values the table already has
+  is told they will not change, ahead of this refusal.
 - **UpdateTable refuses the index changes DynamoDB refuses.** These requests
   used to be accepted and are now answered as DynamoDB answered them in
-  eu-west-2 on 29 November 2026:
+  eu-west-2 on 29 November 2026, except where a line says the answer is
+  extended from what was sent:
   - More than one index create or delete in a call, in any mix, gets
     `LimitExceededException` with `Subscriber limit exceeded: Only 1 online
     index can be created or deleted simultaneously per table`. The actions
@@ -1164,24 +1223,31 @@ The crate moves to `dynoxide-rs` 5.0.0: see Breaking (Rust API).
     must be specified for index: <name>`. The throughput was ignored before
     and is now stored and described. On an on-demand table it is refused
     with `Neither ReadCapacityUnits nor WriteCapacityUnits can be specified
-    for index: <name> when BillingMode is PAY_PER_REQUEST`. A table created
-    with neither a billing mode nor throughput, which Dynoxide still accepts,
-    takes an index without any.
+    for index: <name> when BillingMode is PAY_PER_REQUEST`. DynamoDB was sent
+    an index with no throughput at all. One naming a single unit, or
+    neither, gets the same message by extension. A table created with
+    neither a billing mode nor throughput, which Dynoxide still accepts,
+    takes an index without any, and keeps an index's throughput only when it
+    names both units. A capacity above 1,000,000,000,000 is still accepted
+    for an index, as it is on CreateTable, where the table's own is refused.
   - An `INCLUDE` projection with no `NonKeyAttributes`: `ProjectionType is
     INCLUDE, but NonKeyAttributes is not specified`.
   - The same name twice in the request's `AttributeDefinitions`: `Attribute
-    Name is duplicated: <name>`. A definition that clashes with one the table
-    already stores is still accepted, and the stored type still wins.
+    Name is duplicated: <name>`. DynamoDB was sent this beside an index
+    create; Dynoxide answers it on any UpdateTable carrying the list. A
+    definition that clashes with one the table already stores is still
+    accepted, and the stored type still wins.
   - A 21st global secondary index: `LimitExceededException` with `Subscriber
     limit exceeded: Number of global secondary indexes exceeds per-table
     limit of 20`.
 - **A table's indexes can project 100 attributes between them.** CreateTable
   refuses more with `Number of projected attributes in all indexes exceeds
   limit of 100, number of projected attributes:<count>`, as DynamoDB did in
-  eu-west-2 on 29 November 2026. Global and local secondary indexes share the
-  budget, and a name projected into two indexes counts twice. UpdateTable
-  applies the same rule to an index added later. DynamoDB's answer there
-  wasn't captured, so the message is CreateTable's.
+  eu-west-2 on 29 November 2026 for a table of global secondary indexes. A
+  name projected into two indexes counts twice. Two things are extended from
+  that capture: local secondary indexes count against the same budget, and
+  UpdateTable applies the rule, with CreateTable's message, to an index added
+  later.
 
 ### Changed
 
@@ -1554,11 +1620,12 @@ The next crate release is `dynoxide-rs` 5.0.0.
   found: Table: <index> not found`. It now answers `Requested resource not
   found: Index <index> for table <table>`. An Update of such an index gets the
   same `ResourceNotFoundException`, where it used to get a
-  `ValidationException` ending `Action Blocked: IndexUpdate`. That message is
-  kept for a capacity above 1,000,000,000,000. A Delete naming a local
-  secondary index gets `ValidationException` with `Cannot delete an index that
-  is not a GlobalSecondaryIndex: <index>`. Captured against eu-west-2 on 29
-  November 2026.
+  `ValidationException` ending `Action Blocked: IndexUpdate`. A Delete naming
+  a local secondary index gets `ValidationException` with `Cannot delete an
+  index that is not a GlobalSecondaryIndex: <index>`. Captured against
+  eu-west-2 on 29 November 2026. The one case left as it was is an Update of
+  such an index with a capacity above 1,000,000,000,000, which still gets the
+  `Action Blocked` message. DynamoDB wasn't sent that request.
 - **UpdateTable's answer to a vector index delete lists the index as
   `DELETING`.** The index was missing from the answer. It is now in
   `VectorIndexes` with `IndexStatus` `DELETING`, as eu-west-2 answered on 29
@@ -1571,7 +1638,12 @@ The next crate release is `dynoxide-rs` 5.0.0.
   specified when BillingMode is PAY_PER_REQUEST`. Switching a table that has a
   vector index to `PROVISIONED` answers `Vector indexes are only supported for
   PAY_PER_REQUEST tables`, which replaces the message captured for it on 12
-  August 2026. All three as eu-west-2 answered on 29 November 2026.
+  August 2026. The first and the third are as eu-west-2 answered on 29
+  November 2026. The second was captured that day on a table that was already
+  on demand, and is also given to a provisioned table the request would
+  switch, which wasn't sent. Nor was the third request with a delete of the
+  table's last vector index beside the switch: it was refused on 12 August,
+  and now gets the new message.
 - **An `EXISTS(SELECT ...)` statement works in ExecuteTransaction.** Every one
   was refused with `EXISTS can only be used in ExecuteTransaction write
   requests.` A statement such as `EXISTS(SELECT * FROM "t" WHERE pk = ? AND sk
@@ -1856,6 +1928,8 @@ The next crate release is `dynoxide-rs` 5.0.0.
   indexes still being created, and `wasm_api::DispatchContext` takes one
   through `with_pending_changes`. A dispatch context built without it finishes
   an index inside the request, as before.
+- Not breaking, but new: the MCP `describe_table` summary gives each entry
+  in `gsis` an `index_status`.
 
 ## [1.8.2] - 2026-12-03
 

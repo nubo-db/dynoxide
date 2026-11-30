@@ -1270,7 +1270,9 @@ fn a_throughput_change_being_applied_holds_off_only_another_throughput_change() 
     // Another table is not held.
     set_throughput(&db, "Other", 3, 3).unwrap();
 
-    // A request wrong in itself is still told so.
+    // A request wrong in itself is still told so. That this answer comes
+    // ahead of the one for a change still being applied is this engine's
+    // order of checks: DynamoDB was not sent the request during a change.
     let err = set_throughput(&db, "TestTable", 3, 3).unwrap_err();
     assert!(
         err.contains("The provisioned throughput for the table will not change"),
@@ -1278,7 +1280,7 @@ fn a_throughput_change_being_applied_holds_off_only_another_throughput_change() 
     );
 
     // An update that changes no throughput is accepted, and describes the
-    // table as still UPDATING.
+    // table as still UPDATING. Not captured either.
     let req: UpdateTableRequest = serde_json::from_value(json!({
         "TableName": "TestTable",
         "DeletionProtectionEnabled": false
@@ -1402,6 +1404,9 @@ fn test_switch_pay_per_request_to_provisioned() {
     assert_eq!(pt.write_capacity_units, 5);
 }
 
+// DynamoDB gave this message to an on-demand table (eu-west-2, 29 November
+// 2026). The table here is provisioned and the request would switch it, which
+// was not sent to DynamoDB: this pins an extension of the capture.
 #[test]
 fn test_reject_pay_per_request_with_provisioned_throughput() {
     let db = make_db();

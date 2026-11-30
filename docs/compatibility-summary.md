@@ -64,12 +64,17 @@ Conformance fixes ship as patch releases (minor releases up to 1.8.0), so behavi
   global secondary index the table doesn't have answers
   `ResourceNotFoundException` naming the index and the table. The Update used
   to answer `ValidationException`.
-- **An index added by UpdateTable can't be read until the table is
-  described.** UpdateTable answers with the index `CREATING` and the table
-  `UPDATING`, and the next DescribeTable reports both `ACTIVE`. Before that
-  call a Query or Scan of the index is refused, as is another index create or
-  delete. Code that waits for the table with an SDK waiter is unaffected; code
-  that reads the index straight after UpdateTable needs a DescribeTable first.
+- **An index added by UpdateTable can't be read until the table has been
+  described twice.** UpdateTable answers with the index `CREATING` and the
+  table `UPDATING`, the first DescribeTable shows the same, and the second
+  reports both `ACTIVE`. Before that second call a Query or Scan of the index
+  is refused, as are another index create or delete, a delete of the new
+  index and DeleteTable. Only DescribeTable ends the wait: a request that is
+  retried without one is refused every time, where on DynamoDB it gets
+  through once the build finishes. Code that waits for the table with an SDK
+  waiter is unaffected. Code that reads the index straight after UpdateTable,
+  adds several indexes in a row, or deletes the table in teardown after
+  adding an index needs the waiter or two DescribeTable calls first.
 - **A second change to a table's provisioned throughput is refused until the
   table is described.** UpdateTable answers the first with the table
   `UPDATING`, and a second sent before a DescribeTable gets
@@ -446,17 +451,43 @@ wrong](https://martinhicks.dev/articles/dynamodb-vector-search-docs-get-wrong).
 Adding a GSI has a window too, measured in calls where the vector index's is
 measured in seconds. `UpdateTable` builds the index inside the request and
 answers with the table `UPDATING` and the index `CREATING`, with `Backfilling`
-false. The index stays that way until the table is next described: that
-`DescribeTable` reports it `ACTIVE`, and it is active from then on. An SDK
-waiter returns on its first poll. Until then a Query or Scan of the index is
-refused with `The table does not have the specified index: <index>`, a second
-create of it is a `ResourceInUseException`, another index create or delete is
-the one-at-a-time `LimitExceededException`, and a write whose key for the index
-is of the wrong type is accepted and left out of the index. Those are DynamoDB's
-answers during a build (eu-west-2, 29 November 2026). What isn't reproduced:
-`Backfilling` never reads `true`, a `DescribeTable` never shows the index
-`CREATING`, and the table can be deleted during the build. A restart leaves
-every index active.
+false. The first `DescribeTable` of the table shows the same, and the second
+reports the index `ACTIVE`. It is active from then on, so an SDK waiter returns
+on its second poll. Until that second `DescribeTable`:
+
+| Request | Answer | Seen on DynamoDB |
+|---|---|---|
+| Query or Scan of the index | `ValidationException`, `The table does not have the specified index: <index>` | eu-west-2, 29 November 2026 |
+| PartiQL `SELECT` from the index | `ValidationException`, `The table does not have the specified index` | no, follows Query and Scan |
+| Create the same index again | `ResourceInUseException`, `Index is being created.` | eu-west-2, 29 November 2026 |
+| Create another index | the one-at-a-time `LimitExceededException` | 29 November 2026, in a run that failed at a later step |
+| Delete another index, or one the table doesn't have | the same `LimitExceededException` | no, follows the vector index |
+| Delete the index being created | `ResourceInUseException`, `Index creation is in resource allocation phase. ...` | the refusal on 29 November 2026; the wording is the vector index's |
+| `DeleteTable` | `ResourceInUseException`, `Cannot delete table while indexes are being created, updated, or deleted.` | us-west-2, 29 November 2026 |
+| A write whose key for the index is of the wrong type | accepted, and left out of the index | eu-west-2, 29 November 2026 |
+
+**Only a `DescribeTable` of that table ends the window.** On AWS the build
+finishes by itself, so a loop that retries a refused request gets through in
+the end. Here it never does: a second index create, a read of the index and a
+`DeleteTable` are refused however many times they are sent, and the SDKs retry
+`LimitExceededException` themselves before your code sees it. Use the SDK's
+table waiter, or describe the table twice, before reading a new index, between
+one index change and the next, and before deleting a table you have just added
+an index to. A restart ends every window, because they are kept in memory.
+
+What isn't reproduced: `Backfilling` never reads `true`, and the table reports
+`UPDATING` until the index is `ACTIVE`. AWS accepts a delete of the index being
+created once its build is past resource allocation, which cancels it; Dynoxide's
+window has no later phase and refuses the delete throughout. Three more answers
+during a build are Dynoxide's own and weren't checked against AWS: a Query or
+Scan of the index with `ConsistentRead: true` gets the consistent-read refusal
+ahead of the missing-index one, a write that gives the index's key an empty
+string is refused where a wrong-typed one is accepted, and a vector index can be
+created or deleted while a GSI is being built, and the reverse.
+
+A table that is itself `CREATING` or `DELETING` has no window at all.
+`CreateTable` and `DeleteTable` finish inside the request, so the answers AWS
+gives to a change sent to such a table aren't reproduced.
 
 Vector search is exact brute-force KNN rather than an approximate index, which
 is difference 1 above. At emulator and embedded scale that reaches a correct

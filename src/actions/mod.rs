@@ -602,6 +602,23 @@ pub(crate) fn build_table_description(
 
     let deletion_protection_enabled = Some(meta.deletion_protection_enabled);
 
+    let creation_date_time = meta.created_at as f64;
+
+    // When an on-demand table became one. DynamoDB reports it in both
+    // summaries: for a table created on demand it is the creation time
+    // exactly, in DescribeTable's answer and UpdateTable's (eu-west-2 and
+    // us-east-1, 9 October 2026, and eu-west-2, 29 November 2026), and after
+    // UpdateTable has switched the table to on demand it is the time of that
+    // switch (eu-west-2, 29 November 2026). A table with no stored switch,
+    // which includes every table an earlier release wrote, falls back to the
+    // creation time. A table still CREATING is described without the time,
+    // as CreateTable's answer always was.
+    let on_demand_since = (table_status != "CREATING").then(|| {
+        changes
+            .last_update_to_pay_per_request()
+            .unwrap_or(creation_date_time)
+    });
+
     TableDescription {
         table_name: meta.table_name.clone(),
         table_id: Some(table_id_of(meta)),
@@ -609,19 +626,19 @@ pub(crate) fn build_table_description(
         table_status,
         key_schema,
         attribute_definitions,
-        creation_date_time: Some(meta.created_at as f64),
+        creation_date_time: Some(creation_date_time),
         item_count,
         table_size_bytes,
         provisioned_throughput,
         // A table UpdateTable has switched to provisioned is described with
-        // its billing mode, and one switched back to on-demand with the time
-        // of that switch as well (eu-west-2, 29 November 2026). A table that
-        // has been provisioned since it was created is described without a
-        // summary, as before.
+        // its billing mode (eu-west-2, 29 November 2026). Whether that
+        // summary keeps the time of an earlier switch to on demand wasn't
+        // captured, and it is given none. A table that has been provisioned
+        // since it was created is described without a summary, as before.
         billing_mode_summary: match billing_mode.as_deref() {
             Some("PAY_PER_REQUEST") => Some(BillingModeSummary {
                 billing_mode: "PAY_PER_REQUEST".to_string(),
-                last_update_to_pay_per_request_date_time: changes.last_update_to_pay_per_request(),
+                last_update_to_pay_per_request_date_time: on_demand_since,
             }),
             _ if changes.billing_mode_switched() => Some(BillingModeSummary {
                 billing_mode: "PROVISIONED".to_string(),
@@ -629,10 +646,12 @@ pub(crate) fn build_table_description(
             }),
             _ => None,
         },
+        // What this summary says of a table switched to provisioned wasn't
+        // captured either, and such a table is still described without one.
         table_throughput_mode_summary: match billing_mode.as_deref() {
             Some("PAY_PER_REQUEST") => Some(TableThroughputModeSummary {
                 table_throughput_mode: "PAY_PER_REQUEST".to_string(),
-                last_update_to_pay_per_request_date_time: None,
+                last_update_to_pay_per_request_date_time: on_demand_since,
             }),
             _ => None,
         },

@@ -1117,10 +1117,17 @@ fn a_parallel_scan_of_a_local_index_fetches_in_every_segment() {
 }
 
 /// Eight items of 300,000 bytes and a little more in one partition of the
-/// sized table: four of them pass 1 MB, three do not.
+/// sized table: four of them pass 1 MB, three do not. Its one local index is
+/// `lsi-keys`: an item's entries in its table's local indexes count towards
+/// its 400 KB, so an index holding the payload would refuse it.
 fn eight_large_items() -> Database {
     let db = Database::memory().unwrap();
-    db.create_table(request(sized_table())).unwrap();
+    let mut table = sized_table();
+    table["LocalSecondaryIndexes"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|index| index["IndexName"] == "lsi-keys");
+    db.create_table(request(table)).unwrap();
     for n in 0..8 {
         let item = json!({
             "pk": {"S": "big"}, "sk": {"S": n.to_string()}, "lsk": {"S": n.to_string()},

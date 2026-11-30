@@ -202,6 +202,183 @@ fn a_table_created_again_under_the_name_starts_with_no_changes() {
     );
 }
 
+/// The whole description of the table, as DescribeTable gives it.
+fn described(db: &Database) -> Value {
+    let response = db
+        .describe_table(serde_json::from_value(json!({"TableName": TABLE})).unwrap())
+        .unwrap();
+    serde_json::to_value(response).unwrap()["Table"].clone()
+}
+
+/// Other changes an UpdateTable can carry beside a change of class.
+const BESIDE_A_CLASS_CHANGE: &[(&str, &str)] = &[
+    (
+        "deletion protection",
+        r#"{"DeletionProtectionEnabled": true}"#,
+    ),
+    (
+        "a switch to provisioned billing",
+        r#"{"BillingMode": "PROVISIONED",
+            "ProvisionedThroughput": {"ReadCapacityUnits": 3, "WriteCapacityUnits": 3}}"#,
+    ),
+    (
+        "a stream",
+        r#"{"StreamSpecification": {"StreamEnabled": true, "StreamViewType": "KEYS_ONLY"}}"#,
+    ),
+    (
+        "a new global secondary index",
+        r#"{"AttributeDefinitions": [
+                {"AttributeName": "pk", "AttributeType": "S"},
+                {"AttributeName": "g", "AttributeType": "S"}],
+            "GlobalSecondaryIndexUpdates": [{"Create": {
+                "IndexName": "byG",
+                "KeySchema": [{"AttributeName": "g", "KeyType": "HASH"}],
+                "Projection": {"ProjectionType": "ALL"}}}]}"#,
+    ),
+];
+
+/// Not observed: a request that asks for a third class change and for
+/// something else. The class change is refused, so none of the request is
+/// applied.
+#[test]
+fn a_refused_class_change_applies_nothing_else_in_the_request() {
+    for (case, other) in BESIDE_A_CLASS_CHANGE {
+        let db = Database::memory().unwrap();
+        create_table(&db);
+        change_class(&db, "STANDARD_INFREQUENT_ACCESS").unwrap();
+        change_class(&db, "STANDARD").unwrap();
+        let before = described(&db);
+
+        let mut request: Value = serde_json::from_str(other).unwrap();
+        request["TableName"] = json!(TABLE);
+        // The other change is one the table would take on its own.
+        {
+            let alone = Database::memory().unwrap();
+            create_table(&alone);
+            let unchanged = described(&alone);
+            alone
+                .update_table(serde_json::from_value(request.clone()).unwrap())
+                .unwrap_or_else(|e| panic!("{case} alone: {e}"));
+            assert_ne!(described(&alone), unchanged, "{case} alone");
+        }
+
+        request["TableClass"] = json!("STANDARD_INFREQUENT_ACCESS");
+        let refused = db
+            .update_table(serde_json::from_value(request).unwrap())
+            .map(|_| ())
+            .map_err(|e| e.to_string());
+        assert_eq!(refused, Err(LIMIT.to_string()), "{case}");
+        assert_eq!(described(&db), before, "{case}");
+        // Nothing is left pending either: a second description is the same.
+        assert_eq!(described(&db), before, "{case}");
+    }
+}
+
+/// Put `changes`, the times of class changes in seconds before now, in the
+/// table's stored record in the order given.
+fn store_class_changes(path: &std::path::Path, table_id: &str, seconds_ago: &[f64]) {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs_f64();
+    let times: Vec<f64> = seconds_ago.iter().map(|ago| now - ago).collect();
+    let record = json!({"TableId": table_id, "TableClassChanges": times});
+    rusqlite::Connection::open(path)
+        .unwrap()
+        .execute(
+            "INSERT OR REPLACE INTO _config (key, value) VALUES (?1, ?2)",
+            [format!("setting_changes:{TABLE}"), record.to_string()],
+        )
+        .unwrap();
+}
+
+/// The stored times are not relied on to be in time order. With the latest
+/// stored first, a change is taken, and the two latest are then the stored
+/// one from ten seconds ago and the new one, so the next is refused.
+#[test]
+fn the_two_latest_changes_count_whatever_order_they_are_stored_in() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("classed.db");
+    let db = Database::new(path.to_str().unwrap()).unwrap();
+    create_table(&db);
+    let table_id = described(&db)["TableId"].as_str().unwrap().to_string();
+    let day = DAY.as_secs_f64();
+
+    store_class_changes(&path, &table_id, &[10.0, 31.0 * day]);
+    // The time reported is the latest, not the last in the list.
+    let before = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs_f64();
+    change_class(&db, "STANDARD_INFREQUENT_ACCESS").unwrap();
+    let reported = summary(&db)["LastUpdateDateTime"].as_f64().unwrap();
+    assert!(reported >= before - 1.0, "{reported} is not the new change");
+    assert_eq!(change_class(&db, "STANDARD"), Err(limit_exceeded()));
+
+    // And with nothing but the stored record: the latest of its times is
+    // the one reported.
+    store_class_changes(&path, &table_id, &[10.0, 31.0 * day]);
+    let reported = summary(&db)["LastUpdateDateTime"].as_f64().unwrap();
+    assert!((before - reported - 10.0).abs() < 5.0, "{reported}");
+}
+
+/// The record is read from the file on every UpdateTable, so a second handle
+/// on the same file counts the changes the first one made.
+#[test]
+fn a_second_handle_on_the_file_counts_the_changes_the_first_made() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("classed.db");
+    let first = Database::new(path.to_str().unwrap()).unwrap();
+    create_table(&first);
+    let second = Database::new(path.to_str().unwrap()).unwrap();
+    assert_eq!(summary(&second), Value::Null);
+
+    change_class(&first, "STANDARD_INFREQUENT_ACCESS").unwrap();
+    change_class(&first, "STANDARD").unwrap();
+    assert_eq!(
+        change_class(&second, "STANDARD_INFREQUENT_ACCESS"),
+        Err(limit_exceeded())
+    );
+}
+
+/// The record is read once UpdateTable holds the file's write lock, not
+/// before it. Another process holds the lock here, records two changes and
+/// commits while the call waits, and the call is refused on that count. Read
+/// before the lock, the record would have shown no changes and the class
+/// would have changed a third time.
+#[test]
+fn changes_committed_while_the_call_waits_for_the_file_are_counted() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("classed.db");
+    let db = Database::new(path.to_str().unwrap()).unwrap();
+    create_table(&db);
+    let table_id = described(&db)["TableId"].clone();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs_f64();
+    let record = json!({"TableId": table_id, "TableClassChanges": [now - 20.0, now - 10.0]});
+
+    let other = rusqlite::Connection::open(&path).unwrap();
+    other.execute_batch("BEGIN IMMEDIATE").unwrap();
+    other
+        .execute(
+            "INSERT OR REPLACE INTO _config (key, value) VALUES (?1, ?2)",
+            [format!("setting_changes:{TABLE}"), record.to_string()],
+        )
+        .unwrap();
+
+    std::thread::scope(|scope| {
+        let waiting = scope.spawn(|| change_class(&db, "STANDARD_INFREQUENT_ACCESS"));
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(!waiting.is_finished(), "the call didn't wait for the file");
+        other.execute_batch("COMMIT").unwrap();
+        assert_eq!(waiting.join().unwrap(), Err(limit_exceeded()));
+    });
+    // The table still has no class of its own.
+    assert_eq!(summary(&db), Value::Null);
+}
+
 #[cfg(feature = "http-server")]
 mod over_http {
     use super::*;

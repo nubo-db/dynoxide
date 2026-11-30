@@ -28,10 +28,12 @@ pub(crate) const TABLE_CLASS_CHANGES_ALLOWED: usize = 2;
 /// The length of that window, in days.
 pub(crate) const TABLE_CLASS_WINDOW_DAYS: u32 = 30;
 
-/// How long one time to live change holds off the next. DynamoDB's API
-/// reference for UpdateTimeToLive gives it as one hour: "Any additional
+/// How long one time to live change holds off the next call. This is from
+/// DynamoDB's API reference for UpdateTimeToLive and not from a capture: "It
+/// can take up to one hour for the change to fully process. Any additional
 /// UpdateTimeToLive calls for the same table during this one hour duration
-/// result in a ValidationException."
+/// result in a ValidationException." "Up to one hour" makes the hour an upper
+/// bound: DynamoDB may take a change sooner than Dynoxide does.
 pub(crate) const TIME_TO_LIVE_INTERVAL_SECS: f64 = 60.0 * 60.0;
 
 const SECS_PER_DAY: f64 = 24.0 * 60.0 * 60.0;
@@ -44,8 +46,8 @@ pub(crate) struct SettingChanges {
     #[serde(rename = "TableId")]
     table_id: String,
 
-    /// When the table's class was changed, oldest first. Only as many as the
-    /// limit counts are kept.
+    /// When the table's class was changed: the latest changes by time, as
+    /// many as the limit counts. Written oldest first, and read in any order.
     #[serde(
         rename = "TableClassChanges",
         default,
@@ -118,6 +120,10 @@ impl SettingChanges {
 
     /// Whether the table's class has already changed as often as the window
     /// allows, so that another change at `now` is refused.
+    ///
+    /// This is the one place the limit on class changes is decided. Recording
+    /// a change and reporting when the last one was are separate, so the
+    /// description keeps its time whether or not the limit is applied.
     pub(crate) fn table_class_limit_reached(&self, now: f64) -> bool {
         let window = f64::from(TABLE_CLASS_WINDOW_DAYS) * SECS_PER_DAY;
         let recent = (self.table_class_changes.iter())
@@ -126,16 +132,24 @@ impl SettingChanges {
         recent >= TABLE_CLASS_CHANGES_ALLOWED
     }
 
-    /// Record a change of the table's class at `now`.
+    /// Record a change of the table's class at `now`, and keep the latest
+    /// changes by time, as many as the limit counts. The stored order is not
+    /// relied on: a clock that stepped back, or a second process whose
+    /// change was recorded out of turn, can leave it out of time order.
     pub(crate) fn record_table_class_change(&mut self, now: f64) {
         self.table_class_changes.push(now);
+        self.table_class_changes.sort_by(f64::total_cmp);
         let excess = (self.table_class_changes.len()).saturating_sub(TABLE_CLASS_CHANGES_ALLOWED);
         self.table_class_changes.drain(..excess);
     }
 
-    /// When the table's class last changed, if UpdateTable has changed it.
+    /// When the table's class last changed, if UpdateTable has changed it:
+    /// the latest of the stored times, wherever it sits in the list.
     pub(crate) fn table_class_last_update(&self) -> Option<f64> {
-        self.table_class_changes.last().copied()
+        self.table_class_changes
+            .iter()
+            .copied()
+            .max_by(f64::total_cmp)
     }
 
     /// Record that UpdateTable moved the table to `billing_mode` from the
@@ -157,8 +171,11 @@ impl SettingChanges {
         self.last_update_to_pay_per_request
     }
 
-    /// Whether a time to live change is recent enough that another at `now`
-    /// is refused.
+    /// Whether a time to live change is recent enough that another call at
+    /// `now` is refused.
+    ///
+    /// This is the one place the wait between time to live changes is
+    /// decided.
     pub(crate) fn time_to_live_change_in_progress(&self, now: f64) -> bool {
         self.time_to_live_change
             .is_some_and(|changed| now - changed < TIME_TO_LIVE_INTERVAL_SECS)
@@ -245,6 +262,26 @@ mod tests {
         assert!(changes.table_class_limit_reached(30.0 * DAY + 1.0));
         assert_eq!(changes.table_class_last_update(), Some(30.0 * DAY));
         assert_eq!(changes.table_class_changes, vec![DAY, 30.0 * DAY]);
+    }
+
+    #[test]
+    fn the_latest_class_changes_are_kept_whatever_order_they_were_stored_in() {
+        // A record with the later change first.
+        let mut changes = SettingChanges {
+            table_class_changes: vec![40.0 * DAY, 5.0 * DAY],
+            ..SettingChanges::default()
+        };
+        assert_eq!(changes.table_class_last_update(), Some(40.0 * DAY));
+
+        changes.record_table_class_change(41.0 * DAY);
+        assert_eq!(changes.table_class_changes, vec![40.0 * DAY, 41.0 * DAY]);
+        assert_eq!(changes.table_class_last_update(), Some(41.0 * DAY));
+        assert!(changes.table_class_limit_reached(42.0 * DAY));
+
+        // A change stamped earlier than both, as after a clock steps back,
+        // is not one of the two latest.
+        changes.record_table_class_change(39.0 * DAY);
+        assert_eq!(changes.table_class_changes, vec![40.0 * DAY, 41.0 * DAY]);
     }
 
     #[test]

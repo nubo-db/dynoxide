@@ -713,7 +713,10 @@ async fn execute_by_name<S: StorageBackend>(
         // every other check on every request: a batch with another fault as
         // well, in any table, gets the answer it always got. No item of the
         // batch has been written yet. A table without a secondary index is
-        // not visited.
+        // not visited. The tables are taken in name order, so a batch over
+        // either limit in two tables gets the same answer each time it is
+        // sent.
+        indexed.sort_by_key(|(table_name, _, _)| *table_name);
         for (table_name, meta, key_schema) in &indexed {
             let puts = request.request_items[*table_name]
                 .iter()

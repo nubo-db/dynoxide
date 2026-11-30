@@ -419,6 +419,48 @@ fn every_other_route_counts_the_lsi_entry_in_its_own_words_for_an_item_over_400k
 }
 
 #[test]
+fn a_batch_over_a_limit_in_two_tables_is_answered_the_same_way_each_time() {
+    // Not captured. The request's tables arrive in no order, so the pass
+    // that checks these limits takes them by name: the same batch is not
+    // refused for one table on one send and for the other on the next.
+    let db = make_db();
+    db.create_table(from(json!({
+        "TableName": "AnIndexed",
+        "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
+        "AttributeDefinitions": [
+            {"AttributeName": "pk", "AttributeType": "S"},
+            {"AttributeName": "gpk", "AttributeType": "S"}
+        ],
+        "GlobalSecondaryIndexes": [{
+            "IndexName": "gsi1",
+            "KeySchema": [{"AttributeName": "gpk", "KeyType": "HASH"}],
+            "Projection": {"ProjectionType": "ALL"}
+        }],
+        "BillingMode": "PAY_PER_REQUEST"
+    })))
+    .unwrap();
+    let mut answers = std::collections::BTreeSet::new();
+    for _ in 0..40 {
+        let err = db
+            .batch_write_item(from(json!({"RequestItems": {
+                WITH_LSI: [{"PutRequest": {"Item": item_of_size("over", 390_000)}}],
+                "AnIndexed": [{"PutRequest": {"Item": {
+                    "pk": {"S": "p"}, "gpk": {"S": "g".repeat(2049)}
+                }}}]
+            }})))
+            .unwrap_err();
+        answers.insert(err.to_string());
+    }
+    assert_eq!(
+        answers.into_iter().collect::<Vec<_>>(),
+        [
+            "One or more parameter values were invalid: Size limit exceeded for Index Key gpk \
+             Actual Size: 2049 bytes Max Size: 2048 bytes IndexName: gsi1"
+        ]
+    );
+}
+
+#[test]
 fn a_transacted_put_over_the_limit_with_its_entry_stops_the_whole_request() {
     // Not captured. A Put over 400KB is a ValidationException for the request
     // and not a cancellation, so this is too, and the sound action beside it

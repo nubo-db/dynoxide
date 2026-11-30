@@ -97,7 +97,93 @@ pub fn parse(expr: &str) -> Result<ConditionExpr, String> {
     super::check_expression_size(expr)?;
     let tokens = tokenize(expr).map_err(|e| tokenizer_syntax_error(expr, &e))?;
     check_redundant_parens(&tokens)?;
-    parse_tokens(expr, tokens)
+    let parsed = parse_tokens(expr, tokens)?;
+    check_limits(&parsed)?;
+    Ok(parsed)
+}
+
+/// How many operators and functions one expression may hold. DynamoDB
+/// refuses an expression with more as `operator count: 301`, the count it
+/// had reached when it stopped.
+const MAX_OPERATORS: usize = 300;
+
+/// How many operands an IN may take.
+const MAX_IN_OPERANDS: usize = 100;
+
+/// Refuse an expression with more than [`MAX_OPERATORS`] operators or an IN
+/// with more than [`MAX_IN_OPERANDS`] operands, whichever is met first as the
+/// expression is read.
+///
+/// AND, OR, NOT, a comparison, BETWEEN, IN and a function call each count as
+/// one operator, so an IN counts one however many operands it has: 150
+/// comparisons joined by AND are 299 and run, and one more clause, a
+/// comparison or an IN of 100 operands alike, makes 301. Captured on a Scan
+/// and a Query FilterExpression on DynamoDB in eu-west-2, 2026-11-29; both
+/// limits are documented for every expression.
+fn check_limits(expr: &ConditionExpr) -> Result<(), String> {
+    fn count(operators: &mut usize) -> Result<(), String> {
+        *operators += 1;
+        if *operators > MAX_OPERATORS {
+            return Err(format!(
+                "The expression contains too many operators; operator count: {operators}"
+            ));
+        }
+        Ok(())
+    }
+    fn operand(operand: &Operand, operators: &mut usize) -> Result<(), String> {
+        match operand {
+            Operand::Size(_) => count(operators),
+            Operand::Path(_) | Operand::ValueRef(_) => Ok(()),
+        }
+    }
+    fn walk(expr: &ConditionExpr, operators: &mut usize) -> Result<(), String> {
+        match expr {
+            ConditionExpr::Comparison { left, right, .. } => {
+                operand(left, operators)?;
+                count(operators)?;
+                operand(right, operators)
+            }
+            ConditionExpr::Between { operand: o, lo, hi } => {
+                operand(o, operators)?;
+                count(operators)?;
+                operand(lo, operators)?;
+                operand(hi, operators)
+            }
+            ConditionExpr::In { operand: o, values } => {
+                operand(o, operators)?;
+                count(operators)?;
+                if values.len() > MAX_IN_OPERANDS {
+                    return Err(format!(
+                        "The IN operator is provided with too many operands; number of operands: {}",
+                        values.len()
+                    ));
+                }
+                values.iter().try_for_each(|v| operand(v, operators))
+            }
+            ConditionExpr::AttributeExists(_) | ConditionExpr::AttributeNotExists(_) => {
+                count(operators)
+            }
+            ConditionExpr::AttributeType(_, o) => {
+                count(operators)?;
+                operand(o, operators)
+            }
+            ConditionExpr::BeginsWith(a, b) | ConditionExpr::Contains(a, b) => {
+                count(operators)?;
+                operand(a, operators)?;
+                operand(b, operators)
+            }
+            ConditionExpr::And(left, right) | ConditionExpr::Or(left, right) => {
+                walk(left, operators)?;
+                count(operators)?;
+                walk(right, operators)
+            }
+            ConditionExpr::Not(inner) => {
+                count(operators)?;
+                walk(inner, operators)
+            }
+        }
+    }
+    walk(expr, &mut 0)
 }
 
 /// Parse a condition that is either the caller's own expression

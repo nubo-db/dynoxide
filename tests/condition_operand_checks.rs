@@ -627,3 +627,121 @@ fn a_function_argument_left_open_in_a_parenthesis_runs_out_of_input() {
         r#"Syntax error; token: "<EOF>", near: "(""#,
     );
 }
+
+/// `clauses` copies of `score = :v` joined by AND: `2 * clauses - 1`
+/// operators.
+fn equals_chain(clauses: usize) -> String {
+    vec!["score = :v"; clauses].join(" AND ")
+}
+
+/// An IN of `operands` values, none of them the stored score, with the
+/// values it names.
+fn in_clause(operands: usize) -> (String, Value) {
+    let names: Vec<String> = (0..operands).map(|n| format!(":w{n}")).collect();
+    let values: serde_json::Map<String, Value> = names
+        .iter()
+        .enumerate()
+        .map(|(n, name)| (name.clone(), json!({"N": format!("{}", 1000 + n)})))
+        .collect();
+    (
+        format!("score IN ({})", names.join(", ")),
+        Value::Object(values),
+    )
+}
+
+const TOO_MANY_OPERATORS: &str = "The expression contains too many operators; operator count: 301";
+
+#[test]
+fn an_expression_with_more_than_300_operators_is_refused() {
+    // Captured on a Scan filter; the limit is documented for every
+    // expression. Dynoxide had no limit.
+    let db = db();
+    let fifteen = json!({":v": {"N": "15"}});
+    assert_refused_everywhere(
+        &db,
+        &equals_chain(151),
+        &json!(null),
+        &fifteen,
+        TOO_MANY_OPERATORS,
+    );
+
+    // 150 comparisons are 299 operators, and run.
+    let scan = db
+        .scan(request(json!({
+            "TableName": "Tbl", "FilterExpression": equals_chain(150),
+            "ExpressionAttributeValues": fifteen
+        })))
+        .unwrap();
+    assert_eq!(scan.count, 1);
+
+    // NOT and a function each count one: 100 of `NOT contains(tag, :v) AND`
+    // are 299, and the 101st clause makes 302, refused on reaching 301.
+    let negated = |clauses: usize| vec!["NOT contains(tag, :v)"; clauses].join(" AND ");
+    let absent = json!({":v": {"S": "absent"}});
+    let scan = db
+        .scan(request(json!({
+            "TableName": "Tbl", "FilterExpression": negated(100),
+            "ExpressionAttributeValues": absent
+        })))
+        .unwrap();
+    assert_eq!(scan.count, 1);
+    assert_refused_everywhere(
+        &db,
+        &negated(101),
+        &json!(null),
+        &absent,
+        TOO_MANY_OPERATORS,
+    );
+    assert_item_untouched(&db);
+}
+
+#[test]
+fn an_in_counts_as_one_operator_however_many_operands_it_has() {
+    let db = db();
+    let (in_100, mut values) = in_clause(100);
+    values[":v"] = json!({"N": "15"});
+    // 150 comparisons and the IN are 151 clauses: 301 operators.
+    let refused = format!("{} AND {in_100}", equals_chain(150));
+    assert_refused_everywhere(&db, &refused, &json!(null), &values, TOO_MANY_OPERATORS);
+    // 149 comparisons and the IN are 299, and run.
+    let scan = db
+        .scan(request(json!({
+            "TableName": "Tbl",
+            "FilterExpression": format!("{} AND {in_100}", equals_chain(149)),
+            "ExpressionAttributeValues": values
+        })))
+        .unwrap();
+    assert_eq!((scan.count, scan.scanned_count), (0, 1));
+}
+
+#[test]
+fn an_in_with_more_than_100_operands_is_refused() {
+    // Captured on a Query filter; the limit is documented for every
+    // expression. Dynoxide had no limit.
+    let db = db();
+    let (in_101, values) = in_clause(101);
+    assert_refused_everywhere(
+        &db,
+        &in_101,
+        &json!(null),
+        &values,
+        "The IN operator is provided with too many operands; number of operands: 101",
+    );
+    assert_item_untouched(&db);
+
+    let (in_100, mut values) = in_clause(100);
+    values[":w99"] = json!({"N": "15"});
+    let query_values = {
+        let mut all = values.clone();
+        all[":p"] = json!({"S": "p"});
+        all
+    };
+    let query = db
+        .query(request(json!({
+            "TableName": "Tbl", "KeyConditionExpression": "pk = :p",
+            "FilterExpression": in_100,
+            "ExpressionAttributeValues": query_values
+        })))
+        .unwrap();
+    assert_eq!(query.count, 1);
+}

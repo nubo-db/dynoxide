@@ -679,6 +679,25 @@ async fn execute_by_name<S: StorageBackend>(
                 // a 400 ValidationException. Mirrors put_item.rs, which validates
                 // before extracting.
                 let key_item = if let Some(ref put) = wr.put_request {
+                    // The item's own size was checked before the table was
+                    // looked up. Its entries in the table's local secondary
+                    // indexes count towards the same 400KB, which takes the
+                    // table, so that is checked here, in the pass that runs
+                    // before any item of the batch is written (captured on
+                    // DynamoDB in eu-west-2, 2026-11-29, for one ALL-projected
+                    // index). A table without one skips it.
+                    if meta.lsi_definitions.is_some()
+                        && helpers::over_item_size_limit(
+                            &put.item,
+                            types::item_size(&put.item),
+                            &meta,
+                            &key_schema,
+                        )?
+                    {
+                        return Err(DynoxideError::ValidationException(
+                            "Item size has exceeded the maximum allowed size".to_string(),
+                        ));
+                    }
                     require_key_attributes(&put.item, &key_schema)?;
                     helpers::validate_item_keys_for_batch(&put.item, &key_schema, &meta)?;
                     &put.item

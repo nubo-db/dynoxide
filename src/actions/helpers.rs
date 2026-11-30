@@ -795,6 +795,45 @@ pub(crate) fn refuse_key_attribute_targets(
     Ok(())
 }
 
+/// Whether `item` is over the 400KB limit: on its own, or together with its
+/// entries in the table's local secondary indexes, which DynamoDB counts
+/// towards the same limit (captured in eu-west-2, 2026-11-29, for PutItem,
+/// BatchWriteItem and UpdateItem on a table with one ALL-projected index).
+/// `size` is [`crate::types::item_size`] of the item, which every caller has
+/// to hand.
+///
+/// Costs a comparison on a table with no local secondary index, and on one
+/// with them while the item is too small for five entries to matter. Only a
+/// larger item pays for the index definitions to be read and its entries
+/// sized, and no entry is built to size it.
+pub(crate) fn over_item_size_limit(
+    item: &HashMap<String, AttributeValue>,
+    size: usize,
+    meta: &TableMetadata,
+    key_schema: &KeySchema,
+) -> Result<bool> {
+    use crate::types::MAX_ITEM_SIZE;
+    if size > MAX_ITEM_SIZE {
+        return Ok(true);
+    }
+    // An entry is never larger than its item, so an item this small fits
+    // however many of the five indexes hold it.
+    if meta.lsi_definitions.is_none()
+        || size * (super::lsi::MAX_LOCAL_SECONDARY_INDEXES + 1) <= MAX_ITEM_SIZE
+    {
+        return Ok(false);
+    }
+    let lsi_defs = super::lsi::parse_lsi_defs(meta)?;
+    let entries = super::lsi::lsi_entries_size(
+        item,
+        size,
+        &lsi_defs,
+        &key_schema.partition_key,
+        key_schema.sort_key.as_deref(),
+    );
+    Ok(size + entries > MAX_ITEM_SIZE)
+}
+
 /// The refusal for a key value larger than a key can be, if it is: over
 /// 2,048 bytes for a partition key, over 1,024 for a sort key.
 pub(crate) fn key_size_refusal(value: &AttributeValue, sort_key: bool) -> Option<DynoxideError> {

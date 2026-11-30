@@ -6,7 +6,7 @@ use super::gsi::IndexWrite;
 use crate::errors::{DynoxideError, Result};
 use crate::storage::TableMetadata;
 use crate::storage_backend::{DataTable, IndexKind, IndexTable, IndexWriteOp, StorageBackend};
-use crate::types::{Item, KeyType, LocalSecondaryIndex};
+use crate::types::{AttributeValue, Item, KeyType, LocalSecondaryIndex};
 use std::collections::HashMap;
 
 /// Type alias: LSI definitions reuse the shared IndexDef from gsi.
@@ -53,6 +53,55 @@ pub fn parse_lsi_defs(meta: &TableMetadata) -> Result<Vec<LsiDef>> {
     };
 
     lsis.iter().map(lsi_to_def).collect()
+}
+
+/// The most local secondary indexes a table can have. CreateTable refuses a
+/// sixth.
+pub(crate) const MAX_LOCAL_SECONDARY_INDEXES: usize = 5;
+
+/// The bytes `item`'s entries in the local secondary indexes `lsi_defs` come
+/// to, where `item_size` is [`crate::types::item_size`] of the item.
+///
+/// DynamoDB holds an item and its local secondary index entries to the 400KB
+/// limit together, so a write adds this to the item's own size before it
+/// checks the limit. An entry is what the index stores: the whole item under
+/// an ALL projection, otherwise the table's keys, the index's sort key and
+/// any attributes the projection includes. An item with no key value for an
+/// index has no entry in it.
+///
+/// Worked out from the item as it stands, without building the entries, so it
+/// costs a pass over the item's attributes for each index that doesn't project
+/// everything and nothing for one that does. It gives the figure
+/// [`super::index_capacity::entry_for`] sizes the built entry at.
+pub(crate) fn lsi_entries_size(
+    item: &Item,
+    item_size: usize,
+    lsi_defs: &[LsiDef],
+    table_pk: &str,
+    table_sk: Option<&str>,
+) -> usize {
+    // The sparse-index rule of `IndexDef::index_key_strings`, without building
+    // the key strings: every key attribute present and of a type a key can be.
+    let has_entry = |lsi: &LsiDef| {
+        lsi.hash_attrs.iter().chain(&lsi.range_attrs).all(|attr| {
+            matches!(
+                item.get(attr),
+                Some(AttributeValue::S(_) | AttributeValue::N(_) | AttributeValue::B(_))
+            )
+        })
+    };
+    lsi_defs
+        .iter()
+        .filter(|lsi| has_entry(lsi))
+        .map(|lsi| match lsi.projection_type {
+            crate::types::ProjectionType::ALL => item_size,
+            _ => item
+                .iter()
+                .filter(|(name, _)| lsi.projects(name, table_pk, table_sk))
+                .map(|(name, value)| name.len() + value.size())
+                .sum(),
+        })
+        .sum()
 }
 
 /// Parse key attribute names for an LSI.

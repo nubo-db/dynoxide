@@ -1305,10 +1305,18 @@ pub fn partition_key_name(key_schema: &[KeySchemaElement]) -> Option<&str> {
         .map(|k| k.attribute_name.as_str())
 }
 
+/// The most UTF-8 bytes an attribute name can hold.
+pub(crate) const MAX_ATTRIBUTE_NAME_BYTES: usize = 65_535;
+
+/// DynamoDB's refusal of a longer attribute name, which the request-validation
+/// envelope goes in front of.
+pub(crate) const ATTRIBUTE_NAME_TOO_LARGE: &str =
+    "Attribute name is too large, must be less than 65536 bytes";
+
 /// DynamoDB caps document nesting at 32 levels, counting the top-level attribute
 /// value as level 1. Values are validated 0-indexed (top-level = depth 0), so the
 /// deepest permitted leaf sits at depth 31 and a value reaching depth 32 is rejected.
-const MAX_NESTING_DEPTH: usize = 32;
+pub(crate) const MAX_NESTING_DEPTH: usize = 32;
 
 /// Real DynamoDB's verbatim message when document nesting exceeds the limit. Shared
 /// by the stored-item and ExpressionAttributeValue checks so both match AWS.

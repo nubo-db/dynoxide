@@ -867,6 +867,33 @@ The crate moves to `dynoxide-rs` 5.0.0: see Breaking (Rust API).
   local secondary index is held to 1,024 bytes in the same words, which is
   the table sort key's limit applied to an index and not something captured.
   An update that leaves an oversized value alone is not refused for it.
+- **An item's local secondary index entries count towards the 400 KB
+  limit.** On a table with a local secondary index, PutItem, BatchWriteItem
+  and UpdateItem sized the item alone, so a 390,000-byte item was stored
+  beside an ALL-projected index entry of the same size. They now add the size
+  of each index entry the item has, and refuse the write when the total is
+  over 409,600 bytes: `Item size has exceeded the maximum allowed size` from
+  PutItem and BatchWriteItem, which stores none of the batch, and `Item size
+  to update has exceeded the maximum allowed size` from UpdateItem. DynamoDB
+  gave those answers for one ALL-projected index in eu-west-2 on 29 November
+  2026. Where exactly it draws the line, and how it counts a KEYS_ONLY or
+  INCLUDE entry or several indexes, was not captured; an entry is counted at
+  the size of what the index stores. A transaction's Put and Update and a
+  PartiQL INSERT and UPDATE were not captured either and still size the item
+  alone.
+- **PutItem refuses an attribute name over 65,535 bytes.** A longer name was
+  stored. It is now refused with `1 validation error detected: Attribute name
+  is too large, must be less than 65536 bytes`, as DynamoDB refused it in
+  eu-west-2 on 29 November 2026. The check covers the top-level attribute
+  names of a PutItem item, which is what was captured. The other write paths,
+  and names nested inside a map, are not checked.
+- **UpdateItem refuses more than 2 MB of `ExpressionAttributeValues`.** A
+  request whose placeholder names and values come to more than 2,097,152
+  bytes was accepted. It is now refused with `1 validation error detected:
+  ExpressionAttributeValues exceeds max size` and the item is left as it was.
+  DynamoDB applied 1,900 KB of values and refused 2,940 KB in eu-west-2 on
+  29 November 2026; the boundary between the two is the documented 2 MB, not
+  a measured one. Other operations are not checked.
 
 ### Changed
 
@@ -912,6 +939,13 @@ The next crate release is `dynoxide-rs` 5.0.0.
   stack in a debug build. The parser now keeps what it has open in a list, and reads each of
   them to its limit of 64 levels, refusing one nested deeper with `Statement
   is nested too deeply to parse` as before.
+
+- **PutItem reports a missing table before an oversized item.** A PutItem of
+  an item over 400 KB to a table that doesn't exist answered `Item size has
+  exceeded the maximum allowed size`. It is now `ResourceNotFoundException`,
+  as in eu-west-2 on 29 November 2026. BatchWriteItem still reports the size
+  first, as DynamoDB does.
+
 - **A list index in an UpdateExpression may have whitespace inside its
   brackets.** `SET l[ 1 ] = :v` was a syntax error and is now read as
   `l[1]`, as DynamoDB read it in eu-west-2 and us-west-2 on 29 November 2026.

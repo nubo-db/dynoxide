@@ -338,6 +338,10 @@ pub struct UpdateItemResponse {
     pub item_collection_metrics: Option<crate::types::ItemCollectionMetrics>,
 }
 
+/// The most bytes the `ExpressionAttributeValues` of one request can hold:
+/// 2 MB, counting each placeholder's name and its value.
+const MAX_EXPRESSION_VALUES_BYTES: usize = 2 * 1024 * 1024;
+
 /// Apply the `Invalid UpdateExpression:` prefix to a sub-error message at the
 /// UpdateItem dispatch boundary. AWS DynamoDB tags the missing-EAV error
 /// (and similar UpdateExpression-scoped errors) with this prefix; the prefix
@@ -458,6 +462,25 @@ async fn execute_inner<S: StorageBackend>(
         // Enveloped families are tagged for the request-validation envelope.
         helpers::validate_update_expression_params(&ctx)
             .map_err(crate::validation::ClassifiedValidationError::into_tagged)?;
+    }
+
+    // The values of a request are held to 2 MB between them, inside the
+    // envelope (captured on DynamoDB in eu-west-2, 2026-11-29: 1,900 KB of
+    // values applied, 2,940 KB refused and the item left as it was). The
+    // figure is the documented one, the placeholder names and the values
+    // together; the capture does not place the boundary to the byte, nor this
+    // check among the other faults a request's values can have, so it sits
+    // after them and leaves each of their answers as it was.
+    if let Some(ref values) = request.expression_attribute_values {
+        let total: usize = values
+            .iter()
+            .map(|(name, value)| name.len() + value.size())
+            .sum();
+        if total > MAX_EXPRESSION_VALUES_BYTES {
+            return Err(DynoxideError::EnvelopedValidation(
+                "ExpressionAttributeValues exceeds max size".to_string(),
+            ));
+        }
     }
 
     // ConditionalOperator only joins legacy Expected conditions, so it is
@@ -917,11 +940,12 @@ async fn execute_inner<S: StorageBackend>(
             // error surfaces. Checks only what this update changed (see the helper).
             helpers::validate_updated_index_keys(&old_item, &item, &meta)?;
 
-            // The finished item is held to the limit as well as the request charge
-            // checked before the transaction. The charge binds while the statement
-            // carries more than it adds to the item; once the stored item holds
-            // enough besides, the item's own size does.
-            if types::item_size(&item) > types::MAX_ITEM_SIZE {
+            // The finished item is held to the limit, key and untouched
+            // attributes included, as well as what the SET clauses write,
+            // checked before the transaction. Its entries in the table's local
+            // secondary indexes count towards the same 400KB (captured on
+            // DynamoDB in eu-west-2, 2026-11-29, for one ALL-projected index).
+            if helpers::over_item_size_limit(&item, types::item_size(&item), &meta, &key_schema)? {
                 return Err(DynoxideError::ValidationException(
                     "Item size to update has exceeded the maximum allowed size".to_string(),
                 ));

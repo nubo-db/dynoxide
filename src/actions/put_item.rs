@@ -216,6 +216,22 @@ async fn execute_inner<S: StorageBackend>(
         None,
     )?;
 
+    // An attribute name of 65,536 bytes or more is refused inside the
+    // envelope, where one of 65,535 is stored (captured on DynamoDB in
+    // eu-west-2, 2026-11-29, for a top-level attribute of the item). Where it
+    // sits among the request's other faults was not captured, so it goes with
+    // the other check on a name. A length is to hand for every name, so this
+    // costs a comparison each.
+    if request
+        .item
+        .keys()
+        .any(|name| name.len() > crate::validation::MAX_ATTRIBUTE_NAME_BYTES)
+    {
+        return Err(DynoxideError::EnvelopedValidation(
+            crate::validation::ATTRIBUTE_NAME_TOO_LARGE.to_string(),
+        ));
+    }
+
     // Reject {NULL: false} up front. The HTTP path rejects it during request
     // deserialisation; this keeps the in-process API in agreement (eu-west-2).
     helpers::validate_no_null_false(&request.item)?;
@@ -337,15 +353,6 @@ async fn execute_inner<S: StorageBackend>(
             .map_err(crate::validation::tag_for_envelope)?;
     }
 
-    // Validate item size BEFORE checking table existence
-    // (DynamoDB validates item size before checking if table exists)
-    let size = types::item_size(&request.item);
-    if size > types::MAX_ITEM_SIZE {
-        return Err(DynoxideError::ValidationException(
-            "Item size has exceeded the maximum allowed size".to_string(),
-        ));
-    }
-
     // The condition's names and values, from the request alone: one it names
     // but the request doesn't define, then any the condition doesn't use. Both
     // come back in the envelope, ahead of the table lookup (us-east-1 and
@@ -372,6 +379,24 @@ async fn execute_inner<S: StorageBackend>(
     // A condition present from here on with none in the request was written
     // from `Expected`, and is read without an expression's limits.
     let generated_condition = request.condition_expression.is_none();
+
+    // The item's size is checked once the table is known to exist: PutItem of
+    // an oversized item to a missing table is ResourceNotFoundException, where
+    // BatchWriteItem reports the size (captured on DynamoDB in eu-west-2,
+    // 2026-11-29). It still comes ahead of the key checks below, as it did.
+    // The item's entries in the table's local secondary indexes count towards
+    // the same 400KB (same capture, one ALL-projected index).
+    if helpers::over_item_size_limit(
+        &request.item,
+        types::item_size(&request.item),
+        &meta,
+        &key_schema,
+    )? {
+        return Err(DynoxideError::ValidationException(
+            "Item size has exceeded the maximum allowed size".to_string(),
+        ));
+    }
+
     // Convert legacy Expected parameter to ConditionExpression if no expression is set
     if let Some(ref expected) = expected
         && !expected.is_empty()

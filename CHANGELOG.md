@@ -1007,10 +1007,13 @@ The next crate release is `dynoxide-rs` 5.0.0.
 - **UpdateItem evaluates a condition against a value nested 32 levels.** A
   value in `ExpressionAttributeValues` nested 32 levels, one more than an item
   may store, was refused for its depth. eu-west-2 has let such a value through
-  since 14 November 2026 when only the ConditionExpression uses it, and
-  compares it like any other. Dynoxide now does the same. A 32-level value the
-  UpdateExpression uses is still refused, as is one nested 33 levels, and
-  PutItem and DeleteItem are unchanged.
+  since 14 November 2026 when only the ConditionExpression uses it: the two
+  requests captured were answered for the condition that failed and for the
+  table that did not exist, where the depth refusal used to come first.
+  Dynoxide now gives those answers. It also applies the update when such a
+  condition passes, which follows from the two and was not captured. A
+  32-level value the UpdateExpression uses is still refused, as is one nested
+  33 levels, and PutItem and DeleteItem are unchanged.
 
 - **A list index in an UpdateExpression may have whitespace inside its
   brackets.** `SET l[ 1 ] = :v` was a syntax error and is now read as

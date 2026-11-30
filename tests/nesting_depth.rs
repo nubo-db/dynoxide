@@ -268,7 +268,9 @@ fn condition_eav_accepts_32_levels_and_evaluates() {
         "expected a conditional failure, got: {err:?}"
     );
 
-    // And when the condition holds, the update is applied.
+    // Not captured: the two requests captured were answered for a condition
+    // that failed and for a table that did not exist. It follows from them
+    // that the update is applied when such a condition holds.
     put_with_data(&db, "k1", deep_map(31)).unwrap();
     db.update_item(UpdateItemRequest {
         table_name: "Tbl".to_string(),

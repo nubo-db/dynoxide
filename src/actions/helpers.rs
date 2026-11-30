@@ -1342,11 +1342,14 @@ fn validate_expression_attribute_value(
     // From 63 levels a second check refuses the value naming its key, bare
     // (us-east-1 and eu-west-2, 2026-10-09).
     // UpdateItem no longer refuses a value nested exactly 32 levels, one more
-    // than an item may store, when only its ConditionExpression uses it: the
-    // condition is evaluated against it like any other (eu-west-2 since
-    // 2026-11-14). Nothing captured moves its answer for a value the
-    // UpdateExpression uses, for one nested 33 levels, or for PutItem and
-    // DeleteItem at 32, so those are refused here as before.
+    // than an item may store, when only its ConditionExpression uses it. In
+    // eu-west-2 since 2026-11-14 such a request is answered for its condition
+    // failing, or for its table not existing, where the depth was refused
+    // first. Those two answers are the captures; that the update is applied
+    // when the condition holds follows from them and was not captured.
+    // Nothing captured moves the answer for a value the UpdateExpression
+    // uses, for one nested 33 levels, or for PutItem and DeleteItem at 32, so
+    // those are refused here as before.
     if crate::validation::validate_nesting_depth(value).is_err() {
         let depth = crate::validation::nesting_depth(value);
         if depth > crate::validation::SECOND_NESTING_LIMIT {

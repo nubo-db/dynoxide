@@ -1,11 +1,13 @@
 //! The order a secondary index returns rows that share its whole key.
 //!
-//! DynamoDB orders such rows by a digest of the base table key rather than by
-//! the key itself, and a descending read returns the exact reverse. The orders
-//! in the `const` tables below were recorded on DynamoDB, and each says where,
-//! when and by which operation. An assertion that goes past what was recorded,
-//! such as a descending read of a group recorded ascending only or a page that
-//! ends inside a group, follows from the rule and says so.
+//! DynamoDB does not return such rows in table key order. Every order recorded
+//! from it is the ascending order of a digest of the base table key, with a
+//! descending read the exact reverse, and that is the rule Dynoxide follows.
+//! The orders in the `const` tables below were recorded on DynamoDB, and each
+//! says where, when and by which operation. An assertion that goes past what
+//! was recorded, such as a descending read of a group recorded ascending only,
+//! a page that ends inside a group or a key type nothing was recorded for,
+//! follows from the rule and says so.
 
 use dynoxide::Database;
 use serde_json::{Value, json};
@@ -180,13 +182,21 @@ const GLOBAL_TWO_HASH: [TwoHashPartition; 12] = [
 /// A global index on one attribute, with no sort key: two rows of one table
 /// partition. Recorded by an ascending PartiQL SELECT in eu-west-2 on
 /// 15 August 2026.
+///
+/// The two rows are in table key order as well as digest order, so this
+/// recording can't tell the two apart and would hold with no digest at all.
+/// `shapes_recorded_only_in_key_order_follow_the_digest_where_the_two_differ`
+/// reads a group of this shape where they differ.
 const GLOBAL_HASH_ONLY: [(&str, &str); 2] = [("p", "s1"), ("p", "s4")];
 
 /// A global index whose sort key is the table's sort key: two rows that
 /// differ in their table partition key alone. Recorded by an ascending
 /// PartiQL SELECT in eu-west-2 and us-east-1 on 3 November 2026. It is the
 /// only recording of this shape, and one pair cannot tell the digest of the
-/// partition key from the partition key itself.
+/// partition key from the partition key itself: the two rows are in table
+/// key order as well as digest order, so this would hold with no digest at
+/// all. `shapes_recorded_only_in_key_order_follow_the_digest_where_the_two_differ`
+/// reads a group of this shape where they differ.
 const GLOBAL_ON_TABLE_SORT_KEY: [(&str, &str); 2] = [("tie-a", "row-2"), ("tie-b", "row-2")];
 
 const TABLE: &str = "Ties";
@@ -802,27 +812,140 @@ fn a_read_resumes_from_a_key_whose_row_has_been_deleted() {
     }
 }
 
+/// The rule every recorded order fits, worked out here and not by the code
+/// under test: the MD5 of `Outliers` followed by the bytes of the table key
+/// attributes the index key leaves out, partition key first, as lower-case
+/// hex. Rows sharing an index key ascend by it.
+fn digest(key_bytes: &[u8]) -> String {
+    let mut bytes = b"Outliers".to_vec();
+    bytes.extend_from_slice(key_bytes);
+    format!("{:x}", md5::compute(bytes))
+}
+
+/// `keys`, each with the bytes its digest covers, in ascending digest order.
+fn by_digest<T: Clone>(keys: &[(T, Vec<u8>)]) -> Vec<T> {
+    let mut keyed: Vec<(String, T)> = keys
+        .iter()
+        .map(|(key, bytes)| (digest(bytes), key.clone()))
+        .collect();
+    keyed.sort_by(|a, b| a.0.cmp(&b.0));
+    keyed.into_iter().map(|(_, key)| key).collect()
+}
+
 /// Two base keys can give one digest: the bytes of the partition key and the
 /// sort key run together, so `ab` + `c` and `a` + `bc` are the same bytes.
 /// Such rows fall back to table key order. DynamoDB's order for them was not
 /// recorded.
+///
+/// The two rows alone are in table key order whether or not anything orders
+/// them by digest, so a third row is written whose key falls between theirs.
+/// With one digest between them, the two stay next to each other and the
+/// third goes before or after both, wherever its own digest puts it; in
+/// table key order it would sit between them. Its place is taken from the
+/// rule, not from a recording.
 #[test]
 fn rows_with_one_digest_fall_back_to_table_key_order() {
     let db = setup();
-    for (pk, sk) in [("ab", "c"), ("a", "bc")] {
+    for (pk, sk) in [("ab", "c"), ("aa", "x"), ("a", "bc")] {
         db.put_item(request(json!({
             "TableName": TABLE,
             "Item": {"pk": s(pk), "sk": s(sk), "g": s("same"), "l": s("t")}
         })))
         .unwrap();
     }
-    let ascending = rows(&[("a", "bc"), ("ab", "c")]);
+    let pair = [("a", "bc"), ("ab", "c")];
+    let ascending = if digest(b"aax") < digest(b"abc") {
+        rows(&[("aa", "x"), pair[0], pair[1]])
+    } else {
+        rows(&[pair[0], pair[1], ("aa", "x")])
+    };
+    assert_ne!(
+        ascending,
+        rows(&[("a", "bc"), ("aa", "x"), ("ab", "c")]),
+        "the group is in table key order, so it shows nothing"
+    );
     for limit in [None, Some(1)] {
         assert_eq!(query(&db, &global("same", "t"), true, limit), ascending);
         assert_eq!(
             query(&db, &global("same", "t"), false, limit),
             reversed(ascending.clone())
         );
+    }
+}
+
+/// The recordings for a global index with no sort key, and for one whose
+/// sort key is the table's, each hold two rows that are in table key order
+/// too. Here each shape gets a group of eight rows whose digest order is not
+/// their key order. Nothing was recorded for these rows: the expected order
+/// is the rule's, worked out by `digest`.
+///
+/// The index with no sort key leaves both table key attributes out of its
+/// key, so its digest covers the partition key and then the sort key. The
+/// one on the table's sort key leaves out the partition key alone.
+#[test]
+fn shapes_recorded_only_in_key_order_follow_the_digest_where_the_two_differ() {
+    let db = setup();
+    let hash_only: Vec<(Row, Vec<u8>)> = (1..=8)
+        .map(|i| {
+            let sk = format!("t{i}");
+            (("q".to_string(), sk.clone()), format!("q{sk}").into_bytes())
+        })
+        .collect();
+    let on_sort_key: Vec<(Row, Vec<u8>)> = ["u-a", "u-b", "u-c", "u-d", "u-e", "u-f", "u-g", "u-h"]
+        .iter()
+        .map(|pk| {
+            (
+                (pk.to_string(), "row-9".to_string()),
+                pk.as_bytes().to_vec(),
+            )
+        })
+        .collect();
+    for ((pk, sk), _) in &hash_only {
+        db.put_item(request(json!({
+            "TableName": TABLE,
+            "Item": {"pk": s(pk), "sk": s(sk), "gh": s("y")}
+        })))
+        .unwrap();
+    }
+    for ((pk, sk), _) in &on_sort_key {
+        db.put_item(request(json!({
+            "TableName": TABLE,
+            "Item": {"pk": s(pk), "sk": s(sk), "gs": s("more")}
+        })))
+        .unwrap();
+    }
+
+    for (read, group) in [
+        (
+            Read {
+                index: "hash-only",
+                condition: "gh = :g",
+                values: json!({":g": s("y")}),
+            },
+            &hash_only,
+        ),
+        (
+            Read {
+                index: "on-sk",
+                condition: "gs = :g AND sk = :s",
+                values: json!({":g": s("more"), ":s": s("row-9")}),
+            },
+            &on_sort_key,
+        ),
+    ] {
+        let index = read.index;
+        let expected = by_digest(group);
+        let mut key_order = expected.clone();
+        key_order.sort();
+        assert_ne!(expected, key_order, "{index}: the group is in key order");
+        for limit in [None, Some(1), Some(3)] {
+            assert_eq!(query(&db, &read, true, limit), expected, "{index}");
+            assert_eq!(
+                query(&db, &read, false, limit),
+                reversed(expected.clone()),
+                "{index}, descending"
+            );
+        }
     }
 }
 
@@ -854,29 +977,39 @@ fn rewriting_an_item_keeps_its_row_in_digest_order() {
     assert_eq!(query(&db, &global("tie", "t"), true, None), rows(&GLOBAL_6));
 }
 
-/// Number and binary base keys, and a table with no sort key, were not
-/// recorded. They take the same rule, so what is checked is what any order
-/// must give: pages of one row hold every row once, and a descending read is
-/// the reverse of an ascending one.
+/// Number and binary base keys, a table with no sort key and string keys
+/// outside ASCII were not recorded. They take the same rule, and the order
+/// expected of each group here is worked out from it by `digest`, from bytes
+/// written out in this test:
+///
+/// - a string key gives its UTF-8 bytes;
+/// - a binary key gives its bytes;
+/// - a number key gives the bytes DynamoDB's number format is known by from
+///   dynalite, which a parallel Scan's segments already rest on: a first byte
+///   of `0xC1` plus the power of 100 of the leading pair of digits, then each
+///   pair of digits plus one. A negative number has the first byte inverted,
+///   each pair as 101 less the pair, and a closing `0x66`. Zero is `0x80`.
 #[test]
-fn number_and_binary_base_keys_page_through_a_tied_group() {
+fn number_binary_and_non_ascii_base_keys_follow_the_rule() {
     use base64::Engine;
     let db = Database::memory().unwrap();
-    db.create_table(request(json!({
-        "TableName": "Numbers",
-        "BillingMode": "PAY_PER_REQUEST",
-        "AttributeDefinitions": [
-            {"AttributeName": "pk", "AttributeType": "N"},
-            {"AttributeName": "g", "AttributeType": "S"}
-        ],
-        "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
-        "GlobalSecondaryIndexes": [{
-            "IndexName": "by-g",
-            "KeySchema": [{"AttributeName": "g", "KeyType": "HASH"}],
-            "Projection": {"ProjectionType": "ALL"}
-        }]
-    })))
-    .unwrap();
+    for (table, key_type) in [("Numbers", "N"), ("Strings", "S")] {
+        db.create_table(request(json!({
+            "TableName": table,
+            "BillingMode": "PAY_PER_REQUEST",
+            "AttributeDefinitions": [
+                {"AttributeName": "pk", "AttributeType": key_type},
+                {"AttributeName": "g", "AttributeType": "S"}
+            ],
+            "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
+            "GlobalSecondaryIndexes": [{
+                "IndexName": "by-g",
+                "KeySchema": [{"AttributeName": "g", "KeyType": "HASH"}],
+                "Projection": {"ProjectionType": "ALL"}
+            }]
+        })))
+        .unwrap();
+    }
     db.create_table(request(json!({
         "TableName": "Blobs",
         "BillingMode": "PAY_PER_REQUEST",
@@ -899,34 +1032,95 @@ fn number_and_binary_base_keys_page_through_a_tied_group() {
         }]
     })))
     .unwrap();
-    let mut numbers = Vec::new();
-    let mut blobs = Vec::new();
-    for i in 0..17i32 {
-        let number = format!("{}.{}", i * 37 - 200, i % 5);
+
+    // Each key as the item holds it, and the bytes its digest covers.
+    let numbers: Vec<(String, Vec<u8>)> = [
+        ("0", vec![0x80]),
+        ("1", vec![0xC1, 0x02]),
+        ("2", vec![0xC1, 0x03]),
+        ("7", vec![0xC1, 0x08]),
+        ("10", vec![0xC1, 0x0B]),
+        ("42", vec![0xC1, 0x2B]),
+        ("100", vec![0xC2, 0x02]),
+        ("1000", vec![0xC2, 0x0B]),
+        ("1.5", vec![0xC1, 0x02, 0x33]),
+        ("-1", vec![0x3E, 0x64, 0x66]),
+        ("-5", vec![0x3E, 0x60, 0x66]),
+    ]
+    .into_iter()
+    .map(|(number, bytes)| (number.to_string(), bytes))
+    .collect();
+    let strings: Vec<(String, Vec<u8>)> = ["a", "b", "c", "d", "é", "日本", "ß", "z"]
+        .into_iter()
+        .map(|string| (string.to_string(), string.as_bytes().to_vec()))
+        .collect();
+    let blobs: Vec<(String, Vec<u8>)> = [
+        vec![0x00],
+        vec![0x01],
+        vec![0x00, 0x01],
+        vec![0xFF],
+        vec![0x01, 0x02, 0x03],
+        vec![0x4F, 0x75],
+        vec![0x09; 5],
+        vec![0x80],
+    ]
+    .into_iter()
+    .map(|bytes| {
+        (
+            base64::engine::general_purpose::STANDARD.encode(&bytes),
+            bytes,
+        )
+    })
+    .collect();
+    for (number, _) in &numbers {
         db.put_item(request(json!({
             "TableName": "Numbers",
             "Item": {"pk": {"N": number}, "g": s("x")}
         })))
         .unwrap();
-        numbers.push(i);
-        let bytes: Vec<u8> = (0..=i as u8).map(|b| b.wrapping_mul(53)).collect();
-        let blob = base64::engine::general_purpose::STANDARD.encode(&bytes);
+    }
+    for (string, _) in &strings {
+        db.put_item(request(json!({
+            "TableName": "Strings",
+            "Item": {"pk": s(string), "g": s("x")}
+        })))
+        .unwrap();
+    }
+    for (blob, _) in &blobs {
         db.put_item(request(json!({
             "TableName": "Blobs",
             "Item": {"pk": s("p"), "sk": {"B": blob}, "l": s("t")}
         })))
         .unwrap();
-        blobs.push(i);
     }
 
-    for (table, index, condition, values, key) in [
-        ("Numbers", "by-g", "g = :g", json!({":g": s("x")}), "pk"),
+    for (table, index, condition, values, key, key_type, keys) in [
+        (
+            "Numbers",
+            "by-g",
+            "g = :g",
+            json!({":g": s("x")}),
+            "pk",
+            "N",
+            &numbers,
+        ),
+        (
+            "Strings",
+            "by-g",
+            "g = :g",
+            json!({":g": s("x")}),
+            "pk",
+            "S",
+            &strings,
+        ),
         (
             "Blobs",
             "by-l",
             "pk = :p AND l = :l",
             json!({":p": s("p"), ":l": s("t")}),
             "sk",
+            "B",
+            &blobs,
         ),
     ] {
         let read = |forward: bool, limit: Option<usize>| -> Vec<String> {
@@ -948,7 +1142,8 @@ fn number_and_binary_base_keys_page_through_a_tied_group() {
                 }
                 let page = db.query(request(body)).unwrap();
                 for item in page.items.unwrap_or_default() {
-                    out.push(serde_json::to_value(&item).unwrap()[key].to_string());
+                    let item = serde_json::to_value(&item).unwrap();
+                    out.push(item[key][key_type].as_str().unwrap().to_string());
                 }
                 match page.last_evaluated_key {
                     Some(k) => start = Some(serde_json::to_value(k).unwrap()),
@@ -956,18 +1151,20 @@ fn number_and_binary_base_keys_page_through_a_tied_group() {
                 }
             }
         };
-        let ascending = read(true, None);
-        assert_eq!(ascending.len(), numbers.len().max(blobs.len()), "{table}");
-        let mut distinct = ascending.clone();
-        distinct.sort();
-        distinct.dedup();
-        assert_eq!(distinct.len(), ascending.len(), "{table}");
-        assert_ne!(distinct, ascending, "{table}: the rows are in key order");
-        assert_eq!(read(true, Some(1)), ascending, "{table}");
-        let mut descending = ascending.clone();
+        let expected = by_digest(keys);
+        // The order the rows were written in is neither order, so a read
+        // that gave it back, or the keys in their own order, fails here.
+        let written: Vec<String> = keys.iter().map(|(key, _)| key.clone()).collect();
+        assert_ne!(
+            expected, written,
+            "{table}: digest order is the order written"
+        );
+        assert_eq!(read(true, None), expected, "{table}");
+        assert_eq!(read(true, Some(1)), expected, "{table}, a row a page");
+        let mut descending = expected.clone();
         descending.reverse();
-        assert_eq!(read(false, None), descending, "{table}");
-        assert_eq!(read(false, Some(1)), descending, "{table}");
+        assert_eq!(read(false, None), descending, "{table}, descending");
+        assert_eq!(read(false, Some(1)), descending, "{table}, descending");
     }
 }
 

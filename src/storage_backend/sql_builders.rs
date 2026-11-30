@@ -490,9 +490,9 @@ pub fn close_open_stream(table_name: &str) -> (String, Vec<SqlParam<'_>>) {
 }
 
 /// Add an enabled stream for a table name. It starts after the highest
-/// sequence number the name holds and after the end of every stream the name
-/// has had, whichever is higher, so it starts empty, and every record written
-/// to it from now on, numbered above the name's highest, falls in it.
+/// sequence number the name holds, which is where every earlier stream of the
+/// name ended, so it starts empty, and every record written to it from now on,
+/// numbered above the name's highest, falls in it.
 pub fn open_stream<'a>(
     table_name: &'a str,
     label: &'a str,
@@ -504,9 +504,7 @@ pub fn open_stream<'a>(
         format!(
             "INSERT INTO \"_dynoxide::streams\" \
              (table_name, label, view_type, key_schema, starts_after, ends_at, created_at) \
-             VALUES (?1, ?2, ?3, ?4, MAX({HIGHEST_RECORD}, \
-             COALESCE((SELECT MAX(COALESCE(ends_at, starts_after)) FROM \"_dynoxide::streams\" \
-             WHERE table_name = ?1), 0)), NULL, ?5)"
+             VALUES (?1, ?2, ?3, ?4, {HIGHEST_RECORD}, NULL, ?5)"
         ),
         vec![
             SqlParam::text(table_name),

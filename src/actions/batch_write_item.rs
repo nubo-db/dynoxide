@@ -436,7 +436,7 @@ pub(crate) fn check_request(request: &BatchWriteItemRequest) -> Result<()> {
             };
             format!(
                 "Value '{echo}' at 'requestItems' failed to satisfy constraint: {}",
-                crate::validation::REQUEST_ITEMS_KEY_CONSTRAINT
+                crate::table_arn::request_items_key_constraint(request.request_items.keys())
             )
         })
         .into_iter()
@@ -546,6 +546,22 @@ fn request_items_json_echo(request_items: &HashMap<String, Vec<WriteRequest>>) -
 }
 
 pub async fn execute<S: StorageBackend>(
+    storage: &S,
+    mut request: BatchWriteItemRequest,
+) -> Result<BatchWriteItemResponse> {
+    // Tables keyed by ARN are worked on by their bare names from here, and
+    // the answer keys each table the way the request did.
+    let spellings = crate::table_arn::resolve_keys(&mut request.request_items)?;
+    let mut response = execute_by_name(storage, request).await?;
+    response.unprocessed_items = spellings.rekey(response.unprocessed_items);
+    response.item_collection_metrics = response
+        .item_collection_metrics
+        .map(|metrics| spellings.rekey(metrics));
+    spellings.echo(&mut response.consumed_capacity);
+    Ok(response)
+}
+
+async fn execute_by_name<S: StorageBackend>(
     storage: &S,
     mut request: BatchWriteItemRequest,
 ) -> Result<BatchWriteItemResponse> {

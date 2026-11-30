@@ -465,6 +465,39 @@ The next crate release is `dynoxide-rs` 5.0.0.
   operation not supported on this index type.`, as Query's already was and as
   DynamoDB answered in eu-west-2 on 29 November 2026. It had no full stop when
   first captured, in August 2026.
+
+- **A table's ARN is accepted wherever a request names its table.** DynamoDB
+  takes `arn:aws:dynamodb:<region>:<account>:table/<name>` in every
+  `TableName` and as a key of a batch request's `RequestItems`. Dynoxide
+  refused one as a malformed table name. It is now taken by GetItem, PutItem,
+  UpdateItem, DeleteItem, Query, Scan, SearchVectors, BatchGetItem,
+  BatchWriteItem, TransactGetItems, TransactWriteItems, CreateTable,
+  DescribeTable, UpdateTable, DeleteTable, DescribeTimeToLive and
+  UpdateTimeToLive, over HTTP, through the Rust API and the MCP tools, and in
+  the wasm build for the operations it serves. The ARN must name the request's own region (the one it was
+  signed for, or `dynoxide` where there is no signature) and the account
+  `000000000000`. `ConsumedCapacity.TableName` and the keys of a batch's
+  `Responses`, `UnprocessedKeys` and `UnprocessedItems` spell the table the way
+  the request did, and a table description gives the bare name. A transaction
+  naming one item by ARN and by name is refused as two operations on one item.
+  A batch naming one table both ways works on one of the two entries and drops
+  the other, as DynamoDB's does; DynamoDB's choice between them varied from
+  call to call, and Dynoxide keeps the ARN's. A faulty ARN is refused in
+  DynamoDB's words for the part at fault (`Invalid AWS region`,
+  `Invalid resource type`, the ARN format for an index or stream ARN), an ARN
+  for another account with `AccessDeniedException`, and the batch operations
+  with the one message they give any unusable ARN. A value that doesn't start
+  `arn:` is held to the table-name rules as before. Captured on DynamoDB in
+  eu-west-2 and us-west-2 on 2026-11-29.
+- **A PartiQL statement naming its table by ARN gets DynamoDB's refusal.** A
+  statement holds its table to the table-name rules, so
+  `SELECT * FROM "arn:aws:dynamodb:..."` is a `ValidationException` saying
+  `Table name should be within the length [3, 255] and only contain 'a-z',
+  'A-Z', '0-9', '-', '_', '.'.`, on ExecuteStatement, in a
+  BatchExecuteStatement member and in ExecuteTransaction. Dynoxide answered
+  `Requested resource not found`. Any table name outside those rules in a
+  statement now gets the same answer (captured for ARNs, in eu-west-2 and
+  us-west-2 on 2026-11-29).
 - **An `EXISTS(SELECT ...)` statement works in ExecuteTransaction.** Every one
   was refused with `EXISTS can only be used in ExecuteTransaction write
   requests.` A statement such as `EXISTS(SELECT * FROM "t" WHERE pk = ? AND sk

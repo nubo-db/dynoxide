@@ -248,6 +248,20 @@ pub struct BatchGetItemResponse {
 
 pub async fn execute<S: StorageBackend>(
     storage: &S,
+    mut request: BatchGetItemRequest,
+) -> Result<BatchGetItemResponse> {
+    // Tables keyed by ARN are worked on by their bare names from here, and
+    // the answer keys each table the way the request did.
+    let spellings = crate::table_arn::resolve_keys(&mut request.request_items)?;
+    let mut response = execute_by_name(storage, request).await?;
+    response.responses = spellings.rekey(response.responses);
+    response.unprocessed_keys = spellings.rekey(response.unprocessed_keys);
+    spellings.echo(&mut response.consumed_capacity);
+    Ok(response)
+}
+
+async fn execute_by_name<S: StorageBackend>(
+    storage: &S,
     request: BatchGetItemRequest,
 ) -> Result<BatchGetItemResponse> {
     // Validate RequestItems is not empty.
@@ -339,7 +353,7 @@ pub async fn execute<S: StorageBackend>(
         member_errors.push(format!(
             "Value '{}' at 'requestItems' failed to satisfy constraint: {}",
             request_items_echo(&request.request_items),
-            crate::validation::REQUEST_ITEMS_KEY_CONSTRAINT
+            crate::table_arn::request_items_key_constraint(request.request_items.keys())
         ));
     }
     if let Some(msg) = crate::validation::return_consumed_capacity_rejection(

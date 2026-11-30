@@ -28,6 +28,9 @@ pub async fn execute<S: StorageBackend>(
     storage: &S,
     request: UpdateTimeToLiveRequest,
 ) -> Result<UpdateTimeToLiveResponse> {
+    // A table named by its ARN is worked on by its bare name from here.
+    let mut request = request;
+    crate::table_arn::resolve(&mut request.table_name, crate::table_arn::Plane::Control)?;
     // Validate table name format before checking existence (DynamoDB validates
     // input first): the length in UTF-16 units, from 3, then the pattern.
     crate::validation::validate_control_table_name(&request.table_name)?;

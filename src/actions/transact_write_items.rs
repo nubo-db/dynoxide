@@ -470,6 +470,38 @@ pub(crate) fn check_actions(items: &[TransactWriteItem]) -> Result<()> {
 
 pub(crate) async fn execute_cached<S: StorageBackend>(
     storage: &S,
+    mut request: TransactWriteItemsRequest,
+) -> Result<CachedWrite> {
+    // A table named by its ARN is worked on by its bare name from here, so
+    // an action naming an item by ARN and another naming it by name are two
+    // operations on one item. The answer's ConsumedCapacity names each table
+    // the way the request did, and so does a same-token replay's, which is
+    // billed from the sizes kept here.
+    let spellings =
+        crate::table_arn::Spellings::resolve_each(&mut request.transact_items, |item| {
+            if let Some(put) = item.put.as_mut() {
+                Some(&mut put.table_name)
+            } else if let Some(update) = item.update.as_mut() {
+                Some(&mut update.table_name)
+            } else if let Some(delete) = item.delete.as_mut() {
+                Some(&mut delete.table_name)
+            } else {
+                item.condition_check
+                    .as_mut()
+                    .map(|check| &mut check.table_name)
+            }
+        })?;
+    let mut cached = execute_cached_by_name(storage, request).await?;
+    spellings.echo(&mut cached.response.consumed_capacity);
+    #[cfg(any(feature = "native-sqlite", feature = "_has-encryption"))]
+    for (table_name, _) in &mut cached.replay_sizes {
+        spellings.respell(table_name);
+    }
+    Ok(cached)
+}
+
+async fn execute_cached_by_name<S: StorageBackend>(
+    storage: &S,
     request: TransactWriteItemsRequest,
 ) -> Result<CachedWrite> {
     check_request(&request)?;

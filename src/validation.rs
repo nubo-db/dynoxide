@@ -64,9 +64,13 @@ pub fn table_name_constraint_errors(
         }
         Some(name) => match context {
             TableNameContext::CreateTable => {
-                errors.extend(control_table_name_errors(name));
+                errors.extend(control_plane_table_name_errors(name));
             }
             TableNameContext::ReadWrite => {
+                if crate::table_arn::is_arn(name) {
+                    errors.extend(data_plane_arn_error(name, "tableName"));
+                    return errors;
+                }
                 if name.is_empty() {
                     errors.push(older_empty_table_name_rejection());
                 } else if !name
@@ -130,6 +134,9 @@ fn table_name_pattern_error(name: &str) -> String {
 /// SearchVectors). The length is in characters: `😀😀` is too short and 128
 /// of them aren't too long (captured eu-west-2 and us-east-1, 2026-11-05).
 pub(crate) fn first_table_name_error(name: &str) -> Option<String> {
+    if crate::table_arn::is_arn(name) {
+        return data_plane_arn_error(name, "tableName");
+    }
     let length = length_in_characters(name);
     if length < 3 {
         Some(short_table_name_error(name))
@@ -161,6 +168,11 @@ pub(crate) fn older_empty_table_name_rejection() -> String {
 pub(crate) fn older_table_name_errors(name: &str) -> Vec<String> {
     if name.is_empty() {
         return Vec::new();
+    }
+    if crate::table_arn::is_arn(name) {
+        return data_plane_arn_error(name, "tableName")
+            .into_iter()
+            .collect();
     }
     control_table_name_errors(name)
 }
@@ -233,6 +245,29 @@ pub(crate) fn control_table_name_errors(name: &str) -> Vec<String> {
     name_errors_length_first(name, "tableName", length_in_utf16_units(name))
 }
 
+/// The faults in a `TableName` on those operations when it may be the table's
+/// ARN, which each of them takes in place of the name: an ARN's fault as the
+/// control plane words it, and otherwise [`control_table_name_errors`].
+pub(crate) fn control_plane_table_name_errors(name: &str) -> Vec<String> {
+    if crate::table_arn::is_arn(name) {
+        return crate::table_arn::validation_error(
+            name,
+            "tableName",
+            crate::table_arn::Plane::Control,
+        )
+        .into_iter()
+        .collect();
+    }
+    control_table_name_errors(name)
+}
+
+/// The fault in a table ARN given at `path` on an item operation, a batch or
+/// a transaction, as one of the request's validation errors. `None` for an
+/// ARN with no fault. The caller has checked the value starts `arn:`.
+fn data_plane_arn_error(arn: &str, path: &str) -> Option<String> {
+    crate::table_arn::validation_error(arn, path, crate::table_arn::Plane::Data)
+}
+
 /// The bare refusal DescribeTable, DeleteTable, UpdateTable and
 /// DescribeTimeToLive give an empty `TableName`.
 pub(crate) const EMPTY_CONTROL_TABLE_NAME_REJECTION: &str =
@@ -245,7 +280,7 @@ pub(crate) fn control_table_name_rejection(name: &str) -> Option<String> {
     if name.is_empty() {
         return Some(EMPTY_CONTROL_TABLE_NAME_REJECTION.to_string());
     }
-    format_validation_errors(&control_table_name_errors(name))
+    format_validation_errors(&control_plane_table_name_errors(name))
 }
 
 /// [`control_table_name_errors`] for a request built in code, which these
@@ -255,7 +290,7 @@ pub(crate) fn validate_control_table_name(name: &str) -> Result<()> {
     if name.is_empty() {
         return validate_table_name(name);
     }
-    match format_validation_errors(&control_table_name_errors(name)) {
+    match format_validation_errors(&control_plane_table_name_errors(name)) {
         Some(msg) => Err(DynoxideError::ValidationException(msg)),
         None => Ok(()),
     }
@@ -294,6 +329,11 @@ pub(crate) fn update_item_table_name_errors(table_name: Option<&str>) -> Vec<Str
         Some("") => return vec![EMPTY_TABLE_NAME_REJECTION.to_string()],
         Some(name) => name,
     };
+    if crate::table_arn::is_arn(name) {
+        return data_plane_arn_error(name, "tableName")
+            .into_iter()
+            .collect();
+    }
     let mut errors = Vec::new();
     if !table_name_pattern_holds(name) {
         errors.push(table_name_pattern_error(name));
@@ -497,6 +537,9 @@ fn table_name_pattern_holds(name: &str) -> bool {
 /// [`TableNameContext::ReadWrite`]); the batch and transaction operations carry
 /// their table names inside the body and apply the full constraint.
 pub(crate) fn member_table_name_is_valid(name: &str) -> bool {
+    if crate::table_arn::is_arn(name) {
+        return data_plane_arn_error(name, "tableName").is_none();
+    }
     (3..=255).contains(&length_in_characters(name)) && table_name_pattern_holds(name)
 }
 
@@ -506,10 +549,26 @@ pub(crate) fn member_table_name_is_valid(name: &str) -> bool {
 /// eu-west-2 gives when a name breaks both (captured eu-west-2 and us-east-1,
 /// 12 November 2026; us-east-1 listed the length first on 9 October 2026).
 pub(crate) fn member_table_name_errors(name: &str, path: &str) -> Vec<String> {
+    if crate::table_arn::is_arn(name) {
+        return data_plane_arn_error(name, path).into_iter().collect();
+    }
     name_pattern_error(name, path)
         .into_iter()
         .chain(name_length_error(name, path, length_in_characters(name)))
         .collect()
+}
+
+/// DynamoDB's refusal of a PartiQL statement whose table breaks the
+/// table-name rules, which the ARN of a table does (captured eu-west-2 and
+/// us-west-2, 2026-11-29).
+pub(crate) const STATEMENT_TABLE_NAME_REJECTION: &str = "Table name should be within the length \
+     [3, 255] and only contain 'a-z', 'A-Z', '0-9', '-', '_', '.'.";
+
+/// Whether the table a PartiQL statement names meets the rules
+/// [`STATEMENT_TABLE_NAME_REJECTION`] states. Only a name outside the
+/// character set is captured; the length is taken from the message.
+pub(crate) fn statement_table_name_is_valid(name: &str) -> bool {
+    (3..=255).contains(&length_in_characters(name)) && table_name_pattern_holds(name)
 }
 
 /// The first fault in a Query or Scan `IndexName`, ahead of the table lookup:

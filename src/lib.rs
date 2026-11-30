@@ -79,6 +79,8 @@ pub(crate) mod partiql;
 // The region a request is answered for: its SigV4 credential scope's.
 pub(crate) mod region;
 pub mod schema;
+// A table's ARN given in place of its name, read and resolved in one place.
+pub(crate) mod table_arn;
 // The order DynamoDB returns set members in, per operation.
 pub(crate) mod set_order;
 // Surface-neutral mapping of serde failures to DynamoDB errors; the HTTP

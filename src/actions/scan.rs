@@ -336,6 +336,19 @@ pub async fn execute<S: StorageBackend>(
     storage: &S,
     mut request: ScanRequest,
 ) -> Result<ScanResponse> {
+    // A table named by its ARN is worked on by its bare name from here, and
+    // named in the answer's ConsumedCapacity the way the request named it.
+    let spelling =
+        crate::table_arn::resolve(&mut request.table_name, crate::table_arn::Plane::Data)?;
+    let mut response = execute_by_name(storage, request).await?;
+    spelling.echo(&mut response.consumed_capacity);
+    Ok(response)
+}
+
+async fn execute_by_name<S: StorageBackend>(
+    storage: &S,
+    mut request: ScanRequest,
+) -> Result<ScanResponse> {
     // The request's own members, as the wire path checks them when it reads the
     // body: a request built in code gets the same answer.
     if let Some(msg) = (ScanMembers {

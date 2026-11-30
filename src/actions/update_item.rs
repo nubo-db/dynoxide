@@ -355,15 +355,21 @@ fn wrap_invalid_update_expression(err: String) -> String {
 
 pub async fn execute<S: StorageBackend>(
     storage: &S,
-    request: UpdateItemRequest,
+    mut request: UpdateItemRequest,
 ) -> Result<UpdateItemResponse> {
+    // A table named by its ARN is worked on by its bare name from here, and
+    // named in the answer's ConsumedCapacity the way the request named it.
+    let spelling =
+        crate::table_arn::resolve(&mut request.table_name, crate::table_arn::Plane::Data)?;
     // Apply the request-validation envelope exactly once at the operation
     // boundary, so every early return inside is covered and the tagged
     // variant never escapes. A request read on the older layer never gets it.
     let layer = crate::validation::single_write_layer(request.expected.as_ref());
-    execute_inner(storage, request, layer)
+    let mut response = execute_inner(storage, request, layer)
         .await
-        .map_err(|e| crate::validation::resolve_for_layer(layer, e))
+        .map_err(|e| crate::validation::resolve_for_layer(layer, e))?;
+    spelling.echo(&mut response.consumed_capacity);
+    Ok(response)
 }
 
 async fn execute_inner<S: StorageBackend>(

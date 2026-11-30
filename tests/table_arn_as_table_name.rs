@@ -1,0 +1,1338 @@
+//! A table's ARN is taken wherever a request names its table.
+//!
+//! DynamoDB takes `arn:aws:dynamodb:<region>:<account>:table/<name>` in every
+//! `TableName`, and as a key of a batch request's `RequestItems`, and
+//! addresses the table the bare name does. The ARN must name the request's
+//! own region and account. An answer that names the request's table
+//! (`ConsumedCapacity`, a batch's `Responses`) spells it the way the request
+//! did; one that describes a table gives the bare name. A PartiQL statement
+//! takes no ARN.
+//!
+//! The answers here were captured on DynamoDB in eu-west-2 and us-west-2 on
+//! 2026-11-29, against a table keyed on a partition key alone. The HTTP tests
+//! sign for eu-west-2; the typed API has no signature, so its region is
+//! `dynoxide`.
+
+#![cfg(feature = "http-server")]
+
+use dynoxide::Database;
+use dynoxide::errors::DynoxideError;
+use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
+
+const REGION: &str = "eu-west-2";
+const TABLE: &str = "Orders";
+const ARN: &str = "arn:aws:dynamodb:eu-west-2:000000000000:table/Orders";
+/// The table's ARN for a request with no signature.
+const LOCAL_ARN: &str = "arn:aws:dynamodb:dynoxide:000000000000:table/Orders";
+
+const ARN_FORMAT: &str = "Valid ARN format is \
+     'arn:<awsPartition>:<vendor>:<region>:<subscriber>:resourceType/resourceName', \
+     where Resource name must have length less than or equal to 255, \
+     Resource name must have length greater than or equal to 3, \
+     Resource name must satisfy regular expression pattern: [a-zA-Z0-9_.-]+";
+const NAME_PATTERN: &str = "Member must satisfy regular expression pattern: [a-zA-Z0-9_.-]+";
+const BATCH_ARN_KEY: &str = "Map keys must satisfy constraint: \
+     [Valid resource name or resource arn must be given. Valid resource arn format is \
+     'arn:<awsPartition>:<vendor>:<region>:<subscriber>:resourceType/resourceName', \
+     where Resource name must have length less than or equal to 255, \
+     Resource name must have length greater than or equal to 3, \
+     Resource name must satisfy regular expression pattern: [a-zA-Z0-9_.-]+]";
+const BATCH_NAME_KEY: &str = "Map keys must satisfy constraint: \
+     [Member must have length less than or equal to 255, Member must have length greater \
+     than or equal to 3, Member must satisfy regular expression pattern: [a-zA-Z0-9_.-]+]";
+const STATEMENT_NAME_RULE: &str = "Table name should be within the length [3, 255] and only \
+     contain 'a-z', 'A-Z', '0-9', '-', '_', '.'.";
+
+/// `arn` with one of its six colon-separated segments replaced.
+fn with_segment(arn: &str, index: usize, value: &str) -> String {
+    arn.splitn(6, ':')
+        .enumerate()
+        .map(|(i, segment)| if i == index { value } else { segment })
+        .collect::<Vec<_>>()
+        .join(":")
+}
+
+/// Each fault an ARN can carry, with the constraint the item operations and
+/// the transactions name for it.
+fn faulty_arns(arn: &str) -> Vec<(String, &'static str)> {
+    let region = arn.split(':').nth(3).unwrap();
+    let elsewhere = if region == "us-east-1" {
+        "us-west-2"
+    } else {
+        "us-east-1"
+    };
+    vec![
+        (with_segment(arn, 3, elsewhere), "Invalid AWS region"),
+        (with_segment(arn, 3, "xx-nowhere-9"), "Invalid AWS region"),
+        (with_segment(arn, 3, ""), ARN_FORMAT),
+        (with_segment(arn, 1, "aws-cn"), "Invalid AWS partition"),
+        (with_segment(arn, 1, ""), ARN_FORMAT),
+        (with_segment(arn, 2, "s3"), "Invalid vendor code"),
+        (with_segment(arn, 2, ""), ARN_FORMAT),
+        (with_segment(arn, 4, ""), "Invalid subscriber ID"),
+        (with_segment(arn, 4, "12345"), "Invalid subscriber ID"),
+        (
+            with_segment(arn, 4, "abcdefghijkl"),
+            "Invalid subscriber ID",
+        ),
+        (
+            with_segment(arn, 5, "dummy/Orders"),
+            "Invalid resource type",
+        ),
+        (
+            with_segment(arn, 5, "stream/Orders"),
+            "Invalid resource type",
+        ),
+        (
+            with_segment(arn, 5, "Table/Orders"),
+            "Invalid resource type",
+        ),
+        (
+            with_segment(arn, 5, "table/"),
+            "Table name of ARN must have length greater than or equal to 3",
+        ),
+        (
+            with_segment(arn, 5, "table/ab"),
+            "Table name of ARN must have length greater than or equal to 3",
+        ),
+        (
+            with_segment(arn, 5, "table/a*b"),
+            "Table name of ARN must satisfy regular expression pattern: [a-zA-Z0-9_.-]+",
+        ),
+        (
+            with_segment(arn, 5, "table/Orders:x"),
+            "Table name of ARN must satisfy regular expression pattern: [a-zA-Z0-9_.-]+",
+        ),
+        (with_segment(arn, 5, "tableOrders"), ARN_FORMAT),
+        (with_segment(arn, 5, "table/Orders/"), ARN_FORMAT),
+        (format!("{arn}/index/by-g"), ARN_FORMAT),
+        (format!("{arn}/stream/2026-01-01T00:00:00.000"), ARN_FORMAT),
+        (arn.rsplit_once(':').unwrap().0.to_string(), ARN_FORMAT),
+    ]
+}
+
+/// Values that are not ARNs, since they do not start `arn:`, and so are held
+/// to the table-name pattern as they always were.
+fn not_arns(arn: &str) -> Vec<String> {
+    vec![
+        "not/a/name".to_string(),
+        "Orders/x".to_string(),
+        arn.replacen("arn:", "ARN:", 1),
+        arn.replacen("arn:", "urn:", 1),
+    ]
+}
+
+/// One request for each item operation against `table`. None of them finds
+/// or leaves an item unless it says so.
+fn item_requests(table: &str) -> Vec<(&'static str, Value)> {
+    let key = json!({"pk": {"S": "refused"}});
+    vec![
+        ("GetItem", json!({"TableName": table, "Key": key})),
+        (
+            "PutItem",
+            json!({"TableName": table, "Item": {"pk": {"S": "refused"}, "v": {"S": "never"}}}),
+        ),
+        (
+            "UpdateItem",
+            json!({
+                "TableName": table, "Key": key,
+                "UpdateExpression": "SET v = :v",
+                "ExpressionAttributeValues": {":v": {"S": "never"}}
+            }),
+        ),
+        ("DeleteItem", json!({"TableName": table, "Key": key})),
+        (
+            "Query",
+            json!({
+                "TableName": table,
+                "KeyConditionExpression": "pk = :p",
+                "ExpressionAttributeValues": {":p": {"S": "refused"}}
+            }),
+        ),
+        ("Scan", json!({"TableName": table})),
+    ]
+}
+
+fn orders_table(name: &str) -> Value {
+    json!({
+        "TableName": name,
+        "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
+        "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}],
+        "BillingMode": "PAY_PER_REQUEST"
+    })
+}
+
+fn key(pk: &str) -> Value {
+    json!({"pk": {"S": pk}})
+}
+
+fn item(pk: &str, v: &str) -> Value {
+    json!({"pk": {"S": pk}, "v": {"S": v}})
+}
+
+// ---------------------------------------------------------------------------
+// Over HTTP
+// ---------------------------------------------------------------------------
+
+async fn start_server() -> (String, Database) {
+    let db = Database::memory().unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(dynoxide::server::serve_on(listener, db.clone()));
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    (url, db)
+}
+
+async fn send(url: &str, operation: &str, body: &Value) -> (u16, Value) {
+    let response = reqwest::Client::new()
+        .post(url)
+        .header("x-amz-target", format!("DynamoDB_20120810.{operation}"))
+        .header("content-type", "application/x-amz-json-1.0")
+        .header(
+            "authorization",
+            format!(
+                "AWS4-HMAC-SHA256 Credential=fakekey/20260101/{REGION}/dynamodb/aws4_request, \
+                 SignedHeaders=host;x-amz-date;x-amz-target, Signature=fakesig"
+            ),
+        )
+        .header("x-amz-date", "20260101T000000Z")
+        .body(body.to_string())
+        .send()
+        .await
+        .unwrap();
+    let status = response.status().as_u16();
+    (status, response.json().await.unwrap())
+}
+
+/// A request that must succeed.
+async fn call(url: &str, operation: &str, body: Value) -> Value {
+    let (status, answer) = send(url, operation, &body).await;
+    assert_eq!(status, 200, "{operation} {body}: {answer}");
+    answer
+}
+
+/// A request that must be refused: the error's name and its message.
+async fn refused(url: &str, operation: &str, body: Value) -> (String, String) {
+    let (status, answer) = send(url, operation, &body).await;
+    assert_eq!(status, 400, "{operation} {body}: {answer}");
+    let name = answer["__type"]
+        .as_str()
+        .unwrap()
+        .rsplit('#')
+        .next()
+        .unwrap();
+    let message = answer["message"]
+        .as_str()
+        .or(answer["Message"].as_str())
+        .unwrap_or_default();
+    (name.to_string(), message.to_string())
+}
+
+fn validation(message: impl Into<String>) -> (String, String) {
+    ("ValidationException".to_string(), message.into())
+}
+
+/// A server holding the table, with the ARN DescribeTable gives for it.
+async fn server_with_orders() -> (String, Database) {
+    let (url, db) = start_server().await;
+    call(&url, "CreateTable", orders_table(TABLE)).await;
+    let described = call(&url, "DescribeTable", json!({"TableName": TABLE})).await;
+    assert_eq!(described["Table"]["TableArn"], ARN);
+    (url, db)
+}
+
+async fn read(url: &str, pk: &str) -> Value {
+    call(
+        url,
+        "GetItem",
+        json!({"TableName": TABLE, "Key": key(pk), "ConsistentRead": true}),
+    )
+    .await["Item"]
+        .clone()
+}
+
+#[tokio::test]
+async fn the_item_operations_read_and_write_by_arn_what_the_name_does() {
+    let (url, _db) = server_with_orders().await;
+
+    call(
+        &url,
+        "PutItem",
+        json!({"TableName": ARN, "Item": item("by-arn", "1")}),
+    )
+    .await;
+    assert_eq!(read(&url, "by-arn").await, item("by-arn", "1"));
+
+    call(
+        &url,
+        "PutItem",
+        json!({"TableName": TABLE, "Item": item("by-name", "2")}),
+    )
+    .await;
+    let got = call(
+        &url,
+        "GetItem",
+        json!({"TableName": ARN, "Key": key("by-name")}),
+    )
+    .await;
+    assert_eq!(got["Item"], item("by-name", "2"));
+
+    let queried = call(
+        &url,
+        "Query",
+        json!({
+            "TableName": ARN,
+            "KeyConditionExpression": "pk = :p",
+            "ExpressionAttributeValues": {":p": {"S": "by-name"}}
+        }),
+    )
+    .await;
+    assert_eq!(queried["Items"], json!([item("by-name", "2")]));
+
+    for table in [ARN, TABLE] {
+        let counted = call(&url, "Scan", json!({"TableName": table, "Select": "COUNT"})).await;
+        assert_eq!(counted["Count"], 2, "{table}");
+    }
+
+    let updated = call(
+        &url,
+        "UpdateItem",
+        json!({
+            "TableName": ARN, "Key": key("by-name"),
+            "UpdateExpression": "SET v = :v",
+            "ExpressionAttributeValues": {":v": {"S": "changed"}},
+            "ReturnValues": "ALL_NEW"
+        }),
+    )
+    .await;
+    assert_eq!(updated["Attributes"], item("by-name", "changed"));
+    assert_eq!(read(&url, "by-name").await, item("by-name", "changed"));
+
+    call(
+        &url,
+        "DeleteItem",
+        json!({"TableName": ARN, "Key": key("by-arn")}),
+    )
+    .await;
+    assert_eq!(read(&url, "by-arn").await, Value::Null);
+}
+
+#[tokio::test]
+async fn consumed_capacity_names_the_table_the_way_the_request_did() {
+    let (url, _db) = server_with_orders().await;
+
+    for table in [ARN, TABLE] {
+        for (operation, mut body) in item_requests(table) {
+            body["ReturnConsumedCapacity"] = json!("TOTAL");
+            let answer = call(&url, operation, body).await;
+            assert_eq!(
+                answer["ConsumedCapacity"]["TableName"], table,
+                "{operation}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_item_operation_names_the_faulty_part_of_an_arn() {
+    let (url, _db) = server_with_orders().await;
+
+    for (bad, constraint) in faulty_arns(ARN) {
+        for (operation, body) in item_requests(&bad) {
+            assert_eq!(
+                refused(&url, operation, body).await,
+                validation(format!(
+                    "1 validation error detected: Value '{bad}' at 'tableName' failed to \
+                     satisfy constraint: {constraint}"
+                )),
+                "{operation}"
+            );
+        }
+    }
+    // Nothing was written by a refused request.
+    assert_eq!(read(&url, "refused").await, Value::Null);
+}
+
+#[tokio::test]
+async fn a_value_that_does_not_start_arn_is_held_to_the_table_name_rules() {
+    let (url, _db) = server_with_orders().await;
+
+    for bad in not_arns(ARN) {
+        for (operation, body) in item_requests(&bad) {
+            assert_eq!(
+                refused(&url, operation, body).await,
+                validation(format!(
+                    "1 validation error detected: Value '{bad}' at 'tableName' failed to \
+                     satisfy constraint: {NAME_PATTERN}"
+                )),
+                "{operation}"
+            );
+        }
+        assert_eq!(
+            refused(&url, "DescribeTable", json!({"TableName": bad})).await,
+            validation(format!(
+                "1 validation error detected: Value '{bad}' at 'tableName' failed to \
+                 satisfy constraint: {NAME_PATTERN}"
+            )),
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_sound_arn_for_no_table_or_another_account_is_not_a_validation_error() {
+    let (url, _db) = server_with_orders().await;
+
+    let absent = with_segment(ARN, 5, "table/Absent");
+    let other_account = with_segment(ARN, 4, "123456789012");
+    for (operation, body) in item_requests(&absent) {
+        assert_eq!(
+            refused(&url, operation, body).await,
+            (
+                "ResourceNotFoundException".to_string(),
+                "Requested resource not found".to_string()
+            ),
+            "{operation}"
+        );
+    }
+    for (operation, body) in item_requests(&other_account) {
+        assert_eq!(
+            refused(&url, operation, body).await,
+            (
+                "AccessDeniedException".to_string(),
+                "The caller is not authorized to access the specified resource.".to_string()
+            ),
+            "{operation}"
+        );
+    }
+    assert_eq!(read(&url, "refused").await, Value::Null);
+}
+
+#[tokio::test]
+async fn the_table_operations_take_the_arn_and_answer_with_the_bare_name() {
+    let (url, _db) = server_with_orders().await;
+
+    let described = call(&url, "DescribeTable", json!({"TableName": ARN})).await;
+    assert_eq!(described["Table"]["TableName"], TABLE);
+    assert_eq!(described["Table"]["TableArn"], ARN);
+
+    // CreateTable given an ARN creates the table the ARN names.
+    let carts = with_segment(ARN, 5, "table/Carts");
+    let created = call(&url, "CreateTable", orders_table(&carts)).await;
+    assert_eq!(created["TableDescription"]["TableName"], "Carts");
+    assert_eq!(created["TableDescription"]["TableArn"], carts);
+    let listed = call(&url, "ListTables", json!({})).await;
+    assert_eq!(listed["TableNames"], json!(["Carts", "Orders"]));
+
+    // UpdateTable by ARN, here turning a stream on.
+    let updated = call(
+        &url,
+        "UpdateTable",
+        json!({
+            "TableName": carts,
+            "StreamSpecification": {"StreamEnabled": true, "StreamViewType": "KEYS_ONLY"}
+        }),
+    )
+    .await;
+    assert_eq!(updated["TableDescription"]["TableName"], "Carts");
+    assert_eq!(updated["TableDescription"]["TableArn"], carts);
+    let by_name = call(&url, "DescribeTable", json!({"TableName": "Carts"})).await;
+    assert_eq!(
+        by_name["Table"]["StreamSpecification"]["StreamEnabled"],
+        true
+    );
+
+    // Both time-to-live operations.
+    let before = call(&url, "DescribeTimeToLive", json!({"TableName": carts})).await;
+    assert_eq!(
+        before["TimeToLiveDescription"]["TimeToLiveStatus"],
+        "DISABLED"
+    );
+    let specification = json!({"Enabled": true, "AttributeName": "ttl"});
+    let set = call(
+        &url,
+        "UpdateTimeToLive",
+        json!({"TableName": carts, "TimeToLiveSpecification": specification}),
+    )
+    .await;
+    assert_eq!(set["TimeToLiveSpecification"], specification);
+    let after = call(&url, "DescribeTimeToLive", json!({"TableName": "Carts"})).await;
+    assert_eq!(after["TimeToLiveDescription"]["AttributeName"], "ttl");
+
+    let deleted = call(&url, "DeleteTable", json!({"TableName": carts})).await;
+    assert_eq!(deleted["TableDescription"]["TableName"], "Carts");
+    let listed = call(&url, "ListTables", json!({})).await;
+    assert_eq!(listed["TableNames"], json!(["Orders"]));
+}
+
+/// One request for each table operation against `table`.
+fn table_requests(table: &str) -> Vec<(&'static str, Value)> {
+    vec![
+        ("DescribeTable", json!({"TableName": table})),
+        ("DeleteTable", json!({"TableName": table})),
+        (
+            "UpdateTable",
+            json!({"TableName": table, "TableClass": "STANDARD_INFREQUENT_ACCESS"}),
+        ),
+        ("DescribeTimeToLive", json!({"TableName": table})),
+        (
+            "UpdateTimeToLive",
+            json!({
+                "TableName": table,
+                "TimeToLiveSpecification": {"Enabled": true, "AttributeName": "ttl"}
+            }),
+        ),
+        ("CreateTable", orders_table(table)),
+    ]
+}
+
+#[tokio::test]
+async fn a_table_operation_words_a_faulty_arn_its_own_way() {
+    let (url, _db) = server_with_orders().await;
+
+    // A faulty partition, vendor, region or resource type is named first,
+    // with the ARN after it. A fault in the ARN's shape or its table name is
+    // a constraint on the member, as it is for an item operation. An empty
+    // region is a wrong region here, and any fault in the account is a
+    // refusal of access.
+    let named_first = [
+        "Invalid AWS region",
+        "Invalid AWS partition",
+        "Invalid vendor code",
+        "Invalid resource type",
+    ];
+    for (bad, constraint) in faulty_arns(ARN) {
+        let empty_region = bad == with_segment(ARN, 3, "");
+        let expected = if constraint == "Invalid subscriber ID" {
+            (
+                "AccessDeniedException".to_string(),
+                "Access is denied".to_string(),
+            )
+        } else if empty_region {
+            validation(format!(
+                "1 validation error detected: Invalid AWS region in '{bad}'"
+            ))
+        } else if named_first.contains(&constraint) {
+            validation(format!(
+                "1 validation error detected: {constraint} in '{bad}'"
+            ))
+        } else {
+            validation(format!(
+                "1 validation error detected: Value '{bad}' at 'tableName' failed to \
+                 satisfy constraint: {constraint}"
+            ))
+        };
+        for (operation, body) in table_requests(&bad) {
+            assert_eq!(
+                refused(&url, operation, body).await,
+                expected,
+                "{operation}"
+            );
+        }
+    }
+
+    let other_account = with_segment(ARN, 4, "123456789012");
+    for (operation, body) in table_requests(&other_account) {
+        assert_eq!(
+            refused(&url, operation, body).await,
+            (
+                "AccessDeniedException".to_string(),
+                "Access is denied".to_string()
+            ),
+            "{operation}"
+        );
+    }
+
+    // Nothing was created, changed or deleted.
+    let listed = call(&url, "ListTables", json!({})).await;
+    assert_eq!(listed["TableNames"], json!(["Orders"]));
+    let described = call(&url, "DescribeTable", json!({"TableName": TABLE})).await;
+    assert_eq!(described["Table"]["TableClassSummary"], Value::Null);
+}
+
+#[tokio::test]
+async fn a_table_operation_names_a_missing_or_existing_table_by_its_bare_name() {
+    let (url, _db) = server_with_orders().await;
+
+    let absent = with_segment(ARN, 5, "table/Absent");
+    for (operation, body) in table_requests(&absent) {
+        if operation == "CreateTable" {
+            continue;
+        }
+        assert_eq!(
+            refused(&url, operation, body).await,
+            (
+                "ResourceNotFoundException".to_string(),
+                "Requested resource not found: Table: Absent not found".to_string()
+            ),
+            "{operation}"
+        );
+    }
+    assert_eq!(
+        refused(&url, "CreateTable", orders_table(ARN)).await,
+        (
+            "ResourceInUseException".to_string(),
+            "Table already exists: Orders".to_string()
+        ),
+    );
+}
+
+#[tokio::test]
+async fn a_batch_keys_its_answer_by_the_spelling_it_was_given() {
+    let (url, _db) = server_with_orders().await;
+
+    let written = call(
+        &url,
+        "BatchWriteItem",
+        json!({
+            "RequestItems": {ARN: [
+                {"PutRequest": {"Item": item("one", "1")}},
+                {"PutRequest": {"Item": item("two", "2")}}
+            ]},
+            "ReturnConsumedCapacity": "TOTAL"
+        }),
+    )
+    .await;
+    assert_eq!(written["UnprocessedItems"], json!({}));
+    assert_eq!(written["ConsumedCapacity"][0]["TableName"], ARN);
+    assert_eq!(written["ConsumedCapacity"].as_array().unwrap().len(), 1);
+    assert_eq!(read(&url, "one").await, item("one", "1"));
+
+    call(
+        &url,
+        "BatchWriteItem",
+        json!({"RequestItems": {ARN: [{"DeleteRequest": {"Key": key("two")}}]}}),
+    )
+    .await;
+    assert_eq!(read(&url, "two").await, Value::Null);
+
+    let keys = json!({"Keys": [key("one"), key("missing")], "ConsistentRead": true});
+    for table in [ARN, TABLE] {
+        let got = call(
+            &url,
+            "BatchGetItem",
+            json!({"RequestItems": {table: keys}, "ReturnConsumedCapacity": "TOTAL"}),
+        )
+        .await;
+        assert_eq!(got["Responses"], json!({table: [item("one", "1")]}));
+        assert_eq!(got["UnprocessedKeys"], json!({}));
+        assert_eq!(got["ConsumedCapacity"][0]["TableName"], table);
+        assert_eq!(got["ConsumedCapacity"].as_array().unwrap().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn a_batch_does_not_say_what_is_wrong_with_an_arn_key() {
+    let (url, _db) = server_with_orders().await;
+
+    // Whatever the fault, the answer is the one constraint on the map's keys.
+    for (bad, _) in faulty_arns(ARN) {
+        let (name, message) = refused(
+            &url,
+            "BatchGetItem",
+            json!({"RequestItems": {&bad: {"Keys": [key("refused")]}}}),
+        )
+        .await;
+        assert_eq!(name, "ValidationException", "{bad}");
+        assert!(
+            message.starts_with("1 validation error detected: Value '{")
+                && message.ends_with(&format!(
+                    "' at 'requestItems' failed to satisfy constraint: {BATCH_ARN_KEY}"
+                )),
+            "{bad}: {message}"
+        );
+
+        let (name, message) = refused(
+            &url,
+            "BatchWriteItem",
+            json!({"RequestItems": {&bad: [{"PutRequest": {"Item": key("refused")}}]}}),
+        )
+        .await;
+        assert_eq!(name, "ValidationException", "{bad}");
+        assert!(
+            message.ends_with(&format!(
+                "' at 'requestItems' failed to satisfy constraint: {BATCH_ARN_KEY}"
+            )),
+            "{bad}: {message}"
+        );
+    }
+
+    // A malformed name that is no ARN keeps the table-name constraint.
+    for bad in ["bad!name", "Orders/x"] {
+        let (_, message) = refused(
+            &url,
+            "BatchGetItem",
+            json!({"RequestItems": {bad: {"Keys": [key("refused")]}}}),
+        )
+        .await;
+        assert!(
+            message.ends_with(&format!(
+                "' at 'requestItems' failed to satisfy constraint: {BATCH_NAME_KEY}"
+            )),
+            "{bad}: {message}"
+        );
+    }
+    assert_eq!(read(&url, "refused").await, Value::Null);
+}
+
+#[tokio::test]
+async fn a_batch_naming_one_table_both_ways_works_on_one_entry() {
+    let (url, _db) = server_with_orders().await;
+    for pk in ["one", "two"] {
+        call(
+            &url,
+            "PutItem",
+            json!({"TableName": TABLE, "Item": item(pk, pk)}),
+        )
+        .await;
+    }
+
+    // DynamoDB keeps one of the two entries and drops the other without a
+    // word. Which one it kept varied between captures; here it is the ARN's.
+    let got = call(
+        &url,
+        "BatchGetItem",
+        json!({
+            "RequestItems": {TABLE: {"Keys": [key("one")]}, ARN: {"Keys": [key("two")]}},
+            "ReturnConsumedCapacity": "TOTAL"
+        }),
+    )
+    .await;
+    assert_eq!(got["Responses"], json!({ARN: [item("two", "two")]}));
+    assert_eq!(got["ConsumedCapacity"].as_array().unwrap().len(), 1);
+
+    // The same key under both spellings is no duplicate: one write is made.
+    let written = call(
+        &url,
+        "BatchWriteItem",
+        json!({
+            "RequestItems": {
+                TABLE: [{"PutRequest": {"Item": item("same", "by-name")}}],
+                ARN: [{"PutRequest": {"Item": item("same", "by-arn")}}]
+            },
+            "ReturnConsumedCapacity": "TOTAL"
+        }),
+    )
+    .await;
+    assert_eq!(written["UnprocessedItems"], json!({}));
+    assert_eq!(written["ConsumedCapacity"].as_array().unwrap().len(), 1);
+    assert_eq!(read(&url, "same").await, item("same", "by-arn"));
+}
+
+#[tokio::test]
+async fn a_transaction_takes_the_arn_in_every_action() {
+    let (url, _db) = server_with_orders().await;
+    for pk in ["update", "delete", "check"] {
+        call(
+            &url,
+            "PutItem",
+            json!({"TableName": TABLE, "Item": item(pk, "seed")}),
+        )
+        .await;
+    }
+
+    let request = json!({
+        "TransactItems": [
+            {"Put": {"TableName": ARN, "Item": item("put", "put")}},
+            {"Update": {
+                "TableName": ARN, "Key": key("update"),
+                "UpdateExpression": "SET v = :v",
+                "ExpressionAttributeValues": {":v": {"S": "updated"}}
+            }},
+            {"Delete": {"TableName": ARN, "Key": key("delete")}},
+            {"ConditionCheck": {
+                "TableName": ARN, "Key": key("check"),
+                "ConditionExpression": "attribute_exists(pk)"
+            }}
+        ],
+        "ReturnConsumedCapacity": "TOTAL",
+        "ClientRequestToken": "arn-transaction"
+    });
+    let written = call(&url, "TransactWriteItems", request.clone()).await;
+    assert_eq!(written["ConsumedCapacity"][0]["TableName"], ARN);
+    assert_eq!(written["ConsumedCapacity"].as_array().unwrap().len(), 1);
+    assert_eq!(read(&url, "put").await, item("put", "put"));
+    assert_eq!(read(&url, "update").await, item("update", "updated"));
+    assert_eq!(read(&url, "delete").await, Value::Null);
+
+    // The same request again, answered from the token, names the table the
+    // same way.
+    let replayed = call(&url, "TransactWriteItems", request).await;
+    assert_eq!(replayed["ConsumedCapacity"][0]["TableName"], ARN);
+    assert_eq!(replayed["ConsumedCapacity"].as_array().unwrap().len(), 1);
+
+    let got = call(
+        &url,
+        "TransactGetItems",
+        json!({
+            "TransactItems": [{"Get": {"TableName": ARN, "Key": key("put")}}],
+            "ReturnConsumedCapacity": "TOTAL"
+        }),
+    )
+    .await;
+    assert_eq!(got["Responses"], json!([{"Item": item("put", "put")}]));
+    assert_eq!(got["ConsumedCapacity"][0]["TableName"], ARN);
+
+    // Beside the name: one table, named the way the request named it first.
+    let mixed = call(
+        &url,
+        "TransactGetItems",
+        json!({
+            "TransactItems": [
+                {"Get": {"TableName": ARN, "Key": key("put")}},
+                {"Get": {"TableName": TABLE, "Key": key("update")}},
+                {"Get": {"TableName": ARN, "Key": key("missing")}}
+            ],
+            "ReturnConsumedCapacity": "TOTAL"
+        }),
+    )
+    .await;
+    assert_eq!(
+        mixed["Responses"],
+        json!([{"Item": item("put", "put")}, {"Item": item("update", "updated")}, {}])
+    );
+    assert_eq!(mixed["ConsumedCapacity"].as_array().unwrap().len(), 1);
+    assert_eq!(mixed["ConsumedCapacity"][0]["TableName"], ARN);
+}
+
+#[tokio::test]
+async fn a_transaction_naming_one_item_by_arn_and_by_name_names_it_twice() {
+    let (url, _db) = server_with_orders().await;
+
+    for (first, second) in [(ARN, TABLE), (TABLE, ARN)] {
+        assert_eq!(
+            refused(
+                &url,
+                "TransactWriteItems",
+                json!({"TransactItems": [
+                    {"Put": {"TableName": first, "Item": key("same")}},
+                    {"Put": {"TableName": second, "Item": key("same")}}
+                ]}),
+            )
+            .await,
+            validation("Transaction request cannot include multiple operations on one item"),
+        );
+    }
+    assert_eq!(read(&url, "same").await, Value::Null);
+}
+
+#[tokio::test]
+async fn a_transaction_names_the_faulty_part_of_an_arn_at_its_member() {
+    let (url, _db) = server_with_orders().await;
+
+    for (bad, constraint) in faulty_arns(ARN) {
+        assert_eq!(
+            refused(
+                &url,
+                "TransactGetItems",
+                json!({"TransactItems": [{"Get": {"TableName": bad, "Key": key("refused")}}]}),
+            )
+            .await,
+            validation(format!(
+                "1 validation error detected: Value '{bad}' at \
+                 'transactItems.1.member.get.tableName' failed to satisfy constraint: \
+                 {constraint}"
+            )),
+        );
+        assert_eq!(
+            refused(
+                &url,
+                "TransactWriteItems",
+                json!({"TransactItems": [
+                    {"Put": {"TableName": ARN, "Item": item("refused", "never")}},
+                    {"Delete": {"TableName": bad, "Key": key("other")}}
+                ]}),
+            )
+            .await,
+            validation(format!(
+                "1 validation error detected: Value '{bad}' at \
+                 'transactItems.2.member.delete.tableName' failed to satisfy constraint: \
+                 {constraint}"
+            )),
+        );
+    }
+    assert_eq!(read(&url, "refused").await, Value::Null);
+
+    let absent = with_segment(ARN, 5, "table/Absent");
+    assert_eq!(
+        refused(
+            &url,
+            "TransactGetItems",
+            json!({"TransactItems": [{"Get": {"TableName": absent, "Key": key("refused")}}]}),
+        )
+        .await,
+        (
+            "ResourceNotFoundException".to_string(),
+            "Requested resource not found".to_string()
+        ),
+    );
+}
+
+#[tokio::test]
+async fn a_partiql_statement_takes_no_arn() {
+    let (url, _db) = server_with_orders().await;
+    call(
+        &url,
+        "PutItem",
+        json!({"TableName": TABLE, "Item": item("row", "kept")}),
+    )
+    .await;
+
+    let select = format!("SELECT * FROM \"{ARN}\" WHERE pk = 'row'");
+    for statement in [
+        select.clone(),
+        format!("INSERT INTO \"{ARN}\" VALUE {{'pk': 'inserted'}}"),
+        format!("UPDATE \"{ARN}\" SET v = 'changed' WHERE pk = 'row'"),
+        format!("DELETE FROM \"{ARN}\" WHERE pk = 'row'"),
+        format!("SELECT * FROM \"{ARN}\".\"by-g\" WHERE pk = 'row'"),
+    ] {
+        assert_eq!(
+            refused(&url, "ExecuteStatement", json!({"Statement": statement})).await,
+            validation(STATEMENT_NAME_RULE),
+            "{statement}"
+        );
+    }
+    assert_eq!(read(&url, "inserted").await, Value::Null);
+    assert_eq!(read(&url, "row").await, item("row", "kept"));
+
+    // Unquoted, the ARN is not a statement at all.
+    let (name, message) = refused(
+        &url,
+        "ExecuteStatement",
+        json!({"Statement": format!("SELECT * FROM {ARN} WHERE pk = 'row'")}),
+    )
+    .await;
+    assert_eq!(name, "ValidationException");
+    assert!(
+        message.starts_with("Statement wasn't well formed, can't be processed:"),
+        "{message}"
+    );
+
+    // A batch runs, and reports the refusal in the statement's own place.
+    let by_name = format!("SELECT * FROM \"{TABLE}\" WHERE pk = 'row'");
+    let batch = call(
+        &url,
+        "BatchExecuteStatement",
+        json!({"Statements": [{"Statement": select}, {"Statement": by_name}]}),
+    )
+    .await;
+    assert_eq!(
+        batch["Responses"],
+        json!([
+            {"Error": {"Code": "ValidationError", "Message": STATEMENT_NAME_RULE}},
+            {"TableName": TABLE, "Item": item("row", "kept")}
+        ])
+    );
+
+    assert_eq!(
+        refused(
+            &url,
+            "ExecuteTransaction",
+            json!({"TransactStatements": [{"Statement": select}]}),
+        )
+        .await,
+        validation(format!(
+            "Validation failed in TransactStatements[0]: {STATEMENT_NAME_RULE}"
+        )),
+    );
+
+    // The name still works.
+    let rows = call(&url, "ExecuteStatement", json!({"Statement": by_name})).await;
+    assert_eq!(rows["Items"], json!([item("row", "kept")]));
+}
+
+#[tokio::test]
+async fn a_vector_search_takes_the_arn() {
+    let (url, _db) = start_server().await;
+    let mut table = orders_table(TABLE);
+    table["VectorIndexes"] = json!([{
+        "IndexName": "cosine",
+        "VectorAttribute": {"AttributeName": "embedding"},
+        "Dimensions": 3,
+        "DistanceFunction": "COSINE",
+        "Projection": {"ProjectionType": "ALL"}
+    }]);
+    call(&url, "CreateTable", table).await;
+    for (pk, vector) in [("a", ["1", "0", "0"]), ("b", ["0", "1", "0"])] {
+        call(
+            &url,
+            "PutItem",
+            json!({"TableName": ARN, "Item": {
+                "pk": {"S": pk},
+                "embedding": {"L": vector.map(|n| json!({"N": n})).to_vec()}
+            }}),
+        )
+        .await;
+    }
+
+    let search = |table: &str| {
+        json!({
+            "TableName": table,
+            "IndexName": "cosine",
+            "SearchVector": [{"N": "1"}, {"N": "0"}, {"N": "0"}],
+            "TopK": 10
+        })
+    };
+    let by_name = call(&url, "SearchVectors", search(TABLE)).await;
+    assert_eq!(by_name["SearchResults"].as_array().unwrap().len(), 2);
+    assert_eq!(call(&url, "SearchVectors", search(ARN)).await, by_name);
+
+    // DynamoDB's answer to a faulty ARN is not captured for this operation.
+    // It gets the item operations' wording, bare, as this operation reports
+    // a malformed table name.
+    let elsewhere = with_segment(ARN, 3, "us-east-1");
+    assert_eq!(
+        refused(&url, "SearchVectors", search(&elsewhere)).await,
+        validation(format!(
+            "Value '{elsewhere}' at 'tableName' failed to satisfy constraint: \
+             Invalid AWS region"
+        )),
+    );
+}
+
+#[tokio::test]
+async fn a_body_nested_too_deep_is_answered_alike_by_arn_and_by_name() {
+    let (url, _db) = server_with_orders().await;
+
+    let mut deep = json!({"S": "bottom"});
+    for _ in 0..40 {
+        deep = json!({"M": {"a": deep}});
+    }
+    let put = |table: &str| json!({"TableName": table, "Item": {"pk": {"S": "deep"}, "d": deep}});
+    let by_name = refused(&url, "PutItem", put(TABLE)).await;
+    assert_eq!(refused(&url, "PutItem", put(ARN)).await, by_name);
+
+    let elsewhere = with_segment(ARN, 3, "us-east-1");
+    let (name, message) = refused(&url, "PutItem", put(&elsewhere)).await;
+    assert_eq!(name, "ValidationException");
+    assert_eq!(
+        message,
+        format!(
+            "1 validation error detected: Value '{elsewhere}' at 'tableName' failed to \
+             satisfy constraint: Invalid AWS region"
+        )
+    );
+}
+
+// ---------------------------------------------------------------------------
+// The typed API, which checks a request in `execute`
+// ---------------------------------------------------------------------------
+
+fn request<T: DeserializeOwned>(body: Value) -> T {
+    serde_json::from_value(body).unwrap()
+}
+
+fn database_with_orders() -> Database {
+    let db = Database::memory().unwrap();
+    let created = db.create_table(request(orders_table(TABLE))).unwrap();
+    let description = serde_json::to_value(&created).unwrap();
+    assert_eq!(description["TableDescription"]["TableArn"], LOCAL_ARN);
+    db
+}
+
+fn refusal<T>(result: dynoxide::Result<T>) -> (String, String) {
+    match result {
+        Ok(_) => panic!("the request was accepted"),
+        Err(error) => (
+            error.error_type().rsplit('#').next().unwrap().to_string(),
+            match &error {
+                DynoxideError::ValidationException(message)
+                | DynoxideError::ResourceNotFoundException(message)
+                | DynoxideError::AccessDeniedException(message) => message.clone(),
+                other => other.to_string(),
+            },
+        ),
+    }
+}
+
+/// Run one item operation built in code, with `table` put in place after the
+/// request is built so nothing but `execute` checks it. The answer's
+/// `ConsumedCapacity.TableName`, or the refusal.
+fn run_item_operation(
+    db: &Database,
+    operation: &str,
+    mut body: Value,
+    table: &str,
+) -> Result<Value, (String, String)> {
+    body["TableName"] = json!(TABLE);
+    body["ReturnConsumedCapacity"] = json!("TOTAL");
+    fn capacity<R: serde::Serialize>(
+        result: dynoxide::Result<R>,
+    ) -> Result<Value, (String, String)> {
+        match result {
+            Ok(answer) => {
+                Ok(serde_json::to_value(&answer).unwrap()["ConsumedCapacity"]["TableName"].clone())
+            }
+            Err(error) => Err(refusal::<()>(Err(error))),
+        }
+    }
+    match operation {
+        "GetItem" => {
+            let mut built: dynoxide::actions::get_item::GetItemRequest = request(body);
+            built.table_name = table.to_string();
+            capacity(db.get_item(built))
+        }
+        "PutItem" => {
+            let mut built: dynoxide::actions::put_item::PutItemRequest = request(body);
+            built.table_name = table.to_string();
+            capacity(db.put_item(built))
+        }
+        "UpdateItem" => {
+            let mut built: dynoxide::actions::update_item::UpdateItemRequest = request(body);
+            built.table_name = table.to_string();
+            capacity(db.update_item(built))
+        }
+        "DeleteItem" => {
+            let mut built: dynoxide::actions::delete_item::DeleteItemRequest = request(body);
+            built.table_name = table.to_string();
+            capacity(db.delete_item(built))
+        }
+        "Query" => {
+            let mut built: dynoxide::actions::query::QueryRequest = request(body);
+            built.table_name = table.to_string();
+            capacity(db.query(built))
+        }
+        "Scan" => {
+            let mut built: dynoxide::actions::scan::ScanRequest = request(body);
+            built.table_name = table.to_string();
+            capacity(db.scan(built))
+        }
+        other => panic!("{other}"),
+    }
+}
+
+#[test]
+fn a_request_built_in_code_takes_the_arn_in_the_local_region() {
+    let db = database_with_orders();
+
+    for table in [LOCAL_ARN, TABLE] {
+        for (operation, body) in item_requests(TABLE) {
+            assert_eq!(
+                run_item_operation(&db, operation, body, table),
+                Ok(json!(table)),
+                "{operation}"
+            );
+        }
+    }
+
+    // An ARN for the region an HTTP request might sign for is another
+    // region's here.
+    for (operation, body) in item_requests(TABLE) {
+        assert_eq!(
+            run_item_operation(&db, operation, body, ARN),
+            Err(validation(format!(
+                "1 validation error detected: Value '{ARN}' at 'tableName' failed to \
+                 satisfy constraint: Invalid AWS region"
+            ))),
+            "{operation}"
+        );
+    }
+}
+
+#[test]
+fn a_request_built_in_code_gets_the_same_refusals() {
+    let db = database_with_orders();
+
+    for (bad, constraint) in faulty_arns(LOCAL_ARN) {
+        for (operation, body) in item_requests(TABLE) {
+            assert_eq!(
+                run_item_operation(&db, operation, body, &bad),
+                Err(validation(format!(
+                    "1 validation error detected: Value '{bad}' at 'tableName' failed to \
+                     satisfy constraint: {constraint}"
+                ))),
+                "{operation}"
+            );
+        }
+    }
+    for bad in not_arns(LOCAL_ARN) {
+        for (operation, body) in item_requests(TABLE) {
+            assert_eq!(
+                run_item_operation(&db, operation, body, &bad),
+                Err(validation(format!(
+                    "1 validation error detected: Value '{bad}' at 'tableName' failed to \
+                     satisfy constraint: {NAME_PATTERN}"
+                ))),
+                "{operation}"
+            );
+        }
+    }
+
+    let absent = with_segment(LOCAL_ARN, 5, "table/Absent");
+    let other_account = with_segment(LOCAL_ARN, 4, "123456789012");
+    for (operation, body) in item_requests(TABLE) {
+        assert_eq!(
+            run_item_operation(&db, operation, body.clone(), &absent),
+            Err((
+                "ResourceNotFoundException".to_string(),
+                "Requested resource not found".to_string()
+            )),
+            "{operation}"
+        );
+        assert_eq!(
+            run_item_operation(&db, operation, body, &other_account),
+            Err((
+                "AccessDeniedException".to_string(),
+                "The caller is not authorized to access the specified resource.".to_string()
+            )),
+            "{operation}"
+        );
+    }
+    let stored = db
+        .get_item(request(json!({"TableName": TABLE, "Key": key("refused")})))
+        .unwrap();
+    // The accepted PutItem and UpdateItem above never ran here: nothing
+    // refused wrote the item.
+    assert!(stored.item.is_none());
+}
+
+#[test]
+fn the_table_operations_built_in_code_take_the_arn() {
+    let db = database_with_orders();
+
+    let mut describe: dynoxide::actions::describe_table::DescribeTableRequest =
+        request(json!({"TableName": TABLE}));
+    describe.table_name = LOCAL_ARN.to_string();
+    let described = serde_json::to_value(db.describe_table(describe).unwrap()).unwrap();
+    assert_eq!(described["Table"]["TableName"], TABLE);
+    assert_eq!(described["Table"]["TableArn"], LOCAL_ARN);
+
+    let carts = with_segment(LOCAL_ARN, 5, "table/Carts");
+    let mut create: dynoxide::actions::create_table::CreateTableRequest =
+        request(orders_table("Carts"));
+    create.table_name = carts.clone();
+    let created = serde_json::to_value(db.create_table(create).unwrap()).unwrap();
+    assert_eq!(created["TableDescription"]["TableName"], "Carts");
+
+    db.update_time_to_live(request(json!({
+        "TableName": carts,
+        "TimeToLiveSpecification": {"Enabled": true, "AttributeName": "ttl"}
+    })))
+    .unwrap();
+    let mut ttl: dynoxide::actions::describe_time_to_live::DescribeTimeToLiveRequest =
+        request(json!({"TableName": "Carts"}));
+    ttl.table_name = carts.clone();
+    let ttl = serde_json::to_value(db.describe_time_to_live(ttl).unwrap()).unwrap();
+    assert_eq!(ttl["TimeToLiveDescription"]["AttributeName"], "ttl");
+
+    // A fault in the ARN, worded as the table operations word it.
+    let elsewhere = with_segment(LOCAL_ARN, 3, "eu-west-2");
+    let mut describe: dynoxide::actions::describe_table::DescribeTableRequest =
+        request(json!({"TableName": TABLE}));
+    describe.table_name = elsewhere.clone();
+    assert_eq!(
+        refusal(db.describe_table(describe)),
+        validation(format!(
+            "1 validation error detected: Invalid AWS region in '{elsewhere}'"
+        )),
+    );
+    let mut create: dynoxide::actions::create_table::CreateTableRequest =
+        request(orders_table("Elsewhere"));
+    create.table_name = elsewhere.clone();
+    assert_eq!(
+        refusal(db.create_table(create)),
+        validation(format!(
+            "1 validation error detected: Invalid AWS region in '{elsewhere}'"
+        )),
+    );
+    let mut ttl: dynoxide::actions::update_time_to_live::UpdateTimeToLiveRequest = request(json!({
+        "TableName": TABLE,
+        "TimeToLiveSpecification": {"Enabled": true, "AttributeName": "ttl"}
+    }));
+    ttl.table_name = with_segment(LOCAL_ARN, 4, "123456789012");
+    assert_eq!(
+        refusal(db.update_time_to_live(ttl)),
+        (
+            "AccessDeniedException".to_string(),
+            "Access is denied".to_string()
+        ),
+    );
+
+    let mut delete: dynoxide::actions::delete_table::DeleteTableRequest =
+        request(json!({"TableName": "Carts"}));
+    delete.table_name = carts;
+    let deleted = serde_json::to_value(db.delete_table(delete).unwrap()).unwrap();
+    assert_eq!(deleted["TableDescription"]["TableName"], "Carts");
+}
+
+#[test]
+fn batches_and_transactions_built_in_code_take_the_arn() {
+    let db = database_with_orders();
+
+    let written = serde_json::to_value(
+        db.batch_write_item(request(json!({
+            "RequestItems": {LOCAL_ARN: [{"PutRequest": {"Item": item("one", "1")}}]},
+            "ReturnConsumedCapacity": "TOTAL"
+        })))
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(written["ConsumedCapacity"][0]["TableName"], LOCAL_ARN);
+
+    let got = serde_json::to_value(
+        db.batch_get_item(request(json!({
+            "RequestItems": {LOCAL_ARN: {"Keys": [key("one")]}}
+        })))
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(got["Responses"], json!({LOCAL_ARN: [item("one", "1")]}));
+
+    let (_, message) = refusal(db.batch_get_item(request(json!({
+        "RequestItems": {ARN: {"Keys": [key("one")]}}
+    }))));
+    assert!(message.ends_with(BATCH_ARN_KEY), "{message}");
+    let (_, message) = refusal(db.batch_write_item(request(json!({
+        "RequestItems": {ARN: [{"PutRequest": {"Item": item("never", "1")}}]}
+    }))));
+    assert!(message.ends_with(BATCH_ARN_KEY), "{message}");
+
+    let transacted = serde_json::to_value(
+        db.transact_write_items(request(json!({
+            "TransactItems": [{"Put": {"TableName": LOCAL_ARN, "Item": item("two", "2")}}],
+            "ReturnConsumedCapacity": "TOTAL"
+        })))
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(transacted["ConsumedCapacity"][0]["TableName"], LOCAL_ARN);
+
+    let read = serde_json::to_value(
+        db.transact_get_items(request(json!({
+            "TransactItems": [{"Get": {"TableName": LOCAL_ARN, "Key": key("two")}}],
+            "ReturnConsumedCapacity": "TOTAL"
+        })))
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(read["Responses"], json!([{"Item": item("two", "2")}]));
+    assert_eq!(read["ConsumedCapacity"][0]["TableName"], LOCAL_ARN);
+
+    assert_eq!(
+        refusal(db.transact_write_items(request(json!({
+            "TransactItems": [{"Put": {"TableName": ARN, "Item": item("never", "1")}}]
+        })))),
+        validation(format!(
+            "1 validation error detected: Value '{ARN}' at \
+             'transactItems.1.member.put.tableName' failed to satisfy constraint: \
+             Invalid AWS region"
+        )),
+    );
+    assert_eq!(
+        refusal(db.transact_get_items(request(json!({
+            "TransactItems": [{"Get": {"TableName": ARN, "Key": key("two")}}]
+        })))),
+        validation(format!(
+            "1 validation error detected: Value '{ARN}' at \
+             'transactItems.1.member.get.tableName' failed to satisfy constraint: \
+             Invalid AWS region"
+        )),
+    );
+
+    assert_eq!(
+        refusal(db.execute_statement(request(json!({
+            "Statement": format!("SELECT * FROM \"{LOCAL_ARN}\" WHERE pk = 'one'")
+        })))),
+        validation(STATEMENT_NAME_RULE),
+    );
+}

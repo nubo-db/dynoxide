@@ -291,6 +291,9 @@ pub async fn execute<S: StorageBackend>(
     mut request: UpdateTableRequest,
     lifecycle: &VectorIndexLifecycle,
 ) -> Result<UpdateTableResponse> {
+    // A table named by its ARN is worked on by its bare name from here, and
+    // described by that name in the answer.
+    crate::table_arn::resolve(&mut request.table_name, crate::table_arn::Plane::Control)?;
     // A table name read from a request body is checked as it is read; one in
     // a request built in code is checked below, before anything else.
 

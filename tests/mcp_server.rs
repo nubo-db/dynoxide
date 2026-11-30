@@ -9004,3 +9004,63 @@ fn the_tools_reach_the_right_table_of_a_case_only_pair() {
     drop(child.stdin.take());
     let _ = child.wait();
 }
+
+#[test]
+fn a_tool_takes_the_arn_of_a_table_where_it_takes_the_name() {
+    // DynamoDB takes a table's ARN wherever a request names its table. A tool
+    // call has no signature, so the ARN names the region `dynoxide`.
+    let mut child = spawn_mcp();
+    init_mcp(&mut child);
+
+    call_tool(
+        &mut child,
+        1,
+        "create_table",
+        json!({
+            "table_name": "ByArn",
+            "key_schema": [{"attribute_name": "pk", "key_type": "HASH"}],
+            "attribute_definitions": [{"attribute_name": "pk", "attribute_type": "S"}]
+        }),
+    );
+    let arn = "arn:aws:dynamodb:dynoxide:000000000000:table/ByArn";
+
+    let resp = call_tool(
+        &mut child,
+        2,
+        "put_item",
+        json!({
+            "table_name": arn,
+            "item": {"pk": {"S": "a"}},
+            "return_consumed_capacity": "TOTAL"
+        }),
+    );
+    assert!(!is_tool_error(&resp), "{resp}");
+    assert_eq!(tool_content(&resp)["ConsumedCapacity"]["TableName"], arn);
+
+    for table in ["ByArn", arn] {
+        let resp = call_tool(
+            &mut child,
+            3,
+            "get_item",
+            json!({"table_name": table, "key": {"pk": {"S": "a"}}}),
+        );
+        assert!(!is_tool_error(&resp), "{resp}");
+        assert_eq!(tool_content(&resp)["Item"], json!({"pk": {"S": "a"}}));
+    }
+
+    // An ARN for another region is refused, naming the part at fault.
+    let resp = call_tool(
+        &mut child,
+        4,
+        "get_item",
+        json!({
+            "table_name": "arn:aws:dynamodb:eu-west-2:000000000000:table/ByArn",
+            "key": {"pk": {"S": "a"}}
+        }),
+    );
+    assert!(is_tool_error(&resp), "{resp}");
+    assert!(resp.to_string().contains("Invalid AWS region"), "{resp}");
+
+    drop(child.stdin.take());
+    let _ = child.wait();
+}

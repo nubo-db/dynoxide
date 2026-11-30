@@ -107,6 +107,9 @@ pub async fn execute<S: StorageBackend>(
     storage: &S,
     mut request: CreateTableRequest,
 ) -> Result<CreateTableResponse> {
+    // A table named by its ARN is created under its bare name, and
+    // described by that name in the answer.
+    crate::table_arn::resolve(&mut request.table_name, crate::table_arn::Plane::Control)?;
     // An OnDemandThroughput object with no members is equivalent to omitting
     // it: real DynamoDB accepts it at creation and stores nothing (eu-west-2
     // capture, 2026-07-24), so normalise before any gate looks at it.
@@ -468,6 +471,10 @@ fn validate_typed_request(request: &CreateTableRequest) -> Result<()> {
         return Err(DynoxideError::ValidationException(
             "The parameter 'TableName' is required but was not present in the request".to_string(),
         ));
+    }
+    // An ARN still here has a fault in it, which is the answer.
+    if crate::table_arn::is_arn(&request.table_name) {
+        crate::validation::validate_control_table_name(&request.table_name)?;
     }
     if !(3..=255).contains(&crate::validation::length_in_utf16_units(
         &request.table_name,

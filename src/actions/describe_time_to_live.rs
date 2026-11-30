@@ -54,6 +54,9 @@ pub async fn execute<S: StorageBackend>(
     storage: &S,
     request: DescribeTimeToLiveRequest,
 ) -> Result<DescribeTimeToLiveResponse> {
+    // A table named by its ARN is worked on by its bare name from here.
+    let mut request = request;
+    crate::table_arn::resolve(&mut request.table_name, crate::table_arn::Plane::Control)?;
     // The checks the body was read with, for a request built in code.
     crate::validation::validate_control_table_name(&request.table_name)?;
 

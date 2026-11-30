@@ -1842,6 +1842,18 @@ pub(crate) async fn checked_statement<S: StorageBackend>(
     }
     .map_err(CheckFailure::Refused)?;
     let stmt = parsed.statement;
+    // A statement holds its table to the table-name rules, so it takes no
+    // ARN: the colons and the slash break them, quoted or not (captured on
+    // SELECT, INSERT, UPDATE and DELETE, with and without an index, in
+    // eu-west-2 and us-west-2, 2026-11-29). Where this falls among the other
+    // checks is not captured; it is made first.
+    if crate::partiql::parser::table_name(&stmt)
+        .is_some_and(|name| !crate::validation::statement_table_name_is_valid(name))
+    {
+        return Err(refuse(
+            crate::validation::STATEMENT_TABLE_NAME_REJECTION.to_string(),
+        ));
+    }
     // A write naming an index is refused before its table is resolved, so a
     // qualified UPDATE against a table that does not exist reports the index
     // (captured eu-west-2 2026-08-15), and ahead of its WHERE clause's

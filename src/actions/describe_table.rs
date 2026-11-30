@@ -139,6 +139,10 @@ pub async fn execute<S: StorageBackend>(
     request: DescribeTableRequest,
     lifecycle: &VectorIndexLifecycle,
 ) -> Result<DescribeTableResponse> {
+    // A table named by its ARN is worked on by its bare name from here, and
+    // described by that name in the answer.
+    let mut request = request;
+    crate::table_arn::resolve(&mut request.table_name, crate::table_arn::Plane::Control)?;
     // Validate table name format before checking existence (DynamoDB validates input first)
     crate::validation::validate_control_table_name(&request.table_name)?;
 

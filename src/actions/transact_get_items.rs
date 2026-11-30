@@ -208,6 +208,21 @@ fn write_gets(out: &mut dyn std::fmt::Write, gets: &[TransactGetRaw]) -> std::fm
 
 pub async fn execute<S: StorageBackend>(
     storage: &S,
+    mut request: TransactGetItemsRequest,
+) -> Result<TransactGetItemsResponse> {
+    // A table named by its ARN is worked on by its bare name from here, and
+    // named in the answer's ConsumedCapacity the way the request named it.
+    let spellings =
+        crate::table_arn::Spellings::resolve_each(&mut request.transact_items, |item| {
+            Some(&mut item.get.table_name)
+        })?;
+    let mut response = execute_by_name(storage, request).await?;
+    spellings.echo(&mut response.consumed_capacity);
+    Ok(response)
+}
+
+async fn execute_by_name<S: StorageBackend>(
+    storage: &S,
     request: TransactGetItemsRequest,
 ) -> Result<TransactGetItemsResponse> {
     // Validate: at least 1 action

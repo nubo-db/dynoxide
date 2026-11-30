@@ -6,6 +6,9 @@ use crate::types::{AttributeValue, Item};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 
+/// The most the items a TransactGetItems returns may come to between them.
+const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+
 #[derive(Debug, Default)]
 pub struct TransactGetItemsRequest {
     pub transact_items: Vec<TransactGetItem>,
@@ -436,36 +439,35 @@ pub async fn execute<S: StorageBackend>(
             expressions::projection::validate(&projection, &tracker)
                 .map_err(DynoxideError::ValidationException)?;
 
-            if let Some(item) = item {
-                let mut key_attrs = vec![key_schema.partition_key.clone()];
-                if let Some(ref sk) = key_schema.sort_key {
-                    key_attrs.push(sk.clone());
-                }
-
-                // AWS omits `Item` entirely when a ProjectionExpression matches
-                // no attribute on an otherwise-present item. `projection::apply`
-                // always re-injects the key attributes, so its result is never
-                // literally empty. Apply the projection without those keys to
-                // see whether any path actually resolved, then return the
-                // key-bearing result only when one did.
-                let matched = expressions::projection::apply(&item, &projection, &tracker, &[])
-                    .map_err(DynoxideError::ValidationException)?;
-                if matched.is_empty() {
-                    None
-                } else {
-                    let projected =
-                        expressions::projection::apply(&item, &projection, &tracker, &key_attrs)
-                            .map_err(DynoxideError::ValidationException)?;
-                    Some(projected)
-                }
-            } else {
-                None
-            }
+            // Only what the projection names comes back, and the key is not
+            // added to it: `a.b, x` returns those two and no key attribute
+            // (run on DynamoDB in eu-west-2, 2026-11-29). A projection that
+            // names nothing the item holds leaves `Item` out altogether.
+            item.map(|item| expressions::projection::apply(&item, &projection, &tracker, &[]))
+                .transpose()
+                .map_err(DynoxideError::ValidationException)?
+                .filter(|projected| !projected.is_empty())
         } else {
             item
         };
 
         responses.push(TransactGetResponse { item });
+    }
+
+    // The items returned may come to 4 MB between them and no more. Eleven
+    // items of 399,372 bytes are refused where ten are returned (run on
+    // DynamoDB in eu-west-2, 2026-11-29). Measured on what is returned, as
+    // the message says; whether a projection that brings a large read under
+    // the limit is let through is not captured.
+    let returned_bytes: usize = responses
+        .iter()
+        .filter_map(|response| response.item.as_ref())
+        .map(crate::types::item_size)
+        .sum();
+    if returned_bytes > MAX_RESPONSE_BYTES {
+        return Err(DynoxideError::ValidationException(
+            "Payload in response is too large.".to_string(),
+        ));
     }
 
     // Build consumed capacity per table

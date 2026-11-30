@@ -243,10 +243,96 @@ fn test_transact_get_with_projection() {
     let transact_req = serde_json::from_value(req).unwrap();
     let resp = db.transact_get_items(transact_req).unwrap();
 
+    // Only what the projection names comes back: the key is not added to it
+    // (run on DynamoDB in eu-west-2, 2026-11-29).
     let item = resp.responses[0].item.as_ref().unwrap();
-    assert!(item.contains_key("pk")); // key always included
-    assert!(item.contains_key("val"));
-    assert!(!item.contains_key("extra"));
+    let mut names: Vec<&String> = item.keys().collect();
+    names.sort();
+    assert_eq!(names, ["val"]);
+}
+
+#[test]
+fn test_transact_get_projection_returns_a_nested_path_without_the_key() {
+    // Run on DynamoDB in eu-west-2, 2026-11-29: `a.b, x` returns the nested
+    // member and `x`, and neither key attribute of a composite table.
+    let db = Database::memory().unwrap();
+    create_pk_sk_table(&db, "Table1");
+    let req: serde_json::Value = json!({
+        "TableName": "Table1",
+        "Item": {
+            "PK": {"S": "p"}, "SK": {"S": "s"},
+            "a": {"M": {"b": {"S": "vb"}, "c": {"S": "vc"}}},
+            "x": {"S": "vx"}, "y": {"S": "vy"}
+        }
+    });
+    db.put_item(serde_json::from_value(req).unwrap()).unwrap();
+
+    let req: serde_json::Value = json!({
+        "TransactItems": [{"Get": {
+            "TableName": "Table1",
+            "Key": {"PK": {"S": "p"}, "SK": {"S": "s"}},
+            "ProjectionExpression": "a.b, x"
+        }}]
+    });
+    let resp = db
+        .transact_get_items(serde_json::from_value(req).unwrap())
+        .unwrap();
+    assert_eq!(
+        serde_json::to_value(&resp.responses).unwrap(),
+        json!([{"Item": {"a": {"M": {"b": {"S": "vb"}}}, "x": {"S": "vx"}}}])
+    );
+}
+
+/// A TransactGetItems request for `count` items of one short key and one
+/// 390 KB string, each written first.
+fn get_big_items(db: &Database, table: &str, count: usize) -> serde_json::Value {
+    let filler = "x".repeat(390 * 1024);
+    let mut gets = Vec::new();
+    for i in 0..count {
+        let pk = format!("big-{i:02}");
+        let req: serde_json::Value = json!({
+            "TableName": table,
+            "Item": {"pk": {"S": pk}, "data": {"S": filler}}
+        });
+        db.put_item(serde_json::from_value(req).unwrap()).unwrap();
+        gets.push(json!({"Get": {"TableName": table, "Key": {"pk": {"S": pk}}}}));
+    }
+    json!({"TransactItems": gets})
+}
+
+#[test]
+fn test_transact_get_over_4mb_in_total_is_refused() {
+    // Run on DynamoDB in eu-west-2, 2026-11-29: eleven items of 399,372 bytes
+    // (4,393,092 in all) are refused, with no cancellation reasons.
+    let db = Database::memory().unwrap();
+    create_test_table(&db, "Table1");
+    let req = get_big_items(&db, "Table1", 11);
+    let err = db
+        .transact_get_items(serde_json::from_value(req).unwrap())
+        .unwrap_err();
+    match err {
+        DynoxideError::ValidationException(message) => {
+            assert_eq!(message, "Payload in response is too large.")
+        }
+        other => panic!("expected a ValidationException, got {other:?}"),
+    }
+}
+
+#[test]
+fn test_transact_get_under_4mb_in_total_returns_every_item() {
+    // Run on DynamoDB in eu-west-2, 2026-11-29: ten of the same items
+    // (3,993,720 bytes) come back whole.
+    let db = Database::memory().unwrap();
+    create_test_table(&db, "Table1");
+    let req = get_big_items(&db, "Table1", 10);
+    let resp = db
+        .transact_get_items(serde_json::from_value(req).unwrap())
+        .unwrap();
+    assert_eq!(resp.responses.len(), 10);
+    for response in &resp.responses {
+        let item = response.item.as_ref().expect("every item is returned");
+        assert_eq!(dynoxide::types::item_size(item), 399_372);
+    }
 }
 
 #[test]

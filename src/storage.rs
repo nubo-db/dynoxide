@@ -1573,6 +1573,12 @@ impl Storage {
         gsi_pk: &str,
         params: &QueryParams,
     ) -> Result<Vec<(String, String, String)>> {
+        sql_builders::check_index_cursor(
+            params.exclusive_start_tie_hash,
+            params.exclusive_start_base_pk,
+            params.exclusive_start_base_sk,
+        )
+        .map_err(DynoxideError::InternalServerError)?;
         let (sql, params_vec) = sql_builders::query_gsi_items(index, gsi_pk, params);
         let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt
@@ -1590,6 +1596,12 @@ impl Storage {
         index: &IndexTable<'_>,
         params: &ScanParams,
     ) -> Result<Vec<(String, String, String)>> {
+        sql_builders::check_index_cursor(
+            params.exclusive_start_tie_hash,
+            params.exclusive_start_base_pk,
+            params.exclusive_start_base_sk,
+        )
+        .map_err(DynoxideError::InternalServerError)?;
         let (sql, params_vec) = sql_builders::scan_gsi_items(index, params);
         let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt
@@ -1763,6 +1775,12 @@ impl Storage {
         pk: &str,
         params: &QueryParams,
     ) -> Result<Vec<(String, String, String)>> {
+        sql_builders::check_index_cursor(
+            params.exclusive_start_tie_hash,
+            params.exclusive_start_base_pk,
+            params.exclusive_start_base_sk,
+        )
+        .map_err(DynoxideError::InternalServerError)?;
         let (sql, params_vec) = sql_builders::query_lsi_items(index, pk, params);
         let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt
@@ -1780,6 +1798,12 @@ impl Storage {
         index: &IndexTable<'_>,
         params: &ScanParams,
     ) -> Result<Vec<(String, String, String)>> {
+        sql_builders::check_index_cursor(
+            params.exclusive_start_tie_hash,
+            params.exclusive_start_base_pk,
+            params.exclusive_start_base_sk,
+        )
+        .map_err(DynoxideError::InternalServerError)?;
         let (sql, params_vec) = sql_builders::scan_lsi_items(index, params);
         let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt

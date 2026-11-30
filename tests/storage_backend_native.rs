@@ -17,7 +17,9 @@
 //! [`StorageBackend`]: dynoxide::storage_backend::StorageBackend
 //! [`Storage`]: dynoxide::storage::Storage
 
-use dynoxide::storage::{CreateTableMetadata, QueryParams, Storage, TableMetadata, index_tie_hash};
+use dynoxide::storage::{
+    CreateTableMetadata, QueryParams, ScanParams, Storage, TableMetadata, index_tie_hash,
+};
 use dynoxide::storage_backend::{BaseItemRow, GsiItemRow, IndexKind, StorageBackend};
 
 fn make_metadata<'a>(table_name: &'a str, key_schema: &'a str) -> CreateTableMetadata<'a> {
@@ -377,4 +379,119 @@ async fn clock_via_trait_returns_wall_clock() {
     let storage = Storage::memory().expect("Storage::memory");
     let now = <Storage as StorageBackend>::clock(&storage).now_unix_secs();
     assert!(now > 0, "system clock should report a positive epoch");
+}
+
+/// An index read that resumes after a base key needs that key's tie digest:
+/// the rows sharing an index key are ordered by it, and without it the read
+/// could only resume past the whole group. Params filled the way a caller
+/// written before the digest existed fills them are refused by all four index
+/// reads, and the same cursor with the digest reads on.
+#[tokio::test(flavor = "current_thread")]
+async fn an_index_cursor_naming_a_base_key_without_its_digest_is_refused() {
+    let storage = Storage::memory().expect("Storage::memory");
+    let table = seed_table(&storage, "orders").await;
+    let gsi = table.index_table(IndexKind::Gsi, "by-status").unwrap();
+    let lsi = table.index_table(IndexKind::Lsi, "by-date").unwrap();
+    <Storage as StorageBackend>::create_gsi_table(&storage, &gsi)
+        .await
+        .expect("create_gsi_table via trait");
+    <Storage as StorageBackend>::create_lsi_table(&storage, &lsi)
+        .await
+        .expect("create_lsi_table via trait");
+    let rows: Vec<GsiItemRow> = ["S:o1", "S:o2", "S:o3"]
+        .iter()
+        .map(|pk| GsiItemRow {
+            gsi_pk: "shipped".to_string(),
+            gsi_sk: "s".to_string(),
+            tie_hash: index_tie_hash(&[pk]),
+            table_pk: pk.to_string(),
+            table_sk: String::new(),
+            item_json: format!(r#"{{"pk":{{"S":"{pk}"}}}}"#),
+        })
+        .collect();
+    <Storage as StorageBackend>::insert_gsi_items(&storage, &gsi, &rows)
+        .await
+        .expect("insert_gsi_items via trait");
+
+    let query = QueryParams {
+        forward: true,
+        exclusive_start_sk: Some("s"),
+        exclusive_start_base_pk: Some("S:o1"),
+        exclusive_start_base_sk: Some(""),
+        ..Default::default()
+    };
+    let scan = ScanParams {
+        exclusive_start_pk: Some("shipped"),
+        exclusive_start_sk: Some("s"),
+        exclusive_start_base_pk: Some("S:o1"),
+        exclusive_start_base_sk: Some(""),
+        ..Default::default()
+    };
+    let refusals = [
+        (
+            "query_gsi_items",
+            <Storage as StorageBackend>::query_gsi_items(&storage, &gsi, "shipped", &query).await,
+        ),
+        (
+            "scan_gsi_items",
+            <Storage as StorageBackend>::scan_gsi_items(&storage, &gsi, &scan).await,
+        ),
+        (
+            "query_lsi_items",
+            <Storage as StorageBackend>::query_lsi_items(&storage, &lsi, "S:o1", &query).await,
+        ),
+        (
+            "scan_lsi_items",
+            <Storage as StorageBackend>::scan_lsi_items(&storage, &lsi, &scan).await,
+        ),
+    ];
+    for (read, result) in refusals {
+        let text = match result {
+            Ok(rows) => panic!("{read} read {} rows", rows.len()),
+            Err(error) => error.to_string(),
+        };
+        assert!(text.contains("exclusive_start_tie_hash"), "{read}: {text}");
+    }
+
+    // The same cursor with its digest resumes inside the group: the rows
+    // whose digest is after that of `o1`, and not none of them.
+    let digest = index_tie_hash(&["S:o1"]);
+    let after = <Storage as StorageBackend>::query_gsi_items(
+        &storage,
+        &gsi,
+        "shipped",
+        &QueryParams {
+            forward: true,
+            exclusive_start_sk: Some("s"),
+            exclusive_start_tie_hash: Some(&digest),
+            exclusive_start_base_pk: Some("S:o1"),
+            exclusive_start_base_sk: Some(""),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("a cursor with its digest");
+    let digests: Vec<String> = ["S:o1", "S:o2", "S:o3"]
+        .iter()
+        .map(|pk| index_tie_hash(&[pk]))
+        .collect();
+    let mut expected: Vec<(&String, &str)> = digests
+        .iter()
+        .zip(["S:o1", "S:o2", "S:o3"])
+        .filter(|(d, _)| **d > digest)
+        .collect();
+    expected.sort();
+    let read: Vec<String> = after.iter().map(|row| row.2.clone()).collect();
+    let expected: Vec<String> = expected
+        .iter()
+        .map(|(_, pk)| format!(r#"{{"pk":{{"S":"{pk}"}}}}"#))
+        .collect();
+    assert_eq!(read, expected);
+    // With `o1` first of the three, the old cursor would have returned
+    // nothing here while two rows remain; make sure the group is one where
+    // the difference shows.
+    assert!(
+        digests.iter().any(|d| *d > digest),
+        "o1 is last by digest, so nothing follows it either way"
+    );
 }

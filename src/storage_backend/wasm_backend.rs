@@ -1099,6 +1099,12 @@ impl StorageBackend for WasmBridgeBackend {
         gsi_pk: &str,
         params: &QueryParams<'_>,
     ) -> Result<Vec<(String, String, String)>, BackendError> {
+        sql_builders::check_index_cursor(
+            params.exclusive_start_tie_hash,
+            params.exclusive_start_base_pk,
+            params.exclusive_start_base_sk,
+        )
+        .map_err(BackendError::Other)?;
         let (sql, p) = sql_builders::query_gsi_items(index, gsi_pk, params);
         let rows = self.query(&sql, p).await?;
         Ok(rows_to_triples(&rows))
@@ -1109,6 +1115,12 @@ impl StorageBackend for WasmBridgeBackend {
         index: &IndexTable<'_>,
         params: &ScanParams<'_>,
     ) -> Result<Vec<(String, String, String)>, BackendError> {
+        sql_builders::check_index_cursor(
+            params.exclusive_start_tie_hash,
+            params.exclusive_start_base_pk,
+            params.exclusive_start_base_sk,
+        )
+        .map_err(BackendError::Other)?;
         let (sql, p) = sql_builders::scan_gsi_items(index, params);
         let rows = self.query(&sql, p).await?;
         Ok(rows_to_triples(&rows))
@@ -1147,6 +1159,12 @@ impl StorageBackend for WasmBridgeBackend {
         pk: &str,
         params: &QueryParams<'_>,
     ) -> Result<Vec<(String, String, String)>, BackendError> {
+        sql_builders::check_index_cursor(
+            params.exclusive_start_tie_hash,
+            params.exclusive_start_base_pk,
+            params.exclusive_start_base_sk,
+        )
+        .map_err(BackendError::Other)?;
         let (sql, p) = sql_builders::query_lsi_items(index, pk, params);
         let rows = self.query(&sql, p).await?;
         Ok(rows_to_triples(&rows))
@@ -1157,6 +1175,12 @@ impl StorageBackend for WasmBridgeBackend {
         index: &IndexTable<'_>,
         params: &ScanParams<'_>,
     ) -> Result<Vec<(String, String, String)>, BackendError> {
+        sql_builders::check_index_cursor(
+            params.exclusive_start_tie_hash,
+            params.exclusive_start_base_pk,
+            params.exclusive_start_base_sk,
+        )
+        .map_err(BackendError::Other)?;
         let (sql, p) = sql_builders::scan_lsi_items(index, params);
         let rows = self.query(&sql, p).await?;
         Ok(rows_to_triples(&rows))

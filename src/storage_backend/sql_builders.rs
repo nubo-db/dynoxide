@@ -1584,6 +1584,33 @@ pub fn get_lsi_partition_size<'a>(
 
 // --- Queries (key condition + pagination) -------------------------------
 
+/// Refuse an index read that names the base key it resumes after without
+/// that key's tie digest.
+///
+/// Rows sharing an index key are ordered by the digest, so the cursor past
+/// one of them is the index key, the digest and the base key together. The
+/// builders below can only fall back to the index key when the digest is
+/// missing, which resumes past every row sharing that key and so drops the
+/// rest of the group without a word. A caller written before the digest
+/// existed compiles unchanged when it fills the params with
+/// `..Default::default()`, so the read fails here instead.
+pub(crate) fn check_index_cursor(
+    tie_hash: Option<&str>,
+    base_pk: Option<&str>,
+    base_sk: Option<&str>,
+) -> Result<(), String> {
+    if tie_hash.is_none() && base_pk.is_some() && base_sk.is_some() {
+        return Err(
+            "an index read that resumes after a base key (exclusive_start_base_pk and \
+             exclusive_start_base_sk) needs that key's tie digest in \
+             exclusive_start_tie_hash, from IndexDef::tie_hash. Without it the read \
+             would skip the other rows sharing the index key."
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
 /// Query base-table items by partition key, with optional sort-key condition,
 /// cursor, ordering, and limit. Returns `(pk, sk, item_json)` rows.
 pub fn query_items<'a>(

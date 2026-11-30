@@ -122,6 +122,8 @@ With a OneTable data model for single-table designs:
 
 A GSI added through `update_table` is reported `CREATING`, and a `query` or `scan` of it answers `The table does not have the specified index: <name>` until `describe_table` has been called for the table. One call is enough: it settles the index, and reads work from then on. Only one GSI can be created or deleted at a time, so call `describe_table` before the next index change as well. A GSI created as part of `create_table` needs none of this.
 
+A change to a table's provisioned throughput is held the same way: a second one answers `Table IOPS are currently being updated` until `describe_table` has been called.
+
 ## Vector indexes
 
 An agent can create a vector index and search it without a wire client. `create_table` takes `vector_indexes`, `update_table` takes `vector_index_updates` to add or remove one, `describe_table` reports them alongside the GSIs, and `search_vectors` runs the search.

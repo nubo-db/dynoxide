@@ -2320,7 +2320,7 @@ impl McpServer {
     // -----------------------------------------------------------------------
 
     #[tool(
-        description = "[WRITE] Update a table: add/remove GSIs, change stream settings, switch BillingMode, ProvisionedThroughput or OnDemandThroughput, change TableClass, or toggle DeletionProtectionEnabled. A GSI added here is reported CREATING and can't be queried or scanned until describe_table has been called for the table once; that call reports it ACTIVE. Only one GSI can be created or deleted at a time, so call describe_table before the next index change too."
+        description = "[WRITE] Update a table: add/remove GSIs, change stream settings, switch BillingMode, ProvisionedThroughput or OnDemandThroughput, change TableClass, or toggle DeletionProtectionEnabled. A GSI added here is reported CREATING and can't be queried or scanned until describe_table has been called for the table once; that call reports it ACTIVE. Only one GSI can be created or deleted at a time, so call describe_table before the next index change too. A second ProvisionedThroughput change is refused the same way until describe_table has been called."
     )]
     fn update_table(
         &self,

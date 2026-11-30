@@ -520,16 +520,10 @@ pub(crate) async fn rebuild_multi_attribute_gsis<S: StorageBackend>(storage: &S)
             continue;
         }
         let key_schema = super::helpers::parse_key_schema(&meta)?;
-        let attr_defs: Vec<AttributeDefinition> = serde_json::from_str(&meta.attribute_definitions)
-            .map_err(|e| {
-                DynoxideError::InternalServerError(format!("Bad attribute definitions JSON: {e}"))
-            })?;
         for def in parse_gsi_defs(&meta)? {
             if def.hash_attrs.len() <= 1 && def.range_attrs.len() <= 1 {
                 continue;
             }
-            // A rebuild is a backfill, and takes the items a backfill takes.
-            let def = def.checking_key_types(&attr_defs);
             let index = IndexTable::pre_19(&table_name, IndexKind::Gsi, &def.index_name);
             storage.drop_gsi_table(&index).await?;
             storage.create_gsi_table(&index).await?;
@@ -556,9 +550,11 @@ pub fn parse_gsi_key_schema(
 ///
 /// An item missing a key attribute is passed over, and so is one whose key
 /// value is of another type than the index declares when `gsi_def` checks
-/// key types (see [`IndexDef::checking_key_types`]), which every caller's
-/// does. DynamoDB leaves both out of a new index and keeps them in the table
-/// (eu-west-2, 29 November 2026).
+/// key types (see [`IndexDef::checking_key_types`]), as `UpdateTable`'s does.
+/// DynamoDB leaves both out of a new index and keeps them in the table
+/// (eu-west-2, 29 November 2026). The rebuild of an older database's
+/// multi-attribute indexes does not check types, so opening one changes no
+/// more than it did.
 pub(crate) async fn backfill_gsi_into<S: StorageBackend>(
     storage: &S,
     from: DataTable<'_>,

@@ -1139,7 +1139,10 @@ The crate moves to `dynoxide-rs` 5.0.0: see Breaking (Rust API).
   (eu-west-2, 29 November 2026). These updates used to be accepted. An update
   that removes the attribute is accepted too, and a TransactWriteItems Update
   and a PartiQL `UPDATE` follow the same rule; DynamoDB's answers for those
-  three weren't captured.
+  three weren't captured. A database written by an earlier release can hold
+  such an item with an entry in the index, because the backfill used to index
+  it. The entry stays where it is and stays readable, and the item is refused
+  the same updates until its key is fixed.
 - **A second throughput change is refused until the table is described.**
   UpdateTable with `ProvisionedThroughput` already answered with the table
   `UPDATING`, and then took another change straight away. A second one now gets

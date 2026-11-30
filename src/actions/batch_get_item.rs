@@ -295,7 +295,11 @@ pub async fn execute<S: StorageBackend>(
     // The cap is also a total across the request's tables. More than 100 keys
     // in all, with no table over 100 by itself, is refused bare and names no
     // table (captured eu-west-2, 2026-11-29, for 60 keys on one table and 41
-    // on another).
+    // on another). That request had no other fault. Not captured: where this
+    // refusal comes against a ReturnConsumedCapacity outside its enum, a key
+    // given twice, an empty attribute name in a key, a key of the wrong type
+    // and a table that doesn't exist. It is made here, ahead of all five,
+    // because the key count was already checked here.
     //
     // A table name that breaks its constraints is reported first, whatever the
     // total: the map-key error wins over the key count (captured eu-west-2 and

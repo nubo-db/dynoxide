@@ -9,33 +9,58 @@ use crate::storage_backend::clock::Clock;
 use crate::types::{AttributeValue, Item};
 use std::collections::HashMap;
 
-/// Region used in ARNs for the local emulator.
+/// Region used in ARNs, and in a stream record's `awsRegion`, when the request
+/// names none: the typed Rust API, an MCP tool call and the wasm engine. A
+/// request the HTTP server reads is answered for the region in its SigV4
+/// credential scope instead.
 pub const LOCAL_REGION: &str = "dynoxide";
 /// Account ID used in ARNs for the local emulator.
 pub const LOCAL_ACCOUNT: &str = "000000000000";
 
-/// Table ARN format for local emulator.
+/// The ARN of a table, in the region the request in hand is answered for.
 pub fn table_arn(table_name: &str) -> String {
-    format!("arn:aws:dynamodb:{LOCAL_REGION}:{LOCAL_ACCOUNT}:table/{table_name}")
+    crate::region::with_current(|region| {
+        format!("arn:aws:dynamodb:{region}:{LOCAL_ACCOUNT}:table/{table_name}")
+    })
 }
 
-/// Index ARN format for local emulator (GSI or LSI).
+/// The ARN of a table's index (GSI, LSI or vector index), in the region the
+/// request in hand is answered for.
 pub fn index_arn(table_name: &str, index_name: &str) -> String {
-    format!("arn:aws:dynamodb:{LOCAL_REGION}:{LOCAL_ACCOUNT}:table/{table_name}/index/{index_name}")
+    format!("{}/index/{index_name}", table_arn(table_name))
 }
 
-/// Stream ARN format for local emulator.
+/// The ARN of a table's stream, in the region the request in hand is answered
+/// for.
 pub fn stream_arn(table_name: &str, label: &str) -> String {
-    format!("arn:aws:dynamodb:{LOCAL_REGION}:{LOCAL_ACCOUNT}:table/{table_name}/stream/{label}")
+    format!("{}/stream/{label}", table_arn(table_name))
+}
+
+/// Whether two stream ARNs name the same stream: the table and label after
+/// `:table/` are compared and the region and account are not. A page of
+/// ListStreams read by a client signing for one region can then be continued
+/// by one signing for another, or from an ARN a release that put `dynoxide`
+/// in every ARN handed out.
+pub(crate) fn same_stream(arn: &str, other: &str) -> bool {
+    fn resource(arn: &str) -> Option<&str> {
+        arn.split_once(":table/").map(|(_, resource)| resource)
+    }
+    match (resource(arn), resource(other)) {
+        (Some(a), Some(b)) => a == b,
+        _ => arn == other,
+    }
 }
 
 /// KMS key ARN format for local emulator. A value that already looks like an
-/// ARN is returned unchanged; a bare key id is wrapped into a `key/<id>` ARN.
+/// ARN is returned unchanged; a bare key id is wrapped into a `key/<id>` ARN
+/// in the region the request in hand is answered for.
 pub fn kms_key_arn(key_id: &str) -> String {
     if key_id.starts_with("arn:") {
         key_id.to_string()
     } else {
-        format!("arn:aws:kms:{LOCAL_REGION}:{LOCAL_ACCOUNT}:key/{key_id}")
+        crate::region::with_current(|region| {
+            format!("arn:aws:kms:{region}:{LOCAL_ACCOUNT}:key/{key_id}")
+        })
     }
 }
 

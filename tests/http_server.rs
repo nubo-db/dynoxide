@@ -70,9 +70,10 @@ async fn test_create_table_via_http() {
         status == "ACTIVE" || status == "CREATING",
         "Expected ACTIVE or CREATING, got {status}"
     );
+    // The ARN names the region the request was signed for.
     assert_eq!(
         body["TableDescription"]["TableArn"],
-        "arn:aws:dynamodb:dynoxide:000000000000:table/TestTable"
+        "arn:aws:dynamodb:us-east-1:000000000000:table/TestTable"
     );
 }
 

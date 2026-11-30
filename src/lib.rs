@@ -76,6 +76,8 @@ pub mod mcp;
 #[cfg(any(feature = "http-server", feature = "mcp-server"))]
 pub(crate) mod net;
 pub(crate) mod partiql;
+// The region a request is answered for: its SigV4 credential scope's.
+pub(crate) mod region;
 pub mod schema;
 // The order DynamoDB returns set members in, per operation.
 pub(crate) mod set_order;

@@ -198,9 +198,10 @@ async fn test_create_table_and_crud() {
         .await
         .expect("DescribeTable should succeed");
     assert_eq!(describe.table().unwrap().table_name(), Some("Users"));
+    // The ARN names the region the SDK signed the request for.
     assert_eq!(
         describe.table().unwrap().table_arn(),
-        Some("arn:aws:dynamodb:dynoxide:000000000000:table/Users")
+        Some("arn:aws:dynamodb:us-east-1:000000000000:table/Users")
     );
 
     // DeleteTable

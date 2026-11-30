@@ -360,6 +360,26 @@ The crate moves to `dynoxide-rs` 5.0.0: see Breaking (Rust API).
   November 2026, at 128, 256 and 1,024 dimensions, and so does Dynoxide now.
   It is the index's `f32` copy, as from an index that projects it.
 
+- **ARNs and stream records carry the region the request was signed for.**
+  Over HTTP, every ARN Dynoxide returned (`TableArn`, `IndexArn`,
+  `LatestStreamArn`, `StreamArn`, the generated `KMSMasterKeyArn`) and each
+  stream record's `awsRegion` held the fixed region `dynoxide`. They now hold
+  the region in the request's SigV4 credential scope, as DynamoDB's do: a
+  client configured for `eu-west-2` gets
+  `arn:aws:dynamodb:eu-west-2:000000000000:table/Users` (a stream record read
+  in eu-west-2 on 2026-11-29 carried its reader's region). Code that compares
+  an ARN with a literal `arn:aws:dynamodb:dynoxide:...` needs updating. The
+  account is still `000000000000`, and data still isn't split by region: two
+  clients signing for different regions see the same tables, each with its own
+  region in the ARNs. A request with no usable region keeps `dynoxide`: the
+  Rust API, the MCP tools, the wasm build, a request signed in its query
+  string, and a header whose credential scope isn't
+  `<key>/<date>/<region>/<service>/aws4_request`. Nothing new is refused.
+  DescribeStream, GetShardIterator, ListStreams' `ExclusiveStartStreamArn` and
+  the tag operations match an ARN on its table and stream label, not its
+  region, so an ARN from an earlier release or from a client in another region
+  still resolves.
+
 ### Changed
 
 #### Breaking (Rust API)

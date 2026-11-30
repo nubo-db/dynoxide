@@ -19,12 +19,26 @@ use super::dynamo_response;
 /// The wasm engine's HTTP path calls the same function, so the two surfaces
 /// cannot drift. Returns `Some(Response)` when auth is missing or incomplete.
 pub(super) fn validate_auth(headers: &HeaderMap, uri: &Uri, response_ct: &str) -> Option<Response> {
-    let material = crate::auth_material::AuthMaterial {
+    crate::auth_material::validate(auth_material(headers, uri))
+        .map(|body| dynamo_response(StatusCode::BAD_REQUEST, response_ct, body))
+}
+
+/// The region the request was signed for, which is the region it is answered
+/// for: see [`crate::auth_material::AuthMaterial::signing_region`]. `None`
+/// leaves the request on the default region.
+pub(super) fn signing_region(headers: &HeaderMap, uri: &Uri) -> Option<String> {
+    auth_material(headers, uri)
+        .signing_region()
+        .map(str::to_string)
+}
+
+fn auth_material<'a>(
+    headers: &'a HeaderMap,
+    uri: &'a Uri,
+) -> crate::auth_material::AuthMaterial<'a> {
+    crate::auth_material::AuthMaterial {
         authorization: headers.get("authorization").and_then(|v| v.to_str().ok()),
         query: uri.query().unwrap_or(""),
         has_date_header: headers.get("x-amz-date").is_some() || headers.get("date").is_some(),
-    };
-
-    crate::auth_material::validate(material)
-        .map(|body| dynamo_response(StatusCode::BAD_REQUEST, response_ct, body))
+    }
 }

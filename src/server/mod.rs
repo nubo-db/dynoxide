@@ -525,8 +525,15 @@ async fn handle_request(
         }
         None => (body, None),
     };
-    crate::number_tokens::with_stand_ins(stand_ins, || {
-        answer(&uri, &db, &headers, body, response_ct)
+    // The request is answered for the region it was signed for, which every
+    // ARN in the answer names. The scope covers the whole answer, the checks
+    // that run before dispatch included, and nothing inside it awaits, so the
+    // region can't reach another request this thread goes on to answer.
+    let region = auth::signing_region(&headers, &uri);
+    crate::region::with_region(region, || {
+        crate::number_tokens::with_stand_ins(stand_ins, || {
+            answer(&uri, &db, &headers, body, response_ct)
+        })
     })
 }
 

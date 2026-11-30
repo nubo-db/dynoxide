@@ -120,7 +120,9 @@ pub async fn execute<S: StorageBackend>(
 }
 
 fn parse_table_name_from_arn(arn: &str) -> Option<String> {
-    // Format: arn:aws:dynamodb:dynoxide:000000000000:table/{table_name}/stream/{label}
+    // Format: arn:aws:dynamodb:{region}:000000000000:table/{table_name}/stream/{label}.
+    // The region is not compared, so an ARN issued for another region, or by a
+    // release that put `dynoxide` in every ARN, still names its stream.
     let parts: Vec<&str> = arn.split('/').collect();
     if parts.len() >= 2 {
         Some(parts[1].to_string())

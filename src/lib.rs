@@ -345,12 +345,18 @@ pub(crate) fn older_token_constraint_error(token: Option<&str>) -> Option<String
     ))
 }
 
+/// What DynamoDB says of a `ClientRequestToken` reused with a different
+/// request, on TransactWriteItems and ExecuteTransaction alike (captured
+/// eu-west-2 and us-east-1, 2026-10-09 and 2026-10-10; run again in eu-west-2,
+/// 2026-11-29).
+const TOKEN_MISMATCH_MESSAGE: &str = "Specified idempotent token was used with different request parameters within the idempotency window";
+
 /// Hash the idempotency key material.
 ///
-/// The input is the items or statements only, never `ReturnConsumedCapacity`,
-/// so a same-token call differing only in the capacity mode replays rather than
-/// mismatching. Hashed through [`canonical_json`], so the digest does not depend
-/// on map iteration order.
+/// The input is what each operation matches a token on, which the operation
+/// decides: see `transact_write_items::token_material` and
+/// `execute_transaction::token_statements`. Hashed through
+/// [`canonical_json`], so the digest does not depend on map iteration order.
 fn request_hash<H: serde::Serialize>(input: &H) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -462,7 +468,7 @@ where
     let cached = match cache.get(token) {
         Some((_, cached_hash, _)) if *cached_hash != hash => {
             return Err(DynoxideError::IdempotentParameterMismatchException(
-                "An error occurred (IdempotentParameterMismatchException)".to_string(),
+                TOKEN_MISMATCH_MESSAGE.to_string(),
             ));
         }
         // A claimed-but-unfinished slot is treated as absent: this driver
@@ -619,7 +625,7 @@ where
         TokenClaim::Hit(cached) => return Ok(replay(&cached)),
         TokenClaim::Mismatch => {
             return Err(DynoxideError::IdempotentParameterMismatchException(
-                "An error occurred (IdempotentParameterMismatchException)".to_string(),
+                TOKEN_MISMATCH_MESSAGE.to_string(),
             ));
         }
         TokenClaim::InFlight => {
@@ -1103,13 +1109,14 @@ impl Database<RusqliteBackend> {
         request: actions::transact_write_items::TransactWriteItemsRequest,
     ) -> Result<actions::transact_write_items::TransactWriteItemsResponse> {
         // Ahead of the cache, not only inside the work: a replayed token skips
-        // the work entirely, and the token is keyed on the items alone, so a
-        // replay may carry a capacity mode the first call never did.
+        // the work entirely, so a request the cache would answer still has its
+        // members checked, and a refused member is reported ahead of a
+        // mismatch.
         actions::transact_write_items::check_request(&request)?;
         run_idempotent(
             &self.tokens.transact_write,
             request.client_request_token.as_deref(),
-            &request.transact_items,
+            &actions::transact_write_items::token_material(&request),
             || {
                 self.with_storage(|s| {
                     pollster::block_on(actions::transact_write_items::execute_cached(
@@ -1122,7 +1129,8 @@ impl Database<RusqliteBackend> {
                 // The replay recomputes a transactional read cost against the
                 // image sizes the first call recorded (4KB read granularity,
                 // diverging from that call's 1KB-granular write above 1KB) and
-                // carries over its item collection metrics.
+                // carries over its item collection metrics. Its return options
+                // are the first call's: a change of either is a mismatch.
                 actions::transact_write_items::replay_response(
                     cached,
                     &request.return_consumed_capacity,

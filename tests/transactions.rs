@@ -597,14 +597,7 @@ fn test_transact_write_idempotent_parameter_mismatch() {
     let transact_req2 = serde_json::from_value(req2).unwrap();
     let err = db.transact_write_items(transact_req2).unwrap_err();
 
-    assert!(
-        matches!(
-            err,
-            dynoxide::errors::DynoxideError::IdempotentParameterMismatchException(_)
-        ),
-        "expected IdempotentParameterMismatchException, got: {:?}",
-        err
-    );
+    assert_token_mismatch(err);
 
     // Original item should still exist, mismatch item should not
     assert_eq!(get_val(&db, "Table1", "a"), Some("1".to_string()));
@@ -1235,70 +1228,214 @@ fn test_transact_write_replay_recomputes_read_above_1kb() {
     assert_eq!(replay_entry.write_capacity_units, None);
 }
 
-/// A same-token replay honours the replay request's own ReturnConsumedCapacity
-/// mode, not the first call's. First call INDEXES, replay TOTAL: the replay
-/// reports read capacity in TOTAL shape (no Table breakdown).
-#[test]
-fn test_transact_write_replay_honours_replay_mode() {
-    let db = Database::memory().unwrap();
-    create_test_table(&db, "Txn");
+/// DynamoDB's message for a token reused with a different request.
+const TOKEN_MISMATCH: &str = "Specified idempotent token was used with different request parameters within the idempotency window";
 
-    let items = json!([
-        {"Put": {"TableName": "Txn", "Item": {"pk": {"S": "a"}, "v": {"N": "1"}}}}
-    ]);
-    let first = json!({
-        "ClientRequestToken": "replay-mode-token",
-        "ReturnConsumedCapacity": "INDEXES",
-        "TransactItems": items.clone()
-    });
-    db.transact_write_items(serde_json::from_value(first).unwrap())
-        .unwrap();
-
-    let replay = json!({
-        "ClientRequestToken": "replay-mode-token",
-        "ReturnConsumedCapacity": "TOTAL",
-        "TransactItems": items
-    });
-    let resp = db
-        .transact_write_items(serde_json::from_value(replay).unwrap())
-        .unwrap();
-    let entry = &resp.consumed_capacity.unwrap()[0];
-    assert_eq!(entry.capacity_units, 2.0);
-    assert_eq!(entry.read_capacity_units, Some(2.0));
-    assert_eq!(entry.write_capacity_units, None);
-    assert!(
-        entry.table.is_none(),
-        "TOTAL mode carries no Table breakdown"
-    );
+fn assert_token_mismatch(err: DynoxideError) {
+    match err {
+        DynoxideError::IdempotentParameterMismatchException(message) => {
+            assert_eq!(message, TOKEN_MISMATCH)
+        }
+        other => panic!("expected IdempotentParameterMismatchException, got {other:?}"),
+    }
 }
 
-/// A same-token replay with no ReturnConsumedCapacity reports no capacity at
-/// all, even though the first call requested INDEXES (the replay honours its
-/// own mode).
+/// The return options are part of what a token is matched on. Run on DynamoDB
+/// in eu-west-2, 2026-11-29: after a first call asking for TOTAL, the same
+/// request replays and is billed as a read, the same request asking for NONE
+/// is a mismatch, and so is the same request with ReturnItemCollectionMetrics
+/// added. Nothing is applied a second time, and a fresh token still writes.
 #[test]
-fn test_transact_write_replay_without_capacity_mode_returns_none() {
+fn test_transact_write_replay_with_changed_return_options_is_a_mismatch() {
     let db = Database::memory().unwrap();
     create_test_table(&db, "Txn");
+    let request = |token: &str, options: serde_json::Value| {
+        let mut req = json!({
+            "ClientRequestToken": token,
+            "TransactItems": [{"Update": {
+                "TableName": "Txn",
+                "Key": {"pk": {"S": "counter"}},
+                "UpdateExpression": "ADD n :one",
+                "ExpressionAttributeValues": {":one": {"N": "1"}}
+            }}]
+        });
+        for (name, value) in options.as_object().unwrap() {
+            req[name] = value.clone();
+        }
+        db.transact_write_items(serde_json::from_value(req).unwrap())
+    };
+    let counter = || {
+        let get: serde_json::Value = json!({"TableName": "Txn", "Key": {"pk": {"S": "counter"}}});
+        let item = db
+            .get_item(serde_json::from_value(get).unwrap())
+            .unwrap()
+            .item;
+        match item.unwrap().get("n") {
+            Some(AttributeValue::N(n)) => n.clone(),
+            other => panic!("no counter: {other:?}"),
+        }
+    };
 
-    let items = json!([
-        {"Put": {"TableName": "Txn", "Item": {"pk": {"S": "a"}, "v": {"N": "1"}}}}
-    ]);
-    let first = json!({
-        "ClientRequestToken": "replay-none-token",
-        "ReturnConsumedCapacity": "INDEXES",
-        "TransactItems": items.clone()
-    });
-    db.transact_write_items(serde_json::from_value(first).unwrap())
-        .unwrap();
+    let first = request("options", json!({"ReturnConsumedCapacity": "TOTAL"})).unwrap();
+    assert!(
+        first.consumed_capacity.unwrap()[0]
+            .write_capacity_units
+            .is_some()
+    );
 
-    let replay = json!({
-        "ClientRequestToken": "replay-none-token",
-        "TransactItems": items
-    });
-    let resp = db
-        .transact_write_items(serde_json::from_value(replay).unwrap())
+    let replay = request("options", json!({"ReturnConsumedCapacity": "TOTAL"})).unwrap();
+    let entry = &replay.consumed_capacity.unwrap()[0];
+    assert_eq!(entry.write_capacity_units, None);
+    assert!(entry.read_capacity_units.is_some_and(|units| units > 0.0));
+
+    assert_token_mismatch(
+        request("options", json!({"ReturnConsumedCapacity": "NONE"})).unwrap_err(),
+    );
+    assert_token_mismatch(
+        request(
+            "options",
+            json!({"ReturnConsumedCapacity": "TOTAL", "ReturnItemCollectionMetrics": "SIZE"}),
+        )
+        .unwrap_err(),
+    );
+    // Any other change of the mode is taken to mismatch the same way, a mode
+    // left out included: only TOTAL to NONE was run.
+    assert_token_mismatch(
+        request("options", json!({"ReturnConsumedCapacity": "INDEXES"})).unwrap_err(),
+    );
+    assert_token_mismatch(request("options", json!({})).unwrap_err());
+    assert_eq!(counter(), "1");
+
+    request("fresh", json!({})).unwrap();
+    assert_eq!(counter(), "2");
+}
+
+/// An option left out is taken to match one given as `NONE`, as
+/// ExecuteTransaction's ReturnValuesOnConditionCheckFailure does. Not
+/// captured for TransactWriteItems.
+#[test]
+fn test_transact_write_replay_treats_an_option_left_out_as_none() {
+    let db = Database::memory().unwrap();
+    create_test_table(&db, "Txn");
+    let request = |options: serde_json::Value| {
+        let mut req = json!({
+            "ClientRequestToken": "left-out",
+            "TransactItems": [{"Put": {"TableName": "Txn", "Item": {"pk": {"S": "a"}}}}]
+        });
+        for (name, value) in options.as_object().unwrap() {
+            req[name] = value.clone();
+        }
+        db.transact_write_items(serde_json::from_value(req).unwrap())
+    };
+    request(json!({})).unwrap();
+    request(json!({"ReturnConsumedCapacity": "NONE"})).unwrap();
+    request(json!({"ReturnItemCollectionMetrics": "NONE"})).unwrap();
+}
+
+/// A number spelt another way is the same request: `1` then `1.0` under one
+/// token replays (captured eu-west-2 and us-east-1, 2026-10-09 and
+/// 2026-10-10). A string that reads the same as a number is not a number, so
+/// respelling it is a different request.
+#[test]
+fn test_transact_write_replay_reads_a_respelt_number_as_the_same_request() {
+    let db = Database::memory().unwrap();
+    create_test_table(&db, "Txn");
+    let request = |token: &str, n: serde_json::Value| {
+        let req = json!({
+            "ClientRequestToken": token,
+            "TransactItems": [{"Update": {
+                "TableName": "Txn",
+                "Key": {"pk": {"S": "counter"}},
+                "UpdateExpression": "ADD n :one SET s = :set, m = :map",
+                "ExpressionAttributeValues": {
+                    ":one": n,
+                    ":set": {"NS": ["2", "3.50"]},
+                    ":map": {"M": {"inner": {"L": [{"N": "1e2"}]}}}
+                }
+            }}]
+        });
+        db.transact_write_items(serde_json::from_value(req).unwrap())
+    };
+    request("numbers", json!({"N": "1"})).unwrap();
+    request("numbers", json!({"N": "1.0"})).unwrap();
+    request("numbers", json!({"N": "01"})).unwrap();
+    assert_token_mismatch(request("numbers", json!({"N": "2"})).unwrap_err());
+    let get: serde_json::Value = json!({"TableName": "Txn", "Key": {"pk": {"S": "counter"}}});
+    let item = db
+        .get_item(serde_json::from_value(get).unwrap())
+        .unwrap()
+        .item
         .unwrap();
-    assert!(resp.consumed_capacity.is_none());
+    assert_eq!(item.get("n"), Some(&AttributeValue::N("1".to_string())));
+
+    let put = |value: &str| {
+        let req = json!({
+            "ClientRequestToken": "strings",
+            "TransactItems": [{"Put": {
+                "TableName": "Txn",
+                "Item": {"pk": {"S": "s"}, "val": {"S": value}}
+            }}]
+        });
+        db.transact_write_items(serde_json::from_value(req).unwrap())
+    };
+    put("1").unwrap();
+    assert_token_mismatch(put("1.0").unwrap_err());
+}
+
+/// A token whose first use was cancelled is not used up. Run on DynamoDB in
+/// eu-west-2, 2026-11-29: the same request under the same token commits once
+/// its condition holds, a replay after that applies nothing more, and a
+/// changed request under it is then a mismatch.
+#[test]
+fn test_transact_write_a_cancelled_first_use_does_not_use_the_token_up() {
+    let db = Database::memory().unwrap();
+    create_test_table(&db, "Txn");
+    let request = |amount: &str| {
+        let req = json!({
+            "ClientRequestToken": "cancelled-first",
+            "TransactItems": [
+                {"ConditionCheck": {
+                    "TableName": "Txn",
+                    "Key": {"pk": {"S": "gate"}},
+                    "ConditionExpression": "attribute_exists(pk)"
+                }},
+                {"Update": {
+                    "TableName": "Txn",
+                    "Key": {"pk": {"S": "counter"}},
+                    "UpdateExpression": "ADD n :amount",
+                    "ExpressionAttributeValues": {":amount": {"N": amount}}
+                }}
+            ]
+        });
+        db.transact_write_items(serde_json::from_value(req).unwrap())
+    };
+    let counter = || {
+        let get: serde_json::Value = json!({"TableName": "Txn", "Key": {"pk": {"S": "counter"}}});
+        db.get_item(serde_json::from_value(get).unwrap())
+            .unwrap()
+            .item
+            .and_then(|item| match item.get("n") {
+                Some(AttributeValue::N(n)) => Some(n.clone()),
+                _ => None,
+            })
+    };
+
+    assert_eq!(
+        cancellation_reasons(request("1").unwrap_err()),
+        [
+            reason("ConditionalCheckFailed", "The conditional request failed"),
+            no_reason()
+        ]
+    );
+    assert_eq!(counter(), None);
+
+    put_item(&db, "Txn", "gate", "open");
+    request("1").unwrap();
+    assert_eq!(counter(), Some("1".to_string()));
+    request("1").unwrap();
+    assert_eq!(counter(), Some("1".to_string()));
+    assert_token_mismatch(request("5").unwrap_err());
+    assert_eq!(counter(), Some("1".to_string()));
 }
 
 /// Under TOTAL mode a transactional write reports top-level WriteCapacityUnits

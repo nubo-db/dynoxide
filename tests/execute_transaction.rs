@@ -744,10 +744,13 @@ fn test_execute_transaction_same_token_different_statements_mismatch() {
             return_consumed_capacity: None,
         })
         .unwrap_err();
-    assert!(
-        matches!(err, DynoxideError::IdempotentParameterMismatchException(_)),
-        "expected IdempotentParameterMismatchException, got: {err:?}"
-    );
+    match err {
+        DynoxideError::IdempotentParameterMismatchException(message) => assert_eq!(
+            message,
+            "Specified idempotent token was used with different request parameters within the idempotency window"
+        ),
+        other => panic!("expected IdempotentParameterMismatchException, got: {other:?}"),
+    }
 }
 
 /// A same-token call differing only in ReturnConsumedCapacity replays rather
@@ -832,10 +835,13 @@ fn a_left_out_mode_counts_as_none_in_the_token_match() {
     assert_eq!(counter_value(&db, "Counters", "c1"), 2, "left out replays");
 
     let err = call("left-out-first", Some("ALL_OLD")).unwrap_err();
-    assert!(
-        matches!(err, DynoxideError::IdempotentParameterMismatchException(_)),
-        "expected IdempotentParameterMismatchException, got: {err:?}"
-    );
+    match err {
+        DynoxideError::IdempotentParameterMismatchException(message) => assert_eq!(
+            message,
+            "Specified idempotent token was used with different request parameters within the idempotency window"
+        ),
+        other => panic!("expected IdempotentParameterMismatchException, got: {other:?}"),
+    }
     assert_eq!(counter_value(&db, "Counters", "c1"), 2);
 }
 

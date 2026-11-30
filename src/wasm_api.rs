@@ -2277,6 +2277,10 @@ mod tests {
             error_type(&err).contains("IdempotentParameterMismatchException"),
             "{err}"
         );
+        assert_eq!(
+            message(&err),
+            "Specified idempotent token was used with different request parameters within the idempotency window"
+        );
     }
 
     #[test]

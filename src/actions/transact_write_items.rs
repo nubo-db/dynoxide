@@ -402,9 +402,8 @@ fn first_mode_error(items: &[TransactWriteItem]) -> Option<String> {
 ///
 /// Called at the entry point ahead of the idempotency cache as well as at the
 /// start of `execute_cached`. A same-token replay never reaches
-/// `execute_cached`, and the token is keyed on the items alone, so a second
-/// call may carry a capacity mode the first one never did. Running the same
-/// checks in both places keeps their order the same whichever path answers.
+/// `execute_cached`, so the checks run in both places, which keeps their
+/// order the same whichever path answers.
 pub(crate) fn check_request(request: &TransactWriteItemsRequest) -> Result<()> {
     let items = &request.transact_items;
     let refuse = |msg: String| Err(DynoxideError::ValidationException(msg));
@@ -555,14 +554,82 @@ fn build_write_capacity(
     )
 }
 
-/// Build the response for a same-token idempotent replay. The items are
-/// identical to the first call (the idempotency hash matched), so capacity is
-/// recomputed as a transactional READ against the image sizes the first call
-/// recorded rather than re-serving its write numbers, honouring the replay
-/// request's own `ReturnConsumedCapacity` mode (the original call's mode does
-/// not carry over). The read cost is computed at 4KB read granularity, which
-/// diverges from the first-call write magnitude above 1KB. `cached` is what the
-/// first call stored: its response, and the image sizes to bill against.
+/// What a `ClientRequestToken` is matched on: the actions, and both return
+/// options.
+///
+/// A replay that changes `ReturnConsumedCapacity`, or adds
+/// `ReturnItemCollectionMetrics`, is a mismatch (run on DynamoDB in
+/// eu-west-2, 2026-11-29, for TOTAL then NONE and for SIZE added). An option
+/// left out is taken to be `NONE`, as ExecuteTransaction's
+/// `ReturnValuesOnConditionCheckFailure` is; that is not captured here.
+///
+/// A number counts by its value, however it is spelt: `1` then `1.0` under one
+/// token replays (captured eu-west-2 and us-east-1, 2026-10-09 and
+/// 2026-10-10). The members of a number set are compared in the order sent.
+#[cfg(any(feature = "native-sqlite", feature = "_has-encryption"))]
+pub(crate) fn token_material(request: &TransactWriteItemsRequest) -> impl Serialize {
+    fn by_value(value: &mut AttributeValue) {
+        match value {
+            AttributeValue::N(n) => *n = types::normalize_dynamo_number(n),
+            AttributeValue::NS(set) => {
+                for n in set {
+                    *n = types::normalize_dynamo_number(n);
+                }
+            }
+            AttributeValue::L(list) => list.iter_mut().for_each(by_value),
+            AttributeValue::M(map) => map.values_mut().for_each(by_value),
+            _ => {}
+        }
+    }
+    fn all_by_value(values: &mut HashMap<String, AttributeValue>) {
+        values.values_mut().for_each(by_value);
+    }
+    let mut items = request.transact_items.clone();
+    for item in &mut items {
+        if let Some(put) = &mut item.put {
+            all_by_value(&mut put.item);
+            put.expression_attribute_values
+                .iter_mut()
+                .for_each(all_by_value);
+        }
+        if let Some(update) = &mut item.update {
+            all_by_value(&mut update.key);
+            update
+                .expression_attribute_values
+                .iter_mut()
+                .for_each(all_by_value);
+        }
+        if let Some(delete) = &mut item.delete {
+            all_by_value(&mut delete.key);
+            delete
+                .expression_attribute_values
+                .iter_mut()
+                .for_each(all_by_value);
+        }
+        if let Some(check) = &mut item.condition_check {
+            all_by_value(&mut check.key);
+            check
+                .expression_attribute_values
+                .iter_mut()
+                .for_each(all_by_value);
+        }
+    }
+    let option = |value: &Option<String>| value.clone().unwrap_or_else(|| "NONE".to_string());
+    (
+        items,
+        option(&request.return_consumed_capacity),
+        option(&request.return_item_collection_metrics),
+    )
+}
+
+/// Build the response for a same-token idempotent replay. The request matched
+/// the first call's, return options included (see [`token_material`]), so
+/// capacity is recomputed as a transactional READ against the image sizes the
+/// first call recorded rather than re-serving its write numbers, in the
+/// request's `ReturnConsumedCapacity` mode. The read cost is computed at 4KB
+/// read granularity, which diverges from the first-call write magnitude above
+/// 1KB. `cached` is what the first call stored: its response, and the image
+/// sizes to bill against.
 #[cfg(any(feature = "native-sqlite", feature = "_has-encryption"))]
 pub(crate) fn replay_response(cached: &CachedWrite, mode: &Option<String>) -> CachedWrite {
     CachedWrite {

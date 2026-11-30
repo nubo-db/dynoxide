@@ -2569,6 +2569,42 @@ fn the_transaction_write_tool_runs_every_action_and_replays_its_token() {
     let _ = child.wait();
 }
 
+/// A token reused through the tool with a different request, or with a
+/// different capacity mode, is refused in DynamoDB's words (run on DynamoDB
+/// in eu-west-2, 2026-11-29, through the HTTP API).
+#[test]
+fn the_transaction_write_tool_refuses_a_token_reused_with_a_different_request() {
+    let mut child = spawn_mcp();
+    init_mcp(&mut child);
+    create_parity_table(&mut child);
+
+    let args = |pk: &str, mode: &str| {
+        json!({
+            "transact_items": [{"Put": {"TableName": "Parity", "Item": {"pk": {"S": pk}}}}],
+            "client_request_token": "reused-token",
+            "return_consumed_capacity": mode
+        })
+    };
+    let first = call_tool(&mut child, 2, "transact_write_items", args("a", "TOTAL"));
+    assert!(!is_tool_error(&first), "{first}");
+    let replay = call_tool(&mut child, 3, "transact_write_items", args("a", "TOTAL"));
+    assert!(!is_tool_error(&replay), "{replay}");
+
+    let expected = (
+        "IdempotentParameterMismatchException".to_string(),
+        "Specified idempotent token was used with different request parameters within the \
+         idempotency window"
+            .to_string(),
+    );
+    for (id, changed) in [(4, args("b", "TOTAL")), (5, args("a", "NONE"))] {
+        let resp = call_tool(&mut child, id, "transact_write_items", changed);
+        assert_eq!(tool_error(&resp), expected, "{resp}");
+    }
+
+    drop(child.stdin.take());
+    let _ = child.wait();
+}
+
 /// The transaction write tool answers its member checks as the HTTP API does:
 /// a table name left out, an empty token ahead of a number refused in an item
 /// and ahead of a bad capacity mode, and an item naming no action beside a

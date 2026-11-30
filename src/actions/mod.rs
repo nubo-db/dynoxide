@@ -33,6 +33,7 @@ pub mod query;
 pub mod scan;
 pub(crate) mod schema_migrations;
 pub mod search_vectors;
+pub(crate) mod setting_changes;
 #[cfg(all(test, any(feature = "native-sqlite", feature = "_has-encryption")))]
 mod stored_names_tests;
 pub mod tag_resource;
@@ -167,6 +168,14 @@ pub struct StreamSpecificationDescription {
 pub struct TableClassSummary {
     #[serde(rename = "TableClass")]
     pub table_class: String,
+    /// When UpdateTable last changed the class. `None` for a table whose
+    /// class is the one it was created with.
+    #[serde(
+        rename = "LastUpdateDateTime",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub last_update_date_time: Option<f64>,
 }
 
 /// Provisioned throughput description (with additional metadata fields).
@@ -311,6 +320,15 @@ fn table_id_for(table_name: &str, created_at: i64) -> String {
     .to_string()
 }
 
+/// The `TableId` a table is described with: the one assigned when it was
+/// created, or one derived from its name and creation time for a row that
+/// predates stored ids.
+pub(crate) fn table_id_of(meta: &crate::storage::TableMetadata) -> String {
+    meta.table_id
+        .clone()
+        .unwrap_or_else(|| table_id_for(&meta.table_name, meta.created_at))
+}
+
 /// Helper: Build a TableDescription from stored metadata.
 ///
 /// `vector_phases` carries where each vector index sits in its creation
@@ -323,12 +341,16 @@ fn table_id_for(table_name: &str, created_at: i64) -> String {
 /// once by the caller for the same reason. A global secondary index's status
 /// is derived from it here and nowhere else, and so is the `UPDATING` its
 /// table reports while one is being created.
+///
+/// `changes` is the table's stored record of when its settings last changed,
+/// which the table class summary reports from.
 pub(crate) fn build_table_description(
     meta: &crate::storage::TableMetadata,
     item_count: Option<i64>,
     table_size_bytes: Option<i64>,
     vector_phases: &vector_lifecycle::VectorIndexPhases,
     pending: &pending_changes::PendingOn,
+    changes: &setting_changes::SettingChanges,
 ) -> TableDescription {
     use crate::streams;
 
@@ -566,8 +588,11 @@ pub(crate) fn build_table_description(
             })
     });
 
+    // The time is of the last change UpdateTable made, so a table still in
+    // the class it was created with has none (eu-west-2, 29 November 2026).
     let table_class_summary = meta.table_class.as_ref().map(|tc| TableClassSummary {
         table_class: tc.clone(),
+        last_update_date_time: changes.table_class_last_update(),
     });
 
     let on_demand_throughput = meta
@@ -579,11 +604,7 @@ pub(crate) fn build_table_description(
 
     TableDescription {
         table_name: meta.table_name.clone(),
-        table_id: Some(
-            meta.table_id
-                .clone()
-                .unwrap_or_else(|| table_id_for(&meta.table_name, meta.created_at)),
-        ),
+        table_id: Some(table_id_of(meta)),
         table_arn: streams::table_arn(table_name),
         table_status,
         key_schema,

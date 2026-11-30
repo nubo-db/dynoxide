@@ -1404,6 +1404,16 @@ The crate moves to `dynoxide-rs` 5.0.0: see Breaking (Rust API).
   29 November 2026. A name of 255 is accepted. The names in an index's key
   schema aren't checked on their own account, because that wasn't captured,
   but an index key has to be defined, and its definition is checked.
+- **UpdateTable refuses a third change of table class in 30 days.** Any
+  number of changes used to be accepted. The third now gets
+  `LimitExceededException` with `Subscriber limit exceeded: Updates to
+  TableClass are limited to 2 times in 30 day(s).` and leaves the class as it
+  was, as eu-west-2 answered on 29 November 2026. A change counts against the
+  table for 30 days from when it was made. The times are stored in the
+  database, so restarting Dynoxide doesn't clear them, and deleting the table
+  does. A request naming the class the table already has isn't counted or
+  refused. How DynamoDB counts the 30 days, and its answer to such a request,
+  weren't captured.
 
 ### Changed
 
@@ -1479,6 +1489,17 @@ The next crate release is `dynoxide-rs` 5.0.0.
   request, as before.
 - Not breaking, but new: the MCP `describe_table` summary gives each entry
   in `gsis` an `index_status`.
+- `actions::TableClassSummary` gains a public `last_update_date_time` field,
+  `None` until UpdateTable changes the table's class. Code that builds one
+  with a struct literal needs to set it or add `..Default::default()`.
+- Not breaking, but new: `StorageBackend` gains `get_table_setting_changes`
+  and `set_table_setting_changes`, and `Storage` has methods of the same
+  names. They read and write when a table's settings last changed, as one
+  JSON value per table in the `_config` table under the key
+  `setting_changes:<table>`. `_config` has been in every database since the
+  first schema version, so the schema version doesn't move, a database
+  written by an earlier release needs nothing added to it, and an earlier
+  release opening a newer database ignores the rows.
 
 ### Fixed
 
@@ -1843,6 +1864,11 @@ The next crate release is `dynoxide-rs` 5.0.0.
     fault, such as `Invalid KeySchema: Some index key attribute have no
     definition`. Dynoxide still creates the table when the missing throughput
     is the request's only fault, which DynamoDB refuses.
+- **`TableClassSummary` carries `LastUpdateDateTime` after a class change.**
+  DescribeTable gave `TableClass` alone. Once UpdateTable has changed the
+  class it gives the time of the last change as well, as eu-west-2 did on 29
+  November 2026. A table still in the class it was created with has no
+  `LastUpdateDateTime`.
 - **An `EXISTS(SELECT ...)` statement works in ExecuteTransaction.** Every one
   was refused with `EXISTS can only be used in ExecuteTransaction write
   requests.` A statement such as `EXISTS(SELECT * FROM "t" WHERE pk = ? AND sk

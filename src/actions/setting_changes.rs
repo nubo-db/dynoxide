@@ -1,0 +1,201 @@
+//! When a table's settings were last changed.
+//!
+//! DynamoDB limits how often some settings can change and reports when some
+//! of them last did: a table's class can change twice in 30 days, and the
+//! table description carries the time of the last change. All of that has
+//! to outlive the process, so it is stored with the database rather than held
+//! in memory the way [`pending_changes`](super::pending_changes) is.
+//!
+//! The record is one JSON object per table, read and written through
+//! [`StorageBackend::get_table_setting_changes`] and its setter. It names the
+//! table it belongs to by `TableId`, so a table created under the name of a
+//! deleted one never inherits the old table's history, whether or not the old
+//! record was removed.
+//!
+//! Times are the backend clock's, in seconds since the Unix epoch, which is
+//! what lets a test move them.
+
+use serde::{Deserialize, Serialize};
+
+use crate::errors::Result;
+use crate::storage::TableMetadata;
+use crate::storage_backend::StorageBackend;
+
+/// How many times a table's class can change inside the window.
+pub(crate) const TABLE_CLASS_CHANGES_ALLOWED: usize = 2;
+
+/// The length of that window, in days.
+pub(crate) const TABLE_CLASS_WINDOW_DAYS: u32 = 30;
+
+const SECS_PER_DAY: f64 = 24.0 * 60.0 * 60.0;
+
+/// One table's record. A field that has never been set is left out of the
+/// stored JSON, and one a newer build adds reads as unset here.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub(crate) struct SettingChanges {
+    /// The `TableId` of the table the record is for.
+    #[serde(rename = "TableId")]
+    table_id: String,
+
+    /// When the table's class was changed, oldest first. Only as many as the
+    /// limit counts are kept.
+    #[serde(
+        rename = "TableClassChanges",
+        default,
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    table_class_changes: Vec<f64>,
+}
+
+impl SettingChanges {
+    /// The record stored for `meta`'s table, or an empty one when it has none.
+    /// A record that names another table's id, or that will not parse, reads
+    /// as none: the first belongs to an earlier table of the same name.
+    pub(crate) async fn load<S: StorageBackend>(storage: &S, meta: &TableMetadata) -> Result<Self> {
+        let table_id = super::table_id_of(meta);
+        let stored = storage
+            .get_table_setting_changes(&meta.table_name)
+            .await?
+            .and_then(|json| serde_json::from_str::<Self>(&json).ok())
+            .filter(|changes| changes.table_id == table_id);
+        Ok(stored.unwrap_or(Self {
+            table_id,
+            ..Self::default()
+        }))
+    }
+
+    /// Store the record for `table_name`.
+    pub(crate) async fn store<S: StorageBackend>(
+        &self,
+        storage: &S,
+        table_name: &str,
+    ) -> Result<()> {
+        let json = serde_json::to_string(self)
+            .map_err(|e| crate::errors::DynoxideError::InternalServerError(e.to_string()))?;
+        storage
+            .set_table_setting_changes(table_name, Some(&json))
+            .await?;
+        Ok(())
+    }
+
+    /// Remove whatever is stored for `table_name`.
+    pub(crate) async fn forget<S: StorageBackend>(storage: &S, table_name: &str) -> Result<()> {
+        storage.set_table_setting_changes(table_name, None).await?;
+        Ok(())
+    }
+
+    /// Whether the table's class has already changed as often as the window
+    /// allows, so that another change at `now` is refused.
+    pub(crate) fn table_class_limit_reached(&self, now: f64) -> bool {
+        let window = f64::from(TABLE_CLASS_WINDOW_DAYS) * SECS_PER_DAY;
+        let recent = (self.table_class_changes.iter())
+            .filter(|&&changed| now - changed < window)
+            .count();
+        recent >= TABLE_CLASS_CHANGES_ALLOWED
+    }
+
+    /// Record a change of the table's class at `now`.
+    pub(crate) fn record_table_class_change(&mut self, now: f64) {
+        self.table_class_changes.push(now);
+        let excess = (self.table_class_changes.len()).saturating_sub(TABLE_CLASS_CHANGES_ALLOWED);
+        self.table_class_changes.drain(..excess);
+    }
+
+    /// When the table's class last changed, if UpdateTable has changed it.
+    pub(crate) fn table_class_last_update(&self) -> Option<f64> {
+        self.table_class_changes.last().copied()
+    }
+}
+
+/// The backend clock's time, to the millisecond DynamoDB reports times in.
+pub(crate) fn now<S: StorageBackend>(storage: &S) -> f64 {
+    (storage.clock().now_unix_secs_f64() * 1000.0).round() / 1000.0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::actions::create_table;
+    use crate::storage::Storage;
+    use pollster::block_on;
+
+    const DAY: f64 = SECS_PER_DAY;
+
+    fn table(storage: &Storage, name: &str) -> TableMetadata {
+        let request = serde_json::from_value(serde_json::json!({
+            "TableName": name,
+            "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}],
+            "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
+            "BillingMode": "PAY_PER_REQUEST"
+        }))
+        .unwrap();
+        block_on(create_table::execute(storage, request)).unwrap();
+        storage.get_table_metadata(name).unwrap().unwrap()
+    }
+
+    #[test]
+    fn a_record_is_read_back_for_its_own_table_only() {
+        let storage = Storage::memory().unwrap();
+        let meta = table(&storage, "Mine");
+        let load = || block_on(SettingChanges::load(&storage, &meta)).unwrap();
+
+        let mut changes = load();
+        assert_eq!(changes.table_class_last_update(), None);
+        changes.record_table_class_change(5.0);
+        block_on(changes.store(&storage, "Mine")).unwrap();
+        assert_eq!(load(), changes);
+        // Another table has none.
+        let other = table(&storage, "Other");
+        let others = block_on(SettingChanges::load(&storage, &other)).unwrap();
+        assert_eq!(others.table_class_last_update(), None);
+
+        // A record left by an earlier table of the name reads as none.
+        let earlier = SettingChanges {
+            table_id: "an-earlier-table".to_string(),
+            ..changes.clone()
+        };
+        block_on(earlier.store(&storage, "Mine")).unwrap();
+        assert_eq!(load().table_class_last_update(), None);
+
+        // So does one that will not parse.
+        storage
+            .set_table_setting_changes("Mine", Some("not json"))
+            .unwrap();
+        assert_eq!(load().table_class_last_update(), None);
+
+        block_on(SettingChanges::forget(&storage, "Mine")).unwrap();
+        assert_eq!(storage.get_table_setting_changes("Mine").unwrap(), None);
+    }
+
+    #[test]
+    fn a_third_class_change_inside_thirty_days_is_over_the_limit() {
+        let mut changes = SettingChanges::default();
+        assert!(!changes.table_class_limit_reached(0.0));
+        changes.record_table_class_change(0.0);
+        assert!(!changes.table_class_limit_reached(DAY));
+        changes.record_table_class_change(DAY);
+        assert!(changes.table_class_limit_reached(2.0 * DAY));
+        // The first change leaves the window 30 days after it was made.
+        assert!(changes.table_class_limit_reached(30.0 * DAY - 1.0));
+        assert!(!changes.table_class_limit_reached(30.0 * DAY));
+        changes.record_table_class_change(30.0 * DAY);
+        assert!(changes.table_class_limit_reached(30.0 * DAY + 1.0));
+        assert_eq!(changes.table_class_last_update(), Some(30.0 * DAY));
+        assert_eq!(changes.table_class_changes, vec![DAY, 30.0 * DAY]);
+    }
+
+    #[test]
+    fn an_unset_field_is_left_out_and_an_unknown_one_is_ignored() {
+        let changes = SettingChanges {
+            table_id: "id".to_string(),
+            ..SettingChanges::default()
+        };
+        assert_eq!(
+            serde_json::to_string(&changes).unwrap(),
+            r#"{"TableId":"id"}"#
+        );
+        let read: SettingChanges =
+            serde_json::from_str(r#"{"TableId":"id","FromALaterBuild":[1,2]}"#).unwrap();
+        assert_eq!(read, changes);
+    }
+}

@@ -1,3 +1,4 @@
+use crate::actions::setting_changes::SettingChanges;
 use crate::actions::vector_lifecycle::VectorIndexLifecycle;
 use crate::actions::{TableDescription, build_table_description, pending_changes};
 use crate::errors::{DynoxideError, Result};
@@ -173,12 +174,14 @@ pub async fn execute<S: StorageBackend>(
     // finished here. Only this handler counts: every other one that builds a
     // description reads what is pending and leaves it as it was.
     let pending = pending_changes::count_describe(&meta);
+    let changes = SettingChanges::load(storage, &meta).await?;
     let mut desc = build_table_description(
         &meta,
         item_count,
         table_size_bytes,
         &vector_phases,
         &pending,
+        &changes,
     );
     fill_index_figures(storage, &meta, &mut desc).await;
 

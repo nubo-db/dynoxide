@@ -406,6 +406,8 @@ pub async fn execute<S: StorageBackend>(
         Some(0),
         &crate::actions::vector_lifecycle::VectorIndexPhases::default(),
         &crate::actions::pending_changes::PendingOn::default(),
+        // Nor has a new table had a setting changed.
+        &crate::actions::setting_changes::SettingChanges::default(),
     );
     // CreateTable response shows CREATING status (table is usable immediately
     // but DynamoDB API contract says newly-created tables start as CREATING)

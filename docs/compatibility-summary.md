@@ -63,7 +63,10 @@ Conformance fixes ship as patch releases (minor releases up to 1.8.0), so behavi
     or with a key attribute name longer than 255 characters;
   - TagResource with more than 50 tags in one request, or with a key that
     starts `aws:`;
-  - UpdateTimeToLive with an attribute name longer than 255 characters.
+  - UpdateTimeToLive with an attribute name longer than 255 characters;
+  - UpdateTable changing a table's class for the third time in 30 days
+    (`LimitExceededException`). The changes are stored with the table, so a
+    restart doesn't clear them.
 - **Error codes and messages change.** UpdateTable deleting or updating a
   global secondary index the table doesn't have answers
   `ResourceNotFoundException` naming the index and the table. The Update used

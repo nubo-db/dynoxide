@@ -1,3 +1,4 @@
+use crate::actions::setting_changes::SettingChanges;
 use crate::actions::vector_lifecycle::VectorIndexLifecycle;
 use crate::actions::{TableDescription, build_table_description};
 use crate::errors::{DynoxideError, Result};
@@ -107,125 +108,133 @@ pub async fn execute<S: StorageBackend>(
     // turned on deletion protection since this process cached it. The table
     // deleted is the one the name holds now, and a failure part way leaves it
     // as it was.
-    let (current, vector_phases) = super::helpers::with_write_transaction(storage, async {
-        let current = super::helpers::require_current_table(storage, &request.table_name).await?;
-        refuse_if_protected(&current)?;
+    let (current, vector_phases, changes) =
+        super::helpers::with_write_transaction(storage, async {
+            let current =
+                super::helpers::require_current_table(storage, &request.table_name).await?;
+            refuse_if_protected(&current)?;
 
-        // A table cannot be dropped underneath an index that is still being
-        // created, and it refuses for as long as the index is creating. Sits
-        // after the deletion protection check so a protected table still
-        // answers its own message first. Only indexes the table still defines are
-        // considered, so a stale entry for one that has gone cannot refuse a
-        // delete.
-        //
-        // Definitions that will not parse read as no indexes, the way every
-        // other reader of this column treats them: build_table_description
-        // reports none, and the drop loop below has always skipped them. A
-        // table whose metadata has become unreadable should stay deletable
-        // rather than be pinned by a guard nothing can now satisfy.
-        //
-        // A table that is itself still being created is refused first, in the
-        // words DynamoDB gave (eu-west-2, 29 November 2026). Only with strict
-        // timing on is a table ever in that state. Where this refusal sits
-        // beside the deletion protection one was not captured.
-        if pending.creating() {
-            return Err(DynoxideError::ResourceInUseException(
-                table_is_being_created(&request.table_name),
-            ));
-        }
-        // So is a table whose provisioned throughput is still being changed,
-        // and the table stays UPDATING (eu-west-2 and us-west-2, 30 November
-        // 2026). The delete counted against the change above, so one sent
-        // again gets through in the end.
-        if pending.table() {
-            return Err(DynoxideError::ResourceInUseException(format!(
-                "Attempt to change a resource which is still in use: Table: {} is in the \
+            // A table cannot be dropped underneath an index that is still being
+            // created, and it refuses for as long as the index is creating. Sits
+            // after the deletion protection check so a protected table still
+            // answers its own message first. Only indexes the table still defines are
+            // considered, so a stale entry for one that has gone cannot refuse a
+            // delete.
+            //
+            // Definitions that will not parse read as no indexes, the way every
+            // other reader of this column treats them: build_table_description
+            // reports none, and the drop loop below has always skipped them. A
+            // table whose metadata has become unreadable should stay deletable
+            // rather than be pinned by a guard nothing can now satisfy.
+            //
+            // A table that is itself still being created is refused first, in the
+            // words DynamoDB gave (eu-west-2, 29 November 2026). Only with strict
+            // timing on is a table ever in that state. Where this refusal sits
+            // beside the deletion protection one was not captured.
+            if pending.creating() {
+                return Err(DynoxideError::ResourceInUseException(
+                    table_is_being_created(&request.table_name),
+                ));
+            }
+            // So is a table whose provisioned throughput is still being changed,
+            // and the table stays UPDATING (eu-west-2 and us-west-2, 30 November
+            // 2026). The delete counted against the change above, so one sent
+            // again gets through in the end.
+            if pending.table() {
+                return Err(DynoxideError::ResourceInUseException(format!(
+                    "Attempt to change a resource which is still in use: Table: {} is in the \
                  process of being updated.",
-                request.table_name
-            )));
-        }
-        let vector_indexes: Vec<crate::types::VectorIndex> = current
-            .vector_index_definitions
-            .as_ref()
-            .and_then(|json| serde_json::from_str(json).ok())
-            .unwrap_or_default();
-        let vector_phases = lifecycle.phases_of(
-            storage,
-            &request.table_name,
-            vector_indexes.iter().map(|v| v.index_name.as_str()),
-        );
-        // A global secondary index being created holds the table the same
-        // way, with the same words (us-west-2, 29 November 2026). Its window
-        // ends at the second DescribeTable of the table or the eighth other
-        // request about it, so a caller that sends the delete again without
-        // describing gets through in the end, as it would once DynamoDB's
-        // build finished. The same care is taken over definitions that have
-        // gone or will not parse.
-        let a_gsi_is_being_created = current
-            .gsi_definitions
-            .as_ref()
-            .and_then(|json| {
-                serde_json::from_str::<Vec<crate::types::GlobalSecondaryIndex>>(json).ok()
-            })
-            .unwrap_or_default()
-            .iter()
-            .any(|gsi| pending.index(&gsi.index_name));
-        if vector_phases.any_creating() || a_gsi_is_being_created {
-            return Err(DynoxideError::ResourceInUseException(
-                "Attempt to change a resource which is still in use: Cannot delete table \
+                    request.table_name
+                )));
+            }
+            let vector_indexes: Vec<crate::types::VectorIndex> = current
+                .vector_index_definitions
+                .as_ref()
+                .and_then(|json| serde_json::from_str(json).ok())
+                .unwrap_or_default();
+            let vector_phases = lifecycle.phases_of(
+                storage,
+                &request.table_name,
+                vector_indexes.iter().map(|v| v.index_name.as_str()),
+            );
+            // A global secondary index being created holds the table the same
+            // way, with the same words (us-west-2, 29 November 2026). Its window
+            // ends at the second DescribeTable of the table or the eighth other
+            // request about it, so a caller that sends the delete again without
+            // describing gets through in the end, as it would once DynamoDB's
+            // build finished. The same care is taken over definitions that have
+            // gone or will not parse.
+            let a_gsi_is_being_created = current
+                .gsi_definitions
+                .as_ref()
+                .and_then(|json| {
+                    serde_json::from_str::<Vec<crate::types::GlobalSecondaryIndex>>(json).ok()
+                })
+                .unwrap_or_default()
+                .iter()
+                .any(|gsi| pending.index(&gsi.index_name));
+            if vector_phases.any_creating() || a_gsi_is_being_created {
+                return Err(DynoxideError::ResourceInUseException(
+                    "Attempt to change a resource which is still in use: Cannot delete table \
                  while indexes are being created, updated, or deleted."
-                    .to_string(),
-            ));
-        }
+                        .to_string(),
+                ));
+            }
 
-        // Every check has passed, so the delete goes ahead. Forget the
-        // entries here rather than after the drops below: the guard has just
-        // proved every one of them has settled, so none can affect an answer,
-        // and any of the drops can fail and return early. Left until the end,
-        // a half-finished delete would leak an entry per attempt.
-        lifecycle.forget_table(&request.table_name);
-        // What is still pending on the table, an entry for an index that has
-        // since gone, goes with it for the same reason: a later table of this
-        // name starts with nothing pending even if a drop below fails.
-        super::pending_changes::forget_table(&request.table_name);
+            // Every check has passed, so the delete goes ahead. Forget the
+            // entries here rather than after the drops below: the guard has just
+            // proved every one of them has settled, so none can affect an answer,
+            // and any of the drops can fail and return early. Left until the end,
+            // a half-finished delete would leak an entry per attempt.
+            lifecycle.forget_table(&request.table_name);
+            // What is still pending on the table, an entry for an index that has
+            // since gone, goes with it for the same reason: a later table of this
+            // name starts with nothing pending even if a drop below fails.
+            super::pending_changes::forget_table(&request.table_name);
 
-        // Drop every table the row records, then the row. Each drop allows
-        // for a table that isn't there, as one an interrupted create in an
-        // earlier release can have left without its tables. An index whose
-        // definition can't be read, or whose stored name is missing, is
-        // skipped rather than dropped under the name an earlier release gave
-        // it, which may belong to another table; skipping it keeps a damaged
-        // row deletable.
-        let gsis = super::gsi::parse_gsi_defs(&current).unwrap_or_default();
-        for gsi in gsis {
-            if let Ok(index) = current.index_table(IndexKind::Gsi, &gsi.index_name) {
-                storage.drop_gsi_table(&index).await?;
+            // Drop every table the row records, then the row. Each drop allows
+            // for a table that isn't there, as one an interrupted create in an
+            // earlier release can have left without its tables. An index whose
+            // definition can't be read, or whose stored name is missing, is
+            // skipped rather than dropped under the name an earlier release gave
+            // it, which may belong to another table; skipping it keeps a damaged
+            // row deletable.
+            let gsis = super::gsi::parse_gsi_defs(&current).unwrap_or_default();
+            for gsi in gsis {
+                if let Ok(index) = current.index_table(IndexKind::Gsi, &gsi.index_name) {
+                    storage.drop_gsi_table(&index).await?;
+                }
             }
-        }
-        let lsis = super::lsi::parse_lsi_defs(&current).unwrap_or_default();
-        for lsi in lsis {
-            if let Ok(index) = current.index_table(IndexKind::Lsi, &lsi.index_name) {
-                storage.drop_lsi_table(&index).await?;
+            let lsis = super::lsi::parse_lsi_defs(&current).unwrap_or_default();
+            for lsi in lsis {
+                if let Ok(index) = current.index_table(IndexKind::Lsi, &lsi.index_name) {
+                    storage.drop_lsi_table(&index).await?;
+                }
             }
-        }
-        let vixs = super::vector_index::parse_vector_defs(&current).unwrap_or_default();
-        for vix in vixs {
-            if let Ok(index) = current.index_table(IndexKind::Vector, &vix.index_name) {
-                storage.drop_vector_table(&index).await?;
+            let vixs = super::vector_index::parse_vector_defs(&current).unwrap_or_default();
+            for vix in vixs {
+                if let Ok(index) = current.index_table(IndexKind::Vector, &vix.index_name) {
+                    storage.drop_vector_table(&index).await?;
+                }
             }
-        }
-        storage.drop_data_table(current.data_table()).await?;
-        // A table's streams outlive it, as DynamoDB's do (eu-west-2, 26
-        // November 2026): the one it has enabled ends here, and each is still
-        // described, as DISABLED, listed and read. Ending it and removing the
-        // table's row commit together, after every drop has succeeded. A
-        // table created again under the name starts a new stream after the
-        // last record of this one.
-        storage.close_stream(&request.table_name).await?;
-        storage.delete_table_metadata(&request.table_name).await?;
-        Ok((current, vector_phases))
-    })
-    .await?;
+            storage.drop_data_table(current.data_table()).await?;
+            // A table's streams outlive it, as DynamoDB's do (eu-west-2, 26
+            // November 2026): the one it has enabled ends here, and each is still
+            // described, as DISABLED, listed and read. Ending it and removing the
+            // table's row commit together, after every drop has succeeded. A
+            // table created again under the name starts a new stream after the
+            // last record of this one.
+            storage.close_stream(&request.table_name).await?;
+            // Read before the table goes, for the description below.
+            let changes = SettingChanges::load(storage, &current).await?;
+            storage.delete_table_metadata(&request.table_name).await?;
+            // The table's record of setting changes goes with it, in the same
+            // transaction, so a delete that fails part way leaves the table its
+            // history.
+            SettingChanges::forget(storage, &request.table_name).await?;
+            Ok((current, vector_phases, changes))
+        })
+        .await?;
 
     // Build response with DELETING status. The guard above ruled out an index
     // being created, so every phase in the set reports ACTIVE, and nothing is
@@ -236,6 +245,7 @@ pub async fn execute<S: StorageBackend>(
         Some(0),
         &vector_phases,
         &super::pending_changes::PendingOn::default(),
+        &changes,
     );
     desc.table_status = "DELETING".to_string();
     // DynamoDB describes the table it is deleting without its global

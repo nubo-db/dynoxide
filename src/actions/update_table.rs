@@ -1,4 +1,7 @@
 use crate::actions::create_table::StreamSpecification;
+use crate::actions::setting_changes::{
+    self, SettingChanges, TABLE_CLASS_CHANGES_ALLOWED, TABLE_CLASS_WINDOW_DAYS,
+};
 use crate::actions::vector_lifecycle::{VectorIndexLifecycle, VectorIndexPhases};
 use crate::actions::{TableDescription, build_table_description};
 use crate::actions::{gsi, helpers, pending_changes};
@@ -1152,6 +1155,25 @@ pub async fn execute<S: StorageBackend>(
         )));
     }
 
+    // A table's class can change twice in 30 days, and DynamoDB refuses a
+    // third change with the class left as it was (eu-west-2, 29 November
+    // 2026). A request naming the class the table already has changes
+    // nothing, so it is neither counted nor refused: DynamoDB's answer to one
+    // wasn't captured.
+    let mut changes = SettingChanges::load(storage, &meta).await?;
+    let changed_at = setting_changes::now(storage);
+    let current_table_class = meta.table_class.as_deref().unwrap_or("STANDARD");
+    let class_changes = request
+        .table_class
+        .as_deref()
+        .is_some_and(|class| class != current_table_class);
+    if class_changes && changes.table_class_limit_reached(changed_at) {
+        return Err(DynoxideError::LimitExceededException(format!(
+            "Subscriber limit exceeded: Updates to TableClass are limited to \
+             {TABLE_CLASS_CHANGES_ALLOWED} times in {TABLE_CLASS_WINDOW_DAYS} day(s)."
+        )));
+    }
+
     // All validation passed; perform mutations inside a single transaction.
     helpers::with_write_transaction(storage, async {
         // The SQLite tables the table's indexes are stored in, read again from
@@ -1347,6 +1369,13 @@ pub async fn execute<S: StorageBackend>(
                 .update_table_class(&request.table_name, table_class)
                 .await?;
         }
+        // The time of a change is stored with it, in the same transaction, so
+        // the limit above and the description below can't disagree with the
+        // class the table ends up in.
+        if class_changes {
+            changes.record_table_class_change(changed_at);
+            changes.store(storage, &request.table_name).await?;
+        }
 
         // Handle on-demand throughput changes
         if let Some((_, ref effective)) = odt_change {
@@ -1479,6 +1508,7 @@ pub async fn execute<S: StorageBackend>(
         table_size_bytes,
         &vector_phases,
         &pending,
+        &changes,
     );
     crate::actions::describe_table::fill_index_figures(storage, &updated_meta, &mut desc).await;
 
@@ -1493,6 +1523,7 @@ pub async fn execute<S: StorageBackend>(
             None,
             &VectorIndexPhases::default(),
             &pending_changes::PendingOn::default(),
+            &changes,
         )
         .vector_indexes
         .unwrap_or_default();

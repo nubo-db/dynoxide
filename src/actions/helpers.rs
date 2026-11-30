@@ -799,17 +799,49 @@ pub struct ExpressionParamContext<'a> {
     pub layer: crate::validation::ValueLayer,
 }
 
-/// Refuse a placeholder whose name holds a character outside ASCII before the
-/// expression is read: DynamoDB reports the map's key, not the expression
-/// (`:vé`, `#n€`, an emoji or a no-break space; captured on UpdateItem in
-/// eu-west-2 and us-east-1, 2026-10-09, inside the request-validation
-/// envelope). The family is enveloped like the others here, so operations that
-/// don't wrap it propagate the plain message.
-fn reject_non_ascii_placeholder(
+/// The most bytes a placeholder may have, its `#` or `:` included.
+const MAX_PLACEHOLDER_BYTES: usize = 255;
+
+/// Refuse a placeholder that is not its prefix (`#` for a name, `:` for a
+/// value) followed by one or more letters, digits or underscores, or that is
+/// longer than 255 bytes, before the expression is read: DynamoDB reports the
+/// map's key, not the expression.
+///
+/// - A character outside ASCII (`:vé`, `#n€`, an emoji or a no-break space)
+///   was captured on UpdateItem in eu-west-2 and us-east-1, 2026-10-09, inside
+///   the request-validation envelope.
+/// - A key that is only its prefix, one holding `-`, and one of 256 bytes were
+///   captured on GetItem and Scan on DynamoDB in eu-west-2, 2026-11-29. The
+///   length comes first: a 258-byte key holding `-` is too long. Dynoxide read
+///   these keys as it found them, so `#` alone surfaced as a syntax error in
+///   the expression and a 256-byte key was accepted.
+/// - A key without its prefix was captured the same day on PutItem, UpdateItem
+///   and DeleteItem inside the envelope, and on GetItem bare. Dynoxide gave it
+///   bare on all four. On the older layer it stays bare (PutItem, eu-west-2
+///   and us-east-1, 2026-11-11), which the operation sees to when it resolves
+///   the envelope for its layer.
+///
+/// The family is enveloped like the others here, so operations that don't wrap
+/// it propagate the plain message.
+fn check_placeholder_key(
     map: &str,
+    prefix: char,
     key: &str,
 ) -> std::result::Result<(), ClassifiedValidationError> {
-    if key.is_ascii() {
+    if key.len() > MAX_PLACEHOLDER_BYTES {
+        return Err(ClassifiedValidationError::enveloped(format!(
+            "{map} contains invalid key: The expression attribute map contains a key that is \
+             too long; size of key: {}",
+            key.len()
+        )));
+    }
+    let well_formed = key.strip_prefix(prefix).is_some_and(|name| {
+        !name.is_empty()
+            && name
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+    });
+    if well_formed {
         return Ok(());
     }
     Err(ClassifiedValidationError::enveloped(format!(
@@ -922,14 +954,8 @@ fn validate_expression_params_wording(
                 "ExpressionAttributeNames must not be empty",
             ));
         }
-        // Validate key format (must start with #)
         for key in names.keys() {
-            if !key.starts_with('#') {
-                return Err(ClassifiedValidationError::bare(format!(
-                    "ExpressionAttributeNames contains invalid key: Syntax error; key: \"{key}\""
-                )));
-            }
-            reject_non_ascii_placeholder("ExpressionAttributeNames", key)?;
+            check_placeholder_key("ExpressionAttributeNames", '#', key)?;
         }
         // An empty name, or one given as null, is refused here on the older
         // layer, which doesn't check it ahead of everything else (see
@@ -949,14 +975,8 @@ fn validate_expression_params_wording(
                     "ExpressionAttributeValues must not be empty",
                 ));
             }
-            // Validate key format (must start with :)
             for key in obj.keys() {
-                if !key.starts_with(':') {
-                    return Err(ClassifiedValidationError::bare(format!(
-                        "ExpressionAttributeValues contains invalid key: Syntax error; key: \"{key}\""
-                    )));
-                }
-                reject_non_ascii_placeholder("ExpressionAttributeValues", key)?;
+                check_placeholder_key("ExpressionAttributeValues", ':', key)?;
             }
             // Parse and validate values with key context
             let parsed =
@@ -980,12 +1000,7 @@ fn validate_expression_params_wording(
             ));
         }
         for key in values.keys() {
-            if !key.starts_with(':') {
-                return Err(ClassifiedValidationError::bare(format!(
-                    "ExpressionAttributeValues contains invalid key: Syntax error; key: \"{key}\""
-                )));
-            }
-            reject_non_ascii_placeholder("ExpressionAttributeValues", key)?;
+            check_placeholder_key("ExpressionAttributeValues", ':', key)?;
         }
         for (key, value) in values {
             validate_expression_attribute_value(key, value, ctx.layer, empty_set)?;

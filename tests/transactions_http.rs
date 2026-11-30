@@ -651,3 +651,57 @@ async fn a_cancelled_transaction_carries_no_metrics_and_no_capacity() {
         None
     );
 }
+
+// --- TransactWriteItems: which fault is reported ---------------------------
+
+/// Three kinds of fault are looked for in every action before any action's
+/// own checks run, so one in a later action is reported ahead of a syntax
+/// error in an earlier one: a value refused as the request is read, a
+/// `ReturnValuesOnConditionCheckFailure` outside its values, and a table name
+/// outside its pattern. DynamoDB checking a request's member constraints
+/// before it reads any further was captured (us-east-1 and eu-west-2,
+/// 2026-10-09), but none of these three pairings was, and each answers as it
+/// did before actions were checked one at a time.
+#[tokio::test]
+async fn three_kinds_of_fault_in_a_later_action_come_before_an_earlier_actions_own() {
+    let url = start().await;
+    let syntax_error =
+        r#"{"Put":{"TableName":"Absent","Item":{"pk":{"S":"a"}},"ConditionExpression":"a = = b"}}"#;
+    let refused = |later: &'static str| {
+        let url = url.clone();
+        async move {
+            let body = format!(r#"{{"TransactItems":[{syntax_error},{later}]}}"#);
+            let (status, out) = send(&url, "TransactWriteItems", body).await;
+            assert_eq!(status, 400, "{out}");
+            out.get("message")
+                .or_else(|| out.get("Message"))
+                .and_then(Value::as_str)
+                .unwrap_or_else(|| panic!("no message: {out}"))
+                .to_string()
+        }
+    };
+    // On its own the earlier action is refused for its syntax.
+    assert!(
+        refused(r#"{"Put":{"TableName":"Absent","Item":{"pk":{"S":"b"}}}}"#)
+            .await
+            .starts_with("Invalid ConditionExpression: Syntax error;")
+    );
+    assert_eq!(
+        refused(r#"{"Put":{"TableName":"Absent","Item":{"pk":{"S":"b"},"n":{"N":"abc"}}}}"#).await,
+        "The parameter cannot be converted to a numeric value: abc"
+    );
+    assert_eq!(
+        refused(
+            r#"{"Put":{"TableName":"Absent","Item":{"pk":{"S":"b"}},"ReturnValuesOnConditionCheckFailure":"BOGUS"}}"#
+        )
+        .await,
+        "1 validation error detected: Value 'BOGUS' at \
+         'transactItems.2.member.put.returnValuesOnConditionCheckFailure' failed to satisfy \
+         constraint: Member must satisfy enum value set: [ALL_OLD, NONE]"
+    );
+    assert!(
+        refused(r#"{"Put":{"TableName":"no!","Item":{"pk":{"S":"b"}}}}"#)
+            .await
+            .contains("'transactItems.2.member.put.tableName' failed to satisfy constraint")
+    );
+}

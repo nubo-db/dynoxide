@@ -1632,6 +1632,104 @@ fn an_exists_statement_is_a_check_of_one_item() {
     assert_eq!(target_v(&db), "0");
 }
 
+/// More that is not captured, each taken from what an EXISTS is or from how
+/// the statement beside it is treated: a key given by `IN`, or named twice
+/// with nothing else, is not a check of one item; a read of an index is
+/// refused as a SELECT's is; a key of the wrong type and a table that is not
+/// there cancel the transaction, as they do for an UPDATE; a projection in
+/// place of `*` changes nothing; the check is charged as a TransactWriteItems
+/// ConditionCheck is; and a replay under a token answers as the first call
+/// did, though the item checked has changed since.
+#[test]
+fn an_exists_statement_in_the_cases_no_capture_covers() {
+    let db = exists_fixture();
+    let refused = |statements: Vec<ParameterizedStatement>| match transaction(&db, statements) {
+        Err(DynoxideError::ValidationException(message)) => message,
+        other => panic!("expected ValidationException, got {other:?}"),
+    };
+    for statement in [
+        "EXISTS(SELECT * FROM \"Gate\" WHERE pk IN ['sentinel'] AND sk = 's1' AND flag = 'yes')",
+        "EXISTS(SELECT * FROM \"Gate\" WHERE pk = 'sentinel' AND sk = 's1' AND pk = 'sentinel')",
+    ] {
+        assert_eq!(refused(vec![stmt(statement)]), NOT_ONE_ITEM, "{statement}");
+    }
+    assert_eq!(
+        refused(vec![stmt(
+            "EXISTS(SELECT * FROM \"Gate\".\"by-flag\" WHERE pk = 'sentinel' AND sk = 's1' AND flag = 'yes')"
+        )]),
+        "Validation failed in TransactStatements[0]: Reads on indices are not supported within transactions."
+    );
+
+    let update = || with_parameters(TARGET_UPDATE, &["5", "target", "s1"]);
+    let (message, reasons) = cancellation(
+        transaction(
+            &db,
+            vec![
+                stmt("EXISTS(SELECT * FROM \"Gate\" WHERE pk = 1 AND sk = 's1' AND flag = 'yes')"),
+                update(),
+            ],
+        )
+        .unwrap_err(),
+    );
+    assert_eq!(
+        message,
+        "Transaction cancelled, please refer cancellation reasons for specific reasons [ValidationError, None]"
+    );
+    assert_eq!(reasons[0].0, "ValidationError");
+    let (message, reasons) = cancellation(
+        transaction(
+            &db,
+            vec![
+                stmt("EXISTS(SELECT * FROM \"Nowhere\" WHERE pk = 'a' AND sk = 's1' AND flag = 'yes')"),
+                update(),
+            ],
+        )
+        .unwrap_err(),
+    );
+    assert_eq!(
+        message,
+        "Transaction cancelled, please refer cancellation reasons for specific reasons [ResourceNotFound, None]"
+    );
+    assert_eq!(reasons[0].0, "ResourceNotFound");
+    assert_eq!(target_v(&db), "0");
+
+    // A projection, and the charge: two write units for a check of an item
+    // under 1 KB, beside the two for the UPDATE.
+    let request = |flag: &str, token: Option<&str>| ExecuteTransactionRequest {
+        transact_statements: vec![
+            with_parameters(
+                "EXISTS(SELECT flag, sk FROM \"Gate\" WHERE pk = ? AND sk = ? AND flag = ?)",
+                &["sentinel", "s1", flag],
+            ),
+            with_parameters(TARGET_UPDATE, &["1", "target", "s1"]),
+        ],
+        client_request_token: token.map(str::to_string),
+        return_consumed_capacity: Some("TOTAL".to_string()),
+    };
+    let resp = db
+        .execute_transaction(request("yes", Some("gate")))
+        .unwrap();
+    assert_eq!(target_v(&db), "1");
+    let capacity = &resp.consumed_capacity.as_ref().unwrap()[0];
+    assert_eq!(capacity.write_capacity_units, Some(4.0));
+
+    // The sentinel's flag changes, so the check would now fail; the replay
+    // still answers OK and writes nothing, and without the token the same
+    // statements are cancelled.
+    db.put_item(from_json(serde_json::json!({
+        "TableName": "Gate",
+        "Item": {"pk": {"S": "sentinel"}, "sk": {"S": "s1"}, "flag": {"S": "no"}}
+    })))
+    .unwrap();
+    let replay = db
+        .execute_transaction(request("yes", Some("gate")))
+        .unwrap();
+    assert_eq!(replay.responses.map(|r| r.len()), Some(0));
+    let (message, _) = cancellation(db.execute_transaction(request("yes", None)).unwrap_err());
+    assert_eq!(message, CHECK_FAILED);
+    assert_eq!(target_v(&db), "1");
+}
+
 /// Outside a transaction the statement is refused as it was (captured
 /// eu-west-2 and us-east-1, 2026-10-09, on ExecuteStatement).
 #[test]

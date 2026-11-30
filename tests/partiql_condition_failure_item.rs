@@ -361,6 +361,16 @@ async fn a_failed_exists_carries_no_item_whatever_the_mode() {
         get(&url, "t3").await,
         Some(json!({"pk": {"S": "t3"}, "v": {"N": "3"}}))
     );
+    // X13: beside an UPDATE that fails with `ALL_OLD`, both are listed, the
+    // UPDATE with its item and the EXISTS without one.
+    assert_eq!(
+        cancelled(
+            &url,
+            vec![update_fails("t1", Some(ALL_OLD)), stmt(exists, None)]
+        )
+        .await,
+        vec![failed(Some(t1())), failed(None)]
+    );
 }
 
 // --- ExecuteTransaction: the reasons ---------------------------------------

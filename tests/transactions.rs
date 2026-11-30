@@ -3117,6 +3117,83 @@ fn test_transact_put_with_a_wrong_typed_key_keeps_its_own_reason() {
     );
 }
 
+/// Not captured, taken from the run above: any key refused with the
+/// schema-mismatch message has the same effect, whichever action carries it
+/// and whatever is wrong with it, on a table with a sort key as on one
+/// without. And a failed condition beside it loses the item `ALL_OLD` would
+/// have returned, with the rest of its reason.
+#[test]
+fn test_transact_every_key_schema_mismatch_blanks_the_other_reasons() {
+    let db = Database::memory().unwrap();
+    create_pk_sk_table(&db, "Table1");
+    let seeded = json!({
+        "TableName": "Table1",
+        "Item": {"PK": {"S": "seen"}, "SK": {"S": "1"}, "val": {"S": "v"}}
+    });
+    db.put_item(serde_json::from_value(seeded).unwrap())
+        .unwrap();
+    let failing_check = json!({"ConditionCheck": {
+        "TableName": "Table1",
+        "Key": {"PK": {"S": "seen"}, "SK": {"S": "1"}},
+        "ConditionExpression": "attribute_not_exists(PK)",
+        "ReturnValuesOnConditionCheckFailure": "ALL_OLD"
+    }});
+    let cancelled = |actions: Vec<&serde_json::Value>| {
+        let req = json!({"TransactItems": actions});
+        match db
+            .transact_write_items(serde_json::from_value(req).unwrap())
+            .unwrap_err()
+        {
+            DynoxideError::TransactionCanceledException(_, reasons) => reasons,
+            other => panic!("expected a cancellation, got {other:?}"),
+        }
+    };
+
+    // On its own the check fails with its item.
+    let plain = json!({"Put": {
+        "TableName": "Table1",
+        "Item": {"PK": {"S": "new"}, "SK": {"S": "1"}}
+    }});
+    let reasons = cancelled(vec![&failing_check, &plain]);
+    assert_eq!(reasons[0].code, "ConditionalCheckFailed");
+    assert!(reasons[0].item.is_some());
+
+    for (what, action) in [
+        (
+            "a Delete missing its sort key",
+            json!({"Delete": {"TableName": "Table1", "Key": {"PK": {"S": "a"}}}}),
+        ),
+        (
+            "an Update with an attribute too many",
+            json!({"Update": {
+                "TableName": "Table1",
+                "Key": {"PK": {"S": "a"}, "SK": {"S": "1"}, "extra": {"S": "x"}},
+                "UpdateExpression": "SET v = :v",
+                "ExpressionAttributeValues": {":v": {"S": "x"}}
+            }}),
+        ),
+        (
+            "a ConditionCheck whose sort key has the wrong type",
+            json!({"ConditionCheck": {
+                "TableName": "Table1",
+                "Key": {"PK": {"S": "a"}, "SK": {"N": "1"}},
+                "ConditionExpression": "attribute_exists(PK)"
+            }}),
+        ),
+    ] {
+        let reasons = cancelled(vec![&failing_check, &action]);
+        assert_eq!(reasons[0].code, "None", "{what}");
+        assert!(reasons[0].message.is_none(), "{what}");
+        assert!(reasons[0].item.is_none(), "{what}");
+        assert_eq!(reasons[1].code, "ValidationError", "{what}");
+        assert_eq!(
+            reasons[1].message.as_deref(),
+            Some(KEY_SCHEMA_MISMATCH),
+            "{what}"
+        );
+    }
+}
+
 // ---------------------------------------------------------------------------
 // ItemCollectionMetrics
 // ---------------------------------------------------------------------------

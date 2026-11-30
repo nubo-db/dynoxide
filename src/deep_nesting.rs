@@ -151,13 +151,14 @@ pub(crate) fn resolve(operation: &str, body: &str) -> DeepBody {
 /// What a TransactWriteItems request too deep to decode is refused for, when
 /// its actions' own checks find it.
 ///
-/// DynamoDB checks a transaction's actions one at a time, in request order,
-/// and a value nested too deep is one fault among the others: an earlier
-/// action's empty attribute name, syntax error, oversized expression or
-/// unused value is reported ahead of a later action's deep value, and a
-/// condition's faults ahead of the same action's deep key (captured in
-/// eu-west-2 and us-east-1, 2026-10-09, with values nested 100 levels, and in
-/// eight more regions). So each value past the limit is swapped for one just
+/// On DynamoDB a value nested too deep is one fault among an action's others,
+/// reported in action order: an earlier action's empty attribute name, syntax
+/// error, oversized expression or unused value is reported ahead of a later
+/// action's deep value, and a condition's faults ahead of the same action's
+/// deep key (captured in eu-west-2 and us-east-1, 2026-10-09, with values
+/// nested 100 levels, and in eight more regions). Those rows are all that was
+/// captured of the order; see `check_actions` for the faults that fall
+/// outside it. So each value past the limit is swapped for one just
 /// past it, which decodes, and the request is put through the checks the
 /// ordinary path runs, in their order. A value nested exactly to the limit
 /// decodes as it is and is left for those checks to judge.

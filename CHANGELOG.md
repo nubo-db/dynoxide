@@ -286,7 +286,7 @@ The next crate release is `dynoxide-rs` 5.0.0.
     though the item checked has changed since;
   - a comment ahead of the statement is read as whitespace, as it is ahead
     of any other;
-  - one with an `ORDER BY` is still refused.
+  - one with an `ORDER BY` is refused as every EXISTS was.
 - **TransactWriteItems returns `ItemCollectionMetrics`.** With
   `ReturnItemCollectionMetrics: SIZE`, a committed transaction now reports
   each item collection its Puts, Updates and Deletes wrote to, for tables with

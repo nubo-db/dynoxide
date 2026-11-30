@@ -1242,3 +1242,43 @@ mod over_http {
         );
     }
 }
+
+/// Not captured: a write whose condition breaks an operand rule, comparing an
+/// operand with itself, and whose item is under 400 KB alone and over it with
+/// its ALL-projected local index entry. The condition holds for the absent
+/// item, so nothing else stops the write. The operand rule refused it before
+/// the index entry was counted, so it is the one reported, by PutItem,
+/// UpdateItem and both in a transaction. Nothing is written.
+#[test]
+fn a_conditions_operand_rule_is_reported_ahead_of_the_lsi_entry_limit() {
+    let db = make_db();
+    let condition = "attribute_not_exists(#d) OR #d = #d";
+    let detail = "Invalid ConditionExpression: The first operand must be distinct from the \
+                  remaining operands for this operator or function; operator: =, first \
+                  operand: [data]";
+    let put = json!({
+        "TableName": WITH_LSI, "Item": item_of_size("op", 390_000),
+        "ConditionExpression": condition, "ExpressionAttributeNames": {"#d": "data"}
+    });
+    let update = json!({
+        "TableName": WITH_LSI, "Key": key("op"),
+        "UpdateExpression": "SET li = :l, #d = :v", "ConditionExpression": condition,
+        "ExpressionAttributeNames": {"#d": "data"},
+        "ExpressionAttributeValues": {":l": {"S": "idx"}, ":v": {"S": "y".repeat(390_000)}}
+    });
+    let transact = |action: &str, body: &Value| {
+        answer(db.transact_write_items(from(json!({"TransactItems": [{action: body}]}))))
+    };
+    let answers = [
+        ("PutItem", answer(db.put_item(from(put.clone())))),
+        ("UpdateItem", answer(db.update_item(from(update.clone())))),
+        ("a transaction's Put", transact("Put", &put)),
+        ("a transaction's Update", transact("Update", &update)),
+    ];
+    for (route, said) in &answers {
+        assert!(said.starts_with("ValidationException("), "{route}: {said}");
+        assert!(said.contains(detail), "{route}: {said}");
+    }
+    assert_eq!(answers.len(), 4);
+    assert_eq!(stored(&db, WITH_LSI, key("op")), None);
+}

@@ -1868,3 +1868,204 @@ async fn missing_update_key_joins_older_member_errors() {
         "Value 'XOR' at 'conditionalOperator' failed to satisfy constraint: Member must satisfy enum value set: [AND, OR]",
     );
 }
+
+/// One TransactWriteItems request against a table that does not exist, so the
+/// answer comes before the table is looked up.
+async fn transaction_refusal(url: &str, actions: &[String]) -> String {
+    let (status, body) = send(
+        url,
+        "TransactWriteItems",
+        format!(r#"{{"TransactItems":[{}]}}"#, actions.join(",")),
+    )
+    .await;
+    assert_eq!(status, 400, "{body}");
+    assert_eq!(
+        body["__type"], "com.amazon.coral.validate#ValidationException",
+        "{body}"
+    );
+    body["message"].as_str().unwrap_or_default().to_string()
+}
+
+const EMPTY_NAME: &str = "Empty attribute name";
+const SYNTAX: &str = r#"Invalid ConditionExpression: Syntax error; token: "=", near: "= = b""#;
+
+/// A composite key, as the captured requests carried: `pk` and a string `sk`.
+fn composite_key(pk: &str) -> String {
+    format!(r#"{{"pk":{pk},"sk":{{"S":"1"}}}}"#)
+}
+
+fn put_with(pk: &str, rest: &str) -> String {
+    format!(
+        r#"{{"Put":{{"TableName":"Absent","Item":{{"pk":{{"S":"{pk}"}},"sk":{{"S":"1"}}{rest}}}}}}}"#
+    )
+}
+
+fn put_with_empty_name(pk: &str) -> String {
+    put_with(pk, r#","":{"S":"x"}"#)
+}
+
+fn check_with_deep_value(depth: usize) -> String {
+    format!(
+        r#"{{"ConditionCheck":{{"TableName":"Absent","Key":{},"ConditionExpression":"d = :deep","ExpressionAttributeValues":{{":deep":{}}}}}}}"#,
+        composite_key(r#"{"S":"b"}"#),
+        deep_map(depth)
+    )
+}
+
+fn update_with_unused_value() -> String {
+    format!(
+        r#"{{"Update":{{"TableName":"Absent","Key":{},"UpdateExpression":"SET a = :v","ExpressionAttributeValues":{{":v":{{"S":"x"}},":u":{{"S":"y"}}}}}}}}"#,
+        composite_key(r#"{"S":"a"}"#)
+    )
+}
+
+fn check_with_deep_key(depth: usize) -> String {
+    format!(
+        r#"{{"ConditionCheck":{{"TableName":"Absent","Key":{},"ConditionExpression":"attribute_exists(a)"}}}}"#,
+        composite_key(&deep_map(depth))
+    )
+}
+
+/// TransactWriteItems checks its actions one at a time, in request order, and
+/// reports the first problem it meets: a later action's error never beats an
+/// earlier action's, whatever kind either is, and whether the deep value is
+/// one the parser follows (40 levels) or not (100). Captured in eu-west-2 and
+/// us-east-1, 2026-10-09, and in eight more regions.
+#[tokio::test]
+async fn a_transaction_checks_its_actions_one_at_a_time_in_request_order() {
+    let url = start().await;
+    let syntax_put =
+        r#"{"Put":{"TableName":"Absent","Item":{"pk":{"S":"a"},"sk":{"S":"1"}},"ConditionExpression":"a = = b"}}"#
+            .to_string();
+    let delete_with_deep_key = |depth: usize, rest: &str| {
+        format!(
+            r#"{{"Delete":{{"TableName":"Absent","Key":{}{rest}}}}}"#,
+            composite_key(&deep_map(depth))
+        )
+    };
+    let update_with_deep_value = format!(
+        r#"{{"Update":{{"TableName":"Absent","Key":{},"UpdateExpression":"SET d = :deep","ExpressionAttributeValues":{{":deep":{}}}}}}}"#,
+        composite_key(r#"{"S":"a"}"#),
+        deep_map(40)
+    );
+    let long_condition = format!("a = :v{}", " AND a = :v".repeat(373));
+    let long_update = format!(
+        "SET {}",
+        (0..500)
+            .map(|i| format!("a{i} = :v"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    let oversized_update = format!(
+        r#"{{"Update":{{"TableName":"Absent","Key":{},"UpdateExpression":"{long_update}","ExpressionAttributeValues":{{":v":{{"S":"x"}}}}}}}}"#,
+        composite_key(r#"{"S":"a"}"#)
+    );
+    let rows: Vec<(&str, Vec<String>, String)> = vec![
+        (
+            "a Put item nested 40 levels, then an empty name in a later Put",
+            vec![
+                put_with("b", &format!(r#","d":{}"#, deep_map(40))),
+                put_with_empty_name("a"),
+            ],
+            NEST.to_string(),
+        ),
+        (
+            "an empty name, then a Put item nested 100 levels in a later Put",
+            vec![
+                put_with_empty_name("a"),
+                put_with("b", &format!(r#","d":{}"#, deep_map(100))),
+            ],
+            EMPTY_NAME.to_string(),
+        ),
+        (
+            "an empty name written ahead of a value nested 100 levels in the same item",
+            vec![put_with(
+                "a",
+                &format!(r#","":{{"S":"x"}},"d":{}"#, deep_map(100)),
+            )],
+            EMPTY_NAME.to_string(),
+        ),
+        (
+            "an empty name written after a value nested 100 levels in the same item",
+            vec![put_with(
+                "a",
+                &format!(r#","d":{},"":{{"S":"x"}}"#, deep_map(100)),
+            )],
+            EMPTY_NAME.to_string(),
+        ),
+        (
+            "an empty name, then a ConditionCheck value nested 100 levels",
+            vec![put_with_empty_name("a"), check_with_deep_value(100)],
+            EMPTY_NAME.to_string(),
+        ),
+        (
+            "a ConditionCheck value nested 40 levels, then an empty name",
+            vec![check_with_deep_value(40), put_with_empty_name("a")],
+            nest_for_key(":deep"),
+        ),
+        (
+            "an Update value nested 40 levels, then an empty name",
+            vec![update_with_deep_value, put_with_empty_name("b")],
+            nest_for_key(":deep"),
+        ),
+        (
+            "a Delete key nested 40 levels, then a Put condition syntax error",
+            vec![delete_with_deep_key(40, ""), syntax_put.clone()],
+            NEST.to_string(),
+        ),
+        (
+            "a ConditionCheck key nested 40 levels, then an Update unused value",
+            vec![check_with_deep_key(40), update_with_unused_value()],
+            NEST.to_string(),
+        ),
+        (
+            "a Put condition syntax error, then a Delete key nested 100 levels",
+            vec![syntax_put, delete_with_deep_key(100, "")],
+            SYNTAX.to_string(),
+        ),
+        (
+            "a condition syntax error on a Delete whose key nests 100 levels",
+            vec![delete_with_deep_key(
+                100,
+                r#","ConditionExpression":"a = = b""#,
+            )],
+            SYNTAX.to_string(),
+        ),
+        (
+            "an oversized condition on a Delete whose key nests 100 levels",
+            vec![delete_with_deep_key(
+                100,
+                &format!(
+                    r#","ConditionExpression":"{long_condition}","ExpressionAttributeValues":{{":v":{{"S":"x"}}}}"#
+                ),
+            )],
+            "Invalid ConditionExpression: Expression size has exceeded the maximum allowed size; expression size: 4109".to_string(),
+        ),
+        (
+            "an oversized UpdateExpression, then a ConditionCheck key nested 100 levels",
+            vec![oversized_update, check_with_deep_key(100)],
+            "Invalid UpdateExpression: Expression size has exceeded the maximum allowed size;"
+                .to_string(),
+        ),
+        (
+            "an unused value, then a ConditionCheck key nested 100 levels",
+            vec![update_with_unused_value(), check_with_deep_key(100)],
+            "Value provided in ExpressionAttributeValues unused in expressions: keys: {:u}"
+                .to_string(),
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (what, actions, expected) in &rows {
+        let got = transaction_refusal(&url, actions).await;
+        if &got != expected {
+            wrong.push(format!("{what}: got {got:?}, expected {expected:?}"));
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} of {} rows differ:\n{}",
+        wrong.len(),
+        rows.len(),
+        wrong.join("\n")
+    );
+}

@@ -138,7 +138,50 @@ pub(crate) fn resolve(operation: &str, body: &str) -> DeepBody {
             operation, e,
         ));
     }
+    if operation == "TransactWriteItems"
+        && let Some(e) = first_action_fault(body, &values)
+    {
+        return DeepBody::Refuse(crate::validation::resolve_request_validation_tag(
+            operation, e,
+        ));
+    }
     DeepBody::Refuse(DynoxideError::ValidationException(refusal(first, body)))
+}
+
+/// What a TransactWriteItems request too deep to decode is refused for, when
+/// its actions' own checks find it.
+///
+/// DynamoDB checks a transaction's actions one at a time, in request order,
+/// and a value nested too deep is one fault among the others: an earlier
+/// action's empty attribute name, syntax error, oversized expression or
+/// unused value is reported ahead of a later action's deep value, and a
+/// condition's faults ahead of the same action's deep key (captured in
+/// eu-west-2 and us-east-1, 2026-10-09, with values nested 100 levels, and in
+/// eight more regions). So each value past the limit is swapped for one just
+/// past it, which decodes, and the request is put through the checks the
+/// ordinary path runs, in their order. A value nested exactly to the limit
+/// decodes as it is and is left for those checks to judge.
+///
+/// `None` when the rewritten body doesn't decode or the checks pass it, which
+/// leaves the first deep value's own refusal to stand.
+fn first_action_fault(body: &str, values: &[Value]) -> Option<DynoxideError> {
+    use crate::actions::transact_write_items;
+    let stand_in = just_past_the_limit();
+    let rewritten = crate::json_text::splice(
+        body,
+        values
+            .iter()
+            .filter(|value| value.nesting > MAX_NESTING)
+            .map(|value| ((value.start, value.end), stand_in.as_str())),
+    );
+    let checked = crate::serialization_checks::pre_check_serialization_types(
+        "TransactWriteItems",
+        &rewritten,
+    )
+    .ok()?;
+    let request: transact_write_items::TransactWriteItemsRequest =
+        crate::serde_errors::deserialize(checked.as_ref()).ok()?;
+    transact_write_items::check_actions(&request.transact_items).err()
 }
 
 /// A body too deep to decode is checked by DynamoDB's older validation layer,

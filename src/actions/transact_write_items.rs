@@ -419,31 +419,25 @@ pub(crate) fn check_request(request: &TransactWriteItemsRequest) -> Result<()> {
 
 mod wire;
 
-pub(crate) async fn execute_cached<S: StorageBackend>(
-    storage: &S,
-    request: TransactWriteItemsRequest,
-) -> Result<CachedWrite> {
-    check_request(&request)?;
-    let items = &request.transact_items;
-
-    // An empty attribute name anywhere in an action is a top-level rejection,
-    // after the request's own members and ahead of the table lookups and the
-    // transaction (captured in ten regions).
+/// Every check DynamoDB makes of the actions from the request alone, one
+/// action at a time in request order: the first problem met is the one
+/// reported, so a later action's never beats an earlier action's, whatever
+/// kind either is (captured in eu-west-2 and us-east-1, 2026-10-09, and in
+/// eight more regions).
+///
+/// Within an action an empty attribute name comes first, then the checks of
+/// [`validate_action_request`], and a Delete, ConditionCheck or Update key
+/// nested too deep last: a condition's syntax error, its size and an unused
+/// value all beat the same action's key (same capture). Each is a top-level
+/// rejection, never a cancellation reason.
+///
+/// A request whose values nest deeper than the JSON parser follows is checked
+/// here too, with a shallower stand-in for each of them (see
+/// `crate::deep_nesting`), so both paths answer in the same order.
+pub(crate) fn check_actions(items: &[TransactWriteItem]) -> Result<()> {
     for item in items {
         empty_name_in_write_action(item)?;
-    }
-
-    // Validate: each action's request-only checks (value depth, Put item,
-    // expression sizes and condition syntax), in request order, before any
-    // table is looked up (#223). The request's own members come first, as
-    // DynamoDB reports them (captured 2026-10-09).
-    for item in items {
         validate_action_request(item)?;
-    }
-
-    // A Delete, ConditionCheck or Update key nested too deep fails the whole
-    // request at the top level, before any table is looked up.
-    for item in items {
         let key = item
             .delete
             .as_ref()
@@ -454,6 +448,20 @@ pub(crate) async fn execute_cached<S: StorageBackend>(
             crate::value_nesting::check_key(key)?;
         }
     }
+    Ok(())
+}
+
+pub(crate) async fn execute_cached<S: StorageBackend>(
+    storage: &S,
+    request: TransactWriteItemsRequest,
+) -> Result<CachedWrite> {
+    check_request(&request)?;
+    let items = &request.transact_items;
+
+    // The request's own members come first, as DynamoDB reports them
+    // (captured 2026-10-09), then each action's checks from the request
+    // alone, before any table is looked up (#223).
+    check_actions(items)?;
 
     // Validate: no duplicate item targets. A key that can't be stringified (non-scalar
     // or missing) is skipped here and reported by the in-loop validation instead (#95).
@@ -661,9 +669,9 @@ async fn execute_single_action<S: StorageBackend>(
 ///
 /// Each failure is a top-level ValidationException rather than a cancellation
 /// reason, so nothing is written even when an earlier action was fine. The
-/// actions are taken in request order and the first failure wins, ahead of a
-/// missing table, a duplicate target or an empty key value anywhere in the
-/// request. Captured in us-east-1, us-east-2, us-west-2, sa-east-1, eu-west-1,
+/// actions are taken in request order (see [`check_actions`]) and the first
+/// failure wins, ahead of a missing table, a duplicate target or an empty key
+/// value anywhere in the request. Captured in us-east-1, us-east-2, us-west-2, sa-east-1, eu-west-1,
 /// eu-central-1, ap-northeast-1 and ap-southeast-2, 2026-10-08, and in
 /// us-east-1 again for the order within an action, 2026-10-09.
 ///

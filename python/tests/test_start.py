@@ -77,6 +77,18 @@ def test_the_arguments_are_the_contracts(start_fake: StartFake, tmp_path: Path) 
     ]
 
 
+def test_strict_timing_passes_the_flag_and_false_passes_nothing(start_fake: StartFake, tmp_path: Path) -> None:
+    plain = ["serve", "--port", "0", "--ready-json", "--exit-with-parent"]
+    for given, expected in (
+        ({"strict_timing": True}, [*plain, "--strict-timing"]),
+        ({"strict_timing": False}, plain),
+        ({}, plain),
+    ):
+        record = tmp_path / f"record-{len(given)}-{given.get('strict_timing')}.json"
+        start_fake(env={"FAKE_RECORD": str(record)}, **given)
+        assert json.loads(record.read_text())["args"] == expected
+
+
 def test_the_encryption_key_does_not_reach_the_server(start_fake: StartFake, tmp_path: Path) -> None:
     record = tmp_path / "record.json"
     start_fake(env={"FAKE_RECORD": str(record), "DYNOXIDE_ENCRYPTION_KEY": "secret"})
@@ -447,6 +459,34 @@ def test_real_server_persists_to_db_path(real_binary: str, tmp_path: Path) -> No
     with dynoxide.start(binary=real_binary, db_path=db) as server:
         client = boto3.client("dynamodb", **server.client_kwargs())
         assert client.list_tables()["TableNames"] == ["kept"]
+
+
+def test_real_server_holds_a_new_table_as_creating_only_with_strict_timing(real_binary: str) -> None:
+    boto3 = pytest.importorskip("boto3")
+    botocore = pytest.importorskip("botocore.exceptions")
+    table = {
+        "TableName": "made",
+        "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
+        "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}],
+        "BillingMode": "PAY_PER_REQUEST",
+    }
+    item = {"TableName": "made", "Item": {"pk": {"S": "a"}}}
+
+    with dynoxide.start(binary=real_binary, strict_timing=True) as server:
+        client = boto3.client("dynamodb", **server.client_kwargs())
+        client.create_table(**table)
+        with pytest.raises(botocore.ClientError) as refused:
+            client.put_item(**item)
+        assert refused.value.response["Error"]["Code"] == "ResourceNotFoundException"
+        assert client.describe_table(TableName="made")["Table"]["TableStatus"] == "CREATING"
+        assert client.describe_table(TableName="made")["Table"]["TableStatus"] == "ACTIVE"
+        client.put_item(**item)
+
+    with dynoxide.start(binary=real_binary) as server:
+        client = boto3.client("dynamodb", **server.client_kwargs())
+        client.create_table(**table)
+        client.put_item(**item)
+        assert client.describe_table(TableName="made")["Table"]["TableStatus"] == "ACTIVE"
 
 
 def test_real_server_stops_cleanly(real_binary: str) -> None:

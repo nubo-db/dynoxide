@@ -79,6 +79,7 @@ def start(
     port: int = 0,
     ready_timeout: float = 10.0,
     log: Callable[[str], None] | None = None,
+    strict_timing: bool = False,
 ) -> Server:
     """Starts a Dynoxide server and returns once it's ready for requests.
 
@@ -87,6 +88,11 @@ def start(
     process exits, however it exits (with Dynoxide 1.7.0 or later: an older
     binary is left running if this process is killed outright).
 
+    ``strict_timing=True`` makes tables and indexes pass through DynamoDB's
+    CREATING, UPDATING and DELETING states, each ending when the table has
+    been described, as a boto3 waiter does. It needs Dynoxide 1.9.0 or later.
+    Left off, a new table is ready at once.
+
     Raises DynoxideError (or PortInUseError, a subclass) if it can't start.
     """
     return _launch(
@@ -94,6 +100,7 @@ def start(
         binary_from_path=binary_from_path,
         db_path=db_path,
         schema=schema,
+        strict_timing=strict_timing,
         port=port,
         ready_timeout=ready_timeout,
         log=log,
@@ -120,6 +127,7 @@ def _launch(
     port: int = 0,
     ready_timeout: float = 10.0,
     log: Callable[[str], None] | None = None,
+    strict_timing: bool = False,
     command: Sequence[str] = (),
     env: Mapping[str, str] | None = None,
     grace: float = GRACE,
@@ -154,6 +162,8 @@ def _launch(
         args.append(f"--db-path={db}")
     if schema_file is not None:
         args.append(f"--schema={schema_file}")
+    if strict_timing:
+        args.append("--strict-timing")
 
     try:
         output = _Output()

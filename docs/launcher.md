@@ -212,6 +212,20 @@ Add `--db-path <file>` for a database that survives a restart, and
 `--schema <file>` to create tables at startup. Everything else stays at its
 default.
 
+From Dynoxide 1.9.0 a wrapper can also offer strict timing, passed as
+`--strict-timing` and off unless the caller asks for it. With it, tables and
+indexes pass through DynamoDB's `CREATING`, `UPDATING` and `DELETING` states,
+and code that uses a table straight after creating it is refused until the
+table has been described, as an SDK table waiter does. Tables from `--schema`
+are ready when the ready line is printed either way. Never turn it on by
+default: most test code creates a table and uses it at once. An older binary
+exits with a usage error when given the flag, before the ready line. The
+server also reads `DYNOXIDE_STRICT_TIMING` from its environment, so a wrapper
+that passes its own environment through gives callers that route too. The npm
+package offers the option as `strictTiming` and the Python package as
+`strict_timing`. [Strict timing](differences-from-dynamodb.md#strict-timing)
+says what the setting covers.
+
 Give each server its own `--db-path`. Two servers on one file aren't
 supported: if they start together, one can fail with `database is locked`, and
 if both start, a table one of them deletes shows up in the other as an internal
@@ -539,6 +553,9 @@ version that adds it, and a later pre-release of that version never adds one.
 Wrappers compare only `X.Y.Z`, so a flag that arrived in `rc.2` would crash
 them on `rc.1`.
 
+- **Dynoxide 1.9.0**: `--strict-timing`, an option a wrapper can pass through.
+  The contract number stays at 2, since a wrapper that doesn't offer it sees
+  no change.
 - **Launcher contract 2** (Dynoxide 1.8.0): exit status `4` for a taken
   `--port`, and a fixed port as an option for dev setups. With `--mcp`, the
   ready line waits for the MCP listener too, and `--mcp-port` can't be the

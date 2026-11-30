@@ -38,6 +38,7 @@ async function launch(options, seam = {}) {
   const args = ["serve", "--port", String(port), "--ready-json", "--exit-with-parent"];
   if (options.dbPath != null) args.push(`--db-path=${options.dbPath}`);
   if (options.schema != null) args.push(`--schema=${options.schema}`);
+  if (options.strictTiming) args.push("--strict-timing");
 
   const [cmd, ...prefix] = [...command, found.path];
   let child;

@@ -61,6 +61,7 @@ The options are all optional:
 |---|---|
 | `dbPath` | A database file that survives a restart. Give each server its own file. Without it, the database lives in memory. |
 | `schema` | A schema file whose tables exist before the server is ready. |
+| `strictTiming` | `true` makes tables and indexes pass through DynamoDB's `CREATING`, `UPDATING` and `DELETING` states, so code that uses a table before it's ready fails as it would against DynamoDB. A state ends when the table has been described, which an SDK waiter such as `waitUntilTableExists` does. Off by default: a new table is ready at once. Tables from `schema` are ready either way. Needs Dynoxide 1.9.0 or later. See [Strict timing](https://github.com/nubo-db/dynoxide/blob/main/docs/differences-from-dynamodb.md#strict-timing). |
 | `binary` | A Dynoxide binary to use instead of the one npm installed, 1.7.0 or later. `DYNOXIDE_BINARY` does the same. |
 | `port` | The port to listen on. Defaults to 0, which has the operating system pick a free one. A fixed port suits a dev setup where something needs the endpoint in advance, such as a second app or an `.env` file. Keep tests on the default, so parallel runs never collide. |
 | `readyTimeoutMs` | How long to wait for the server to be ready. Defaults to 10000. Raise it for a large `dbPath` file an older Dynoxide wrote, since the first open upgrades it, or if another process may hold the file, since the open waits up to 30 seconds for it. |

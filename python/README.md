@@ -33,6 +33,7 @@ with dynoxide.start() as server:
 dynoxide.start(
     db_path="data/dev.db",       # keep the data in a file between runs (default: in memory)
     schema="tests/schema.json",  # create tables at startup
+    strict_timing=True,          # tables and indexes take time to be ready (see below)
     port=8000,                   # a fixed port, for a dev setup (default: any free port)
     ready_timeout=10.0,          # seconds to wait before giving up
     binary="/path/to/dynoxide",  # a different binary (see below)
@@ -42,6 +43,8 @@ dynoxide.start(
 ```
 
 Keep test suites on port 0, the default. If a fixed port is taken, `start()` raises `PortInUseError`, which has the port in `.port`.
+
+`strict_timing=True` makes tables and indexes pass through DynamoDB's `CREATING`, `UPDATING` and `DELETING` states, so code that uses a table before it's ready fails as it would against DynamoDB. A state ends when the table has been described, which a boto3 waiter such as `client.get_waiter("table_exists")` does. It's off by default, so a new table is ready at once, and tables from `schema` are ready either way. It needs Dynoxide 1.9.0 or later. The pytest fixture has no setting for it: set `DYNOXIDE_STRICT_TIMING=1` in the environment, which the server reads. [Strict timing](https://github.com/nubo-db/dynoxide/blob/main/docs/differences-from-dynamodb.md#strict-timing) has the details.
 
 If it can't start, `start()` raises `DynoxideError`. Its `code` says why (`BINARY_MISSING`, `UNSUPPORTED_PLATFORM`, `TOO_OLD`, `VERSION_CHECK_FAILED`, `SPAWN_FAILED`, `EXITED`, `PORT_IN_USE`, `BAD_READY_LINE`, `PORT_ZERO` or `TIMEOUT`), and the message ends with the server's last lines of stderr.
 

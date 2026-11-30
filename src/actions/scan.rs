@@ -706,6 +706,31 @@ async fn execute_by_name<S: StorageBackend>(
             .map_err(super::query::bare_start_key_mismatch)?;
     }
 
+    // A parallel scan of a table resumes only from a key of its own segment.
+    // Dynoxide took a key from another segment and returned that segment's
+    // items from the key's place in hash order (captured with two segments on
+    // DynamoDB in eu-west-2, 2026-11-29). Which segment a key belongs to is
+    // Dynoxide's own split, so this agrees with the keys Dynoxide hands out,
+    // not with the split DynamoDB would make of the same table. An index scan
+    // is left as it was: nothing was captured for one.
+    if let (Some(esk), Some(segment), Some(total), None) = (
+        exclusive_start_key.as_ref(),
+        request.segment,
+        request.total_segments,
+        request.index_name.as_ref(),
+    ) && let Some(partition_key) = esk.get(&table_key_schema.partition_key)
+        && !crate::storage::hash_in_segment(
+            &crate::storage::compute_hash_prefix(partition_key),
+            segment,
+            total,
+        )
+    {
+        return Err(DynoxideError::ValidationException(format!(
+            "The provided starting key is invalid: Invalid ExclusiveStartKey. Please use \
+             ExclusiveStartKey with correct Segment. TotalSegments: {total} Segment: {segment}"
+        )));
+    }
+
     // Extract ExclusiveStartKey pk/sk using effective key names
     let (start_pk, start_sk) = if let Some(ref esk) = exclusive_start_key {
         let key_string = |attrs: &[String]| {

@@ -65,26 +65,23 @@ pub async fn execute<S: StorageBackend>(
         )));
     }
 
-    let tables = storage.list_stream_enabled_tables().await?;
-
-    let mut summaries: Vec<StreamSummary> = tables
-        .into_iter()
-        .filter(|meta| {
-            if let Some(ref filter_table) = request.table_name {
-                &meta.table_name == filter_table
-            } else {
-                true
-            }
-        })
-        .map(|meta| {
-            let label = meta.stream_label.unwrap_or_default();
-            StreamSummary {
-                stream_arn: streams::stream_arn(&meta.table_name, &label),
-                table_name: meta.table_name,
-                stream_label: label,
-            }
-        })
-        .collect();
+    // Every stream of every table, a table's disabled streams beside the one
+    // it has enabled (eu-west-2, 29 November 2026, for one table's two), in
+    // table order and, within a table, oldest first.
+    let tables = match request.table_name {
+        Some(ref table_name) => vec![table_name.clone()],
+        None => storage.tables_with_streams().await?,
+    };
+    let mut summaries: Vec<StreamSummary> = Vec::new();
+    for table_name in tables {
+        for stream in storage.table_streams(&table_name).await? {
+            summaries.push(StreamSummary {
+                stream_arn: streams::stream_arn(&table_name, &stream.label),
+                table_name: table_name.clone(),
+                stream_label: stream.label,
+            });
+        }
+    }
 
     // Apply ExclusiveStartStreamArn pagination
     if let Some(ref start_arn) = request.exclusive_start_stream_arn

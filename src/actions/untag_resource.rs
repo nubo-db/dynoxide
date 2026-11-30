@@ -40,6 +40,23 @@ pub async fn execute<S: StorageBackend>(
         ));
     }
 
+    // A stream's ARN removes the stream's own tags and leaves its table's
+    // (eu-west-2, 29 November 2026). An ARN whose label none of the table's
+    // streams has was not captured for this operation. It is refused in the
+    // words this operation already has for a table that doesn't exist, since
+    // TagResource and ListTagsOfResource refuse such an ARN too.
+    if let Some((_, label)) = crate::streams::parse_stream_arn(arn) {
+        if !storage
+            .remove_stream_tags(table_name, label, &request.tag_keys)
+            .await?
+        {
+            return Err(DynoxideError::ResourceNotFoundException(
+                "Requested resource not found".to_string(),
+            ));
+        }
+        return Ok(UntagResourceResponse {});
+    }
+
     storage.remove_tags(table_name, &request.tag_keys).await?;
 
     Ok(UntagResourceResponse {})

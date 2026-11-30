@@ -51,6 +51,43 @@ pub(crate) fn same_stream(arn: &str, other: &str) -> bool {
     }
 }
 
+/// The table name and stream label a stream ARN names, or `None` when the
+/// ARN has no `:table/<name>/stream/<label>` in it. The region and account
+/// are not read.
+pub(crate) fn parse_stream_arn(arn: &str) -> Option<(&str, &str)> {
+    let (_, resource) = arn.split_once(":table/")?;
+    let (table_name, label) = resource.split_once("/stream/")?;
+    (!table_name.is_empty()).then_some((table_name, label))
+}
+
+/// The moment a stream label was made, in microseconds since the epoch, or
+/// `None` for a label not in the `<secs>.<nanos>` shape
+/// [`generate_stream_label`] gives one.
+#[cfg(any(feature = "native-sqlite", feature = "_has-encryption"))]
+pub(crate) fn label_micros(label: &str) -> Option<i64> {
+    let (secs, nanos) = label.split_once('.')?;
+    let secs: i64 = secs.parse().ok()?;
+    let nanos: i64 = nanos.parse().ok()?;
+    if secs < 0 || !(0..1_000_000_000).contains(&nanos) {
+        return None;
+    }
+    secs.checked_mul(1_000_000)?.checked_add(nanos / 1000)
+}
+
+/// The label after `label`: the same moment, one nanosecond on. A table that
+/// already has a stream with the label the clock gives takes the next one, so
+/// each of its streams keeps an ARN of its own.
+pub(crate) fn next_stream_label(label: &str) -> String {
+    let parsed = label
+        .split_once('.')
+        .and_then(|(secs, nanos)| Some((secs.parse::<u64>().ok()?, nanos.parse::<u64>().ok()?)));
+    match parsed {
+        Some((secs, nanos)) if nanos + 1 < 1_000_000_000 => format!("{secs}.{:09}", nanos + 1),
+        Some((secs, _)) => format!("{}.{:09}", secs + 1, 0),
+        None => format!("{label}.1"),
+    }
+}
+
 /// The KMS key ARN reported for a table's stored key.
 ///
 /// A bare key id, which is what a table stores for the key generated when

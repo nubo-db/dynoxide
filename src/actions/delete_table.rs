@@ -145,6 +145,11 @@ pub async fn execute<S: StorageBackend>(
             }
         }
         storage.drop_data_table(current.data_table()).await?;
+        // A table's streams go with it, the disabled ones too, so a table
+        // created again under the name starts with none.
+        if storage.supports_streams() {
+            storage.delete_table_streams(&request.table_name).await?;
+        }
         storage.delete_table_metadata(&request.table_name).await?;
         Ok((current, vector_phases))
     })

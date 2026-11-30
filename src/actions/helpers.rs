@@ -1623,6 +1623,14 @@ pub fn validate_attributes_to_get_no_duplicates(attrs: &[String]) -> Result<()> 
     Ok(())
 }
 
+/// DynamoDB's answer to a tag operation on a stream ARN that names a real
+/// table and no stream of it (eu-west-2, 29 November 2026).
+pub(crate) fn stream_arn_not_found(arn: &str) -> DynoxideError {
+    DynoxideError::ResourceNotFoundException(format!(
+        "Requested resource not found: ResourceArn: {arn} not found"
+    ))
+}
+
 /// Parse a table name from a DynamoDB ARN.
 ///
 /// Expects format: `arn:aws:dynamodb:<region>:<account>:table/<TableName>`

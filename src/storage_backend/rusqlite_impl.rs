@@ -20,7 +20,7 @@
 use crate::errors::DynoxideError;
 use crate::storage::{
     CreateTableMetadata, DatabaseInfo, QueryParams, ScanParams, Storage, StreamRecord,
-    TableMetadata, TableStats,
+    TableMetadata, TableStats, TableStream,
 };
 use crate::storage_backend::{
     BackendError, BaseItemRow, Clock, DataTable, GsiItemRow, IndexTable, StorageBackend, error,
@@ -692,6 +692,48 @@ impl StorageBackend for Storage {
 
     async fn list_stream_enabled_tables(&self) -> Result<Vec<TableMetadata>, BackendError> {
         Storage::list_stream_enabled_tables(self).map_err(|e| self.backend_error(e))
+    }
+
+    async fn table_streams(&self, table_name: &str) -> Result<Vec<TableStream>, BackendError> {
+        Storage::table_streams(self, table_name).map_err(dyno_to_backend)
+    }
+
+    async fn tables_with_streams(&self) -> Result<Vec<String>, BackendError> {
+        Storage::tables_with_streams(self).map_err(dyno_to_backend)
+    }
+
+    async fn get_stream_records_between(
+        &self,
+        table_name: &str,
+        shard_id: &str,
+        after_sequence: i64,
+        up_to: Option<i64>,
+        limit: usize,
+    ) -> Result<Vec<(StreamRecord, Option<String>)>, BackendError> {
+        Storage::stream_records_between(self, table_name, shard_id, after_sequence, up_to, limit)
+            .map_err(dyno_to_backend)
+    }
+
+    async fn set_stream_tags(
+        &self,
+        table_name: &str,
+        label: &str,
+        new_tags: &[Tag],
+    ) -> Result<bool, BackendError> {
+        Storage::set_stream_tags(self, table_name, label, new_tags).map_err(dyno_to_backend)
+    }
+
+    async fn remove_stream_tags(
+        &self,
+        table_name: &str,
+        label: &str,
+        keys: &[String],
+    ) -> Result<bool, BackendError> {
+        Storage::remove_stream_tags(self, table_name, label, keys).map_err(dyno_to_backend)
+    }
+
+    async fn delete_table_streams(&self, table_name: &str) -> Result<(), BackendError> {
+        Storage::delete_table_streams(self, table_name).map_err(dyno_to_backend)
     }
 
     async fn update_ttl_config(

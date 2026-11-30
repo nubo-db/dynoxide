@@ -48,7 +48,7 @@ mod trait_compile;
 
 use crate::storage::{
     CreateTableMetadata, DatabaseInfo, QueryParams, ScanParams, StreamRecord, TableMetadata,
-    TableStats,
+    TableStats, TableStream,
 };
 use crate::types::Tag;
 
@@ -896,6 +896,47 @@ pub trait StorageBackend: private::Sealed {
     ) -> Result<Vec<(StreamRecord, Option<String>)>, BackendError>;
 
     async fn list_stream_enabled_tables(&self) -> Result<Vec<TableMetadata>, BackendError>;
+
+    /// Every stream a table has had, oldest first: those that were disabled,
+    /// then the one it has enabled, if any. A table that doesn't exist has
+    /// none.
+    async fn table_streams(&self, table_name: &str) -> Result<Vec<TableStream>, BackendError>;
+
+    /// The tables that have, or have had, a stream, in name order.
+    async fn tables_with_streams(&self) -> Result<Vec<String>, BackendError>;
+
+    /// As `get_stream_records_with_event_ids`, stopping at `up_to`, the last
+    /// sequence number of a stream that has ended, when one is given.
+    #[doc(hidden)]
+    async fn get_stream_records_between(
+        &self,
+        table_name: &str,
+        shard_id: &str,
+        after_sequence: i64,
+        up_to: Option<i64>,
+        limit: usize,
+    ) -> Result<Vec<(StreamRecord, Option<String>)>, BackendError>;
+
+    /// Set (merge) tags on one stream of a table. `false`, with nothing
+    /// changed, when the table has no stream with that label.
+    async fn set_stream_tags(
+        &self,
+        table_name: &str,
+        label: &str,
+        new_tags: &[Tag],
+    ) -> Result<bool, BackendError>;
+
+    /// Remove tags by key from one stream of a table. `false`, with nothing
+    /// changed, when the table has no stream with that label.
+    async fn remove_stream_tags(
+        &self,
+        table_name: &str,
+        label: &str,
+        keys: &[String],
+    ) -> Result<bool, BackendError>;
+
+    /// Forget every stream of a table that is being deleted.
+    async fn delete_table_streams(&self, table_name: &str) -> Result<(), BackendError>;
 
     // -----------------------------------------------------------------------
     // TTL operations

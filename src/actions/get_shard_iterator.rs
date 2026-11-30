@@ -22,19 +22,42 @@ pub struct GetShardIteratorResponse {
 
 /// Shard iterator is a base64-encoded JSON of `{table_name, shard_id, position}`,
 /// where `shard_id` is the stored form from `streams::shard_id`, not the
-/// `ShardId` DescribeStream returns.
+/// `ShardId` DescribeStream returns, with the label of the stream it reads
+/// as `stream_label`.
+///
+/// An iterator from a release before a table kept its disabled streams has
+/// no label. It reads every record its table name holds, as it did then.
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct ShardIteratorData {
     table_name: String,
     shard_id: String,
     position: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    stream_label: Option<String>,
 }
 
+/// An iterator that names no stream, the form releases before 1.9.0 issued.
+/// GetShardIterator now issues one that names the stream it reads.
 pub fn encode_shard_iterator(table_name: &str, shard_id: &str, position: i64) -> String {
+    encode(table_name, shard_id, position, None)
+}
+
+/// An iterator over one stream of a table, the one with `stream_label`.
+pub(crate) fn encode_stream_iterator(
+    table_name: &str,
+    shard_id: &str,
+    position: i64,
+    stream_label: &str,
+) -> String {
+    encode(table_name, shard_id, position, Some(stream_label))
+}
+
+fn encode(table_name: &str, shard_id: &str, position: i64, stream_label: Option<&str>) -> String {
     let data = ShardIteratorData {
         table_name: table_name.to_string(),
         shard_id: shard_id.to_string(),
         position,
+        stream_label: stream_label.map(str::to_string),
     };
     let json = serde_json::to_string(&data).unwrap_or_default();
     use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -42,10 +65,29 @@ pub fn encode_shard_iterator(table_name: &str, shard_id: &str, position: i64) ->
 }
 
 pub fn decode_shard_iterator(iterator: &str) -> Option<(String, String, i64)> {
+    let data = decode_stream_iterator(iterator)?;
+    Some((data.table_name, data.shard_id, data.position))
+}
+
+/// What an iterator holds, the label of its stream included.
+pub(crate) struct StreamIterator {
+    pub(crate) table_name: String,
+    pub(crate) shard_id: String,
+    pub(crate) position: i64,
+    /// `None` on an iterator a release before 1.9.0 issued.
+    pub(crate) stream_label: Option<String>,
+}
+
+pub(crate) fn decode_stream_iterator(iterator: &str) -> Option<StreamIterator> {
     use base64::{Engine as _, engine::general_purpose::STANDARD};
     let bytes = STANDARD.decode(iterator).ok()?;
     let data: ShardIteratorData = serde_json::from_slice(&bytes).ok()?;
-    Some((data.table_name, data.shard_id, data.position))
+    Some(StreamIterator {
+        table_name: data.table_name,
+        shard_id: data.shard_id,
+        position: data.position,
+        stream_label: data.stream_label,
+    })
 }
 
 pub async fn execute<S: StorageBackend>(
@@ -59,23 +101,25 @@ pub async fn execute<S: StorageBackend>(
     // A stream ARN that names no stream is answered in DynamoDB's words for
     // one whose table does not exist, which do not repeat the ARN as
     // DescribeStream's do (eu-west-2, 29 November 2026). An ARN with no
-    // table in it, and one for a table that has no stream, were not captured
-    // and get the same answer, as they did before.
+    // stream in it, one for a table that has never had a stream and one
+    // whose label none of the table's streams has were not captured, and get
+    // the same answer by extension.
     let not_found = || {
         DynoxideError::ResourceNotFoundException(
             "Requested resource not found: Stream does not exist".to_string(),
         )
     };
-    let table_name = parse_table_name_from_arn(&request.stream_arn).ok_or_else(not_found)?;
+    let (table_name, label) =
+        crate::streams::parse_stream_arn(&request.stream_arn).ok_or_else(not_found)?;
 
-    let meta = storage
-        .get_table_metadata(&table_name)
+    // The stream the ARN names. One that was disabled still hands out
+    // iterators, over the records it holds (eu-west-2, 29 November 2026).
+    let stream = storage
+        .table_streams(table_name)
         .await?
+        .into_iter()
+        .find(|stream| stream.label == label)
         .ok_or_else(not_found)?;
-
-    if !meta.stream_enabled {
-        return Err(not_found());
-    }
 
     let kind = request.shard_iterator_type.as_str();
     if matches!(kind, "TRIM_HORIZON" | "LATEST") && request.sequence_number.is_some() {
@@ -104,38 +148,40 @@ pub async fn execute<S: StorageBackend>(
     // A ShardId the stream doesn't answer to is refused as DynamoDB refuses it
     // (eu-west-2, 26 November 2026). Records an import wrote before 1.5.0, in
     // the form `shardId-{table}-000000`, are still reachable by that ID.
-    let shard_id = match crate::streams::requested_shard_id(
-        &table_name,
-        meta.stream_label.as_deref(),
-        &request.shard_id,
-    ) {
-        Some(stored) => stored,
-        None => {
-            let (first, _) = storage
-                .get_shard_sequence_range(&table_name, &request.shard_id)
-                .await?;
-            if first.is_none() {
-                return Err(DynoxideError::ResourceNotFoundException(
-                    "Requested resource not found: Shard does not exist".to_string(),
-                ));
+    let shard_id =
+        match crate::streams::requested_shard_id(table_name, Some(label), &request.shard_id) {
+            Some(stored) => stored,
+            None => {
+                let (first, _) = storage
+                    .get_shard_sequence_range(table_name, &request.shard_id)
+                    .await?;
+                if first.is_none() {
+                    return Err(DynoxideError::ResourceNotFoundException(
+                        "Requested resource not found: Shard does not exist".to_string(),
+                    ));
+                }
+                request.shard_id.clone()
             }
-            request.shard_id.clone()
-        }
-    };
+        };
 
-    let position = match requested_position {
-        Some(position) => position,
-        None => {
+    let position = match (requested_position, stream.ending_sequence_number) {
+        (Some(position), _) => position,
+        // LATEST on a stream that has ended: its end, after which it holds
+        // nothing.
+        (None, Some(end)) => end,
+        (None, None) => {
             // LATEST: position at the shard's last record, so only later ones
             // return.
             let (_, last) = storage
-                .get_shard_sequence_range(&table_name, &shard_id)
+                .get_shard_sequence_range(table_name, &shard_id)
                 .await?;
             last.and_then(|seq| seq.parse().ok()).unwrap_or(0)
         }
     };
 
-    let iterator = encode_shard_iterator(&table_name, &shard_id, position);
+    // GetRecords holds the iterator to its stream's range of sequence
+    // numbers, so a position before the stream's start reads from its start.
+    let iterator = encode_stream_iterator(table_name, &shard_id, position, label);
 
     Ok(GetShardIteratorResponse {
         shard_iterator: Some(iterator),
@@ -167,13 +213,4 @@ fn requested_sequence_number(request: &GetShardIteratorRequest) -> Result<i64> {
     crate::streams::parse_sequence_number(value).ok_or_else(|| {
         DynoxideError::ValidationException("Invalid SequenceNumber for the shard".to_string())
     })
-}
-
-fn parse_table_name_from_arn(arn: &str) -> Option<String> {
-    let parts: Vec<&str> = arn.split('/').collect();
-    if parts.len() >= 2 {
-        Some(parts[1].to_string())
-    } else {
-        None
-    }
 }

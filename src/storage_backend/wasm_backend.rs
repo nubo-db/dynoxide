@@ -35,7 +35,7 @@ use wasm_bindgen::prelude::*;
 
 use crate::storage::{
     CreateTableMetadata, DatabaseInfo, QueryParams, ScanParams, StreamRecord, TableMetadata,
-    TableStats,
+    TableStats, TableStream,
 };
 use crate::storage_backend::sql_builders::{self, SqlParam};
 use crate::storage_backend::{
@@ -1459,6 +1459,47 @@ impl StorageBackend for WasmBridgeBackend {
     }
 
     async fn list_stream_enabled_tables(&self) -> Result<Vec<TableMetadata>, BackendError> {
+        Err(unsupported("streams"))
+    }
+
+    async fn table_streams(&self, _table_name: &str) -> Result<Vec<TableStream>, BackendError> {
+        Err(unsupported("streams"))
+    }
+
+    async fn tables_with_streams(&self) -> Result<Vec<String>, BackendError> {
+        Err(unsupported("streams"))
+    }
+
+    async fn get_stream_records_between(
+        &self,
+        _table_name: &str,
+        _shard_id: &str,
+        _after_sequence: i64,
+        _up_to: Option<i64>,
+        _limit: usize,
+    ) -> Result<Vec<(StreamRecord, Option<String>)>, BackendError> {
+        Err(unsupported("streams"))
+    }
+
+    async fn set_stream_tags(
+        &self,
+        _table_name: &str,
+        _label: &str,
+        _new_tags: &[Tag],
+    ) -> Result<bool, BackendError> {
+        Err(unsupported("streams"))
+    }
+
+    async fn remove_stream_tags(
+        &self,
+        _table_name: &str,
+        _label: &str,
+        _keys: &[String],
+    ) -> Result<bool, BackendError> {
+        Err(unsupported("streams"))
+    }
+
+    async fn delete_table_streams(&self, _table_name: &str) -> Result<(), BackendError> {
         Err(unsupported("streams"))
     }
 

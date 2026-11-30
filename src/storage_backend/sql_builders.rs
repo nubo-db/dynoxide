@@ -330,6 +330,271 @@ pub const ADD_STREAM_EVENT_ID_COLUMN: &str = "ALTER TABLE _stream_records ADD CO
 pub const BACKFILL_STREAM_EVENT_IDS: &str =
     "UPDATE _stream_records SET event_id = sequence_number WHERE event_id IS NULL";
 
+// --- Stream descriptions -------------------------------------------------
+
+/// The table that describes each stream a table has had: one row to a
+/// stream, enabled or disabled.
+///
+/// `_tables` still says which stream, if any, is enabled, in the three
+/// stream columns it has always had, so a build that knows nothing of this
+/// table reads and writes a file that has it. A row here adds what those
+/// columns can't hold: the streams a table had before its latest one, the
+/// range of sequence numbers each stream covers, and a stream's own tags.
+///
+/// The name has `::` in it, which no DynamoDB table name can, so it never
+/// meets a table a caller created.
+pub const STREAMS_TABLE: &str = "_dynoxide::streams";
+
+/// Create [`STREAMS_TABLE`] where it is missing. A native open runs this
+/// beside [`INIT_SCHEMA`], so a database from a release without the table
+/// gains it with no migration step.
+///
+/// `table_id` is the id of the table the stream belongs to, or the empty
+/// string for a table without one, so a table created again under the same
+/// name never picks up the rows of the one before it.
+pub const CREATE_STREAMS_TABLE: &str = "CREATE TABLE IF NOT EXISTS \"_dynoxide::streams\" (
+                id INTEGER PRIMARY KEY,
+                table_name TEXT NOT NULL,
+                table_id TEXT NOT NULL,
+                label TEXT NOT NULL,
+                view_type TEXT NOT NULL,
+                starting_sequence_number INTEGER NOT NULL,
+                ending_sequence_number INTEGER,
+                tags TEXT,
+                UNIQUE (table_name, table_id, label)
+            );";
+
+/// What `_tables` says of one table's stream: whether one is enabled, its
+/// view type and label, and the table's id (the empty string when it has
+/// none). Read afresh by every stream operation, since another process can
+/// enable or disable a stream.
+pub fn table_stream_state(table_name: &str) -> (String, Vec<SqlParam<'_>>) {
+    (
+        "SELECT stream_enabled, stream_view_type, stream_label, COALESCE(table_id, '') \
+         FROM _tables WHERE table_name = ?1"
+            .to_string(),
+        vec![SqlParam::text(table_name)],
+    )
+}
+
+/// The tables that have, or have had, a stream, in name order.
+pub const TABLES_WITH_STREAMS: &str = "SELECT table_name FROM _tables \
+     WHERE stream_enabled = 1 OR stream_label IS NOT NULL ORDER BY table_name";
+
+/// The stored rows for one table's streams, oldest first.
+pub fn stored_streams<'a>(table_name: &'a str, table_id: &'a str) -> (String, Vec<SqlParam<'a>>) {
+    (
+        "SELECT label, view_type, starting_sequence_number, ending_sequence_number, tags \
+         FROM \"_dynoxide::streams\" WHERE table_name = ?1 AND table_id = ?2 \
+         ORDER BY starting_sequence_number, id"
+            .to_string(),
+        vec![SqlParam::text(table_name), SqlParam::text(table_id)],
+    )
+}
+
+/// Delete the stream rows a table of this name left behind: every row under
+/// the name whose table id is not the id of the table `_tables` lists now.
+/// With no such table, that is every row under the name.
+pub fn delete_streams_of_earlier_tables(table_name: &str) -> (String, Vec<SqlParam<'_>>) {
+    (
+        "DELETE FROM \"_dynoxide::streams\" WHERE table_name = ?1 AND table_id IS NOT \
+         (SELECT COALESCE(table_id, '') FROM _tables WHERE table_name = ?1)"
+            .to_string(),
+        vec![SqlParam::text(table_name)],
+    )
+}
+
+/// Delete every stream row under a table name.
+pub fn delete_table_streams(table_name: &str) -> (String, Vec<SqlParam<'_>>) {
+    (
+        "DELETE FROM \"_dynoxide::streams\" WHERE table_name = ?1".to_string(),
+        vec![SqlParam::text(table_name)],
+    )
+}
+
+/// Insert the row for one stream.
+pub fn insert_stream<'a>(
+    table_name: &'a str,
+    table_id: &'a str,
+    label: &'a str,
+    view_type: &'a str,
+    starting_sequence_number: i64,
+    ending_sequence_number: Option<i64>,
+) -> (String, Vec<SqlParam<'a>>) {
+    (
+        "INSERT INTO \"_dynoxide::streams\" (table_name, table_id, label, view_type, \
+         starting_sequence_number, ending_sequence_number) VALUES (?1, ?2, ?3, ?4, ?5, ?6)"
+            .to_string(),
+        vec![
+            SqlParam::text(table_name),
+            SqlParam::text(table_id),
+            SqlParam::text(label),
+            SqlParam::text(view_type),
+            SqlParam::Integer(starting_sequence_number),
+            ending_sequence_number.map_or(SqlParam::Null, SqlParam::Integer),
+        ],
+    )
+}
+
+/// Set where a stream ends: a sequence number to close it, `None` to open
+/// it again.
+pub fn set_stream_end<'a>(
+    table_name: &'a str,
+    table_id: &'a str,
+    label: &'a str,
+    ending_sequence_number: Option<i64>,
+) -> (String, Vec<SqlParam<'a>>) {
+    (
+        "UPDATE \"_dynoxide::streams\" SET ending_sequence_number = ?4 \
+         WHERE table_name = ?1 AND table_id = ?2 AND label = ?3"
+            .to_string(),
+        vec![
+            SqlParam::text(table_name),
+            SqlParam::text(table_id),
+            SqlParam::text(label),
+            ending_sequence_number.map_or(SqlParam::Null, SqlParam::Integer),
+        ],
+    )
+}
+
+/// Set a stream's view type.
+pub fn set_stream_view_type<'a>(
+    table_name: &'a str,
+    table_id: &'a str,
+    label: &'a str,
+    view_type: &'a str,
+) -> (String, Vec<SqlParam<'a>>) {
+    (
+        "UPDATE \"_dynoxide::streams\" SET view_type = ?4 \
+         WHERE table_name = ?1 AND table_id = ?2 AND label = ?3"
+            .to_string(),
+        vec![
+            SqlParam::text(table_name),
+            SqlParam::text(table_id),
+            SqlParam::text(label),
+            SqlParam::text(view_type),
+        ],
+    )
+}
+
+/// Set a stream's tags, as JSON, or clear them with `None`.
+pub fn set_stream_tags<'a>(
+    table_name: &'a str,
+    table_id: &'a str,
+    label: &'a str,
+    tags: Option<&'a str>,
+) -> (String, Vec<SqlParam<'a>>) {
+    (
+        "UPDATE \"_dynoxide::streams\" SET tags = ?4 \
+         WHERE table_name = ?1 AND table_id = ?2 AND label = ?3"
+            .to_string(),
+        vec![
+            SqlParam::text(table_name),
+            SqlParam::text(table_id),
+            SqlParam::text(label),
+            SqlParam::opt_text(tags),
+        ],
+    )
+}
+
+/// Switch a table's stream on in `_tables`, under a view type and label.
+pub fn enable_table_stream<'a>(
+    table_name: &'a str,
+    view_type: &'a str,
+    label: &'a str,
+) -> (String, Vec<SqlParam<'a>>) {
+    (
+        "UPDATE _tables SET stream_enabled = 1, stream_view_type = ?1, stream_label = ?2 \
+         WHERE table_name = ?3"
+            .to_string(),
+        vec![
+            SqlParam::text(view_type),
+            SqlParam::text(label),
+            SqlParam::text(table_name),
+        ],
+    )
+}
+
+/// Switch a table's stream off in `_tables`. The view type and label stay,
+/// as the table's latest stream.
+pub fn disable_table_stream(table_name: &str) -> (String, Vec<SqlParam<'_>>) {
+    (
+        "UPDATE _tables SET stream_enabled = 0 WHERE table_name = ?1".to_string(),
+        vec![SqlParam::text(table_name)],
+    )
+}
+
+/// The lowest and the highest sequence number among a table's stream
+/// records, each `NULL` when it has none. Compared as numbers: as text, "10"
+/// sorts before "9".
+pub fn stream_record_bounds(table_name: &str) -> (String, Vec<SqlParam<'_>>) {
+    (
+        "SELECT MIN(CAST(sequence_number AS INTEGER)), MAX(CAST(sequence_number AS INTEGER)) \
+         FROM _stream_records WHERE table_name = ?1"
+            .to_string(),
+        vec![SqlParam::text(table_name)],
+    )
+}
+
+/// One past the highest sequence number a table name has used: by a stream
+/// record, or as the start or end of one of its streams. A record written
+/// next then falls after the start of the stream it is written to, and a
+/// stream enabled next starts after the end of the one before it.
+pub fn next_stream_sequence_number(table_name: &str) -> (String, Vec<SqlParam<'_>>) {
+    (
+        "SELECT MAX(\
+         COALESCE((SELECT MAX(CAST(sequence_number AS INTEGER)) FROM _stream_records \
+         WHERE table_name = ?1), 0), \
+         COALESCE((SELECT MAX(COALESCE(ending_sequence_number, starting_sequence_number)) \
+         FROM \"_dynoxide::streams\" WHERE table_name = ?1), 0)) + 1"
+            .to_string(),
+        vec![SqlParam::text(table_name)],
+    )
+}
+
+/// The records of one shard after a sequence number, and up to and including
+/// `up_to` when a stream has ended there, oldest first.
+pub fn stream_records<'a>(
+    table_name: &'a str,
+    shard_id: &'a str,
+    after_sequence: i64,
+    up_to: Option<i64>,
+    limit: usize,
+) -> (String, Vec<SqlParam<'a>>) {
+    let mut params = vec![
+        SqlParam::text(table_name),
+        SqlParam::text(shard_id),
+        SqlParam::Integer(after_sequence),
+        SqlParam::Integer(limit as i64),
+    ];
+    let bound = match up_to {
+        Some(up_to) => {
+            params.push(SqlParam::Integer(up_to));
+            " AND CAST(sequence_number AS INTEGER) <= ?5"
+        }
+        None => "",
+    };
+    (
+        format!(
+            "SELECT event_name, keys_json, new_image, old_image, sequence_number, created_at, \
+             user_identity, event_id FROM _stream_records \
+             WHERE table_name = ?1 AND shard_id = ?2 \
+             AND CAST(sequence_number AS INTEGER) > ?3{bound} \
+             ORDER BY CAST(sequence_number AS INTEGER) ASC LIMIT ?4"
+        ),
+        params,
+    )
+}
+
+/// Begin a group of statements that take effect together or not at all,
+/// whether or not a transaction is already open around them.
+pub const STREAM_CHANGE_BEGIN: &str = "SAVEPOINT dynoxide_stream_change";
+/// Keep what the group did.
+pub const STREAM_CHANGE_KEEP: &str = "RELEASE dynoxide_stream_change";
+/// Undo what the group did.
+pub const STREAM_CHANGE_UNDO: &str =
+    "ROLLBACK TO dynoxide_stream_change; RELEASE dynoxide_stream_change";
+
 // --- Transaction control (constant SQL) ---------------------------------
 
 /// Begin an immediate write transaction.

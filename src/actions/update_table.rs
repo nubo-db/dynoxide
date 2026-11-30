@@ -455,6 +455,18 @@ pub async fn execute<S: StorageBackend>(
         .into());
     }
 
+    // Whether the table has a stream enabled, read from the store rather
+    // than from the table's cached description, which doesn't see a stream
+    // another process enabled or disabled.
+    let stream_enabled = match request.stream_specification {
+        Some(_) => storage
+            .table_streams(&request.table_name)
+            .await?
+            .iter()
+            .any(|stream| stream.enabled),
+        None => meta.stream_enabled,
+    };
+
     // Enabling a stream that is already enabled is refused whatever the view
     // type, and the stream is left as it was (eu-west-2, 26 November 2026).
     // Without this the table got a new label, and with it a new stream ARN and
@@ -463,12 +475,9 @@ pub async fn execute<S: StorageBackend>(
         .stream_specification
         .as_ref()
         .is_some_and(|spec| spec.stream_enabled)
-        && meta.stream_enabled
+        && stream_enabled
     {
-        return Err(DynoxideError::ValidationException(format!(
-            "Table already has an enabled stream: TableName: {}",
-            request.table_name
-        )));
+        return Err(stream_already_enabled(&request.table_name));
     }
 
     // Disabling a stream on a table that has none enabled is refused too,
@@ -480,12 +489,9 @@ pub async fn execute<S: StorageBackend>(
         .stream_specification
         .as_ref()
         .is_some_and(|spec| !spec.stream_enabled)
-        && !meta.stream_enabled
+        && !stream_enabled
     {
-        return Err(DynoxideError::ValidationException(format!(
-            "Table has no stream to disable: TableName: {}",
-            request.table_name
-        )));
+        return Err(no_stream_to_disable(&request.table_name));
     }
 
     // Parse existing GSI definitions
@@ -1105,16 +1111,37 @@ pub async fn execute<S: StorageBackend>(
 
         // Handle stream specification changes
         if let Some(ref spec) = request.stream_specification {
+            // The table's streams as they are now that this request holds
+            // the write lock. The checks above read the table before it did,
+            // and another process may have enabled or disabled a stream
+            // since, so they are made again here, where nothing can change
+            // before the write.
+            let existing = storage.table_streams(&request.table_name).await?;
+            let enabled = existing.iter().any(|stream| stream.enabled);
             if spec.stream_enabled {
+                if enabled {
+                    return Err(stream_already_enabled(&request.table_name));
+                }
                 let view_type = spec
                     .stream_view_type
                     .as_deref()
                     .unwrap_or("NEW_AND_OLD_IMAGES");
-                let label = streams::generate_stream_label(storage.clock());
+                // Enabling a stream again makes a new one, with an ARN of
+                // its own, beside the one that was disabled (eu-west-2,
+                // 29 November 2026). The label comes from the clock, so one
+                // enabled in the instant the last was created takes the next
+                // label rather than that stream's.
+                let mut label = streams::generate_stream_label(storage.clock());
+                while existing.iter().any(|stream| stream.label == label) {
+                    label = streams::next_stream_label(&label);
+                }
                 storage
                     .enable_stream(&request.table_name, view_type, &label)
                     .await?;
             } else {
+                if !enabled {
+                    return Err(no_stream_to_disable(&request.table_name));
+                }
                 storage.disable_stream(&request.table_name).await?;
             }
         }
@@ -1706,4 +1733,18 @@ pub(crate) async fn backfill_vector_index<S: StorageBackend>(
     }
 
     Ok(())
+}
+
+/// DynamoDB's refusal to enable a stream on a table that has one enabled.
+fn stream_already_enabled(table_name: &str) -> DynoxideError {
+    DynoxideError::ValidationException(format!(
+        "Table already has an enabled stream: TableName: {table_name}"
+    ))
+}
+
+/// DynamoDB's refusal to disable a stream on a table that has none enabled.
+fn no_stream_to_disable(table_name: &str) -> DynoxideError {
+    DynoxideError::ValidationException(format!(
+        "Table has no stream to disable: TableName: {table_name}"
+    ))
 }

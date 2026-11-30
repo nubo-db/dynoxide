@@ -478,19 +478,16 @@ pub(crate) fn build_table_description(
         None
     };
 
-    let latest_stream_arn = if meta.stream_enabled {
-        meta.stream_label
-            .as_ref()
-            .map(|label| streams::stream_arn(table_name, label))
-    } else {
-        None
-    };
+    // A table keeps its latest stream's ARN once that stream is disabled,
+    // though it no longer reports a StreamSpecification (eu-west-2,
+    // 29 November 2026). The label was not captured there, and stays with
+    // the ARN it is part of.
+    let latest_stream_arn = meta
+        .stream_label
+        .as_ref()
+        .map(|label| streams::stream_arn(table_name, label));
 
-    let latest_stream_label = if meta.stream_enabled {
-        meta.stream_label.clone()
-    } else {
-        None
-    };
+    let latest_stream_label = meta.stream_label.clone();
 
     // Build SSE description from stored specification. When encryption is
     // enabled, AWS reports SSEType=KMS and a KMS key ARN even if the request

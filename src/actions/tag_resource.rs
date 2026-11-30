@@ -44,6 +44,20 @@ pub async fn execute<S: StorageBackend>(
         )));
     }
 
+    // A stream has tags of its own: tagging a stream's ARN leaves its
+    // table's tags as they were, and an ARN whose label none of the table's
+    // streams has is refused (eu-west-2, 29 November 2026). The stream's
+    // tags are merged and limited as a table's are, which was not captured.
+    if let Some((_, label)) = crate::streams::parse_stream_arn(arn) {
+        if !storage
+            .set_stream_tags(table_name, label, &request.tags)
+            .await?
+        {
+            return Err(helpers::stream_arn_not_found(arn));
+        }
+        return Ok(TagResourceResponse {});
+    }
+
     storage.set_tags(table_name, &request.tags).await?;
 
     Ok(TagResourceResponse {})

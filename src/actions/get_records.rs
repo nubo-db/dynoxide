@@ -79,13 +79,15 @@ pub async fn execute<S: StorageBackend>(
     storage: &S,
     request: GetRecordsRequest,
 ) -> Result<GetRecordsResponse> {
-    let (table_name, shard_id, position) =
-        super::get_shard_iterator::decode_shard_iterator(&request.shard_iterator)
-            // DynamoDB's wording for a string that is no iterator and for a real
-            // iterator cut short (eu-west-2, 29 November 2026).
-            .ok_or_else(|| {
-                DynoxideError::ValidationException("Invalid ShardIterator".to_string())
-            })?;
+    let super::get_shard_iterator::StreamIterator {
+        table_name,
+        shard_id,
+        position,
+        stream_label,
+    } = super::get_shard_iterator::decode_stream_iterator(&request.shard_iterator)
+        // DynamoDB's wording for a string that is no iterator and for a real
+        // iterator cut short (eu-west-2, 29 November 2026).
+        .ok_or_else(|| DynoxideError::ValidationException("Invalid ShardIterator".to_string()))?;
 
     let meta = storage
         .get_table_metadata(&table_name)
@@ -96,17 +98,44 @@ pub async fn execute<S: StorageBackend>(
             ))
         })?;
 
-    let view_type = meta
-        .stream_view_type
-        .unwrap_or_else(|| "NEW_AND_OLD_IMAGES".to_string());
+    // The stream the iterator reads. An iterator from a release before 1.9.0
+    // names none, and one whose stream went with a table that has since been
+    // deleted and created again finds none. Either reads every record the
+    // table name holds, with the table's own view type, as it did before.
+    let stream = match &stream_label {
+        Some(label) => storage
+            .table_streams(&table_name)
+            .await?
+            .into_iter()
+            .find(|stream| &stream.label == label),
+        None => None,
+    };
+
+    // A stream's records are those after its start and, once it is disabled,
+    // up to its end, so a stream enabled later doesn't return what an earlier
+    // one holds, and a disabled one keeps returning its own.
+    let (after, up_to, closed) = match &stream {
+        Some(stream) => (
+            position.max(stream.starting_sequence_number),
+            stream.ending_sequence_number,
+            !stream.enabled,
+        ),
+        None => (position, None, false),
+    };
+    let view_type = match stream {
+        Some(stream) => stream.view_type,
+        None => meta
+            .stream_view_type
+            .unwrap_or_else(|| "NEW_AND_OLD_IMAGES".to_string()),
+    };
 
     let limit = request.limit.unwrap_or(1000).min(1000);
     let raw_records = storage
-        .get_stream_records_with_event_ids(&table_name, &shard_id, position, limit)
+        .get_stream_records_between(&table_name, &shard_id, after, up_to, limit)
         .await?;
 
     let mut records = Vec::with_capacity(raw_records.len());
-    let mut last_seq: i64 = position;
+    let mut last_seq: i64 = after;
 
     for (raw, event_id) in &raw_records {
         let keys: Item = serde_json::from_str(&raw.keys_json).unwrap_or_default();
@@ -169,12 +198,29 @@ pub async fn execute<S: StorageBackend>(
         });
     }
 
-    // Build next shard iterator
-    let next_iterator =
-        super::get_shard_iterator::encode_shard_iterator(&table_name, &shard_id, last_seq);
+    // A disabled stream's shard is closed, and a read that reaches its end
+    // returns no NextShardIterator, which is how a reader knows it has
+    // everything. An open shard always returns one, with an empty page too
+    // (eu-west-2, 29 November 2026). A page short of its limit has reached
+    // the end; a full one may not have, and the page after it says so.
+    let next_shard_iterator = if closed && records.len() < limit.max(1) {
+        None
+    } else {
+        Some(match &stream_label {
+            Some(label) => super::get_shard_iterator::encode_stream_iterator(
+                &table_name,
+                &shard_id,
+                last_seq,
+                label,
+            ),
+            None => {
+                super::get_shard_iterator::encode_shard_iterator(&table_name, &shard_id, last_seq)
+            }
+        })
+    };
 
     Ok(GetRecordsResponse {
         records,
-        next_shard_iterator: Some(next_iterator),
+        next_shard_iterator,
     })
 }

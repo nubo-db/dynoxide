@@ -37,11 +37,13 @@ fn put_item(db: &Database, table: &str, pk: &str, val: &str) {
     db.put_item(put_req).unwrap();
 }
 
+/// The ARN of a table's latest stream. ListStreams lists a table's streams
+/// oldest first, the disabled ones before the one it has enabled.
 fn get_stream_arn(db: &Database, table: &str) -> String {
     let req: serde_json::Value = json!({"TableName": table});
     let list_req = serde_json::from_value(req).unwrap();
     let resp = db.list_streams(list_req).unwrap();
-    resp.streams[0].stream_arn.clone()
+    resp.streams.last().unwrap().stream_arn.clone()
 }
 
 fn get_trim_horizon_iterator(db: &Database, stream_arn: &str, shard_id: &str) -> String {
@@ -742,10 +744,17 @@ fn sequence_numbers_are_aws_shaped_and_drive_every_iterator_type() {
     let desc = db
         .describe_stream(serde_json::from_value(json!({"StreamArn": &arn})).unwrap())
         .unwrap();
+    // An open shard starts before its first record and has no end
+    // (eu-west-2, 29 November 2026).
     let range = &desc.stream_description.shards[0].sequence_number_range;
     let seqs = sequence_numbers(&db, "Evt");
-    assert_eq!(range.starting_sequence_number.as_ref(), seqs.first());
-    assert_eq!(range.ending_sequence_number.as_ref(), seqs.last());
+    let start = range.starting_sequence_number.as_ref().unwrap();
+    assert!(
+        start.len() == 21 && start.chars().all(|c| c.is_ascii_digit()),
+        "{start}"
+    );
+    assert!(start < seqs.first().unwrap(), "{start} against {seqs:?}");
+    assert_eq!(range.ending_sequence_number, None);
 }
 
 fn record_keys(resp: &dynoxide::actions::get_records::GetRecordsResponse) -> Vec<String> {
@@ -760,6 +769,8 @@ fn record_keys(resp: &dynoxide::actions::get_records::GetRecordsResponse) -> Vec
 
 /// A database file whose two stream records carry the short sequence numbers
 /// 1 and 2 and predate the `event_id` column, as an earlier build wrote them.
+/// That build kept no table describing each stream either, so the file has
+/// none.
 fn write_legacy_stream_file(path: &str) {
     {
         let db = Database::new(path).unwrap();
@@ -771,7 +782,8 @@ fn write_legacy_stream_file(path: &str) {
     conn.execute_batch(
         "UPDATE _stream_records SET sequence_number = CASE
              WHEN json_extract(keys_json, '$.pk.S') = 'k0' THEN '1' ELSE '2' END;
-         ALTER TABLE _stream_records DROP COLUMN event_id;",
+         ALTER TABLE _stream_records DROP COLUMN event_id;
+         DROP TABLE \"_dynoxide::streams\";",
     )
     .unwrap();
 }
@@ -811,12 +823,14 @@ fn records_from_an_earlier_build_keep_their_ids_and_order_beside_new_ones() {
     let desc = db
         .describe_stream(serde_json::from_value(json!({"StreamArn": &arn})).unwrap())
         .unwrap();
+    // The shard starts just before the oldest record the earlier build wrote
+    // to it, so it still holds them all, and being open it has no end.
     let range = &desc.stream_description.shards[0].sequence_number_range;
     assert_eq!(
         range.starting_sequence_number.as_deref(),
-        Some("100000000000000000001")
+        Some("100000000000000000000")
     );
-    assert_eq!(range.ending_sequence_number.as_ref(), seqs.last());
+    assert_eq!(range.ending_sequence_number, None);
 
     let at = shard_iterator(&db, "Evt", "AT_SEQUENCE_NUMBER", Some(&seqs[1]));
     assert_eq!(record_keys(&get_records(&db, &at)), ["k1", "k2", "k3"]);

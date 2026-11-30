@@ -23,7 +23,8 @@ use crate::storage::{
     TableMetadata, TableStats, TableStream,
 };
 use crate::storage_backend::{
-    BackendError, BaseItemRow, Clock, DataTable, GsiItemRow, IndexTable, StorageBackend, error,
+    BackendError, BaseItemRow, Clock, DataTable, GsiItemRow, IndexKind, IndexTable, StorageBackend,
+    error,
 };
 use crate::types::Tag;
 
@@ -217,6 +218,14 @@ impl StorageBackend for Storage {
         Storage::sqlite_table_names(self).map_err(|e| self.backend_error(e))
     }
 
+    async fn table_has_column(
+        &self,
+        index: &IndexTable<'_>,
+        column: &str,
+    ) -> Result<bool, BackendError> {
+        Storage::table_has_column(self, index, column).map_err(|e| self.backend_error(e))
+    }
+
     async fn add_physical_name_columns(&self) -> Result<(), BackendError> {
         Storage::add_physical_name_columns(self).map_err(|e| self.backend_error(e))
     }
@@ -316,6 +325,7 @@ impl StorageBackend for Storage {
         index: &IndexTable<'_>,
         gsi_pk: &str,
         gsi_sk: &str,
+        tie_hash: &str,
         table_pk: &str,
         table_sk: &str,
         item_json: &str,
@@ -323,8 +333,10 @@ impl StorageBackend for Storage {
         #[cfg(test)]
         self.check_gsi_insert_fault()
             .map_err(|e| self.backend_error(e))?;
-        Storage::insert_gsi_item(self, index, gsi_pk, gsi_sk, table_pk, table_sk, item_json)
-            .map_err(|e| self.backend_error(e))
+        Storage::insert_gsi_item(
+            self, index, gsi_pk, gsi_sk, tie_hash, table_pk, table_sk, item_json,
+        )
+        .map_err(|e| self.backend_error(e))
     }
 
     async fn insert_gsi_items(
@@ -369,11 +381,12 @@ impl StorageBackend for Storage {
         index: &IndexTable<'_>,
         pk: &str,
         sk: &str,
+        tie_hash: &str,
         base_pk: &str,
         base_sk: &str,
         item_json: &str,
     ) -> Result<(), BackendError> {
-        Storage::insert_lsi_item(self, index, pk, sk, base_pk, base_sk, item_json)
+        Storage::insert_lsi_item(self, index, pk, sk, tie_hash, base_pk, base_sk, item_json)
             .map_err(|e| self.backend_error(e))
     }
 
@@ -591,6 +604,54 @@ impl StorageBackend for Storage {
             .map_err(|e| self.sqlite_error(error::from_rusqlite(e)))?;
         rows.collect::<rusqlite::Result<_>>()
             .map_err(|e| self.sqlite_error(error::from_rusqlite(e)))
+    }
+
+    async fn begin_index_rekey(
+        &self,
+        index: &IndexTable<'_>,
+        kind: IndexKind,
+    ) -> Result<(), BackendError> {
+        Storage::begin_index_rekey(self, index, kind).map_err(|e| self.backend_error(e))
+    }
+
+    async fn rekey_index_rows(
+        &self,
+        index: &IndexTable<'_>,
+        kind: IndexKind,
+        copy: &[(i64, String)],
+        after: Option<i64>,
+        limit: usize,
+    ) -> Result<Vec<(i64, String, String)>, BackendError> {
+        use crate::storage_backend::sql_builders;
+        if !copy.is_empty() {
+            let mut stmt = self
+                .conn()
+                .prepare_cached(&sql_builders::copy_index_row_with_tie_hash(index, kind))
+                .map_err(|e| self.sqlite_error(error::from_rusqlite(e)))?;
+            for (rowid, tie_hash) in copy {
+                stmt.execute(rusqlite::params![tie_hash, rowid])
+                    .map_err(|e| self.sqlite_error(error::from_rusqlite(e)))?;
+            }
+        }
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let sql = sql_builders::index_rows_set_aside(index, kind, after.is_some(), limit);
+        let mut stmt = self
+            .conn()
+            .prepare(&sql)
+            .map_err(|e| self.sqlite_error(error::from_rusqlite(e)))?;
+        let rows = stmt
+            .query_map(rusqlite::params_from_iter(after), |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .map_err(|e| self.sqlite_error(error::from_rusqlite(e)))?;
+        rows.collect::<rusqlite::Result<_>>()
+            .map_err(|e| self.sqlite_error(error::from_rusqlite(e)))
+    }
+
+    async fn finish_index_rekey(&self, index: &IndexTable<'_>) -> Result<(), BackendError> {
+        Storage::finish_index_rekey(self, index).map_err(|e| self.backend_error(e))
     }
 
     async fn db_size_bytes(&self) -> Result<u64, BackendError> {

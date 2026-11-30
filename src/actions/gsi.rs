@@ -153,6 +153,52 @@ impl IndexDef {
         self.hash_attrs.iter().any(|a| a == attr) || self.range_attrs.iter().any(|a| a == attr)
     }
 
+    /// The digest that orders this index's entries among those sharing a full
+    /// index key, for the entry of the base item stored under the key strings
+    /// `table_pk` and `table_sk`.
+    ///
+    /// DynamoDB returns such entries in ascending order of
+    /// `MD5("Outliers" + key bytes)`, read as an unsigned big-endian number,
+    /// and in the exact reverse on a descending read. The key bytes are those
+    /// of the base table's key attributes that are not part of the index key,
+    /// partition key first, with nothing between them.
+    ///
+    /// What was captured on DynamoDB, all with string keys on a table with a
+    /// partition key and a sort key:
+    /// - a local index: the table's sort key bytes (eu-west-2 and us-east-1,
+    ///   3, 5 and 12 November 2026, and a second account in eu-west-2 on
+    ///   5 November);
+    /// - a global index sharing no attribute with the table key: the
+    ///   partition key bytes then the sort key bytes (eu-west-2 and
+    ///   us-east-1, 5 and 6 November 2026, a second account in eu-west-2 on
+    ///   5 November, and eu-west-2 on 15 August 2026);
+    /// - a global index whose sort key is the table's: one pair of rows,
+    ///   which the partition key bytes alone fit (eu-west-2 and us-east-1,
+    ///   3 November 2026).
+    ///
+    /// Every other shape, such as a global index keyed on the table's
+    /// partition key or an index on a table without a sort key, follows the
+    /// same rule by extrapolation. So do number and binary keys, which take
+    /// the bytes the parallel Scan digest uses for them.
+    ///
+    /// Every writer of an index entry and every reader resuming a page calls
+    /// this with the stored key strings, so the two can't disagree.
+    pub fn tie_hash(
+        &self,
+        table_pk_attr: &str,
+        table_sk_attr: Option<&str>,
+        table_pk: &str,
+        table_sk: &str,
+    ) -> String {
+        tie_hash_for_index_keys(
+            |attr| self.is_key_attr(attr),
+            table_pk_attr,
+            table_sk_attr,
+            table_pk,
+            table_sk,
+        )
+    }
+
     /// The `(pk, sk)` key strings for this item's index entry, or `None` if the
     /// item is excluded. Sparse-index behaviour: an item missing any key
     /// attribute, or holding a non-scalar where a key is expected, is not
@@ -173,6 +219,26 @@ impl IndexDef {
         };
         Some((pk, sk))
     }
+}
+
+/// [`IndexDef::tie_hash`] for a caller that holds the index's key attribute
+/// names rather than its definition: `is_index_key` says whether an attribute
+/// is one of them.
+pub(crate) fn tie_hash_for_index_keys(
+    is_index_key: impl Fn(&str) -> bool,
+    table_pk_attr: &str,
+    table_sk_attr: Option<&str>,
+    table_pk: &str,
+    table_sk: &str,
+) -> String {
+    let mut parts: Vec<&str> = Vec::with_capacity(2);
+    if !is_index_key(table_pk_attr) {
+        parts.push(table_pk);
+    }
+    if table_sk_attr.is_some_and(|attr| !is_index_key(attr)) {
+        parts.push(table_sk);
+    }
+    crate::storage::index_tie_hash(&parts)
 }
 
 /// Closes each attribute's part of a multi-attribute key string. It sorts
@@ -404,6 +470,7 @@ pub async fn maintain_gsis_after_write_with_defs<S: StorageBackend>(
                 index,
                 gsi_pk,
                 gsi_sk,
+                tie_hash: gsi.tie_hash(target.pk_attr, target.sk_attr, target.pk, target.sk),
                 table_pk: target.pk.to_string(),
                 table_sk: target.sk.to_string(),
                 item_json,
@@ -614,6 +681,12 @@ pub(crate) async fn backfill_gsi_into<S: StorageBackend>(
                 rows.push(crate::storage_backend::GsiItemRow {
                     gsi_pk,
                     gsi_sk,
+                    tie_hash: gsi_def.tie_hash(
+                        &key_schema.partition_key,
+                        key_schema.sort_key.as_deref(),
+                        pk,
+                        sk,
+                    ),
                     table_pk: pk.clone(),
                     table_sk: sk.clone(),
                     item_json: projected_json,
@@ -646,6 +719,82 @@ mod tests {
             .collect();
         let refs: Vec<&AttributeValue> = values.iter().collect();
         composite_key_string(&refs).unwrap()
+    }
+
+    fn index(hash: &[&str], range: &[&str]) -> IndexDef {
+        IndexDef {
+            index_name: "i".to_string(),
+            pk_attr: hash[0].to_string(),
+            sk_attr: range.first().map(|a| a.to_string()),
+            hash_attrs: hash.iter().map(|a| a.to_string()).collect(),
+            range_attrs: range.iter().map(|a| a.to_string()).collect(),
+            projection_type: ProjectionType::ALL,
+            non_key_attributes: None,
+            key_types: None,
+        }
+    }
+
+    fn salted_md5(bytes: &[u8]) -> String {
+        format!(
+            "{:x}",
+            md5::compute([b"Outliers".as_slice(), bytes].concat())
+        )
+    }
+
+    /// The tie digest covers the base key attributes the index key leaves
+    /// out. The first three shapes are the ones captured on DynamoDB; the
+    /// rest follow the same rule by extrapolation.
+    #[test]
+    fn the_tie_digest_covers_the_base_key_attributes_the_index_key_leaves_out() {
+        let on_table = |def: &IndexDef| def.tie_hash("pk", Some("sk"), "S:tie", "S:row-a");
+
+        // A local index on (pk, l): the sort key alone.
+        assert_eq!(on_table(&index(&["pk"], &["l"])), salted_md5(b"row-a"));
+        assert_eq!(
+            index(&["pk"], &["l"]).tie_hash("pk", Some("sk"), "S:tie", "S:row-b"),
+            "1d98e9f3fe40b7983dd361d8a0a4c2b1"
+        );
+        // A global index sharing nothing with the table key: both, with
+        // nothing between them.
+        assert_eq!(on_table(&index(&["g"], &["l"])), salted_md5(b"tierow-a"));
+        assert_eq!(
+            on_table(&index(&["g"], &["l"])),
+            "7f4723d62a1b04f58191538e6438c479"
+        );
+        assert_eq!(on_table(&index(&["g"], &[])), salted_md5(b"tierow-a"));
+        assert_eq!(
+            on_table(&index(&["h1", "h2"], &[])),
+            salted_md5(b"tierow-a")
+        );
+        // A global index whose sort key is the table's: the partition key.
+        assert_eq!(on_table(&index(&["g"], &["sk"])), salted_md5(b"tie"));
+
+        // A global index keyed on the table's partition key: the sort key.
+        assert_eq!(on_table(&index(&["pk"], &["l"])), salted_md5(b"row-a"));
+        assert_eq!(on_table(&index(&["l"], &["pk"])), salted_md5(b"row-a"));
+        // An index key holding the whole table key leaves nothing, and no
+        // two entries can share it.
+        assert_eq!(on_table(&index(&["sk"], &["pk"])), salted_md5(b""));
+        // A table without a sort key.
+        let hash_only = index(&["g"], &[]);
+        assert_eq!(
+            hash_only.tie_hash("pk", None, "S:k00", ""),
+            "02e7bef35cb168bccc14ad7f8dcfd0eb"
+        );
+        // Number and binary keys take the bytes the parallel Scan digest
+        // takes: the packed number, and the raw bytes.
+        let one = AttributeValue::N("1".into()).to_key_string().unwrap();
+        let number = hash_only.tie_hash("pk", None, &one, "");
+        assert_eq!(
+            &number[..6],
+            crate::storage::compute_hash_prefix(&AttributeValue::N("1".into()))
+        );
+        assert_ne!(number, salted_md5(b"1"));
+        let binary = AttributeValue::B(vec![0, 255, 16]);
+        assert_eq!(
+            hash_only.tie_hash("pk", None, &binary.to_key_string().unwrap(), ""),
+            salted_md5(&[0, 255, 16])
+        );
     }
 
     #[test]

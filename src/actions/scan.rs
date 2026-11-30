@@ -847,6 +847,19 @@ async fn execute_by_name<S: StorageBackend>(
         (None, None)
     };
 
+    // The digest an index orders rows sharing an index key by, for the
+    // starting key (see the Query path).
+    let start_tie_hash = match (&start_base_pk, &start_base_sk) {
+        (Some(base_pk), Some(base_sk)) => Some(super::gsi::tie_hash_for_index_keys(
+            |attr| key_hash.iter().chain(&key_range).any(|k| k == attr),
+            &table_key_schema.partition_key,
+            table_key_schema.sort_key.as_deref(),
+            base_pk,
+            base_sk,
+        )),
+        _ => None,
+    };
+
     // Scan either GSI table or base table
     let scan_params = crate::storage::ScanParams {
         limit: request.limit,
@@ -856,6 +869,7 @@ async fn execute_by_name<S: StorageBackend>(
         total_segments: request.total_segments,
         exclusive_start_base_pk: start_base_pk.as_deref(),
         exclusive_start_base_sk: start_base_sk.as_deref(),
+        exclusive_start_tie_hash: start_tie_hash.as_deref(),
     };
     let rows = if let Some(ref index_name) = request.index_name {
         if is_lsi {

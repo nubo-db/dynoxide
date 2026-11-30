@@ -36,8 +36,14 @@ pub const PHYSICAL_NAMES: u32 = 13;
 /// row for that stream, which owns every record stored before.
 pub const STREAM_HISTORY: u32 = 14;
 
+/// The version that first stores, on every GSI and LSI row, the digest that
+/// orders rows sharing an index key, and keys the index table on it. A
+/// database recorded below it holds index tables without the digest, whose
+/// rows are given it on open.
+pub const INDEX_TIE_ORDER: u32 = 15;
+
 // The version this build writes is the version its last migration records.
-const _: () = assert!(SCHEMA_VERSION == STREAM_HISTORY);
+const _: () = assert!(SCHEMA_VERSION == INDEX_TIE_ORDER);
 
 /// What opening a database at a recorded schema version needs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -54,11 +60,13 @@ pub struct OpenMigrations {
     /// Create the stream history table and give each table with a stream a
     /// row for it.
     pub record_stream_history: bool,
+    /// Give every GSI and LSI table that lacks the tie digest its digests.
+    pub rekey_indexes_for_tie_order: bool,
     /// The file is open read-only. Only the hash prefix fill, the physical
-    /// names and the stream history look at this: with nothing to change,
-    /// each is skipped and the recorded version left as it is, so a file that
-    /// needs no change still opens; with something to change, the open is
-    /// refused. The steps before them are unaffected.
+    /// names, the stream history and the index re-key look at this: with
+    /// nothing to change, each is skipped and the recorded version left as it
+    /// is, so a file that needs no change still opens; with something to
+    /// change, the open is refused. The steps before them are unaffected.
     pub read_only: bool,
     /// The version a newer build than this one recorded, when one did.
     /// Nothing is migrated, and the open refuses the file.
@@ -79,6 +87,7 @@ pub fn open_migrations(recorded: Option<u32>) -> OpenMigrations {
             fill_hash_prefixes: true,
             record_physical_names: true,
             record_stream_history: true,
+            rekey_indexes_for_tie_order: true,
             read_only: false,
             newer_than_this_build: None,
         },
@@ -88,6 +97,7 @@ pub fn open_migrations(recorded: Option<u32>) -> OpenMigrations {
             fill_hash_prefixes: version < HASH_PREFIXES,
             record_physical_names: version < PHYSICAL_NAMES,
             record_stream_history: version < STREAM_HISTORY,
+            rekey_indexes_for_tie_order: version < INDEX_TIE_ORDER,
             read_only: false,
             newer_than_this_build: (version > SCHEMA_VERSION).then_some(version),
         },
@@ -179,6 +189,24 @@ pub fn read_only_needs_stream_history() -> String {
     )
 }
 
+/// What an open says of a database open read-only that holds a secondary
+/// index made before the tie digest: giving its rows one is a write.
+///
+/// The `-wal` and `-shm` files are named for the reason
+/// [`read_only_needs_hash_prefixes`] gives.
+pub fn read_only_needs_index_tie_order() -> String {
+    format!(
+        "this database holds secondary indexes written before schema version \
+         {INDEX_TIE_ORDER}, whose rows need the digest that orders rows sharing an \
+         index key before they can be read, and it is open read-only. Make the \
+         database file writable, and its -wal and -shm files beside it as well: a \
+         read-only open gives them the database file's permissions when it \
+         creates them or finds them empty. Then open it once so this build can \
+         bring it up to schema version {INDEX_TIE_ORDER}. The database has not \
+         been changed."
+    )
+}
+
 /// Read a recorded schema version as [`parse_recorded`] does and refuse one a
 /// newer build wrote, as [`refuse_newer`] does: the version an open may go on
 /// with.
@@ -235,6 +263,7 @@ mod tests {
         fill_hash_prefixes: true,
         record_physical_names: true,
         record_stream_history: true,
+        rekey_indexes_for_tie_order: true,
         read_only: false,
         newer_than_this_build: None,
     };
@@ -252,7 +281,7 @@ mod tests {
     }
 
     #[test]
-    fn a_database_at_multi_attribute_keys_recomputes_sizes_and_fills_prefixes() {
+    fn a_database_at_multi_attribute_keys_runs_every_step_after_it() {
         assert_eq!(
             open_migrations(Some(MULTI_ATTRIBUTE_KEYS)),
             OpenMigrations {
@@ -261,6 +290,7 @@ mod tests {
                 fill_hash_prefixes: true,
                 record_physical_names: true,
                 record_stream_history: true,
+                rekey_indexes_for_tie_order: true,
                 read_only: false,
                 newer_than_this_build: None,
             }
@@ -277,6 +307,7 @@ mod tests {
                 fill_hash_prefixes: true,
                 record_physical_names: true,
                 record_stream_history: true,
+                rekey_indexes_for_tie_order: true,
                 read_only: false,
                 newer_than_this_build: None,
             }
@@ -293,6 +324,7 @@ mod tests {
                 fill_hash_prefixes: false,
                 record_physical_names: true,
                 record_stream_history: true,
+                rekey_indexes_for_tie_order: true,
                 read_only: false,
                 newer_than_this_build: None,
             }
@@ -309,6 +341,24 @@ mod tests {
                 fill_hash_prefixes: false,
                 record_physical_names: false,
                 record_stream_history: true,
+                rekey_indexes_for_tie_order: true,
+                read_only: false,
+                newer_than_this_build: None,
+            }
+        );
+    }
+
+    #[test]
+    fn a_database_at_stream_history_only_rekeys_indexes() {
+        assert_eq!(
+            open_migrations(Some(STREAM_HISTORY)),
+            OpenMigrations {
+                rebuild_multi_attribute_gsis: false,
+                recompute_vector_sizes: false,
+                fill_hash_prefixes: false,
+                record_physical_names: false,
+                record_stream_history: false,
+                rekey_indexes_for_tie_order: true,
                 read_only: false,
                 newer_than_this_build: None,
             }
@@ -325,6 +375,7 @@ mod tests {
                 fill_hash_prefixes: false,
                 record_physical_names: false,
                 record_stream_history: false,
+                rekey_indexes_for_tie_order: false,
                 read_only: false,
                 newer_than_this_build: None,
             }
@@ -341,6 +392,7 @@ mod tests {
                 fill_hash_prefixes: false,
                 record_physical_names: false,
                 record_stream_history: false,
+                rekey_indexes_for_tie_order: false,
                 read_only: false,
                 newer_than_this_build: Some(SCHEMA_VERSION + 1),
             }

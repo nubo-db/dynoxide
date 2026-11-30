@@ -15,7 +15,7 @@ use crate::storage::{
     TableStats, TableStream,
 };
 use crate::storage_backend::{
-    BackendError, BaseItemRow, Clock, DataTable, GsiItemRow, IndexTable, StorageBackend,
+    BackendError, BaseItemRow, Clock, DataTable, GsiItemRow, IndexKind, IndexTable, StorageBackend,
     VectorCandidateRow, VectorItemRow,
 };
 use crate::types::Tag;
@@ -170,6 +170,14 @@ impl StorageBackend for TestBackend {
         unimplemented!()
     }
 
+    async fn table_has_column(
+        &self,
+        _index: &IndexTable<'_>,
+        _column: &str,
+    ) -> Result<bool, BackendError> {
+        unimplemented!()
+    }
+
     async fn add_physical_name_columns(&self) -> Result<(), BackendError> {
         unimplemented!()
     }
@@ -266,6 +274,7 @@ impl StorageBackend for TestBackend {
         _index: &IndexTable<'_>,
         _gsi_pk: &str,
         _gsi_sk: &str,
+        _tie_hash: &str,
         _table_pk: &str,
         _table_sk: &str,
         _item_json: &str,
@@ -304,6 +313,7 @@ impl StorageBackend for TestBackend {
         _index: &IndexTable<'_>,
         _pk: &str,
         _sk: &str,
+        _tie_hash: &str,
         _base_pk: &str,
         _base_sk: &str,
         _item_json: &str,
@@ -484,6 +494,29 @@ impl StorageBackend for TestBackend {
         _after: Option<i64>,
         _limit: usize,
     ) -> Result<Vec<(i64, String, String)>, BackendError> {
+        unimplemented!()
+    }
+
+    async fn begin_index_rekey(
+        &self,
+        _index: &IndexTable<'_>,
+        _kind: IndexKind,
+    ) -> Result<(), BackendError> {
+        unimplemented!()
+    }
+
+    async fn rekey_index_rows(
+        &self,
+        _index: &IndexTable<'_>,
+        _kind: IndexKind,
+        _copy: &[(i64, String)],
+        _after: Option<i64>,
+        _limit: usize,
+    ) -> Result<Vec<(i64, String, String)>, BackendError> {
+        unimplemented!()
+    }
+
+    async fn finish_index_rekey(&self, _index: &IndexTable<'_>) -> Result<(), BackendError> {
         unimplemented!()
     }
 

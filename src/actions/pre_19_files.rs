@@ -100,6 +100,19 @@ pub(crate) fn request(name: &str, extra: Value) -> Value {
 ///
 /// The file is left in WAL mode, as every Dynoxide open leaves a file.
 pub(crate) fn write_pre_19_file(path: &str, version: u32, tables: &[OldTable]) {
+    write_file(path, version, tables, false);
+}
+
+/// [`write_pre_19_file`], but with every GSI and LSI table laid out as this
+/// build lays one out, each row holding the tie digest a write of its item
+/// stores now. No release wrote such a file below schema version 15; it
+/// leaves the step to schema version 15 nothing to do, for a test of the
+/// steps before it on a file it must not write, such as one open read-only.
+pub(crate) fn write_pre_19_file_with_tie_digests(path: &str, version: u32, tables: &[OldTable]) {
+    write_file(path, version, tables, true);
+}
+
+fn write_file(path: &str, version: u32, tables: &[OldTable], tie_digests: bool) {
     let conn = Connection::open(path).unwrap();
     conn.pragma_update(None, "journal_mode", "WAL").unwrap();
     conn.execute_batch(SCHEMA_12).unwrap();
@@ -109,11 +122,11 @@ pub(crate) fn write_pre_19_file(path: &str, version: u32, tables: &[OldTable]) {
     )
     .unwrap();
     for table in tables {
-        write_table(&conn, table);
+        write_table(&conn, table, tie_digests);
     }
 }
 
-fn write_table(conn: &Connection, table: &OldTable) {
+fn write_table(conn: &Connection, table: &OldTable, tie_digests: bool) {
     let request: CreateTableRequest = serde_json::from_value(table.request.clone()).unwrap();
     let name = request.table_name.as_str();
     let gsis = request.global_secondary_indexes.clone().unwrap_or_default();
@@ -161,14 +174,28 @@ fn write_table(conn: &Connection, table: &OldTable) {
     let lsi_table = |index: &str| IndexTable::pre_19(name, IndexKind::Lsi, index);
     let vector_table = |index: &str| IndexTable::pre_19(name, IndexKind::Vector, index);
     create_unless_taken(conn, name, &sql_builders::create_data_table(data).0);
+    // An index table is made as this build makes one, then, unless it is to
+    // hold tie digests, put back the way a build before them made it.
+    let index_sql = |index_table: &IndexTable<'_>, kind: IndexKind, made: String| {
+        if tie_digests {
+            made
+        } else {
+            format!(
+                "{made}\n{}",
+                sql_builders::index_table_before_tie_order(index_table, kind)
+            )
+        }
+    };
     for gsi in &gsis {
         let index_table = gsi_table(&gsi.index_name);
-        let sql = sql_builders::create_gsi_table(&index_table).0;
+        let made = sql_builders::create_gsi_table(&index_table).0;
+        let sql = index_sql(&index_table, IndexKind::Gsi, made);
         create_unless_taken(conn, index_table.name(), &sql);
     }
     for lsi in &lsis {
         let index_table = lsi_table(&lsi.index_name);
-        let sql = sql_builders::create_lsi_table(&index_table).0;
+        let made = sql_builders::create_lsi_table(&index_table).0;
+        let sql = index_sql(&index_table, IndexKind::Lsi, made);
         create_unless_taken(conn, index_table.name(), &sql);
     }
     for vix in &vixs {
@@ -215,11 +242,27 @@ fn write_table(conn: &Connection, table: &OldTable) {
             let projected =
                 crate::actions::gsi::build_index_item(&item, def, &pk_attr, sk_attr.as_deref());
             let projected = serde_json::to_string(&projected).unwrap();
+            if tie_digests {
+                let tie_hash = def.tie_hash(&pk_attr, sk_attr.as_deref(), &pk, &sk);
+                conn.execute(
+                    &sql_builders::gsi_insert_sql(&gsi_table(&def.index_name)),
+                    params_from_iter(
+                        sql_builders::gsi_insert_params(
+                            &gsi_pk, &gsi_sk, &tie_hash, &pk, &sk, &projected,
+                        )
+                        .iter(),
+                    ),
+                )
+                .unwrap();
+                continue;
+            }
             conn.execute(
-                &sql_builders::gsi_insert_sql(&gsi_table(&def.index_name)),
-                params_from_iter(
-                    sql_builders::gsi_insert_params(&gsi_pk, &gsi_sk, &pk, &sk, &projected).iter(),
+                &format!(
+                    "INSERT OR REPLACE INTO \"{}\" (gsi_pk, gsi_sk, table_pk, table_sk, item_json) \
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                    escape(gsi_table(&def.index_name).name())
                 ),
+                params![gsi_pk, gsi_sk, pk, sk, projected],
             )
             .unwrap();
         }
@@ -230,18 +273,32 @@ fn write_table(conn: &Connection, table: &OldTable) {
                 continue;
             };
             let projected = serde_json::to_string(&entry.projected).unwrap();
+            if tie_digests {
+                let tie_hash = def.tie_hash(&pk_attr, sk_attr.as_deref(), &pk, &sk);
+                conn.execute(
+                    &sql_builders::lsi_insert_sql(&lsi_table(&def.index_name)),
+                    params_from_iter(
+                        sql_builders::lsi_insert_params(
+                            &entry.key.0,
+                            &entry.key.1,
+                            &tie_hash,
+                            &pk,
+                            &sk,
+                            &projected,
+                        )
+                        .iter(),
+                    ),
+                )
+                .unwrap();
+                continue;
+            }
             conn.execute(
-                &sql_builders::lsi_insert_sql(&lsi_table(&def.index_name)),
-                params_from_iter(
-                    sql_builders::lsi_insert_params(
-                        &entry.key.0,
-                        &entry.key.1,
-                        &pk,
-                        &sk,
-                        &projected,
-                    )
-                    .iter(),
+                &format!(
+                    "INSERT OR REPLACE INTO \"{}\" (pk, sk, base_pk, base_sk, item_json) \
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                    escape(lsi_table(&def.index_name).name())
                 ),
+                params![entry.key.0, entry.key.1, pk, sk, projected],
             )
             .unwrap();
         }
@@ -405,10 +462,12 @@ pub(crate) fn assert_physical_names_hold(path: &str) -> usize {
 }
 
 /// The names of the SQLite tables in the file at `path`, with the SQL that
-/// made each of them and of their SQLite indexes, `_tables` and the stream
-/// history left out: what adding the columns of `_tables` must not change.
-/// The open that brings a file to schema version 14 adds the stream history,
-/// which `stream_history_tests` covers.
+/// made each of their SQLite indexes and, for each table, its columns but an
+/// index table's tie digest, `_tables` and the stream history left out: what
+/// adding the columns of `_tables` must not change. The open that brings a
+/// file to schema version 14 adds the stream history, which
+/// `stream_history_tests` covers, and the open to schema version 15 remakes
+/// each GSI and LSI table with the digest, which the tie order tests cover.
 pub(crate) fn schema_without_tables(path: &str) -> Vec<(String, String, Option<String>)> {
     let conn = Connection::open(path).unwrap();
     let mut stmt = conn
@@ -418,10 +477,58 @@ pub(crate) fn schema_without_tables(path: &str) -> Vec<(String, String, Option<S
              AND COALESCE(tbl_name, '') <> '_dynoxide::streams' ORDER BY type, name",
         )
         .unwrap();
-    stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+    let objects: Vec<(String, String, Option<String>)> = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
         .unwrap()
         .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    objects
+        .into_iter()
+        .map(|(kind, name, sql)| {
+            if kind != "table" {
+                return (kind, name, sql);
+            }
+            let columns: Vec<String> = table_columns(&conn, &name)
+                .into_iter()
+                .map(|(column, declared, not_null, default, key)| {
+                    format!("{column} {declared} {not_null} {default:?} {key}")
+                })
+                .collect();
+            (kind, name, Some(columns.join(", ")))
+        })
+        .collect()
+}
+
+/// The columns of the SQLite table `name`, as `(name, declared type, not
+/// null, default, place in the primary key)`, an index table's tie digest
+/// left out and each primary key place counted without it.
+fn table_columns(
+    conn: &Connection,
+    name: &str,
+) -> Vec<(String, String, bool, Option<String>, i64)> {
+    let all: Vec<(String, String, bool, Option<String>, i64)> = conn
+        .prepare("SELECT name, type, \"notnull\", dflt_value, pk FROM pragma_table_info(?1)")
         .unwrap()
+        .query_map([name], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+        })
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    let digest_place = all
+        .iter()
+        .find(|column| column.0 == sql_builders::INDEX_TIE_HASH_COLUMN)
+        .map(|column| column.4);
+    all.into_iter()
+        .filter(|column| column.0 != sql_builders::INDEX_TIE_HASH_COLUMN)
+        .map(|(column, declared, not_null, default, key)| {
+            let key = match digest_place {
+                Some(place) if place > 0 && key > place => key - 1,
+                _ => key,
+            };
+            (column, declared, not_null, default, key)
+        })
+        .collect()
 }
 
 /// Every row of every SQLite table in the file at `path` but `_config`,
@@ -454,10 +561,20 @@ pub(crate) fn pre_19_index_name(table: &str, kind: IndexKind, index: &str) -> St
     IndexTable::pre_19(table, kind, index).name().to_string()
 }
 
-/// Every row of the SQLite table `name`, sorted.
+/// Every row of the SQLite table `name`, sorted, with every column but an
+/// index table's tie digest: the columns a build before schema version 15
+/// stored, which the open to it carries over as they are.
 pub(crate) fn table_rows(conn: &Connection, name: &str) -> Vec<Vec<rusqlite::types::Value>> {
+    let columns: Vec<String> = table_columns(conn, name)
+        .into_iter()
+        .map(|column| format!("\"{}\"", escape(&column.0)))
+        .collect();
     let mut stmt = conn
-        .prepare(&format!("SELECT * FROM \"{}\"", escape(name)))
+        .prepare(&format!(
+            "SELECT {} FROM \"{}\"",
+            columns.join(", "),
+            escape(name)
+        ))
         .unwrap();
     let width = stmt.column_count();
     let mut rows: Vec<Vec<rusqlite::types::Value>> = stmt
@@ -571,7 +688,9 @@ pub(crate) fn recorded(path: &str) -> Option<String> {
 /// Move every table and index a build from 1.9.0 on stored under an encoded
 /// name to the name a build before schema version 13 gave it, and clear the
 /// names `_tables` records, so a file this build wrote reads as an older one.
-/// The columns stay; the open that adds them leaves ones already there alone.
+/// The SQLite indexes on each moved table are named after it, as an older
+/// build named them. The columns stay; the open that adds them leaves ones
+/// already there alone.
 pub(crate) fn store_under_old_names(conn: &Connection) {
     let rows: Vec<(String, Option<String>, Option<String>)> = conn
         .prepare("SELECT table_name, physical_name, index_tables FROM _tables")
@@ -588,6 +707,30 @@ pub(crate) fn store_under_old_names(conn: &Connection) {
                 escape(to)
             ))
             .unwrap();
+            // SQLite keeps an index's name when its table is renamed.
+            let indexes: Vec<(String, String)> = conn
+                .prepare(
+                    "SELECT name, sql FROM sqlite_master \
+                     WHERE type = 'index' AND tbl_name = ?1 AND sql IS NOT NULL",
+                )
+                .unwrap()
+                .query_map([to], |row| Ok((row.get(0)?, row.get(1)?)))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap();
+            for (name, sql) in indexes {
+                let Some(suffix) = name.strip_prefix(from) else {
+                    continue;
+                };
+                let renamed = format!("{to}{suffix}");
+                let sql = sql.replacen(
+                    &format!("\"{}\"", escape(&name)),
+                    &format!("\"{}\"", escape(&renamed)),
+                    1,
+                );
+                conn.execute_batch(&format!("DROP INDEX \"{}\"; {sql};", escape(&name)))
+                    .unwrap();
+            }
         };
         if let Some(physical) = physical {
             rename(&physical, &table);

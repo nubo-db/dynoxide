@@ -17,7 +17,7 @@
 //! [`StorageBackend`]: dynoxide::storage_backend::StorageBackend
 //! [`Storage`]: dynoxide::storage::Storage
 
-use dynoxide::storage::{CreateTableMetadata, QueryParams, Storage, TableMetadata};
+use dynoxide::storage::{CreateTableMetadata, QueryParams, Storage, TableMetadata, index_tie_hash};
 use dynoxide::storage_backend::{BaseItemRow, GsiItemRow, IndexKind, StorageBackend};
 
 fn make_metadata<'a>(table_name: &'a str, key_schema: &'a str) -> CreateTableMetadata<'a> {
@@ -289,6 +289,7 @@ async fn insert_gsi_items_bulk_insert_via_trait() {
         GsiItemRow {
             gsi_pk: "shipped".to_string(),
             gsi_sk: "o1".to_string(),
+            tie_hash: index_tie_hash(&["o1"]),
             table_pk: "o1".to_string(),
             table_sk: String::new(),
             item_json: r#"{"pk":{"S":"o1"},"status":{"S":"shipped"}}"#.to_string(),
@@ -296,6 +297,7 @@ async fn insert_gsi_items_bulk_insert_via_trait() {
         GsiItemRow {
             gsi_pk: "shipped".to_string(),
             gsi_sk: "o2".to_string(),
+            tie_hash: index_tie_hash(&["o2"]),
             table_pk: "o2".to_string(),
             table_sk: String::new(),
             item_json: r#"{"pk":{"S":"o2"},"status":{"S":"shipped"}}"#.to_string(),

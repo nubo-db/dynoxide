@@ -926,7 +926,8 @@ async fn execute_by_name<S: StorageBackend>(
             // keeps its full width and disambiguates tied index keys by table_pk.
             // Leaving it None collapses query_gsi_items to the 1-column gsi_sk
             // cursor, which cannot advance past rows sharing the same index key
-            // and silently drops them. See scan.rs for the Scan-path counterpart.
+            // and silently drops them, as leaving out the tie digest below
+            // does. See scan.rs for the Scan-path counterpart.
             let base_sk = if let Some(sk_name) = table_key_schema.sort_key.as_ref() {
                 esk.get(sk_name).and_then(|v| v.to_key_string())
             } else {
@@ -938,6 +939,21 @@ async fn execute_by_name<S: StorageBackend>(
         }
     } else {
         (None, None)
+    };
+
+    // An index returns rows sharing an index key in the order of a digest of
+    // the base key, so the cursor carries the starting key's digest too. It is
+    // worked out from the key itself, so it holds after the item the key
+    // names is deleted.
+    let start_tie_hash = match (&start_base_pk, &start_base_sk) {
+        (Some(base_pk), Some(base_sk)) => Some(super::gsi::tie_hash_for_index_keys(
+            |attr| key_hash.iter().chain(&key_range).any(|k| k == attr),
+            &table_key_schema.partition_key,
+            table_key_schema.sort_key.as_deref(),
+            base_pk,
+            base_sk,
+        )),
+        _ => None,
     };
 
     // Validate Select=ALL_ATTRIBUTES against index projection type.
@@ -1069,6 +1085,7 @@ async fn execute_by_name<S: StorageBackend>(
         exclusive_start_sk: start_sk.as_deref(),
         exclusive_start_base_pk: start_base_pk.as_deref(),
         exclusive_start_base_sk: start_base_sk.as_deref(),
+        exclusive_start_tie_hash: start_tie_hash.as_deref(),
     };
     let mut rows = if let Some(ref index_name) = request.index_name {
         if is_lsi {

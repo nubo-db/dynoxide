@@ -1438,6 +1438,7 @@ async fn read_in_order<S: StorageBackend>(
     index: Option<&ResolvedIndex>,
     sort_keys: &SortKeyPlan,
     cursor: Option<&Cursor>,
+    cursor_tie_hash: Option<&str>,
     limit: Option<usize>,
     plan: &OrderPlan,
 ) -> Result<Vec<(String, String, String)>> {
@@ -1467,6 +1468,7 @@ async fn read_in_order<S: StorageBackend>(
             exclusive_start_sk: resume.map(|c| c.sk.as_str()),
             exclusive_start_base_pk: resume.and_then(|c| c.base_pk.as_deref()),
             exclusive_start_base_sk: resume.and_then(|c| c.base_sk.as_deref()),
+            exclusive_start_tie_hash: resume.and(cursor_tie_hash),
         };
         let page = match index {
             Some(idx) if idx.is_lsi => storage.query_lsi_items(&idx.table, pk_str, &params).await?,
@@ -3084,9 +3086,39 @@ async fn evaluate_window<S: StorageBackend>(
     let peek = limit.is_some() && (keyed_branches || to_last_row);
     let read_limit = limit.map(|lim| if peek { lim.saturating_add(1) } else { lim });
 
+    // An index returns rows sharing an index key in the order of a digest of
+    // the base key, so its cursor needs the digest of the key it stopped on.
+    // It is worked out from that key rather than carried in the token.
+    let cursor_tie_hash = match (index, cursor) {
+        (Some(idx), Some(c)) => {
+            c.base_pk
+                .as_deref()
+                .zip(c.base_sk.as_deref())
+                .map(|(base_pk, base_sk)| {
+                    idx.def.tie_hash(
+                        &table_key_schema.partition_key,
+                        table_key_schema.sort_key.as_deref(),
+                        base_pk,
+                        base_sk,
+                    )
+                })
+        }
+        _ => None,
+    };
+
     let scanned = order.is_none() && pk_key.is_none();
     let mut rows: Vec<(String, String, String)> = if let Some(plan) = order {
-        read_in_order(storage, table, index, &sort_keys, cursor, read_limit, plan).await?
+        read_in_order(
+            storage,
+            table,
+            index,
+            &sort_keys,
+            cursor,
+            cursor_tie_hash.as_deref(),
+            read_limit,
+            plan,
+        )
+        .await?
     } else if let Some(None) = pk_key {
         Vec::new()
     } else if let Some(Some(pk_str)) = pk_key {
@@ -3102,6 +3134,7 @@ async fn evaluate_window<S: StorageBackend>(
             exclusive_start_sk: cursor.map(|c| c.sk.as_str()),
             exclusive_start_base_pk: cursor.and_then(|c| c.base_pk.as_deref()),
             exclusive_start_base_sk: cursor.and_then(|c| c.base_sk.as_deref()),
+            exclusive_start_tie_hash: cursor_tie_hash.as_deref(),
         };
         match index {
             Some(idx) if idx.is_lsi => {
@@ -3123,6 +3156,7 @@ async fn evaluate_window<S: StorageBackend>(
             exclusive_start_sk: cursor.map(|c| c.sk.as_str()),
             exclusive_start_base_pk: cursor.and_then(|c| c.base_pk.as_deref()),
             exclusive_start_base_sk: cursor.and_then(|c| c.base_sk.as_deref()),
+            exclusive_start_tie_hash: cursor_tie_hash.as_deref(),
             ..Default::default()
         };
         match index {
@@ -3422,6 +3456,21 @@ async fn read_partitions<S: StorageBackend>(
     deferred: Option<&str>,
 ) -> Result<Window> {
     let from = cursor.map(|c| c.pk.as_str());
+    // The digest of the base key an index read stopped on, as `execute_select`
+    // works it out for a read of one partition.
+    let cursor_tie_hash = index.zip(cursor).and_then(|(idx, c)| {
+        c.base_pk
+            .as_deref()
+            .zip(c.base_sk.as_deref())
+            .map(|(base_pk, base_sk)| {
+                idx.def.tie_hash(
+                    &table_key_schema.partition_key,
+                    table_key_schema.sort_key.as_deref(),
+                    base_pk,
+                    base_sk,
+                )
+            })
+    });
     let todo: Vec<&PartitionRead> = partitions
         .iter()
         .filter(|part| from.is_none_or(|from| part.key.as_str() >= from))
@@ -3450,6 +3499,7 @@ async fn read_partitions<S: StorageBackend>(
             exclusive_start_sk: resumes.map(|c| c.sk.as_str()),
             exclusive_start_base_pk: resumes.and_then(|c| c.base_pk.as_deref()),
             exclusive_start_base_sk: resumes.and_then(|c| c.base_sk.as_deref()),
+            exclusive_start_tie_hash: resumes.and(cursor_tie_hash.as_deref()),
         };
         let mut rows = match index {
             Some(idx) if idx.is_lsi => {

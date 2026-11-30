@@ -189,7 +189,7 @@ pub fn index_tables_key(kind: IndexKind, index: &str) -> String {
 /// open and runs the migrations it calls for (see
 /// `storage_backend::schema::open_migrations`), then records this one. Every
 /// place that stamps or compares the current version uses this constant.
-pub const SCHEMA_VERSION: u32 = super::schema::STREAM_HISTORY;
+pub const SCHEMA_VERSION: u32 = super::schema::INDEX_TIE_ORDER;
 
 /// Add the `vector_index_definitions` column to `_tables`.
 ///
@@ -300,6 +300,16 @@ pub const TABLE_EXISTS: &str =
 /// since SQLite compares table names ignoring case. The stream history's name
 /// has `::` in it, which no table name a caller gives can have.
 pub const OWN_TABLES: [&str; 4] = ["_tables", "_config", "_stream_records", STREAMS_TABLE];
+
+/// Whether the table named `?1` has a column named `?2`, as `0` or `1`. `0`
+/// for a table that isn't there.
+pub const TABLE_HAS_COLUMN: &str =
+    "SELECT EXISTS (SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2)";
+
+/// The column of a GSI or LSI table that holds the digest ordering rows which
+/// share an index key. An index table without it was made before schema
+/// version 15.
+pub const INDEX_TIE_HASH_COLUMN: &str = "tie_hash";
 
 /// Whether `name` is exactly one of Dynoxide's own tables.
 pub fn is_own_table(name: &str) -> bool {
@@ -1104,6 +1114,12 @@ pub(crate) fn keys_without_hash_prefix(table: DataTable<'_>, after: bool, limit:
 // --- Secondary index tables (GSI/LSI) -----------------------------------
 
 /// Create a GSI table plus its base-key index (a two-statement batch).
+///
+/// `tie_hash` is the digest that orders rows sharing an index key (see
+/// `IndexDef::tie_hash`). It sits in the primary key between the index key
+/// and the base key, so the key's own index serves the order every read asks
+/// for, and a page can end and resume inside a group of such rows without a
+/// sort. It has no default: every writer supplies it.
 pub fn create_gsi_table(index: &IndexTable<'_>) -> (String, Vec<SqlParam<'static>>) {
     let escaped = index.escaped();
     let idx = format!("{}::base_key", index.escaped());
@@ -1111,10 +1127,11 @@ pub fn create_gsi_table(index: &IndexTable<'_>) -> (String, Vec<SqlParam<'static
         "CREATE TABLE \"{escaped}\" (
                 gsi_pk TEXT NOT NULL,
                 gsi_sk TEXT NOT NULL DEFAULT '',
+                tie_hash TEXT NOT NULL,
                 table_pk TEXT NOT NULL,
                 table_sk TEXT NOT NULL DEFAULT '',
                 item_json TEXT NOT NULL,
-                PRIMARY KEY (gsi_pk, gsi_sk, table_pk, table_sk)
+                PRIMARY KEY (gsi_pk, gsi_sk, tie_hash, table_pk, table_sk)
             );
             CREATE INDEX IF NOT EXISTS \"{idx}\" ON \"{escaped}\" (table_pk, table_sk);"
     );
@@ -1132,7 +1149,7 @@ pub fn drop_gsi_table(index: &IndexTable<'_>) -> (String, Vec<SqlParam<'static>>
 /// Insert-or-replace statement for a GSI row, shared by single and bulk insert.
 pub fn gsi_insert_sql(index: &IndexTable<'_>) -> String {
     format!(
-        "INSERT OR REPLACE INTO \"{}\" (gsi_pk, gsi_sk, table_pk, table_sk, item_json) VALUES (?1, ?2, ?3, ?4, ?5)",
+        "INSERT OR REPLACE INTO \"{}\" (gsi_pk, gsi_sk, tie_hash, table_pk, table_sk, item_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
         index.escaped()
     )
 }
@@ -1141,6 +1158,7 @@ pub fn gsi_insert_sql(index: &IndexTable<'_>) -> String {
 pub fn gsi_insert_params<'a>(
     gsi_pk: &'a str,
     gsi_sk: &'a str,
+    tie_hash: &'a str,
     table_pk: &'a str,
     table_sk: &'a str,
     item_json: &'a str,
@@ -1148,6 +1166,7 @@ pub fn gsi_insert_params<'a>(
     vec![
         SqlParam::text(gsi_pk),
         SqlParam::text(gsi_sk),
+        SqlParam::text(tie_hash),
         SqlParam::text(table_pk),
         SqlParam::text(table_sk),
         SqlParam::text(item_json),
@@ -1169,7 +1188,8 @@ pub fn delete_gsi_item<'a>(
     )
 }
 
-/// Create an LSI table plus its base-key index (a two-statement batch).
+/// Create an LSI table plus its base-key index (a two-statement batch). The
+/// `tie_hash` column is as on [`create_gsi_table`].
 pub fn create_lsi_table(index: &IndexTable<'_>) -> (String, Vec<SqlParam<'static>>) {
     let escaped = index.escaped();
     let idx = format!("{}::base_key", index.escaped());
@@ -1177,10 +1197,11 @@ pub fn create_lsi_table(index: &IndexTable<'_>) -> (String, Vec<SqlParam<'static
         "CREATE TABLE \"{escaped}\" (
                 pk TEXT NOT NULL,
                 sk TEXT NOT NULL DEFAULT '',
+                tie_hash TEXT NOT NULL,
                 base_pk TEXT NOT NULL,
                 base_sk TEXT NOT NULL DEFAULT '',
                 item_json TEXT NOT NULL,
-                PRIMARY KEY (pk, sk, base_pk, base_sk)
+                PRIMARY KEY (pk, sk, tie_hash, base_pk, base_sk)
             );
             CREATE INDEX IF NOT EXISTS \"{idx}\" ON \"{escaped}\" (base_pk, base_sk);"
     );
@@ -1198,7 +1219,7 @@ pub fn drop_lsi_table(index: &IndexTable<'_>) -> (String, Vec<SqlParam<'static>>
 /// Insert-or-replace statement for an LSI row.
 pub fn lsi_insert_sql(index: &IndexTable<'_>) -> String {
     format!(
-        "INSERT OR REPLACE INTO \"{}\" (pk, sk, base_pk, base_sk, item_json) VALUES (?1, ?2, ?3, ?4, ?5)",
+        "INSERT OR REPLACE INTO \"{}\" (pk, sk, tie_hash, base_pk, base_sk, item_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
         index.escaped()
     )
 }
@@ -1207,6 +1228,7 @@ pub fn lsi_insert_sql(index: &IndexTable<'_>) -> String {
 pub fn lsi_insert_params<'a>(
     pk: &'a str,
     sk: &'a str,
+    tie_hash: &'a str,
     base_pk: &'a str,
     base_sk: &'a str,
     item_json: &'a str,
@@ -1214,6 +1236,7 @@ pub fn lsi_insert_params<'a>(
     vec![
         SqlParam::text(pk),
         SqlParam::text(sk),
+        SqlParam::text(tie_hash),
         SqlParam::text(base_pk),
         SqlParam::text(base_sk),
         SqlParam::text(item_json),
@@ -1232,6 +1255,108 @@ pub fn delete_lsi_item<'a>(
             index.escaped()
         ),
         vec![SqlParam::text(base_pk), SqlParam::text(base_sk)],
+    )
+}
+
+// --- Giving an earlier build's index table its tie digests ----------------
+
+/// The name an index table made before schema version 15 is set aside under
+/// while its rows are copied into the table that replaces it. No DynamoDB
+/// table or index name can hold a colon, and a stored name is hex after its
+/// prefix, so nothing else has this name.
+fn index_table_set_aside(index: &IndexTable<'_>) -> String {
+    format!("{}::before_tie_order", index.name())
+}
+
+/// The index, base partition key and base sort key columns of an index
+/// table, in that order: the key columns either kind had before the digest.
+/// Only GSI and LSI tables carry the digest.
+fn index_key_columns(kind: IndexKind) -> [&'static str; 4] {
+    match kind {
+        IndexKind::Gsi => ["gsi_pk", "gsi_sk", "table_pk", "table_sk"],
+        IndexKind::Lsi => ["pk", "sk", "base_pk", "base_sk"],
+        IndexKind::Vector => unreachable!("a vector index table has no tie digest"),
+    }
+}
+
+/// Set an index table aside under another name and drop its base-key index,
+/// one statement each. The index would otherwise keep its name, and the
+/// table made in the old one's place, whose builder creates that index only
+/// if the name is free, would be left without one. A table that never got
+/// the index is not an error.
+pub(crate) fn set_index_table_aside(index: &IndexTable<'_>) -> [String; 2] {
+    [
+        format!(
+            "ALTER TABLE \"{}\" RENAME TO \"{}\"",
+            index.escaped(),
+            super::names::escape(&index_table_set_aside(index))
+        ),
+        format!("DROP INDEX IF EXISTS \"{}::base_key\"", index.escaped()),
+    ]
+}
+
+/// The `(rowid, base pk, base sk)` of up to `limit` rows of an index table
+/// set aside, in rowid order. With `after`, only rows past the rowid bound as
+/// `?1`.
+pub(crate) fn index_rows_set_aside(
+    index: &IndexTable<'_>,
+    kind: IndexKind,
+    after: bool,
+    limit: usize,
+) -> String {
+    let [_, _, base_pk, base_sk] = index_key_columns(kind);
+    format!(
+        "SELECT rowid, {base_pk}, {base_sk} FROM \"{}\"{} ORDER BY rowid LIMIT {limit}",
+        super::names::escape(&index_table_set_aside(index)),
+        if after { " WHERE rowid > ?1" } else { "" }
+    )
+}
+
+/// Copy one row of an index table set aside into the table that replaces it,
+/// with the digest bound as `?1`; the row is the one at the rowid bound as
+/// `?2`. A plain `INSERT`, so two rows that would share a key fail the copy
+/// rather than one replacing the other.
+pub(crate) fn copy_index_row_with_tie_hash(index: &IndexTable<'_>, kind: IndexKind) -> String {
+    let [pk, sk, base_pk, base_sk] = index_key_columns(kind);
+    format!(
+        "INSERT INTO \"{}\" ({pk}, {sk}, tie_hash, {base_pk}, {base_sk}, item_json) \
+         SELECT {pk}, {sk}, ?1, {base_pk}, {base_sk}, item_json FROM \"{}\" WHERE rowid = ?2",
+        index.escaped(),
+        super::names::escape(&index_table_set_aside(index))
+    )
+}
+
+/// Put an index table back the way a build before schema version 15 made it,
+/// keeping its rows: no tie digest, and keyed on the index key and the base
+/// key alone. For tests that open a database an earlier build wrote.
+#[cfg(test)]
+pub(crate) fn index_table_before_tie_order(index: &IndexTable<'_>, kind: IndexKind) -> String {
+    let [pk, sk, base_pk, base_sk] = index_key_columns(kind);
+    let table = index.escaped();
+    format!(
+        "ALTER TABLE \"{table}\" RENAME TO \"{table}::as_made_now\";
+         DROP INDEX \"{table}::base_key\";
+         CREATE TABLE \"{table}\" (
+             {pk} TEXT NOT NULL,
+             {sk} TEXT NOT NULL DEFAULT '',
+             {base_pk} TEXT NOT NULL,
+             {base_sk} TEXT NOT NULL DEFAULT '',
+             item_json TEXT NOT NULL,
+             PRIMARY KEY ({pk}, {sk}, {base_pk}, {base_sk})
+         );
+         CREATE INDEX \"{table}::base_key\" ON \"{table}\" ({base_pk}, {base_sk});
+         INSERT INTO \"{table}\" ({pk}, {sk}, {base_pk}, {base_sk}, item_json)
+             SELECT {pk}, {sk}, {base_pk}, {base_sk}, item_json
+             FROM \"{table}::as_made_now\" ORDER BY rowid;
+         DROP TABLE \"{table}::as_made_now\";"
+    )
+}
+
+/// Drop an index table set aside.
+pub(crate) fn drop_index_table_set_aside(index: &IndexTable<'_>) -> String {
+    format!(
+        "DROP TABLE \"{}\"",
+        super::names::escape(&index_table_set_aside(index))
     )
 }
 
@@ -1505,8 +1630,10 @@ pub fn query_items<'a>(
 }
 
 /// Query a GSI by `gsi_pk`. The sort-key condition is rewritten from `sk` to
-/// `gsi_sk`, and pagination uses a composite `(gsi_sk, table_pk, table_sk)`
-/// cursor so hash-only GSIs paginate correctly.
+/// `gsi_sk`. Rows sharing an index key come back in `tie_hash` order, then
+/// base key order, and pagination uses the same
+/// `(gsi_sk, tie_hash, table_pk, table_sk)` as its cursor, so a page can end
+/// inside such a group, as it must on a hash-only GSI.
 pub fn query_gsi_items<'a>(
     index: &IndexTable<'_>,
     gsi_pk: &'a str,
@@ -1534,19 +1661,22 @@ pub fn query_gsi_items<'a>(
         }
     }
 
-    if let (Some(start_sk), Some(start_base_pk), Some(start_base_sk)) = (
+    if let (Some(start_sk), Some(start_tie_hash), Some(start_base_pk), Some(start_base_sk)) = (
         params.exclusive_start_sk,
+        params.exclusive_start_tie_hash,
         params.exclusive_start_base_pk,
         params.exclusive_start_base_sk,
     ) {
         let op = if params.forward { ">" } else { "<" };
         sql.push_str(&format!(
-            " AND (gsi_sk, table_pk, table_sk) {op} (?{}, ?{}, ?{})",
+            " AND (gsi_sk, tie_hash, table_pk, table_sk) {op} (?{}, ?{}, ?{}, ?{})",
             param_idx,
             param_idx + 1,
-            param_idx + 2
+            param_idx + 2,
+            param_idx + 3
         ));
         out.push(SqlParam::text(start_sk));
+        out.push(SqlParam::text(start_tie_hash));
         out.push(SqlParam::text(start_base_pk));
         out.push(SqlParam::text(start_base_sk));
     } else if let Some(start_sk) = params.exclusive_start_sk {
@@ -1559,9 +1689,9 @@ pub fn query_gsi_items<'a>(
     }
 
     sql.push_str(if params.forward {
-        " ORDER BY gsi_sk ASC, table_pk ASC, table_sk ASC"
+        " ORDER BY gsi_sk ASC, tie_hash ASC, table_pk ASC, table_sk ASC"
     } else {
-        " ORDER BY gsi_sk DESC, table_pk DESC, table_sk DESC"
+        " ORDER BY gsi_sk DESC, tie_hash DESC, table_pk DESC, table_sk DESC"
     });
 
     if let Some(lim) = params.limit {
@@ -1571,8 +1701,9 @@ pub fn query_gsi_items<'a>(
     (sql, out)
 }
 
-/// Query an LSI by base partition key, with a composite
-/// `(sk, base_pk, base_sk)` pagination cursor.
+/// Query an LSI by base partition key. Rows sharing an index key come back in
+/// `tie_hash` order, then base key order, and the pagination cursor is the
+/// same `(sk, tie_hash, base_pk, base_sk)`.
 pub fn query_lsi_items<'a>(
     index: &IndexTable<'_>,
     pk: &'a str,
@@ -1594,19 +1725,22 @@ pub fn query_lsi_items<'a>(
         }
     }
 
-    if let (Some(start_sk), Some(start_base_pk), Some(start_base_sk)) = (
+    if let (Some(start_sk), Some(start_tie_hash), Some(start_base_pk), Some(start_base_sk)) = (
         params.exclusive_start_sk,
+        params.exclusive_start_tie_hash,
         params.exclusive_start_base_pk,
         params.exclusive_start_base_sk,
     ) {
         let op = if params.forward { ">" } else { "<" };
         sql.push_str(&format!(
-            " AND (sk, base_pk, base_sk) {op} (?{}, ?{}, ?{})",
+            " AND (sk, tie_hash, base_pk, base_sk) {op} (?{}, ?{}, ?{}, ?{})",
             param_idx,
             param_idx + 1,
-            param_idx + 2
+            param_idx + 2,
+            param_idx + 3
         ));
         out.push(SqlParam::text(start_sk));
+        out.push(SqlParam::text(start_tie_hash));
         out.push(SqlParam::text(start_base_pk));
         out.push(SqlParam::text(start_base_sk));
     } else if let Some(start_sk) = params.exclusive_start_sk {
@@ -1619,9 +1753,9 @@ pub fn query_lsi_items<'a>(
     }
 
     sql.push_str(if params.forward {
-        " ORDER BY sk ASC, base_pk ASC, base_sk ASC"
+        " ORDER BY sk ASC, tie_hash ASC, base_pk ASC, base_sk ASC"
     } else {
-        " ORDER BY sk DESC, base_pk DESC, base_sk DESC"
+        " ORDER BY sk DESC, tie_hash DESC, base_pk DESC, base_sk DESC"
     });
 
     if let Some(lim) = params.limit {
@@ -1724,8 +1858,10 @@ pub fn scan_items<'a>(
     (sql, out)
 }
 
-/// Scan a GSI. Parallel scans hash the base-table key in SQL via
-/// `fnv1a_hash(table_pk)` (GSI tables carry no stored hash_prefix).
+/// Scan a GSI, in index key order with rows sharing an index key in
+/// `tie_hash` order, then base key order. Parallel scans hash the base-table
+/// key in SQL via `fnv1a_hash(table_pk)` (GSI tables carry no stored
+/// hash_prefix).
 pub fn scan_gsi_items<'a>(
     index: &IndexTable<'_>,
     params: &ScanParams<'a>,
@@ -1740,22 +1876,25 @@ pub fn scan_gsi_items<'a>(
 
     if let (Some(start_pk), Some(start_sk)) = (params.exclusive_start_pk, params.exclusive_start_sk)
     {
-        if let (Some(base_pk), Some(base_sk)) = (
+        if let (Some(tie_hash), Some(base_pk), Some(base_sk)) = (
+            params.exclusive_start_tie_hash,
             params.exclusive_start_base_pk,
             params.exclusive_start_base_sk,
         ) {
             where_clauses.push(format!(
-                "(gsi_pk, gsi_sk, table_pk, table_sk) > (?{}, ?{}, ?{}, ?{})",
+                "(gsi_pk, gsi_sk, tie_hash, table_pk, table_sk) > (?{}, ?{}, ?{}, ?{}, ?{})",
                 param_idx,
                 param_idx + 1,
                 param_idx + 2,
-                param_idx + 3
+                param_idx + 3,
+                param_idx + 4
             ));
             out.push(SqlParam::text(start_pk));
             out.push(SqlParam::text(start_sk));
+            out.push(SqlParam::text(tie_hash));
             out.push(SqlParam::text(base_pk));
             out.push(SqlParam::text(base_sk));
-            param_idx += 4;
+            param_idx += 5;
         } else {
             where_clauses.push(format!(
                 "(gsi_pk, gsi_sk) > (?{}, ?{})",
@@ -1783,7 +1922,7 @@ pub fn scan_gsi_items<'a>(
         sql.push_str(&where_clauses.join(" AND "));
     }
 
-    sql.push_str(" ORDER BY gsi_pk ASC, gsi_sk ASC, table_pk ASC, table_sk ASC");
+    sql.push_str(" ORDER BY gsi_pk ASC, gsi_sk ASC, tie_hash ASC, table_pk ASC, table_sk ASC");
 
     if let Some(lim) = params.limit {
         sql.push_str(&format!(" LIMIT {lim}"));
@@ -1792,8 +1931,9 @@ pub fn scan_gsi_items<'a>(
     (sql, out)
 }
 
-/// Scan an LSI. Parallel scans hash the base-table key in SQL via
-/// `fnv1a_hash(base_pk)`.
+/// Scan an LSI, in index key order with rows sharing an index key in
+/// `tie_hash` order, then base key order. Parallel scans hash the base-table
+/// key in SQL via `fnv1a_hash(base_pk)`.
 pub fn scan_lsi_items<'a>(
     index: &IndexTable<'_>,
     params: &ScanParams<'a>,
@@ -1803,24 +1943,33 @@ pub fn scan_lsi_items<'a>(
     let mut where_clauses: Vec<String> = Vec::new();
     let mut param_idx = 1;
 
-    if let (Some(start_pk), Some(start_sk), Some(start_base_pk), Some(start_base_sk)) = (
+    if let (
+        Some(start_pk),
+        Some(start_sk),
+        Some(start_tie_hash),
+        Some(start_base_pk),
+        Some(start_base_sk),
+    ) = (
         params.exclusive_start_pk,
         params.exclusive_start_sk,
+        params.exclusive_start_tie_hash,
         params.exclusive_start_base_pk,
         params.exclusive_start_base_sk,
     ) {
         where_clauses.push(format!(
-            "(pk, sk, base_pk, base_sk) > (?{}, ?{}, ?{}, ?{})",
+            "(pk, sk, tie_hash, base_pk, base_sk) > (?{}, ?{}, ?{}, ?{}, ?{})",
             param_idx,
             param_idx + 1,
             param_idx + 2,
-            param_idx + 3
+            param_idx + 3,
+            param_idx + 4
         ));
         out.push(SqlParam::text(start_pk));
         out.push(SqlParam::text(start_sk));
+        out.push(SqlParam::text(start_tie_hash));
         out.push(SqlParam::text(start_base_pk));
         out.push(SqlParam::text(start_base_sk));
-        param_idx += 4;
+        param_idx += 5;
     } else if let (Some(start_pk), Some(start_sk)) =
         (params.exclusive_start_pk, params.exclusive_start_sk)
     {
@@ -1845,7 +1994,7 @@ pub fn scan_lsi_items<'a>(
         sql.push_str(&where_clauses.join(" AND "));
     }
 
-    sql.push_str(" ORDER BY pk ASC, sk ASC, base_pk ASC, base_sk ASC");
+    sql.push_str(" ORDER BY pk ASC, sk ASC, tie_hash ASC, base_pk ASC, base_sk ASC");
 
     if let Some(lim) = params.limit {
         sql.push_str(&format!(" LIMIT {lim}"));
@@ -2150,6 +2299,7 @@ mod tests {
             sk_params: &["m"],
             forward: true,
             exclusive_start_sk: Some("s"),
+            exclusive_start_tie_hash: Some("th"),
             exclusive_start_base_pk: Some("bp"),
             exclusive_start_base_sk: Some("bs"),
             ..Default::default()
@@ -2161,7 +2311,7 @@ mod tests {
         );
         assert_eq!(
             sql,
-            "SELECT gsi_pk, gsi_sk, item_json FROM \"Orders::gsi::byStatus\" WHERE gsi_pk = ?1 AND gsi_sk > ?2 AND (gsi_sk, table_pk, table_sk) > (?3, ?4, ?5) ORDER BY gsi_sk ASC, table_pk ASC, table_sk ASC"
+            "SELECT gsi_pk, gsi_sk, item_json FROM \"Orders::gsi::byStatus\" WHERE gsi_pk = ?1 AND gsi_sk > ?2 AND (gsi_sk, tie_hash, table_pk, table_sk) > (?3, ?4, ?5, ?6) ORDER BY gsi_sk ASC, tie_hash ASC, table_pk ASC, table_sk ASC"
         );
         assert_eq!(
             out,
@@ -2169,6 +2319,39 @@ mod tests {
                 SqlParam::text("OPEN"),
                 SqlParam::text("m"),
                 SqlParam::text("s"),
+                SqlParam::text("th"),
+                SqlParam::text("bp"),
+                SqlParam::text("bs"),
+            ]
+        );
+    }
+
+    #[test]
+    fn query_gsi_items_backwards_reverses_every_ordering_column() {
+        let params = QueryParams {
+            forward: false,
+            limit: Some(2),
+            exclusive_start_sk: Some("s"),
+            exclusive_start_tie_hash: Some("th"),
+            exclusive_start_base_pk: Some("bp"),
+            exclusive_start_base_sk: Some("bs"),
+            ..Default::default()
+        };
+        let (sql, out) = query_gsi_items(
+            &IndexTable::named("Orders", IndexKind::Gsi, "byStatus"),
+            "OPEN",
+            &params,
+        );
+        assert_eq!(
+            sql,
+            "SELECT gsi_pk, gsi_sk, item_json FROM \"Orders::gsi::byStatus\" WHERE gsi_pk = ?1 AND (gsi_sk, tie_hash, table_pk, table_sk) < (?2, ?3, ?4, ?5) ORDER BY gsi_sk DESC, tie_hash DESC, table_pk DESC, table_sk DESC LIMIT 2"
+        );
+        assert_eq!(
+            out,
+            vec![
+                SqlParam::text("OPEN"),
+                SqlParam::text("s"),
+                SqlParam::text("th"),
                 SqlParam::text("bp"),
                 SqlParam::text("bs"),
             ]
@@ -2181,6 +2364,7 @@ mod tests {
             forward: true,
             limit: Some(3),
             exclusive_start_sk: Some("s"),
+            exclusive_start_tie_hash: Some("th"),
             exclusive_start_base_pk: Some("bp"),
             exclusive_start_base_sk: Some("bs"),
             ..Default::default()
@@ -2192,13 +2376,45 @@ mod tests {
         );
         assert_eq!(
             sql,
-            "SELECT pk, sk, item_json FROM \"T::lsi::lsi1\" WHERE pk = ?1 AND (sk, base_pk, base_sk) > (?2, ?3, ?4) ORDER BY sk ASC, base_pk ASC, base_sk ASC LIMIT 3"
+            "SELECT pk, sk, item_json FROM \"T::lsi::lsi1\" WHERE pk = ?1 AND (sk, tie_hash, base_pk, base_sk) > (?2, ?3, ?4, ?5) ORDER BY sk ASC, tie_hash ASC, base_pk ASC, base_sk ASC LIMIT 3"
         );
         assert_eq!(
             out,
             vec![
                 SqlParam::text("p1"),
                 SqlParam::text("s"),
+                SqlParam::text("th"),
+                SqlParam::text("bp"),
+                SqlParam::text("bs"),
+            ]
+        );
+    }
+
+    #[test]
+    fn query_lsi_items_backwards_reverses_every_ordering_column() {
+        let params = QueryParams {
+            forward: false,
+            exclusive_start_sk: Some("s"),
+            exclusive_start_tie_hash: Some("th"),
+            exclusive_start_base_pk: Some("bp"),
+            exclusive_start_base_sk: Some("bs"),
+            ..Default::default()
+        };
+        let (sql, out) = query_lsi_items(
+            &IndexTable::named("T", IndexKind::Lsi, "lsi1"),
+            "p1",
+            &params,
+        );
+        assert_eq!(
+            sql,
+            "SELECT pk, sk, item_json FROM \"T::lsi::lsi1\" WHERE pk = ?1 AND (sk, tie_hash, base_pk, base_sk) < (?2, ?3, ?4, ?5) ORDER BY sk DESC, tie_hash DESC, base_pk DESC, base_sk DESC"
+        );
+        assert_eq!(
+            out,
+            vec![
+                SqlParam::text("p1"),
+                SqlParam::text("s"),
+                SqlParam::text("th"),
                 SqlParam::text("bp"),
                 SqlParam::text("bs"),
             ]
@@ -2315,6 +2531,7 @@ mod tests {
         let params = ScanParams {
             exclusive_start_pk: Some("gp"),
             exclusive_start_sk: Some("gs"),
+            exclusive_start_tie_hash: Some("th"),
             exclusive_start_base_pk: Some("bp"),
             exclusive_start_base_sk: Some("bs"),
             segment: Some(2),
@@ -2324,13 +2541,14 @@ mod tests {
         let (sql, out) = scan_gsi_items(&IndexTable::named("O", IndexKind::Gsi, "byX"), &params);
         assert_eq!(
             sql,
-            "SELECT gsi_pk, gsi_sk, item_json FROM \"O::gsi::byX\" WHERE (gsi_pk, gsi_sk, table_pk, table_sk) > (?1, ?2, ?3, ?4) AND (fnv1a_hash(table_pk) % ?5) = ?6 ORDER BY gsi_pk ASC, gsi_sk ASC, table_pk ASC, table_sk ASC"
+            "SELECT gsi_pk, gsi_sk, item_json FROM \"O::gsi::byX\" WHERE (gsi_pk, gsi_sk, tie_hash, table_pk, table_sk) > (?1, ?2, ?3, ?4, ?5) AND (fnv1a_hash(table_pk) % ?6) = ?7 ORDER BY gsi_pk ASC, gsi_sk ASC, tie_hash ASC, table_pk ASC, table_sk ASC"
         );
         assert_eq!(
             out,
             vec![
                 SqlParam::text("gp"),
                 SqlParam::text("gs"),
+                SqlParam::text("th"),
                 SqlParam::text("bp"),
                 SqlParam::text("bs"),
                 SqlParam::Integer(5),
@@ -2344,6 +2562,7 @@ mod tests {
         let params = ScanParams {
             exclusive_start_pk: Some("p"),
             exclusive_start_sk: Some("s"),
+            exclusive_start_tie_hash: Some("th"),
             exclusive_start_base_pk: Some("bp"),
             exclusive_start_base_sk: Some("bs"),
             segment: Some(1),
@@ -2353,13 +2572,14 @@ mod tests {
         let (sql, out) = scan_lsi_items(&IndexTable::named("T", IndexKind::Lsi, "lsi1"), &params);
         assert_eq!(
             sql,
-            "SELECT pk, sk, item_json FROM \"T::lsi::lsi1\" WHERE (pk, sk, base_pk, base_sk) > (?1, ?2, ?3, ?4) AND (fnv1a_hash(base_pk) % ?5) = ?6 ORDER BY pk ASC, sk ASC, base_pk ASC, base_sk ASC"
+            "SELECT pk, sk, item_json FROM \"T::lsi::lsi1\" WHERE (pk, sk, tie_hash, base_pk, base_sk) > (?1, ?2, ?3, ?4, ?5) AND (fnv1a_hash(base_pk) % ?6) = ?7 ORDER BY pk ASC, sk ASC, tie_hash ASC, base_pk ASC, base_sk ASC"
         );
         assert_eq!(
             out,
             vec![
                 SqlParam::text("p"),
                 SqlParam::text("s"),
+                SqlParam::text("th"),
                 SqlParam::text("bp"),
                 SqlParam::text("bs"),
                 SqlParam::Integer(3),
@@ -2590,6 +2810,160 @@ mod tests {
         }
     }
 
+    /// The steps of a statement's query plan.
+    fn query_plan(conn: &rusqlite::Connection, sql: &str, params: &[SqlParam<'_>]) -> Vec<String> {
+        conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+            .unwrap()
+            .query_map(rusqlite::params_from_iter(params.iter()), |row| {
+                row.get::<_, String>(3)
+            })
+            .unwrap()
+            .collect::<std::result::Result<_, _>>()
+            .unwrap()
+    }
+
+    /// An index read returns rows sharing an index key in the order of the
+    /// stored digest, and the digest is in the index table's primary key so
+    /// that the key's own b-tree gives that order. A read that had to sort
+    /// would sort a whole index partition for every page of a Query. Checks
+    /// parts of the plan, not whole lines, since SQLite builds word the plan
+    /// a little differently.
+    #[test]
+    fn the_index_reads_take_their_order_from_the_primary_key() {
+        // The parallel Scan filter calls a SQL function the storage layer
+        // registers, so the plans are made on its connection.
+        let storage = crate::storage::Storage::memory().unwrap();
+        let conn = storage.conn();
+        conn.execute_batch(&create_gsi_table(&IndexTable::named("T", IndexKind::Gsi, "g")).0)
+            .unwrap();
+        conn.execute_batch(&create_lsi_table(&IndexTable::named("T", IndexKind::Lsi, "l")).0)
+            .unwrap();
+
+        let mut checked = 0;
+        let mut check = |what: &str, sql: &str, params: &[SqlParam<'_>]| {
+            let plan = query_plan(conn, sql, params);
+            assert!(
+                !plan.iter().any(|d| d.contains("TEMP B-TREE")),
+                "{what} sorts its rows: {plan:?}\n{sql}"
+            );
+            assert!(
+                plan.iter()
+                    .any(|d| d.contains("sqlite_autoindex") || d.contains("PRIMARY KEY")),
+                "{what} doesn't walk the primary key: {plan:?}\n{sql}"
+            );
+            checked += 1;
+        };
+
+        for forward in [true, false] {
+            for cursor in [false, true] {
+                for sk_condition in [None, Some("AND sk > ?2")] {
+                    let sk_params: &[&str] = if sk_condition.is_some() { &["m"] } else { &[] };
+                    let params = QueryParams {
+                        sk_condition,
+                        sk_params,
+                        forward,
+                        limit: Some(2),
+                        exclusive_start_sk: cursor.then_some("s"),
+                        exclusive_start_tie_hash: cursor.then_some("th"),
+                        exclusive_start_base_pk: cursor.then_some("bp"),
+                        exclusive_start_base_sk: cursor.then_some("bs"),
+                    };
+                    let what = format!(
+                        "forward {forward}, cursor {cursor}, sort key condition {}",
+                        sk_condition.is_some()
+                    );
+                    let (sql, out) =
+                        query_gsi_items(&IndexTable::named("T", IndexKind::Gsi, "g"), "p", &params);
+                    check(&format!("the GSI query ({what})"), &sql, &out);
+                    let (sql, out) =
+                        query_lsi_items(&IndexTable::named("T", IndexKind::Lsi, "l"), "p", &params);
+                    check(&format!("the LSI query ({what})"), &sql, &out);
+                }
+            }
+        }
+        for cursor in [false, true] {
+            for segment in [None, Some(1)] {
+                let params = ScanParams {
+                    limit: Some(2),
+                    exclusive_start_pk: cursor.then_some("p"),
+                    exclusive_start_sk: cursor.then_some("s"),
+                    exclusive_start_tie_hash: cursor.then_some("th"),
+                    exclusive_start_base_pk: cursor.then_some("bp"),
+                    exclusive_start_base_sk: cursor.then_some("bs"),
+                    segment,
+                    total_segments: segment.map(|_| 3),
+                };
+                let what = format!("cursor {cursor}, segment {segment:?}");
+                let (sql, out) =
+                    scan_gsi_items(&IndexTable::named("T", IndexKind::Gsi, "g"), &params);
+                check(&format!("the GSI scan ({what})"), &sql, &out);
+                let (sql, out) =
+                    scan_lsi_items(&IndexTable::named("T", IndexKind::Lsi, "l"), &params);
+                check(&format!("the LSI scan ({what})"), &sql, &out);
+            }
+        }
+        assert_eq!(checked, 24);
+    }
+
+    #[test]
+    fn the_index_tables_key_on_the_tie_digest() {
+        assert_eq!(
+            create_gsi_table(&IndexTable::named("T", IndexKind::Gsi, "g")).0,
+            "CREATE TABLE \"T::gsi::g\" (\n                gsi_pk TEXT NOT NULL,\n                gsi_sk TEXT NOT NULL DEFAULT '',\n                tie_hash TEXT NOT NULL,\n                table_pk TEXT NOT NULL,\n                table_sk TEXT NOT NULL DEFAULT '',\n                item_json TEXT NOT NULL,\n                PRIMARY KEY (gsi_pk, gsi_sk, tie_hash, table_pk, table_sk)\n            );\n            CREATE INDEX IF NOT EXISTS \"T::gsi::g::base_key\" ON \"T::gsi::g\" (table_pk, table_sk);"
+        );
+        assert_eq!(
+            create_lsi_table(&IndexTable::named("T", IndexKind::Lsi, "l")).0,
+            "CREATE TABLE \"T::lsi::l\" (\n                pk TEXT NOT NULL,\n                sk TEXT NOT NULL DEFAULT '',\n                tie_hash TEXT NOT NULL,\n                base_pk TEXT NOT NULL,\n                base_sk TEXT NOT NULL DEFAULT '',\n                item_json TEXT NOT NULL,\n                PRIMARY KEY (pk, sk, tie_hash, base_pk, base_sk)\n            );\n            CREATE INDEX IF NOT EXISTS \"T::lsi::l::base_key\" ON \"T::lsi::l\" (base_pk, base_sk);"
+        );
+    }
+
+    #[test]
+    fn the_index_rekey_statements_are_pinned() {
+        assert_eq!(
+            set_index_table_aside(&IndexTable::named("T", IndexKind::Gsi, "g")),
+            [
+                "ALTER TABLE \"T::gsi::g\" RENAME TO \"T::gsi::g::before_tie_order\"".to_string(),
+                "DROP INDEX IF EXISTS \"T::gsi::g::base_key\"".to_string(),
+            ]
+        );
+        assert_eq!(
+            index_rows_set_aside(
+                &IndexTable::named("T", IndexKind::Gsi, "g"),
+                IndexKind::Gsi,
+                false,
+                1000
+            ),
+            "SELECT rowid, table_pk, table_sk FROM \"T::gsi::g::before_tie_order\" ORDER BY rowid LIMIT 1000"
+        );
+        assert_eq!(
+            index_rows_set_aside(
+                &IndexTable::named("T", IndexKind::Lsi, "l"),
+                IndexKind::Lsi,
+                true,
+                7
+            ),
+            "SELECT rowid, base_pk, base_sk FROM \"T::lsi::l::before_tie_order\" WHERE rowid > ?1 ORDER BY rowid LIMIT 7"
+        );
+        assert_eq!(
+            copy_index_row_with_tie_hash(
+                &IndexTable::named("T", IndexKind::Gsi, "g"),
+                IndexKind::Gsi
+            ),
+            "INSERT INTO \"T::gsi::g\" (gsi_pk, gsi_sk, tie_hash, table_pk, table_sk, item_json) SELECT gsi_pk, gsi_sk, ?1, table_pk, table_sk, item_json FROM \"T::gsi::g::before_tie_order\" WHERE rowid = ?2"
+        );
+        assert_eq!(
+            copy_index_row_with_tie_hash(
+                &IndexTable::named("T", IndexKind::Lsi, "l"),
+                IndexKind::Lsi
+            ),
+            "INSERT INTO \"T::lsi::l\" (pk, sk, tie_hash, base_pk, base_sk, item_json) SELECT pk, sk, ?1, base_pk, base_sk, item_json FROM \"T::lsi::l::before_tie_order\" WHERE rowid = ?2"
+        );
+        assert_eq!(
+            drop_index_table_set_aside(&IndexTable::named("T", IndexKind::Lsi, "l")),
+            "DROP TABLE \"T::lsi::l::before_tie_order\""
+        );
+    }
+
     #[test]
     fn scoped_candidate_query_uses_the_hash_value_index() {
         // The per-partition candidate load must go through the hash_value
@@ -2754,7 +3128,9 @@ mod tests {
             .unwrap()
     }
 
-    fn query_plan(conn: &rusqlite::Connection, sql: &str) -> Vec<String> {
+    /// The detail of each step of a statement's query plan, with every
+    /// parameter bound as in [`query_plan_steps`].
+    fn query_plan_details(conn: &rusqlite::Connection, sql: &str) -> Vec<String> {
         query_plan_steps(conn, sql)
             .into_iter()
             .map(|(_, _, detail)| detail)
@@ -2796,7 +3172,7 @@ mod tests {
         // must be one index search, not a scan of the stream history.
         let conn = rusqlite::Connection::open_in_memory().unwrap();
         conn.execute_batch(INIT_SCHEMA).unwrap();
-        let plan = query_plan(&conn, STREAM_FOR_WRITE);
+        let plan = query_plan_details(&conn, STREAM_FOR_WRITE);
         assert!(
             plan.iter()
                 .any(|d| d.starts_with("SEARCH") && d.contains("_dynoxide::streams::open")),

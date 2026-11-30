@@ -94,6 +94,9 @@ pub struct GsiItemRow {
     pub gsi_pk: String,
     /// GSI sort key string (empty when the index has no sort key).
     pub gsi_sk: String,
+    /// The digest that orders this row among rows sharing its index key, from
+    /// `IndexDef::tie_hash`.
+    pub tie_hash: String,
     /// Base-table partition key string.
     pub table_pk: String,
     /// Base-table sort key string.
@@ -180,6 +183,9 @@ pub enum IndexWriteOp {
         index: IndexTable<'static>,
         gsi_pk: String,
         gsi_sk: String,
+        /// The digest that orders this entry among those sharing its index
+        /// key, from `IndexDef::tie_hash`.
+        tie_hash: String,
         table_pk: String,
         table_sk: String,
         item_json: String,
@@ -195,6 +201,9 @@ pub enum IndexWriteOp {
         index: IndexTable<'static>,
         pk: String,
         sk: String,
+        /// The digest that orders this entry among those sharing its index
+        /// key, from `IndexDef::tie_hash`.
+        tie_hash: String,
         base_pk: String,
         base_sk: String,
         item_json: String,
@@ -460,6 +469,16 @@ pub trait StorageBackend: private::Sealed {
     #[doc(hidden)]
     async fn reload_metadata_columns(&self) -> Result<(), BackendError>;
 
+    /// Whether the index table `index` has a column named `column`. False
+    /// for a table that isn't there. An open asks this to tell an index table
+    /// an earlier build made from one this build made.
+    #[doc(hidden)]
+    async fn table_has_column(
+        &self,
+        index: &IndexTable<'_>,
+        column: &str,
+    ) -> Result<bool, BackendError>;
+
     // -----------------------------------------------------------------------
     // Dynamic data tables (DDL)
     // -----------------------------------------------------------------------
@@ -539,6 +558,7 @@ pub trait StorageBackend: private::Sealed {
         index: &IndexTable<'_>,
         gsi_pk: &str,
         gsi_sk: &str,
+        tie_hash: &str,
         table_pk: &str,
         table_sk: &str,
         item_json: &str,
@@ -586,6 +606,7 @@ pub trait StorageBackend: private::Sealed {
         index: &IndexTable<'_>,
         pk: &str,
         sk: &str,
+        tie_hash: &str,
         base_pk: &str,
         base_sk: &str,
         item_json: &str,
@@ -641,12 +662,15 @@ pub trait StorageBackend: private::Sealed {
                     index,
                     gsi_pk,
                     gsi_sk,
+                    tie_hash,
                     table_pk,
                     table_sk,
                     item_json,
                 } => {
-                    self.insert_gsi_item(index, gsi_pk, gsi_sk, table_pk, table_sk, item_json)
-                        .await?;
+                    self.insert_gsi_item(
+                        index, gsi_pk, gsi_sk, tie_hash, table_pk, table_sk, item_json,
+                    )
+                    .await?;
                 }
                 IndexWriteOp::DeleteLsi {
                     index,
@@ -659,11 +683,12 @@ pub trait StorageBackend: private::Sealed {
                     index,
                     pk,
                     sk,
+                    tie_hash,
                     base_pk,
                     base_sk,
                     item_json,
                 } => {
-                    self.insert_lsi_item(index, pk, sk, base_pk, base_sk, item_json)
+                    self.insert_lsi_item(index, pk, sk, tie_hash, base_pk, base_sk, item_json)
                         .await?;
                 }
                 IndexWriteOp::DeleteVector {
@@ -841,6 +866,42 @@ pub trait StorageBackend: private::Sealed {
         after: Option<i64>,
         limit: usize,
     ) -> Result<Vec<(i64, String, String)>, BackendError>;
+
+    /// Start giving an index table an earlier build made its tie digests:
+    /// set the table aside under another name, with its base-key index
+    /// dropped, and make the table again as this build makes one, empty.
+    /// [`rekey_index_rows`](Self::rekey_index_rows) then copies the rows
+    /// across and [`finish_index_rekey`](Self::finish_index_rekey) drops the
+    /// table set aside. Owns no transaction: the open's migration step
+    /// supplies it, so a failure anywhere leaves the old table as it was.
+    #[doc(hidden)]
+    async fn begin_index_rekey(
+        &self,
+        index: &IndexTable<'_>,
+        kind: IndexKind,
+    ) -> Result<(), BackendError>;
+
+    /// Copy the rows in `copy`, each a `(rowid, tie_hash)` naming a row of the
+    /// index table set aside, into the new index table with that digest and
+    /// every other column as it is. Then return the
+    /// `(rowid, base table pk, base table sk)` of up to `limit` rows of the
+    /// table set aside, in rowid order, past the rowid `after` when it is
+    /// given. Nothing is written when `copy` is empty, and nothing is read
+    /// when `limit` is 0.
+    #[doc(hidden)]
+    async fn rekey_index_rows(
+        &self,
+        index: &IndexTable<'_>,
+        kind: IndexKind,
+        copy: &[(i64, String)],
+        after: Option<i64>,
+        limit: usize,
+    ) -> Result<Vec<(i64, String, String)>, BackendError>;
+
+    /// Drop the index table [`begin_index_rekey`](Self::begin_index_rekey)
+    /// set aside, once its rows have been copied.
+    #[doc(hidden)]
+    async fn finish_index_rekey(&self, index: &IndexTable<'_>) -> Result<(), BackendError>;
 
     // -----------------------------------------------------------------------
     // Introspection
@@ -1032,11 +1093,12 @@ mod tests {
     /// `InsertVector` carries its row boxed so the vector family does not
     /// widen the whole enum: every op in a fan-out list pays for the largest
     /// variant, and before the vector variants arrived that was `InsertGsi`
-    /// at seven `String`s plus the discriminant word. Pin the enum to that
-    /// size so a future field on the vector row cannot regrow it unnoticed.
+    /// at seven `String`s plus the discriminant word. It is eight now that an
+    /// index insert carries its tie digest. Pin the enum to that size so a
+    /// future field on the vector row cannot regrow it unnoticed.
     #[test]
     fn index_write_op_stays_at_the_insert_gsi_driven_size() {
-        let insert_gsi_driven = 7 * std::mem::size_of::<String>() + std::mem::size_of::<usize>();
+        let insert_gsi_driven = 8 * std::mem::size_of::<String>() + std::mem::size_of::<usize>();
         assert!(
             std::mem::size_of::<IndexWriteOp>() <= insert_gsi_driven,
             "IndexWriteOp grew past the InsertGsi-driven size: {} > {}",

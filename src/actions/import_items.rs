@@ -340,8 +340,22 @@ async fn execute_inner<S: StorageBackend>(
                             })?
                         };
 
+                    let tie_hash = gsi_def.tie_hash(
+                        &key_schema.partition_key,
+                        key_schema.sort_key.as_deref(),
+                        &pk,
+                        &sk,
+                    );
                     storage
-                        .insert_gsi_item(gsi_table, &gsi_pk, &gsi_sk, &pk, &sk, &projected_json)
+                        .insert_gsi_item(
+                            gsi_table,
+                            &gsi_pk,
+                            &gsi_sk,
+                            &tie_hash,
+                            &pk,
+                            &sk,
+                            &projected_json,
+                        )
                         .await?;
                 }
             }
@@ -373,8 +387,22 @@ async fn execute_inner<S: StorageBackend>(
                             })?
                         };
 
+                    let tie_hash = lsi_def.tie_hash(
+                        &key_schema.partition_key,
+                        key_schema.sort_key.as_deref(),
+                        &pk,
+                        &sk,
+                    );
                     storage
-                        .insert_lsi_item(lsi_table, &lsi_pk, &lsi_sk, &pk, &sk, &projected_json)
+                        .insert_lsi_item(
+                            lsi_table,
+                            &lsi_pk,
+                            &lsi_sk,
+                            &tie_hash,
+                            &pk,
+                            &sk,
+                            &projected_json,
+                        )
                         .await?;
                 }
             }

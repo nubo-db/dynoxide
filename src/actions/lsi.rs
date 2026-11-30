@@ -169,6 +169,12 @@ pub(crate) async fn backfill_lsi_into<S: StorageBackend>(
                 index: into.clone().into_owned(),
                 pk: lsi_pk,
                 sk: lsi_sk,
+                tie_hash: lsi_def.tie_hash(
+                    &key_schema.partition_key,
+                    key_schema.sort_key.as_deref(),
+                    pk,
+                    sk,
+                ),
                 base_pk: pk.clone(),
                 base_sk: sk.clone(),
                 item_json: serde_json::to_string(&entry.projected)
@@ -241,6 +247,7 @@ pub async fn maintain_lsis_after_write_with_defs<S: StorageBackend>(
                 index,
                 pk: lsi_pk,
                 sk: lsi_sk,
+                tie_hash: lsi.tie_hash(target.pk_attr, target.sk_attr, target.pk, target.sk),
                 base_pk: target.pk.to_string(),
                 base_sk: target.sk.to_string(),
                 item_json,

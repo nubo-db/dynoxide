@@ -679,7 +679,8 @@ fn a_handle_reaches_the_table_another_handle_created_again() {
 /// A handle opened read-only on a file below schema version 13 selects NULL
 /// for the columns that file lacks. Once another handle brings the file up to
 /// date and creates `users` beside `Users`, this handle reads `users` from its
-/// own table, not from `Users`'.
+/// own table, not from `Users`'. The file's index tables already hold the tie
+/// digest, since a read-only file whose index tables lack it is refused.
 #[cfg(unix)]
 #[test]
 fn a_read_only_handle_follows_names_recorded_after_it_opened() {
@@ -690,7 +691,11 @@ fn a_read_only_handle_follows_names_recorded_after_it_opened() {
         }
     };
     let (_dir, path) = temp_path();
-    write_pre_19_file(&path, 12, &[gsi_table("Users", 3)]);
+    crate::actions::pre_19_files::write_pre_19_file_with_tie_digests(
+        &path,
+        12,
+        &[gsi_table("Users", 3)],
+    );
     set_mode(&path, 0o444);
     let reader = Database::new(&path).unwrap();
     assert_eq!(

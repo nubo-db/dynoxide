@@ -39,7 +39,7 @@ use crate::storage::{
 };
 use crate::storage_backend::sql_builders::{self, SqlParam};
 use crate::storage_backend::{
-    BackendError, BaseItemRow, Clock, DataTable, GsiItemRow, IndexTable, IndexWriteOp,
+    BackendError, BaseItemRow, Clock, DataTable, GsiItemRow, IndexKind, IndexTable, IndexWriteOp,
     StorageBackend, SystemClock, VectorCandidateRow, VectorItemRow,
 };
 use crate::types::Tag;
@@ -427,12 +427,15 @@ fn index_write_op_sql(op: &IndexWriteOp) -> (String, Vec<SqlParam<'_>>) {
             index,
             gsi_pk,
             gsi_sk,
+            tie_hash,
             table_pk,
             table_sk,
             item_json,
         } => (
             sql_builders::gsi_insert_sql(index),
-            sql_builders::gsi_insert_params(gsi_pk, gsi_sk, table_pk, table_sk, item_json),
+            sql_builders::gsi_insert_params(
+                gsi_pk, gsi_sk, tie_hash, table_pk, table_sk, item_json,
+            ),
         ),
         IndexWriteOp::DeleteLsi {
             index,
@@ -443,12 +446,13 @@ fn index_write_op_sql(op: &IndexWriteOp) -> (String, Vec<SqlParam<'_>>) {
             index,
             pk,
             sk,
+            tie_hash,
             base_pk,
             base_sk,
             item_json,
         } => (
             sql_builders::lsi_insert_sql(index),
-            sql_builders::lsi_insert_params(pk, sk, base_pk, base_sk, item_json),
+            sql_builders::lsi_insert_params(pk, sk, tie_hash, base_pk, base_sk, item_json),
         ),
         IndexWriteOp::DeleteVector {
             index,
@@ -810,6 +814,24 @@ impl StorageBackend for WasmBridgeBackend {
         Ok(col_i64(&row, 0) > 0)
     }
 
+    async fn table_has_column(
+        &self,
+        index: &IndexTable<'_>,
+        column: &str,
+    ) -> Result<bool, BackendError> {
+        let rows = self
+            .query(
+                sql_builders::TABLE_HAS_COLUMN,
+                vec![SqlParam::text(index.name()), SqlParam::text(column)],
+            )
+            .await?;
+        if rows.length() == 0 {
+            return Ok(false);
+        }
+        let row: js_sys::Array = rows.get(0).unchecked_into();
+        Ok(col_i64(&row, 0) == 1)
+    }
+
     async fn data_table_exists(&self, table: DataTable<'_>) -> Result<bool, BackendError> {
         let rows = self
             .query(
@@ -1018,12 +1040,15 @@ impl StorageBackend for WasmBridgeBackend {
         index: &IndexTable<'_>,
         gsi_pk: &str,
         gsi_sk: &str,
+        tie_hash: &str,
         table_pk: &str,
         table_sk: &str,
         item_json: &str,
     ) -> Result<(), BackendError> {
         let sql = sql_builders::gsi_insert_sql(index);
-        let params = sql_builders::gsi_insert_params(gsi_pk, gsi_sk, table_pk, table_sk, item_json);
+        let params = sql_builders::gsi_insert_params(
+            gsi_pk, gsi_sk, tie_hash, table_pk, table_sk, item_json,
+        );
         self.exec(&sql, params).await
     }
 
@@ -1048,6 +1073,7 @@ impl StorageBackend for WasmBridgeBackend {
                 sql_builders::gsi_insert_params(
                     &row.gsi_pk,
                     &row.gsi_sk,
+                    &row.tie_hash,
                     &row.table_pk,
                     &row.table_sk,
                     &row.item_json,
@@ -1095,12 +1121,13 @@ impl StorageBackend for WasmBridgeBackend {
         index: &IndexTable<'_>,
         pk: &str,
         sk: &str,
+        tie_hash: &str,
         base_pk: &str,
         base_sk: &str,
         item_json: &str,
     ) -> Result<(), BackendError> {
         let sql = sql_builders::lsi_insert_sql(index);
-        let params = sql_builders::lsi_insert_params(pk, sk, base_pk, base_sk, item_json);
+        let params = sql_builders::lsi_insert_params(pk, sk, tie_hash, base_pk, base_sk, item_json);
         self.exec(&sql, params).await
     }
 
@@ -1409,6 +1436,68 @@ impl StorageBackend for WasmBridgeBackend {
             ));
         }
         Ok(keys)
+    }
+
+    async fn begin_index_rekey(
+        &self,
+        index: &IndexTable<'_>,
+        kind: IndexKind,
+    ) -> Result<(), BackendError> {
+        for sql in sql_builders::set_index_table_aside(index) {
+            self.exec(&sql, Vec::new()).await?;
+        }
+        let (sql, params) = match kind {
+            IndexKind::Gsi => sql_builders::create_gsi_table(index),
+            IndexKind::Lsi => sql_builders::create_lsi_table(index),
+            IndexKind::Vector => unreachable!("a vector index table has no tie digest"),
+        };
+        self.exec(&sql, params).await
+    }
+
+    async fn rekey_index_rows(
+        &self,
+        index: &IndexTable<'_>,
+        kind: IndexKind,
+        copy: &[(i64, String)],
+        after: Option<i64>,
+        limit: usize,
+    ) -> Result<Vec<(i64, String, String)>, BackendError> {
+        if !copy.is_empty() {
+            let rows = copy
+                .iter()
+                .map(|(rowid, tie_hash)| {
+                    vec![SqlParam::text(tie_hash.as_str()), SqlParam::Integer(*rowid)]
+                })
+                .collect();
+            self.exec_batch(
+                &sql_builders::copy_index_row_with_tie_hash(index, kind),
+                rows,
+            )
+            .await?;
+        }
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let sql = sql_builders::index_rows_set_aside(index, kind, after.is_some(), limit);
+        let params = after
+            .map(|rowid| vec![SqlParam::Integer(rowid)])
+            .unwrap_or_default();
+        let rows = self.query(&sql, params).await?;
+        let mut keys = Vec::with_capacity(rows.length() as usize);
+        for i in 0..rows.length() {
+            let row: js_sys::Array = rows.get(i).unchecked_into();
+            keys.push((
+                col_i64(&row, 0),
+                col_text(&row, 1).unwrap_or_default(),
+                col_text(&row, 2).unwrap_or_default(),
+            ));
+        }
+        Ok(keys)
+    }
+
+    async fn finish_index_rekey(&self, index: &IndexTable<'_>) -> Result<(), BackendError> {
+        self.exec(&sql_builders::drop_index_table_set_aside(index), Vec::new())
+            .await
     }
 
     // --- Introspection ---------------------------------------------------

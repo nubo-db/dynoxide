@@ -54,6 +54,36 @@ pub(crate) const HASH_BUCKETS: u32 = 4096;
 // MD5-based hash prefix for parallel scan (dynalite-compatible)
 // ---------------------------------------------------------------------------
 
+/// The salt the key digest starts from, as dynalite found it.
+const KEY_DIGEST_SALT: &[u8] = b"Outliers";
+
+/// The bytes of a key value that the salted key digest covers:
+/// - `S`: UTF-8 bytes of the string
+/// - `N`: Oracle packed BCD encoding via `num_to_buffer`
+/// - `B`: raw binary bytes
+///
+/// Nothing marks the type or the length, and a value that can't be a key
+/// gives no bytes.
+fn key_digest_bytes(value: &AttributeValue) -> Vec<u8> {
+    match value {
+        AttributeValue::S(s) => s.as_bytes().to_vec(),
+        AttributeValue::N(n) => num_to_buffer(n),
+        AttributeValue::B(b) => b.clone(),
+        _ => vec![], // Should not happen for valid keys
+    }
+}
+
+/// `MD5("Outliers" + bytes)` as 32 lower-case hex characters: the digest
+/// behind both a parallel Scan's item order and the order of rows tied on an
+/// index key. Comparing two of these as text compares the digests as unsigned
+/// big-endian numbers.
+fn salted_key_digest(bytes: &[u8]) -> String {
+    let mut context = md5::Context::new();
+    context.consume(KEY_DIGEST_SALT);
+    context.consume(bytes);
+    format!("{:x}", context.compute())
+}
+
 /// Compute the 6-character hex hash prefix for a partition key value.
 ///
 /// Uses `MD5("Outliers" + key_bytes)` where `key_bytes` depends on the
@@ -64,15 +94,28 @@ pub(crate) const HASH_BUCKETS: u32 = 4096;
 ///
 /// This matches dynalite's `hashPrefix` function.
 pub fn compute_hash_prefix(pk_value: &AttributeValue) -> String {
-    let key_bytes = match pk_value {
-        AttributeValue::S(s) => s.as_bytes().to_vec(),
-        AttributeValue::N(n) => num_to_buffer(n),
-        AttributeValue::B(b) => b.clone(),
-        _ => vec![], // Should not happen for valid keys
-    };
+    let mut digest = salted_key_digest(&key_digest_bytes(pk_value));
+    digest.truncate(6);
+    digest
+}
 
-    let digest = md5::compute([b"Outliers" as &[u8], &key_bytes].concat());
-    format!("{:032x}", digest)[..6].to_string()
+/// The digest that orders index rows sharing a full index key: the salted key
+/// digest of the values the given stored key strings hold, one after another
+/// with nothing between them, as 32 lower-case hex characters.
+///
+/// `key_strings` are the base table key columns of an index row, already
+/// narrowed to the ones the index's rule covers (see `IndexDef::tie_hash` in
+/// `actions::gsi`, which every caller should go through). A key string that
+/// does not read back as a key contributes no bytes, so every row still gets
+/// a digest.
+pub fn index_tie_hash(key_strings: &[&str]) -> String {
+    let mut bytes = Vec::new();
+    for key_string in key_strings {
+        if let Some(value) = crate::types::key_value_from_key_string(key_string) {
+            bytes.extend_from_slice(&key_digest_bytes(&value));
+        }
+    }
+    salted_key_digest(&bytes)
 }
 
 /// Compute the hash bucket (0..4095) from a 6-character hex hash prefix.
@@ -235,6 +278,11 @@ pub struct ScanParams<'a> {
     pub exclusive_start_base_pk: Option<&'a str>,
     /// For LSI pagination: base table SK for composite cursor.
     pub exclusive_start_base_sk: Option<&'a str>,
+    /// For index pagination: the tie digest of the base table key the cursor
+    /// names, worked out from that key with `IndexDef::tie_hash`. An index
+    /// orders rows sharing an index key by it, so the cursor needs it to
+    /// resume inside such a group.
+    pub exclusive_start_tie_hash: Option<&'a str>,
 }
 
 /// Parameters for inserting table metadata.
@@ -267,6 +315,9 @@ pub struct QueryParams<'a> {
     pub exclusive_start_base_pk: Option<&'a str>,
     /// For LSI pagination: base table SK for composite cursor.
     pub exclusive_start_base_sk: Option<&'a str>,
+    /// For index pagination: the tie digest of the base table key the cursor
+    /// names (see [`ScanParams::exclusive_start_tie_hash`]).
+    pub exclusive_start_tie_hash: Option<&'a str>,
 }
 
 /// Low-level SQLite storage layer.
@@ -389,12 +440,14 @@ impl Storage {
         Self::count_down(&self.gsi_insert_fault, "injected GSI insert failure")
     }
 
-    /// `sql`, or once the schema change countdown runs out, a schema change
-    /// SQLite refuses for a reason other than a column already being there.
+    /// `sql`, or once the schema change countdown runs out, a statement SQLite
+    /// refuses for a reason other than a column already being there or a
+    /// table being missing, which an error from the backend would report as a
+    /// deleted table.
     #[cfg(test)]
     fn schema_change_or_fault<'a>(&self, sql: &'a str) -> &'a str {
         if Self::count_down(&self.schema_change_fault, "").is_err() {
-            "ALTER TABLE injected_schema_change_failure ADD COLUMN x TEXT"
+            "SELECT injected_schema_change_failure()"
         } else {
             sql
         }
@@ -803,8 +856,9 @@ impl Storage {
         }
     }
 
-    /// Run a schema change that is safe to repeat as written, such as
-    /// `CREATE INDEX IF NOT EXISTS`, returning any failure.
+    /// Run a schema change with no failure to tolerate, returning any: one
+    /// safe to repeat as written, such as `CREATE INDEX IF NOT EXISTS`, or
+    /// one a step runs only where it has checked it is needed.
     fn change_schema(&self, sql: &str) -> Result<()> {
         #[cfg(test)]
         let sql = self.schema_change_or_fault(sql);
@@ -878,6 +932,40 @@ impl Storage {
         self.physical_name_columns.set(present);
         self.forget_metadata();
         Ok(())
+    }
+
+    /// Whether an index table has a column (see
+    /// `StorageBackend::table_has_column`).
+    pub(crate) fn table_has_column(&self, index: &IndexTable<'_>, column: &str) -> Result<bool> {
+        Ok(self.conn.query_row(
+            sql_builders::TABLE_HAS_COLUMN,
+            [index.name(), column],
+            |row| row.get(0),
+        )?)
+    }
+
+    /// Set an earlier build's index table aside and make it again, empty, as
+    /// this build makes one (see `StorageBackend::begin_index_rekey`).
+    pub(crate) fn begin_index_rekey(
+        &self,
+        index: &IndexTable<'_>,
+        kind: crate::storage_backend::IndexKind,
+    ) -> Result<()> {
+        use crate::storage_backend::IndexKind;
+        for sql in sql_builders::set_index_table_aside(index) {
+            self.change_schema(&sql)?;
+        }
+        let (sql, _) = match kind {
+            IndexKind::Gsi => sql_builders::create_gsi_table(index),
+            IndexKind::Lsi => sql_builders::create_lsi_table(index),
+            IndexKind::Vector => unreachable!("a vector index table has no tie digest"),
+        };
+        self.change_schema(&sql)
+    }
+
+    /// Drop the index table `begin_index_rekey` set aside.
+    pub(crate) fn finish_index_rekey(&self, index: &IndexTable<'_>) -> Result<()> {
+        self.change_schema(&sql_builders::drop_index_table_set_aside(index))
     }
 
     /// The tables `_tables` lists whose data table is there. A table whose
@@ -1411,19 +1499,23 @@ impl Storage {
     // GSI item operations
     // -----------------------------------------------------------------------
 
-    /// Insert an item into a GSI table.
+    /// Insert an item into a GSI table. `tie_hash` is the digest that orders
+    /// the row among rows sharing its index key, from `IndexDef::tie_hash`.
     #[allow(clippy::too_many_arguments)]
     pub fn insert_gsi_item(
         &self,
         index: &IndexTable<'_>,
         gsi_pk: &str,
         gsi_sk: &str,
+        tie_hash: &str,
         table_pk: &str,
         table_sk: &str,
         item_json: &str,
     ) -> Result<()> {
         let sql = sql_builders::gsi_insert_sql(index);
-        let params = sql_builders::gsi_insert_params(gsi_pk, gsi_sk, table_pk, table_sk, item_json);
+        let params = sql_builders::gsi_insert_params(
+            gsi_pk, gsi_sk, tie_hash, table_pk, table_sk, item_json,
+        );
         self.conn
             .prepare_cached(&sql)?
             .execute(rusqlite::params_from_iter(params.iter()))?;
@@ -1444,6 +1536,7 @@ impl Storage {
             let params = sql_builders::gsi_insert_params(
                 &row.gsi_pk,
                 &row.gsi_sk,
+                &row.tie_hash,
                 &row.table_pk,
                 &row.table_sk,
                 &row.item_json,
@@ -1622,19 +1715,21 @@ impl Storage {
     // LSI item operations
     // -----------------------------------------------------------------------
 
-    /// Insert an item into an LSI table.
+    /// Insert an item into an LSI table. `tie_hash` is as on
+    /// [`Self::insert_gsi_item`].
     #[allow(clippy::too_many_arguments)]
     pub fn insert_lsi_item(
         &self,
         index: &IndexTable<'_>,
         pk: &str,
         sk: &str,
+        tie_hash: &str,
         base_pk: &str,
         base_sk: &str,
         item_json: &str,
     ) -> Result<()> {
         let sql = sql_builders::lsi_insert_sql(index);
-        let params = sql_builders::lsi_insert_params(pk, sk, base_pk, base_sk, item_json);
+        let params = sql_builders::lsi_insert_params(pk, sk, tie_hash, base_pk, base_sk, item_json);
         self.conn
             .prepare_cached(&sql)?
             .execute(rusqlite::params_from_iter(params.iter()))?;
@@ -3501,7 +3596,7 @@ mod tests {
             };
             assert!(
                 err.to_string()
-                    .contains("no such table: injected_schema_change_failure"),
+                    .contains("no such function: injected_schema_change_failure"),
                 "{err}"
             );
             assert_eq!(recorded(&path), version, "schema change {successes}");
@@ -3534,7 +3629,7 @@ mod tests {
         };
         assert!(
             err.to_string()
-                .contains("no such table: injected_schema_change_failure"),
+                .contains("no such function: injected_schema_change_failure"),
             "{err}"
         );
         assert_eq!(recorded(&path), "4");
@@ -4538,6 +4633,7 @@ mod tests {
         {
             let conn = Connection::open(&path).unwrap();
             crate::actions::pre_19_files::store_under_old_names(&conn);
+            gsi_table_before_tie_order(&conn, "byKey");
             conn.execute_batch(
                 "DELETE FROM \"Legacy::gsi::byKey\";
                  INSERT INTO \"Legacy::gsi::byKey\" (gsi_pk, gsi_sk, table_pk, table_sk, item_json)
@@ -4585,6 +4681,17 @@ mod tests {
         );
     }
 
+    /// Put a GSI table of table `Legacy` back the way a build before schema
+    /// version 15 made it, with no tie digest, keeping its rows.
+    fn gsi_table_before_tie_order(conn: &Connection, index: &str) {
+        use crate::storage_backend::IndexKind;
+        conn.execute_batch(&sql_builders::index_table_before_tie_order(
+            &IndexTable::pre_19("Legacy", IndexKind::Gsi, index),
+            IndexKind::Gsi,
+        ))
+        .unwrap();
+    }
+
     /// A path for a test database inside a fresh temporary directory, so the
     /// `-wal` and `-shm` files a WAL database (or a read-only restore from
     /// one) leaves beside it are removed with the directory.
@@ -4601,8 +4708,11 @@ mod tests {
     ///   each kind and holding the item that lacks its second RANGE attribute;
     /// - `byTwoHash`, two HASH and one RANGE attribute, keyed on the first
     ///   HASH attribute alone;
-    /// - `bySingle`, one attribute of each kind, stored as every version
-    ///   stores it.
+    /// - `bySingle`, one attribute of each kind, keyed as every version
+    ///   keys it.
+    ///
+    /// None of the three index tables has the tie digest, which came with
+    /// schema version 15.
     ///
     /// Three named items come first, then `extra` more carrying every key
     /// attribute. Table `Vec` has a vector index and one item whose stored size
@@ -4707,6 +4817,9 @@ mod tests {
         }
         let conn = Connection::open(path).unwrap();
         crate::actions::pre_19_files::store_under_old_names(&conn);
+        for index in ["byKey", "byTwoHash", "bySingle"] {
+            gsi_table_before_tie_order(&conn, index);
+        }
         conn.execute_batch(
             "UPDATE \"Vec\" SET item_size = item_size + 7;
              DELETE FROM \"Legacy::gsi::byKey\";
@@ -4906,6 +5019,93 @@ mod tests {
         // fail at its first write, so an open that ran one fails.
         let storage = open_with_faults(&path, Some(0), Some(0)).unwrap();
         assert_eq!(recorded_version(storage.conn()), SCHEMA_VERSION.to_string());
+    }
+
+    /// How many schema changes an open of `path` makes: the open is failed at
+    /// its first change, then its second, and so on until it gets through,
+    /// with `check` run after each failure.
+    fn schema_changes_of_an_open(path: &str, mut check: impl FnMut(&Connection, u32)) -> u32 {
+        let mut changes = 0;
+        loop {
+            match open_with_hook(path, Some(changes), None) {
+                Ok(storage) => {
+                    assert_eq!(recorded_version(storage.conn()), SCHEMA_VERSION.to_string());
+                    return changes;
+                }
+                Err(err) => {
+                    assert!(
+                        err.to_string()
+                            .contains("no such function: injected_schema_change_failure"),
+                        "{err}"
+                    );
+                    check(&Connection::open(path).unwrap(), changes);
+                    changes += 1;
+                    assert!(changes < 100, "the open never got through");
+                }
+            }
+        }
+    }
+
+    /// The step to schema version 15 sets each index table aside, makes it
+    /// again, copies its rows and drops the one set aside. A failure at any
+    /// of those leaves the file at version 14 with every index table as it
+    /// was: under its own name, with its rows and its base-key index.
+    #[test]
+    fn an_interrupted_tie_digest_step_leaves_the_database_as_it_was() {
+        let (_dir, path) = v9_snapshot_path();
+        // More rows than one page of the copy.
+        write_v9_database(&path, 1_005);
+        drop(Storage::new(&path).unwrap());
+        let indexes = ["byKey", "byTwoHash", "bySingle"];
+        let to_version_14 = |conn: &Connection| {
+            conn.execute_batch("UPDATE _config SET value = '14' WHERE key = 'schema_version'")
+                .unwrap();
+        };
+        let snapshot = |conn: &Connection| {
+            let schema: Vec<(String, String, Option<String>)> = conn
+                .prepare("SELECT type, name, sql FROM sqlite_master ORDER BY type, name")
+                .unwrap()
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap();
+            (indexes.map(|index| gsi_rows(conn, index)), schema)
+        };
+
+        // The changes an open from version 14 makes with no index table to
+        // change.
+        to_version_14(&Connection::open(&path).unwrap());
+        let without = schema_changes_of_an_open(&path, |_, _| {});
+
+        let before = {
+            let conn = Connection::open(&path).unwrap();
+            for index in indexes {
+                gsi_table_before_tie_order(&conn, index);
+            }
+            to_version_14(&conn);
+            snapshot(&conn)
+        };
+        assert!(before.0.iter().all(|rows| rows.len() > 1_000));
+        let with = schema_changes_of_an_open(&path, |conn, change| {
+            assert_eq!(recorded_version(conn), "14", "schema change {change}");
+            assert_eq!(snapshot(conn), before, "schema change {change}");
+        });
+        // Four for each index table: the rename, the dropped index, the new
+        // table with its index, and the drop.
+        assert_eq!(with, without + 4 * indexes.len() as u32);
+
+        let conn = Connection::open(&path).unwrap();
+        let after = snapshot(&conn);
+        assert_eq!(after.0, before.0, "every row, every column it had");
+        assert_ne!(after.1, before.1);
+        assert!(
+            !after
+                .1
+                .iter()
+                .any(|(_, name, _)| name.contains("before_tie_order")),
+            "{:?}",
+            after.1
+        );
     }
 
     #[test]
@@ -5923,14 +6123,21 @@ mod tests {
         // Should be able to write to the GSI table via raw SQL
         let gsi_name = "Orders::gsi::ByDate";
         let sql = format!(
-            "INSERT INTO \"{}\" (gsi_pk, gsi_sk, table_pk, table_sk, item_json) VALUES (?1, ?2, ?3, ?4, ?5)",
+            "INSERT INTO \"{}\" (gsi_pk, gsi_sk, tie_hash, table_pk, table_sk, item_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             gsi_name.replace('"', "\"\"")
         );
         storage
             .conn()
             .execute(
                 &sql,
-                params!["2024-01-01", "001", "user#1", "order#001", r#"{}"#],
+                params![
+                    "2024-01-01",
+                    "001",
+                    index_tie_hash(&["user#1", "order#001"]),
+                    "user#1",
+                    "order#001",
+                    r#"{}"#
+                ],
             )
             .unwrap();
 
@@ -6140,6 +6347,57 @@ mod tests {
             4095,
             "2388 should be bucket 4095, got hash {h2}"
         );
+    }
+
+    #[test]
+    fn the_tie_digest_is_the_salted_md5_of_the_key_bytes() {
+        // Each expected value is MD5 of "Outliers" followed by the key's
+        // UTF-8, worked out with a separate MD5 implementation.
+        assert_eq!(
+            index_tie_hash(&["S:row-b"]),
+            "1d98e9f3fe40b7983dd361d8a0a4c2b1"
+        );
+        assert_eq!(
+            index_tie_hash(&["S:k00"]),
+            "02e7bef35cb168bccc14ad7f8dcfd0eb"
+        );
+        // Two key values run together with nothing between them.
+        assert_eq!(
+            index_tie_hash(&["S:tie", "S:row-a"]),
+            "7f4723d62a1b04f58191538e6438c479"
+        );
+        assert_eq!(
+            index_tie_hash(&["S:tierow-a"]),
+            index_tie_hash(&["S:tie", "S:row-a"])
+        );
+    }
+
+    #[test]
+    fn the_hash_prefix_is_the_start_of_the_tie_digest() {
+        for key in [
+            AttributeValue::S("item-0042".into()),
+            AttributeValue::N("-12.50".into()),
+            AttributeValue::B(vec![0xff, 0x00, 0x10]),
+        ] {
+            let stored = key.to_key_string().unwrap();
+            let digest = index_tie_hash(&[&stored]);
+            assert_eq!(digest.len(), 32, "{key:?}");
+            assert_eq!(&digest[..6], compute_hash_prefix(&key), "{key:?}");
+        }
+    }
+
+    #[test]
+    fn a_key_string_that_does_not_read_back_adds_nothing_to_the_tie_digest() {
+        assert_eq!(
+            index_tie_hash(&["X:1", "S:row-b"]),
+            index_tie_hash(&["S:row-b"])
+        );
+        // No key at all is the digest of the salt alone.
+        assert_eq!(
+            index_tie_hash(&[]),
+            format!("{:x}", md5::compute(b"Outliers"))
+        );
+        assert_eq!(index_tie_hash(&[""]), index_tie_hash(&[]));
     }
 
     #[test]

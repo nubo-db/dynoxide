@@ -15,9 +15,9 @@ use crate::storage_backend::{DataTable, IndexTable, StorageBackend};
 /// Bring a database an earlier build wrote up to date, as `plan` says: rebuild
 /// its multi-attribute GSIs, recompute the stored sizes of its vector tables,
 /// fill in the hash prefixes its oldest items lack, give each table and index
-/// whose name SQLite could confuse with another's a name of its own, then
-/// record each table's stream in the stream history. A database a newer
-/// build wrote is refused.
+/// whose name SQLite could confuse with another's a name of its own, record
+/// each table's stream in the stream history, then give the rows of its index
+/// tables their tie digest. A database a newer build wrote is refused.
 ///
 /// Each step is one write transaction that records the step's version as it
 /// commits, so an open that fails part way leaves the database as the last
@@ -108,7 +108,113 @@ pub(crate) async fn run_open_migrations<S: StorageBackend>(
             .await?;
         }
     }
+    if plan.rekey_indexes_for_tie_order {
+        if plan.read_only {
+            // As for the hash prefixes: with no index table to change the
+            // file is left as it is, and with one the open is refused.
+            if rekey_indexes_for_tie_order(storage, false).await? > 0 {
+                return Err(DynoxideError::InternalServerError(
+                    schema::read_only_needs_index_tie_order(),
+                ));
+            }
+        } else {
+            migrate_step(storage, schema::INDEX_TIE_ORDER, || async {
+                rekey_indexes_for_tie_order(storage, true).await.map(|_| ())
+            })
+            .await?;
+        }
+    }
     Ok(())
+}
+
+/// Give the rows of every GSI and LSI table an earlier build made the digest
+/// that orders rows sharing an index key, or, when `write` is false, only
+/// look for such a table. Returns how many tables were changed; without
+/// `write`, 1 when any needs it and 0 when none does.
+///
+/// An index table made before schema version 15 has no column for the digest
+/// (see `IndexDef::tie_hash`) and is keyed without it. Its rows are copied
+/// into a table made as this build makes one, each with the digest a write of
+/// its item stores now, and the old table is dropped. Only the row's key
+/// columns are read to work the digest out, so the copy never parses an item,
+/// and every other column of every row is carried over as it is. The base
+/// table is not touched.
+///
+/// An index table that already has the column is left alone, so running this
+/// again changes nothing, and a database can hold both kinds: the step to
+/// schema version 10 remakes a multi-attribute GSI's table before this runs.
+/// An index table that is missing, as an interrupted CreateTable or
+/// DeleteTable can leave, is not made.
+async fn rekey_indexes_for_tie_order<S: StorageBackend>(storage: &S, write: bool) -> Result<usize> {
+    use crate::storage_backend::IndexKind;
+    use crate::storage_backend::sql_builders::INDEX_TIE_HASH_COLUMN;
+
+    const BATCH_SIZE: usize = 1000;
+    let mut changed = 0;
+    let sqlite_tables: HashSet<String> = storage.sqlite_table_names().await?.into_iter().collect();
+    for table_name in storage.list_table_names().await? {
+        let Some(meta) = storage.get_table_metadata(&table_name).await? else {
+            continue;
+        };
+        let gsis = super::gsi::parse_gsi_defs(&meta)?;
+        let lsis = super::lsi::parse_lsi_defs(&meta)?;
+        if gsis.is_empty() && lsis.is_empty() {
+            continue;
+        }
+        let key_schema = super::helpers::parse_key_schema(&meta)?;
+        let indexes = gsis
+            .iter()
+            .map(|def| (def, IndexKind::Gsi))
+            .chain(lsis.iter().map(|def| (def, IndexKind::Lsi)));
+        for (def, kind) in indexes {
+            let index_table = meta.index_table(kind, &def.index_name)?;
+            if !sqlite_tables.contains(index_table.name())
+                || storage
+                    .table_has_column(&index_table, INDEX_TIE_HASH_COLUMN)
+                    .await?
+            {
+                continue;
+            }
+            if !write {
+                return Ok(1);
+            }
+            storage.begin_index_rekey(&index_table, kind).await?;
+            // Each call copies the rows whose digests were worked out from
+            // the last page, then reads the next page of the old table's keys
+            // past it, in rowid order, as the hash prefix fill walks a table.
+            let mut copy: Vec<(i64, String)> = Vec::new();
+            let mut after: Option<i64> = None;
+            loop {
+                let keys = storage
+                    .rekey_index_rows(&index_table, kind, &copy, after, BATCH_SIZE)
+                    .await?;
+                copy = keys
+                    .iter()
+                    .map(|(rowid, base_pk, base_sk)| {
+                        let tie_hash = def.tie_hash(
+                            &key_schema.partition_key,
+                            key_schema.sort_key.as_deref(),
+                            base_pk,
+                            base_sk,
+                        );
+                        (*rowid, tie_hash)
+                    })
+                    .collect();
+                match next_page_after(index_table.name(), after, &keys, BATCH_SIZE)? {
+                    Some(next) => after = Some(next),
+                    None => break,
+                }
+            }
+            if !copy.is_empty() {
+                storage
+                    .rekey_index_rows(&index_table, kind, &copy, None, 0)
+                    .await?;
+            }
+            storage.finish_index_rekey(&index_table).await?;
+            changed += 1;
+        }
+    }
+    Ok(changed)
 }
 
 /// Give every item without a stored hash prefix the prefix a write of its key
@@ -198,7 +304,7 @@ fn next_page_after(
     };
     if let Some(after) = after.filter(|&after| last <= after) {
         return Err(DynoxideError::InternalServerError(format!(
-            "filling in the hash prefixes of table {table_name}: a page of rows \
+            "bringing table {table_name} up to date: a page of rows \
              did not move past rowid {after}, so the same rows would be read again"
         )));
     }
@@ -486,7 +592,8 @@ where
 mod tests {
     use crate::Database;
     use crate::storage_backend::schema;
-    use crate::storage_backend::sql_builders::SCHEMA_VERSION;
+    use crate::storage_backend::sql_builders::{self, SCHEMA_VERSION};
+    use crate::storage_backend::{IndexKind, IndexTable};
     use crate::types::Item;
     use rusqlite::Connection;
     use rusqlite::types::Value;
@@ -1243,6 +1350,657 @@ mod tests {
         );
         drop(conn);
         assert_eq!(recorded(&path), current());
+    }
+
+    // --- Schema version 15: the digest that orders rows sharing an index key
+
+    /// The order a local index on `(pk, l)` and a global index on `(g, l)`
+    /// return the six rows of table partition `tie`, by table sort key, all
+    /// six sharing one key in each index. Recorded on DynamoDB by Query in
+    /// eu-west-2 and us-east-1 and in a second account in eu-west-2 on
+    /// 5 November 2026.
+    const LOCAL_ORDER: [&str; 6] = ["row-b", "row-a", "row-c", "row-f", "row-d", "row-e"];
+    const GLOBAL_ORDER: [&str; 6] = ["row-a", "row-f", "row-b", "row-e", "row-d", "row-c"];
+
+    /// The index tables of the tie fixture.
+    const TIE_INDEXES: [(&str, &str, IndexKind); 3] = [
+        ("Ties", "l-all", IndexKind::Lsi),
+        ("Ties", "g-all", IndexKind::Gsi),
+        ("Flat", "by-g", IndexKind::Gsi),
+    ];
+
+    /// The versions a file with index tables from before the tie digest is
+    /// opened from: [`STARTING_VERSIONS`], and every version after them before
+    /// the tie digest. Below schema version 13 the fixture's tables are stored
+    /// under the names an earlier build gave them, and from it under the names
+    /// `_tables` records.
+    const VERSIONS_BEFORE_TIE_ORDER: [Option<u32>; 8] = [
+        None,
+        Some(5),
+        Some(9),
+        Some(10),
+        Some(11),
+        Some(12),
+        Some(schema::PHYSICAL_NAMES),
+        Some(schema::STREAM_HISTORY),
+    ];
+
+    /// Create, with this build, a table with a local and a global index
+    /// whose rows share index keys, a table with no sort key and a global
+    /// index, and a table with no index.
+    fn write_tie_fixture(path: &str) {
+        let db = Database::new(path).unwrap();
+        db.create_table(request(json!({
+            "TableName": "Ties",
+            "BillingMode": "PAY_PER_REQUEST",
+            "AttributeDefinitions": [
+                {"AttributeName": "pk", "AttributeType": "S"},
+                {"AttributeName": "sk", "AttributeType": "S"},
+                {"AttributeName": "l", "AttributeType": "S"},
+                {"AttributeName": "g", "AttributeType": "S"}
+            ],
+            "KeySchema": [
+                {"AttributeName": "pk", "KeyType": "HASH"},
+                {"AttributeName": "sk", "KeyType": "RANGE"}
+            ],
+            "LocalSecondaryIndexes": [{
+                "IndexName": "l-all",
+                "KeySchema": [
+                    {"AttributeName": "pk", "KeyType": "HASH"},
+                    {"AttributeName": "l", "KeyType": "RANGE"}
+                ],
+                "Projection": {"ProjectionType": "ALL"}
+            }],
+            "GlobalSecondaryIndexes": [{
+                "IndexName": "g-all",
+                "KeySchema": [
+                    {"AttributeName": "g", "KeyType": "HASH"},
+                    {"AttributeName": "l", "KeyType": "RANGE"}
+                ],
+                "Projection": {"ProjectionType": "KEYS_ONLY"}
+            }]
+        })))
+        .unwrap();
+        db.create_table(request(json!({
+            "TableName": "Flat",
+            "BillingMode": "PAY_PER_REQUEST",
+            "AttributeDefinitions": [
+                {"AttributeName": "pk", "AttributeType": "N"},
+                {"AttributeName": "g", "AttributeType": "S"}
+            ],
+            "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
+            "GlobalSecondaryIndexes": [{
+                "IndexName": "by-g",
+                "KeySchema": [{"AttributeName": "g", "KeyType": "HASH"}],
+                "Projection": {"ProjectionType": "ALL"}
+            }]
+        })))
+        .unwrap();
+        db.create_table(request(json!({
+            "TableName": "Bare",
+            "BillingMode": "PAY_PER_REQUEST",
+            "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}],
+            "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}]
+        })))
+        .unwrap();
+
+        let mut items = Vec::new();
+        for sk in ["row-d", "row-f", "row-a", "row-c", "row-e", "row-b"] {
+            items.push((
+                "Ties",
+                json!({
+                    "pk": {"S": "tie"}, "sk": {"S": sk}, "l": {"S": "t"}, "g": {"S": "tie"},
+                    "m": {"M": {"z": {"N": "1"}, "a": {"SS": ["y", "x"]}}}
+                }),
+            ));
+        }
+        for (sk, l) in [
+            ("row-3", "b"),
+            ("row-1", "a"),
+            ("row-4", "c"),
+            ("row-2", "b"),
+        ] {
+            items.push((
+                "Ties",
+                json!({"pk": {"S": "k"}, "sk": {"S": sk}, "l": {"S": l}, "g": {"S": "k"}}),
+            ));
+        }
+        // In neither index.
+        items.push(("Ties", json!({"pk": {"S": "k"}, "sk": {"S": "row-9"}})));
+        for i in 0..9 {
+            items.push((
+                "Flat",
+                json!({"pk": {"N": (i * 7 - 20).to_string()}, "g": {"S": "x"}, "n": {"N": "1.50"}}),
+            ));
+        }
+        items.push(("Bare", json!({"pk": {"S": "only"}})));
+        for (table, item) in items {
+            db.put_item(request(json!({"TableName": table, "Item": item})))
+                .unwrap();
+        }
+    }
+
+    /// The SQLite table `_tables` records for `table`'s `kind` index `index`
+    /// in the file at `path`.
+    fn tie_index_table(
+        path: &str,
+        table: &str,
+        index: &str,
+        kind: IndexKind,
+    ) -> IndexTable<'static> {
+        let (physical, mapped): (Option<String>, Option<String>) = Connection::open(path)
+            .unwrap()
+            .query_row(
+                "SELECT physical_name, index_tables FROM _tables WHERE table_name = ?1",
+                [table],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        crate::storage_backend::names::index_table(
+            table,
+            physical.as_deref(),
+            mapped.as_deref(),
+            kind,
+            index,
+        )
+        .unwrap()
+        .into_owned()
+    }
+
+    /// Put the tie fixture's index tables back the way a build before schema
+    /// version 15 made them, keeping their rows, and record `version`.
+    fn before_tie_order(path: &str, version: Option<u32>) {
+        let tables: Vec<_> = TIE_INDEXES
+            .iter()
+            .map(|(table, index, kind)| (tie_index_table(path, table, index, *kind), *kind))
+            .collect();
+        let conn = Connection::open(path).unwrap();
+        for (index_table, kind) in &tables {
+            conn.execute_batch(&sql_builders::index_table_before_tie_order(
+                index_table,
+                *kind,
+            ))
+            .unwrap();
+        }
+        match version {
+            Some(version) => set_version(&conn, version),
+            None => {
+                conn.execute("DELETE FROM _config WHERE key = 'schema_version'", [])
+                    .unwrap();
+            }
+        }
+    }
+
+    /// How many of the tie fixture's index tables hold the tie digest.
+    fn tables_with_tie_digest(path: &str) -> usize {
+        let conn = Connection::open(path).unwrap();
+        TIE_INDEXES
+            .iter()
+            .filter(|(table, index, kind)| {
+                conn.query_row(
+                    sql_builders::TABLE_HAS_COLUMN,
+                    [
+                        tie_index_table(path, table, index, *kind).name(),
+                        sql_builders::INDEX_TIE_HASH_COLUMN,
+                    ],
+                    |r| r.get::<_, bool>(0),
+                )
+                .unwrap()
+            })
+            .count()
+    }
+
+    /// Every table and index the file holds, with the statement that made
+    /// it, in name order.
+    fn schema_objects(path: &str) -> Vec<(String, String, String, Option<String>)> {
+        Connection::open(path)
+            .unwrap()
+            .prepare("SELECT type, name, tbl_name, sql FROM sqlite_master ORDER BY type, name")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    }
+
+    /// The table sort keys of the rows a Query of an index of `Ties` returns
+    /// for the `tie` rows, every page of `limit` rows put together.
+    fn tied(db: &Database, index: &str, forward: bool, limit: usize) -> Vec<String> {
+        let condition = if index == "l-all" {
+            "pk = :k AND l = :l"
+        } else {
+            "g = :k AND l = :l"
+        };
+        let mut out = Vec::new();
+        let mut start: Option<serde_json::Value> = None;
+        loop {
+            let mut query = json!({
+                "TableName": "Ties",
+                "IndexName": index,
+                "KeyConditionExpression": condition,
+                "ExpressionAttributeValues": {":k": {"S": "tie"}, ":l": {"S": "t"}},
+                "ScanIndexForward": forward,
+                "Limit": limit
+            });
+            if let Some(start) = &start {
+                query["ExclusiveStartKey"] = start.clone();
+            }
+            let page = db.query(request(query)).unwrap();
+            for item in page.items.unwrap_or_default() {
+                let item = serde_json::to_value(&item).unwrap();
+                out.push(item["sk"]["S"].as_str().unwrap().to_string());
+            }
+            match page.last_evaluated_key {
+                Some(key) => start = Some(serde_json::to_value(key).unwrap()),
+                None => return out,
+            }
+        }
+    }
+
+    fn assert_recorded_order(db: &Database) {
+        for limit in [100, 1, 4] {
+            assert_eq!(
+                tied(db, "l-all", true, limit),
+                LOCAL_ORDER,
+                "{limit} a page"
+            );
+            assert_eq!(
+                tied(db, "g-all", true, limit),
+                GLOBAL_ORDER,
+                "{limit} a page"
+            );
+            let mut backwards = LOCAL_ORDER.to_vec();
+            backwards.reverse();
+            assert_eq!(tied(db, "l-all", false, limit), backwards, "{limit} a page");
+            let mut backwards = GLOBAL_ORDER.to_vec();
+            backwards.reverse();
+            assert_eq!(tied(db, "g-all", false, limit), backwards, "{limit} a page");
+        }
+    }
+
+    /// The tie fixture, stored as a file at `version` stores it: under the
+    /// names an earlier build gave its tables below schema version 13. Its
+    /// rows are read once that is done.
+    fn fresh_tie_fixture(version: Option<u32>) -> (tempfile::NamedTempFile, String, Rows) {
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        let path = tmp.path().to_str().unwrap().to_string();
+        write_tie_fixture(&path);
+        if version.is_none_or(|version| version < schema::PHYSICAL_NAMES) {
+            crate::actions::pre_19_files::store_under_old_names(&Connection::open(&path).unwrap());
+        }
+        let rows = rows(&path);
+        (tmp, path, rows)
+    }
+
+    #[test]
+    fn index_rows_from_before_the_tie_digest_gain_it_and_come_back_in_the_recorded_order() {
+        for version in VERSIONS_BEFORE_TIE_ORDER {
+            let (_tmp, path, fresh) = fresh_tie_fixture(version);
+            let fresh_schema = schema_objects(&path);
+            assert_eq!(tables_with_tie_digest(&path), TIE_INDEXES.len());
+            before_tie_order(&path, version);
+            assert_eq!(tables_with_tie_digest(&path), 0, "the fixture is aged");
+            assert_ne!(rows(&path), fresh, "the fixture is aged");
+            assert_ne!(schema_objects(&path), fresh_schema, "the fixture is aged");
+
+            {
+                let db = Database::new(&path).unwrap();
+                assert_recorded_order(&db);
+            }
+            assert_eq!(recorded(&path), current(), "from {version:?}");
+            assert_eq!(tables_with_tie_digest(&path), TIE_INDEXES.len());
+            // Every row of every index table is there with the digest a
+            // fresh write of its item stores, every other column as it was,
+            // and the base tables are as they were.
+            assert_eq!(rows(&path), fresh, "from {version:?}");
+            // The tables and indexes are the ones a fresh file has, made by
+            // the same statements, with nothing left over.
+            assert_eq!(schema_objects(&path), fresh_schema, "from {version:?}");
+        }
+    }
+
+    #[test]
+    fn a_second_open_after_the_tie_digest_step_changes_nothing() {
+        let (_tmp, path, _) = fresh_tie_fixture(Some(12));
+        before_tie_order(&path, Some(12));
+        drop(Database::new(&path).unwrap());
+        let once = rows(&path);
+        let schema_once = schema_objects(&path);
+
+        // Count every row written to or removed from an index table, and run
+        // the step again: it finds every table already holding the digest.
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch("CREATE TABLE probe (n INTEGER)")
+            .unwrap();
+        for (table, index, kind) in TIE_INDEXES {
+            let index_table = IndexTable::pre_19(table, kind, index);
+            let index_table = index_table.name();
+            for event in ["INSERT", "UPDATE", "DELETE"] {
+                conn.execute_batch(&format!(
+                    "CREATE TRIGGER \"probe {event} {index_table}\" AFTER {event} ON \"{index_table}\"
+                        BEGIN INSERT INTO probe VALUES (1); END"
+                ))
+                .unwrap();
+            }
+        }
+        set_version(&conn, 12);
+        drop(conn);
+
+        {
+            let db = Database::new(&path).unwrap();
+            assert_recorded_order(&db);
+        }
+        assert_eq!(recorded(&path), current());
+        let conn = Connection::open(&path).unwrap();
+        let writes: i64 = conn
+            .query_row("SELECT COUNT(*) FROM probe", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(writes, 0);
+        // Dropping the probe table drops nothing else: a rebuilt index table
+        // would have lost its triggers, and the count above would be of
+        // nothing.
+        let triggers: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'trigger'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(triggers, 9);
+        conn.execute_batch(
+            &TIE_INDEXES
+                .iter()
+                .flat_map(|(table, index, kind)| {
+                    let index_table = IndexTable::pre_19(table, *kind, index);
+                    let index_table = index_table.name();
+                    ["INSERT", "UPDATE", "DELETE"]
+                        .map(|event| format!("DROP TRIGGER \"probe {event} {index_table}\";"))
+                })
+                .collect::<String>(),
+        )
+        .unwrap();
+        conn.execute_batch("DROP TABLE probe").unwrap();
+        drop(conn);
+        assert_eq!(rows(&path), once);
+        assert_eq!(schema_objects(&path), schema_once);
+
+        // And an open at the current version doesn't look at all.
+        drop(Database::new(&path).unwrap());
+        assert_eq!(rows(&path), once);
+    }
+
+    /// The step to schema version 10 remakes a multi-attribute GSI's table as
+    /// this build makes one, so a file can hold index tables of both kinds.
+    /// Only the ones without the digest are touched.
+    #[test]
+    fn only_the_index_tables_without_the_tie_digest_are_changed() {
+        let (_tmp, path, fresh) = fresh_tie_fixture(Some(12));
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(&sql_builders::index_table_before_tie_order(
+            &IndexTable::pre_19("Ties", IndexKind::Lsi, "l-all"),
+            IndexKind::Lsi,
+        ))
+        .unwrap();
+        conn.execute_batch(
+            "CREATE TABLE probe (n INTEGER);
+             CREATE TRIGGER \"probe g-all\" AFTER INSERT ON \"Ties::gsi::g-all\"
+                BEGIN INSERT INTO probe VALUES (1); END;",
+        )
+        .unwrap();
+        set_version(&conn, 12);
+        drop(conn);
+        assert_eq!(tables_with_tie_digest(&path), 2);
+
+        {
+            let db = Database::new(&path).unwrap();
+            assert_recorded_order(&db);
+        }
+        assert_eq!(tables_with_tie_digest(&path), 3);
+        let conn = Connection::open(&path).unwrap();
+        let writes: i64 = conn
+            .query_row("SELECT COUNT(*) FROM probe", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(writes, 0, "the global index already held the digest");
+        conn.execute_batch("DROP TRIGGER \"probe g-all\"; DROP TABLE probe")
+            .unwrap();
+        drop(conn);
+        assert_eq!(rows(&path), fresh);
+    }
+
+    /// CreateTable lists an index before making its table and DeleteTable
+    /// drops the table before unlisting it, neither in a transaction, so a
+    /// file can list an index whose table is gone. The step leaves it gone.
+    /// From a file below schema version 13, the step to it makes the index
+    /// again from the base table, so the file here is at schema version 14.
+    #[test]
+    fn an_index_table_that_is_missing_is_not_made() {
+        let version = Some(schema::STREAM_HISTORY);
+        let (_tmp, path, _) = fresh_tie_fixture(version);
+        let missing = tie_index_table(&path, "Ties", "g-all", IndexKind::Gsi);
+        let flat: String = Connection::open(&path)
+            .unwrap()
+            .query_row(
+                "SELECT physical_name FROM _tables WHERE table_name = 'Flat'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        before_tie_order(&path, version);
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch(&format!(
+                "DROP TABLE \"{}\"; DROP TABLE \"{flat}\"",
+                missing.name()
+            ))
+            .unwrap();
+
+        {
+            let db = Database::new(&path).unwrap();
+            assert_eq!(tied(&db, "l-all", true, 100), LOCAL_ORDER);
+        }
+        assert_eq!(recorded(&path), current());
+        // The local index, and the index of the table whose own data table
+        // is gone: its rows need only their own key columns.
+        assert_eq!(tables_with_tie_digest(&path), 2);
+        let names: Vec<String> = schema_objects(&path)
+            .into_iter()
+            .map(|(_, name, _, _)| name)
+            .collect();
+        assert!(
+            !names.iter().any(|n| n.starts_with(missing.name())),
+            "{names:?}"
+        );
+        assert!(
+            !names.iter().any(|n| n.contains("before_tie_order")),
+            "{names:?}"
+        );
+    }
+
+    /// The five columns an index table had before the digest, for every row,
+    /// in base key order.
+    fn index_rows(path: &str, table: &str, index: &str, kind: IndexKind) -> Vec<[String; 5]> {
+        let (columns, order) = match kind {
+            IndexKind::Gsi => (
+                "gsi_pk, gsi_sk, table_pk, table_sk, item_json",
+                "table_pk, table_sk",
+            ),
+            IndexKind::Lsi => ("pk, sk, base_pk, base_sk, item_json", "base_pk, base_sk"),
+            IndexKind::Vector => unreachable!("a vector index has no tie digest"),
+        };
+        let index_table = tie_index_table(path, table, index, kind);
+        let index_table = index_table.name();
+        Connection::open(path)
+            .unwrap()
+            .prepare(&format!(
+                "SELECT {columns} FROM \"{index_table}\" ORDER BY {order}"
+            ))
+            .unwrap()
+            .query_map([], |r| {
+                Ok([r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?])
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    }
+
+    /// The copy reads an index table 1,000 rows at a time. Every row of a
+    /// table several pages long is carried over, a row whose base key doesn't
+    /// read back among them, and each gets the digest a fresh write stores.
+    #[test]
+    fn an_index_table_larger_than_one_batch_is_carried_over_whole() {
+        for (count, kind) in [
+            (2_500, IndexKind::Lsi),
+            (2_000, IndexKind::Gsi),
+            (1_000, IndexKind::Lsi),
+        ] {
+            let tmp = tempfile::NamedTempFile::new().unwrap();
+            let path = tmp.path().to_str().unwrap().to_string();
+            write_tie_fixture(&path);
+            {
+                let db = Database::new(&path).unwrap();
+                for i in 0..count - 6 {
+                    db.put_item(request(json!({
+                        "TableName": "Ties",
+                        "Item": {
+                            "pk": {"S": "tie"}, "sk": {"S": format!("more-{i:05}")},
+                            "l": {"S": "t"}, "g": {"S": "tie"}
+                        }
+                    })))
+                    .unwrap();
+                }
+            }
+            crate::actions::pre_19_files::store_under_old_names(&Connection::open(&path).unwrap());
+            let fresh = rows(&path);
+            let index = if kind == IndexKind::Lsi {
+                "l-all"
+            } else {
+                "g-all"
+            };
+            let before_rows = index_rows(&path, "Ties", index, kind);
+            let tied = before_rows.iter().filter(|row| row[2] == "S:tie").count();
+            assert_eq!(tied, count, "the table's size is the one under test");
+            before_tie_order(&path, Some(12));
+            // Rows whose base key doesn't read back, at the start, across a
+            // page boundary and at the end of the old table.
+            let conn = Connection::open(&path).unwrap();
+            let base_sk = match kind {
+                IndexKind::Gsi => "table_sk",
+                IndexKind::Lsi => "base_sk",
+                IndexKind::Vector => unreachable!("a vector index has no tie digest"),
+            };
+            let index_table = IndexTable::pre_19("Ties", kind, index);
+            let index_table = index_table.name();
+            conn.execute(
+                &format!(
+                    "UPDATE \"{index_table}\" SET {base_sk} = 'X:' || {base_sk}
+                        WHERE rowid IN (1, 999, 1000, 1001, (SELECT MAX(rowid) FROM \"{index_table}\"))"
+                ),
+                [],
+            )
+            .unwrap();
+            drop(conn);
+            let aged = index_rows(&path, "Ties", index, kind);
+            assert_eq!(
+                aged.iter().filter(|row| row[3].starts_with("X:")).count(),
+                5
+            );
+
+            drop(Database::new(&path).unwrap());
+            assert_eq!(recorded(&path), current());
+            assert_eq!(
+                index_rows(&path, "Ties", index, kind),
+                aged,
+                "{count} rows of a {kind:?}: every row, every column it had"
+            );
+            // With the unreadable keys put back, the file is the fresh one
+            // but for those five rows' digests.
+            let conn = Connection::open(&path).unwrap();
+            conn.execute(
+                &format!(
+                    "UPDATE \"{index_table}\" SET {base_sk} = substr({base_sk}, 3)
+                        WHERE {base_sk} LIKE 'X:%'"
+                ),
+                [],
+            )
+            .unwrap();
+            drop(conn);
+            let now = rows(&path);
+            let differing: usize = now
+                .iter()
+                .zip(&fresh)
+                .map(|((_, now), (_, fresh))| now.iter().filter(|row| !fresh.contains(row)).count())
+                .sum();
+            assert_eq!(now.len(), fresh.len());
+            assert_eq!(differing, 5, "{count} rows of a {kind:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_read_only_file_with_an_index_before_the_tie_digest_is_refused_as_it_is() {
+        let (_tmp, path, _) = fresh_tie_fixture(Some(12));
+        before_tie_order(&path, Some(12));
+        set_mode(&path, 0o444);
+        let before = std::fs::read(&path).unwrap();
+
+        let message = match Database::new(&path) {
+            Ok(_) => panic!("a read-only file with an index to change opened"),
+            Err(e) => e.to_string(),
+        };
+        assert!(
+            message.contains(&schema::read_only_needs_index_tie_order()),
+            "{message}"
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert_eq!(recorded(&path), Some("12".to_string()));
+        assert_eq!(tables_with_tie_digest(&path), 0);
+
+        // Doing what the refusal says brings the file up to date.
+        let message = open_in_child(&path).unwrap_err();
+        make_writable(&path, message.contains("-wal and -shm"));
+        assert_eq!(open_in_child(&path), Ok(()));
+        assert_eq!(recorded(&path), current());
+        assert_eq!(tables_with_tie_digest(&path), TIE_INDEXES.len());
+        tidy_read_only(&path);
+    }
+
+    /// A read-only file at version 12 with no index table to change, because
+    /// it has none or because each already holds the digest, opens as it is.
+    #[cfg(unix)]
+    #[test]
+    fn a_read_only_file_with_no_index_to_change_opens_as_it_is() {
+        let (_tmp, path, _) = fresh_tie_fixture(Some(12));
+        set_version(&Connection::open(&path).unwrap(), 12);
+        set_mode(&path, 0o444);
+        let before = std::fs::read(&path).unwrap();
+
+        {
+            let db = Database::new(&path).unwrap();
+            assert_recorded_order(&db);
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert_eq!(recorded(&path), Some("12".to_string()));
+        tidy_read_only(&path);
+
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        let path = tmp.path().to_str().unwrap().to_string();
+        {
+            let db = Database::new(&path).unwrap();
+            db.create_table(request(json!({
+                "TableName": "Bare",
+                "BillingMode": "PAY_PER_REQUEST",
+                "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}],
+                "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}]
+            })))
+            .unwrap();
+        }
+        set_version(&Connection::open(&path).unwrap(), 12);
+        set_mode(&path, 0o444);
+        let before = std::fs::read(&path).unwrap();
+        drop(Database::new(&path).unwrap());
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert_eq!(recorded(&path), Some("12".to_string()));
+        tidy_read_only(&path);
     }
 }
 
@@ -2144,12 +2902,14 @@ mod physical_name_tests {
         }
     }
 
-    /// A healthy file below 13 opened read-only is read as it is.
+    /// A healthy file below 13 opened read-only is read as it is. Its index
+    /// tables already hold the tie digest, since a read-only file whose
+    /// index tables lack it is refused.
     #[cfg(unix)]
     #[test]
     fn a_read_only_healthy_file_below_13_opens_as_it_is() {
         let (_dir, path) = temp_path();
-        write_pre_19_file(
+        crate::actions::pre_19_files::write_pre_19_file_with_tie_digests(
             &path,
             12,
             &[

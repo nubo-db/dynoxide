@@ -10,6 +10,7 @@
 
 use dynoxide::storage::Storage;
 use dynoxide::storage_backend::ManualClock;
+use dynoxide::storage_backend::sql_builders::SCHEMA_VERSION;
 use dynoxide::{Database, DynoxideError};
 use serde_json::{Value, json};
 
@@ -438,13 +439,12 @@ fn a_record_written_after_the_clock_goes_back_still_falls_in_its_stream() {
 // ------------------------------------------------------------------
 
 #[test]
-fn a_new_file_has_the_stream_history_and_is_at_schema_version_14() {
+fn a_new_file_has_the_stream_history_and_is_at_the_current_schema_version() {
     let dir = tempfile::tempdir().unwrap();
     let path = temp_path(&dir);
     drop(Database::new(&path).unwrap());
     assert!(history_exists(&path));
-    assert_eq!(recorded(&path), "14");
-    assert_eq!(dynoxide::storage_backend::sql_builders::SCHEMA_VERSION, 14);
+    assert_eq!(recorded(&path), SCHEMA_VERSION.to_string());
 }
 
 #[test]
@@ -697,7 +697,7 @@ fn a_file_from_before_the_stream_history_opens_with_each_streams_row() {
     let records = record_rows(&path);
 
     let db = Database::new(&path).unwrap();
-    assert_eq!(recorded(&path), "14");
+    assert_eq!(recorded(&path), SCHEMA_VERSION.to_string());
     let live_rows = history_rows(&path, "Live");
     let off_rows = history_rows(&path, "Off");
     assert_eq!(live_rows.len(), 1);
@@ -825,7 +825,7 @@ fn a_stream_table_in_another_shape_is_replaced() {
     );
 
     let db = Database::new(&path).unwrap();
-    assert_eq!(recorded(&path), "14");
+    assert_eq!(recorded(&path), SCHEMA_VERSION.to_string());
     let rows = history_rows(&path, "Evt");
     assert_eq!(rows.len(), 1, "{rows:?}");
     assert_eq!(
@@ -1026,7 +1026,7 @@ fn a_step_to_the_stream_history_that_stops_part_way_leaves_the_file_as_it_was() 
 
     sql(&path, "DROP TRIGGER stop_version");
     let db = Database::new(&path).unwrap();
-    assert_eq!(recorded(&path), "14");
+    assert_eq!(recorded(&path), SCHEMA_VERSION.to_string());
     assert_file_from_before_stream_history_reads(&db, &live, &off);
 }
 
@@ -1045,7 +1045,7 @@ fn a_restored_snapshot_from_before_the_stream_history_describes_its_streams() {
     db.restore_from(&snapshot).unwrap();
 
     assert_file_from_before_stream_history_reads(&db, &live, &off);
-    assert_eq!(recorded(&path), "14");
+    assert_eq!(recorded(&path), SCHEMA_VERSION.to_string());
     assert_eq!(history_rows(&path, "Live").len(), 1);
     assert_eq!(std::fs::read(&snapshot).unwrap(), before);
 }

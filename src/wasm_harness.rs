@@ -158,9 +158,19 @@ async fn run_index() -> std::result::Result<String, String> {
 
     be.create_gsi_table(&gsi).await.map_err(|e| e.to_string())?;
     for (pk, sk) in keys {
-        be.insert_gsi_item(&gsi, "G", sk, pk, sk, &format!("{{\"pk\":\"{pk}\"}}"))
-            .await
-            .map_err(|e| e.to_string())?;
+        // These raw keys aren't key strings, so every row gets the same tie
+        // digest and the rows stay in base key order.
+        be.insert_gsi_item(
+            &gsi,
+            "G",
+            sk,
+            &crate::storage::index_tie_hash(&[pk, sk]),
+            pk,
+            sk,
+            &format!("{{\"pk\":\"{pk}\"}}"),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
     }
 
     let gsi_query = be
@@ -317,6 +327,7 @@ async fn run_legacy_gsi() -> std::result::Result<String, String> {
         rows.push(crate::storage_backend::GsiItemRow {
             gsi_pk: "S:x".to_string(),
             gsi_sk: "S:m".to_string(),
+            tie_hash: crate::storage::index_tie_hash(&[&format!("S:{pk}")]),
             table_pk: format!("S:{pk}"),
             table_sk: String::new(),
             item_json,
@@ -407,6 +418,7 @@ async fn run_pre_19_names() -> std::result::Result<String, String> {
         rows.push(crate::storage_backend::GsiItemRow {
             gsi_pk: "S:x".to_string(),
             gsi_sk: String::new(),
+            tie_hash: crate::storage::index_tie_hash(&[&format!("S:{pk}")]),
             table_pk: format!("S:{pk}"),
             table_sk: String::new(),
             item_json,

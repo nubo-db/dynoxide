@@ -8,7 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 The first writable open by this release moves a database to schema version
-14, which 1.3.0 to 1.8.x refuse: see the second entry under Behaviour changes.
+15, which 1.3.0 to 1.8.x refuse: see the second entry under Behaviour changes.
 The crate moves to `dynoxide-rs` 5.0.0: see Breaking (Rust API).
 
 ### Behaviour changes
@@ -30,8 +30,7 @@ The crate moves to `dynoxide-rs` 5.0.0: see Breaking (Rust API).
   Each table and index created from this release is stored in an SQLite table
   whose name is built from its DynamoDB name (`t::` followed by the name in
   hex), and `_tables` records it. Tables and indexes created by earlier
-  releases keep the SQLite names they have, so a large file needs no copying
-  on upgrade.
+  releases keep the SQLite names they have.
 
   When several processes share a file, each reads a table's details again
   once another has written to the file. An item read or write whose details
@@ -48,23 +47,51 @@ The crate moves to `dynoxide-rs` 5.0.0: see Breaking (Rust API).
   otherwise gets `ResourceInUseException`, which the SDKs retry. Both get
   `ResourceNotFoundException` only when the table has gone.
 
-- **Database files move to schema version 14 on their first writable open.**
+- **Database files move to schema version 15 on their first writable open.**
   1.3.0 to 1.8.x refuse a file once this release has opened it, and leave it
   as it is. 1.2.x and earlier don't check the version, so they must not open
   it. A healthy file gains two columns in `_tables` and one table,
   `_dynoxide::streams`, which records each table's stream (see the entry on
-  disabled streams below), and nothing else. A file
+  disabled streams below). Each index row now stores the digest it is
+  ordered by (see the entry on rows sharing an index key below), so the open
+  also rewrites every GSI and LSI table an earlier release made: its rows are
+  copied into a table keyed on the digest, with every other column as it
+  was, in one transaction. Base tables aren't touched. The open takes longer
+  the more index rows the file holds, and needs room for a second copy of
+  them while it runs, so copy the file first if you might go back. A file
   with a table that a CreateTable before 1.8.1 left listed without a table of
   its own gets new, empty tables for it: the items written to it back then
   went into the table whose name it collided with, and stay there, because
   they can't be told apart from that table's own. Two indexes whose names
   differ only in case and shared one SQLite table before 1.8.1 are each
   rebuilt from the base table. A read-only open of a healthy file with no
-  stream reads it as it is; a read-only open of a damaged one, or of one with
-  a table that has or had a stream, is refused until the file has been opened
-  writable once, and is left as it was. [installation.md](docs/installation.md#upgrading-to-190)
+  stream and no secondary index reads it as it is; a read-only open of a
+  damaged one, or of one with a table that has or had a stream or has a
+  secondary index, is refused until the file has been opened writable once,
+  with its `-wal` and `-shm` files writable too, and is left as it was. [installation.md](docs/installation.md#upgrading-to-190)
   has the upgrade steps.
 
+- **Rows that share a secondary index key come back in DynamoDB's order.** A
+  Query or Scan of a local or global secondary index, and a PartiQL SELECT
+  qualified by one, used to return rows with the same index key in table key
+  order. DynamoDB returns them in ascending order of
+  `MD5("Outliers" + key bytes)`, where the key bytes are those of the table's
+  key attributes that aren't part of the index key, partition key first, and
+  a descending read returns the exact reverse. Dynoxide now does the same,
+  and `Limit`, `LastEvaluatedKey`, `ExclusiveStartKey` and `NextToken` page
+  through such a group in that order. Recorded on DynamoDB in eu-west-2 and
+  us-east-1 from 3 to 12 November 2026 and in eu-west-2 on 15 August 2026,
+  with string keys on a table with a partition key and a sort key: for a
+  local index, and for a global index that shares no attribute with the table
+  key. One recorded pair of rows fits the rule for a global index whose sort
+  key is the table's. Other shapes follow the same rule without a recording
+  behind them: a global index keyed on the table's partition key, an index on
+  a table with no sort key, and number and binary keys. A `NextToken` or
+  `LastEvaluatedKey` issued by an earlier release is still accepted, but a
+  walk begun before the upgrade and carried on after it can skip or repeat
+  rows inside a group sharing an index key, because its two halves follow
+  different orders.
+  ([#285](https://github.com/nubo-db/dynoxide/issues/285))
 - **A Query or Scan page cut by the 1 MB limit ends on the item that takes it
   to 1 MB.** The page used to stop one item short while `ScannedCount` still
   counted that item, so an unfiltered page reported a `ScannedCount` one above
@@ -1562,11 +1589,26 @@ The next crate release is `dynoxide-rs` 5.0.0.
 - `sql_builders::escape_table_name` and `sql_builders::TABLE_NAME_TAKEN` are
   removed, `sql_builders::get_table_metadata` takes a second argument,
   `physical_names: bool`, saying whether to select the two new columns, and
-  `sql_builders::SCHEMA_VERSION` is 14.
+  `sql_builders::SCHEMA_VERSION` is 15.
 - `sql_builders::INIT_SCHEMA` creates `_dynoxide::streams` as well, and is
   what an open runs on a new database. An open of an existing one runs the
   new `sql_builders::METADATA_SCHEMA`, which leaves that table to the step to
   schema version 14. `sql_builders::OWN_TABLES` has four entries.
+- `IndexWriteOp::InsertGsi`, `IndexWriteOp::InsertLsi` and `GsiItemRow` gain
+  a `tie_hash` field, and `Storage::insert_gsi_item`,
+  `Storage::insert_lsi_item` and the `StorageBackend` methods of the same
+  names take it as an argument after the index sort key. It is the digest
+  that orders rows sharing an index key, from `IndexDef::tie_hash`.
+- `QueryParams` and `ScanParams` gain `exclusive_start_tie_hash`. An index
+  read given `exclusive_start_base_pk` and `exclusive_start_base_sk` without
+  it resumes from the index key alone, as one given neither already did, and
+  so skips the rest of a group of rows sharing that key.
+- The GSI and LSI tables have a `tie_hash` column in their primary key, so
+  SQL run against them through `Storage::conn()` needs it on an insert.
+- `StorageBackend` gains `table_has_column`, `begin_index_rekey`,
+  `rekey_index_rows` and `finish_index_rekey`, which the open that brings a
+  database up to schema version 15 calls. Each takes the `IndexTable` to
+  work on. The trait is sealed, so only Dynoxide's own backends implement it.
 - `actions::describe_stream::StreamDescription` has a new public field,
   `key_schema`. Code that builds one with a struct literal needs to set it or
   add `..Default::default()`.

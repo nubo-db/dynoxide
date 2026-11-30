@@ -358,6 +358,13 @@ fn child_recreate() {
     let db = Database::new(&path).unwrap();
     match std::env::var("DYNOXIDE_TEST_CHILD_ACTION").as_deref() {
         Ok("add-gsi") => add_gsi(&db, &table, "byV").unwrap(),
+        Ok("protect") => {
+            db.update_table(from(json!({
+                "TableName": table,
+                "DeletionProtectionEnabled": true
+            })))
+            .unwrap();
+        }
         _ => {
             delete(&db, &table);
             create(&db, &table);
@@ -369,7 +376,8 @@ fn child_recreate() {
 
 /// Run `action` on `table` in the file at `path` from another process running
 /// this test binary: `recreate` deletes the table, creates it again and puts
-/// one item (`b0`); `add-gsi` adds the GSI `byV` on `v`.
+/// one item (`b0`); `add-gsi` adds the GSI `byV` on `v`; `protect` turns on
+/// deletion protection.
 fn in_child(path: &str, table: &str, action: &str) {
     let output = std::process::Command::new(std::env::current_exe().unwrap())
         .args([
@@ -744,4 +752,26 @@ fn table_stats_follow_a_table_another_process_recreated() {
     let info = db.database_info().unwrap();
     assert_eq!(info.tables.len(), 1);
     assert_eq!(info.tables[0].stats.item_count, 1);
+}
+
+/// DeleteTable through a row cached before another process turned on
+/// deletion protection is refused for the protection, and drops nothing.
+#[test]
+fn a_stale_delete_table_respects_protection_another_process_turned_on() {
+    let (_dir, path) = temp_path();
+    write_pre_19_file(&path, 12, &[gsi_table("Users", 3)]);
+    let db = Database::new(&path).unwrap();
+    assert_eq!(scan_v(&db, "Users").len(), 3);
+    in_child(&path, "Users", "protect");
+
+    let error = db
+        .delete_table(from(json!({"TableName": "Users"})))
+        .unwrap_err();
+    assert!(
+        matches!(error, crate::DynoxideError::ValidationException(_)),
+        "{error:?}"
+    );
+    let other = Database::new(&path).unwrap();
+    assert_eq!(scan_v(&other, "Users").len(), 3);
+    assert_eq!(query_g(&other, "Users").len(), 3);
 }

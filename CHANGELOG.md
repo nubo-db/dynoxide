@@ -1986,8 +1986,10 @@ The next crate release is `dynoxide-rs` 5.0.0.
   and a table class keeps `LatestStreamArn`, `LatestStreamLabel`,
   `StreamSpecification` and `TableClassSummary`, as they are answered.
   Keeping the encryption and on-demand throughput members is by extension.
-  None of the 30 November answers had `TableThroughputModeSummary`,
-  DescribeTable's included, and Dynoxide still gives it.
+  An on-demand table keeps `TableThroughputModeSummary`, as DeleteTable and
+  DescribeTable both answered it on 9 October 2026. The 30 November answers were read through
+  an AWS SDK for JavaScript whose model has no such member, so they could
+  not show it either way.
 - **A DeleteTable that fails part way leaves the table whole.** The table's
   SQLite tables were dropped one statement at a time and its metadata row
   deleted afterwards, so a failure in between left a table that was still

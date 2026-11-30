@@ -488,8 +488,13 @@ fn check_members(operation: &str, body: &str) -> crate::Result<()> {
         "Query" => deserialize::<query::QueryRequest>(body).map(drop),
         "Scan" => deserialize::<scan::ScanRequest>(body).map(drop),
         "BatchGetItem" => deserialize::<batch_get_item::BatchGetItemRequest>(body).map(drop),
-        "BatchWriteItem" => deserialize::<batch_write_item::BatchWriteItemRequest>(body)
-            .and_then(|request| batch_write_item::check_request(&request)),
+        // The request is checked as it was sent, with no table's ARN swapped
+        // for its name, so there are no spellings to restore in an echo.
+        "BatchWriteItem" => {
+            deserialize::<batch_write_item::BatchWriteItemRequest>(body).and_then(|request| {
+                batch_write_item::check_request(&request, &crate::table_arn::Spellings::default())
+            })
+        }
         "TransactGetItems" => {
             deserialize::<transact_get_items::TransactGetItemsRequest>(body).map(drop)
         }

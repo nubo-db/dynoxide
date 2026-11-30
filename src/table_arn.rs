@@ -335,8 +335,7 @@ impl Spellings {
     }
 
     /// The request's spelling of the table with this bare name.
-    #[cfg(test)]
-    fn of<'a>(&'a self, bare: &'a str) -> &'a str {
+    pub(crate) fn of<'a>(&'a self, bare: &'a str) -> &'a str {
         self.arn(bare).map_or(bare, String::as_str)
     }
 

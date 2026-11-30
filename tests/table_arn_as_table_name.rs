@@ -804,6 +804,44 @@ async fn a_batch_write_echoes_its_request_in_its_java_form_for_a_faulty_arn_key(
 }
 
 #[tokio::test]
+async fn a_batch_write_over_25_echoes_its_table_the_way_the_request_spelled_it() {
+    // Not captured with an ARN. One list of more than 25 is refused with the
+    // request echoed, and an echo prints the request as it was sent: the
+    // captured echoes for a faulty ARN key print the key as sent.
+    let (url, _db) = server_with_orders().await;
+    let puts: Vec<Value> = (0..26)
+        .map(|n| json!({"PutRequest": {"Item": key(&format!("k{n}"))}}))
+        .collect();
+
+    for table in [ARN, TABLE] {
+        let (name, message) = refused(
+            &url,
+            "BatchWriteItem",
+            json!({"RequestItems": {table: puts}}),
+        )
+        .await;
+        assert_eq!(name, "ValidationException", "{table}");
+        assert!(
+            message.starts_with(&format!(
+                "1 validation error detected: Value '{{{table}=[WriteRequest(\
+                 putRequest=PutRequest(item={{pk=AttributeValue(s=k0, "
+            )),
+            "{table}: {message}"
+        );
+        assert!(
+            message.ends_with(
+                "]}' at 'requestItems' failed to satisfy constraint: Map value must satisfy \
+                 constraint: [Member must have length less than or equal to 25, Member must \
+                 have length greater than or equal to 1]"
+            ),
+            "{table}: {message}"
+        );
+        assert_eq!(message.matches("WriteRequest(").count(), 26, "{table}");
+    }
+    assert_eq!(read(&url, "k0").await, Value::Null);
+}
+
+#[tokio::test]
 async fn a_batch_naming_one_table_both_ways_works_on_one_entry() {
     let (url, _db) = server_with_orders().await;
     for pk in ["one", "two"] {

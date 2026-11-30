@@ -280,7 +280,16 @@ fn accumulate_index_units(
 ///
 /// Also run on the request-parsing path for a body nested too deep to decode,
 /// so a member error there is still reported ahead of the nesting error.
-pub(crate) fn check_request(request: &BatchWriteItemRequest) -> Result<()> {
+///
+/// `spellings` holds how the request spelled each table whose ARN has been
+/// swapped for its bare name, and is empty for a request checked as it was
+/// sent. An echo of the request prints each table as it was sent. Not captured
+/// for a table given by a sound ARN: the captured echoes for a faulty ARN key
+/// print the key as sent.
+pub(crate) fn check_request(
+    request: &BatchWriteItemRequest,
+    spellings: &crate::table_arn::Spellings,
+) -> Result<()> {
     // An empty RequestItems is refused in the words of a missing one, with no
     // envelope, where BatchGetItem gives a length error in the standard
     // envelope (captured eu-west-2, 29 November 2026, for the body
@@ -356,7 +365,7 @@ pub(crate) fn check_request(request: &BatchWriteItemRequest) -> Result<()> {
         return Err(DynoxideError::ValidationException(
             crate::validation::envelope_message(&format!(
                 "Value '{}' at 'requestItems' failed to satisfy constraint: {MAP_VALUE_CONSTRAINT}",
-                request_items_java_echo(&request.request_items)
+                request_items_java_echo(&request.request_items, spellings)
             )),
         ));
     }
@@ -433,8 +442,10 @@ pub(crate) fn check_request(request: &BatchWriteItemRequest) -> Result<()> {
     // DynamoDB may give one form to both.
     let member_errors: Vec<String> = (!all_names_valid)
         .then(|| {
+            // No ARN has been swapped for its name when a key is at fault,
+            // so there is nothing for `spellings` to restore here.
             let echo = if enum_faults.is_empty() {
-                request_items_java_echo(&request.request_items)
+                request_items_java_echo(&request.request_items, spellings)
             } else {
                 request_items_json_echo(&request.request_items)
             };
@@ -478,14 +489,22 @@ pub(crate) fn empty_request_items_by_position() -> DynoxideError {
 
 /// The `RequestItems` map echoed in its Java model's `toString`, as
 /// [`wire_request_items_echo`] prints it, for a request already read: every
-/// list, write request, item and key is present. Tables are in order of name.
-/// Bounded by [`ECHO_LIMIT`].
-fn request_items_java_echo(request_items: &HashMap<String, Vec<WriteRequest>>) -> String {
+/// list, write request, item and key is present. Each table is printed as
+/// `spellings` says the request spelled it, and the tables are in order of
+/// that spelling. Bounded by [`ECHO_LIMIT`].
+fn request_items_java_echo(
+    request_items: &HashMap<String, Vec<WriteRequest>>,
+    spellings: &crate::table_arn::Spellings,
+) -> String {
     fn write(
         out: &mut dyn std::fmt::Write,
         request_items: &HashMap<String, Vec<WriteRequest>>,
+        spellings: &crate::table_arn::Spellings,
     ) -> std::fmt::Result {
-        let mut tables: Vec<(&String, &Vec<WriteRequest>)> = request_items.iter().collect();
+        let mut tables: Vec<(&str, &Vec<WriteRequest>)> = request_items
+            .iter()
+            .map(|(table_name, requests)| (spellings.of(table_name), requests))
+            .collect();
         tables.sort_by(|a, b| a.0.cmp(b.0));
         out.write_str("{")?;
         for (i, (table_name, requests)) in tables.into_iter().enumerate() {
@@ -511,7 +530,7 @@ fn request_items_java_echo(request_items: &HashMap<String, Vec<WriteRequest>>) -
         out.write_str("}")
     }
     let mut out = BoundedEcho::new();
-    let _ = write(&mut out, request_items);
+    let _ = write(&mut out, request_items, spellings);
     out.finish()
 }
 
@@ -556,7 +575,7 @@ pub async fn execute<S: StorageBackend>(
     // Tables keyed by ARN are worked on by their bare names from here, and
     // the answer keys each table the way the request did.
     let spellings = crate::table_arn::resolve_keys(&mut request.request_items)?;
-    let mut response = execute_by_name(storage, request).await?;
+    let mut response = execute_by_name(storage, request, &spellings).await?;
     response.unprocessed_items = spellings.rekey(response.unprocessed_items);
     response.item_collection_metrics = response
         .item_collection_metrics
@@ -568,10 +587,11 @@ pub async fn execute<S: StorageBackend>(
 async fn execute_by_name<S: StorageBackend>(
     storage: &S,
     mut request: BatchWriteItemRequest,
+    spellings: &crate::table_arn::Spellings,
 ) -> Result<BatchWriteItemResponse> {
     const MAX_REQUEST_SIZE: usize = 16 * 1024 * 1024; // 16MB
 
-    check_request(&request)?;
+    check_request(&request, spellings)?;
 
     // --- Pre-table validations ---
     // DynamoDB validates attribute values, item size, and empty write requests

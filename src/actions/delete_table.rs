@@ -45,6 +45,18 @@ pub struct DeleteTableResponse {
     pub table_description: TableDescription,
 }
 
+/// Refuse to delete a table with deletion protection on.
+fn refuse_if_protected(meta: &crate::storage::TableMetadata) -> Result<()> {
+    if meta.deletion_protection_enabled {
+        return Err(DynoxideError::ValidationException(
+            "Resource cannot be deleted as it is currently protected against deletion. \
+             Disable deletion protection first."
+                .to_string(),
+        ));
+    }
+    Ok(())
+}
+
 pub async fn execute<S: StorageBackend>(
     storage: &S,
     request: DeleteTableRequest,
@@ -64,14 +76,7 @@ pub async fn execute<S: StorageBackend>(
             ))
         })?;
 
-    // Check deletion protection
-    if meta.deletion_protection_enabled {
-        return Err(DynoxideError::ValidationException(
-            "Resource cannot be deleted as it is currently protected against deletion. \
-             Disable deletion protection first."
-                .to_string(),
-        ));
-    }
+    refuse_if_protected(&meta)?;
 
     // A table cannot be dropped underneath an index that is still being
     // created, and it refuses for as long as the index is creating rather than
@@ -122,6 +127,8 @@ pub async fn execute<S: StorageBackend>(
     // belong to another table; skipping it keeps a damaged row deletable.
     super::helpers::with_write_transaction(storage, async {
         let current = super::helpers::require_unchanged_table(storage, &meta).await?;
+        // Another process may have turned deletion protection on since.
+        refuse_if_protected(&current)?;
         let gsis = super::gsi::parse_gsi_defs(&current).unwrap_or_default();
         for gsi in gsis {
             if let Ok(index) = current.index_table(IndexKind::Gsi, &gsi.index_name) {

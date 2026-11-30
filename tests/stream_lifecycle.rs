@@ -985,6 +985,24 @@ async fn a_streams_tags_behave_as_a_tables_do_and_stay_with_the_stream(route: Ro
         )
     );
     assert_eq!(tags(&route, &second).await, json!([]));
+
+    // The stream's own tags count towards the 50 as a table's do: 30 held
+    // and 30 more is too many, and none of the 30 is added.
+    let held: Vec<Value> = (0..30).map(|n| tag(&format!("h{n:02}"), "v")).collect();
+    route
+        .ok("TagResource", json!({"ResourceArn": second, "Tags": held}))
+        .await;
+    let more: Vec<Value> = (0..30).map(|n| tag(&format!("m{n:02}"), "v")).collect();
+    assert_eq!(
+        route
+            .refused("TagResource", json!({"ResourceArn": second, "Tags": more}))
+            .await,
+        (
+            "ValidationException".to_string(),
+            "Number of Tags exceed the current limit for the provided ResourceArn".to_string()
+        )
+    );
+    assert_eq!(tags(&route, &second).await.as_array().unwrap().len(), 30);
 }
 
 on_both_routes!(

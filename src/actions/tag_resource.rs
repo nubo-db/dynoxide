@@ -15,8 +15,9 @@ pub struct TagResourceRequest {
 #[derive(Debug, Default, Serialize)]
 pub struct TagResourceResponse {}
 
-/// How many tags, counted by distinct key, one TagResource request can carry.
-const MAX_TAGS_PER_REQUEST: usize = 50;
+/// How many tags a table can hold, and so how many different keys one
+/// request can carry.
+const MAX_TAGS: usize = 50;
 
 /// The prefix DynamoDB keeps for tags of its own.
 const RESERVED_KEY_PREFIX: &str = "aws:";
@@ -43,6 +44,13 @@ pub async fn execute<S: StorageBackend>(
         validate_tag(tag)?;
     }
 
+    // A reserved or repeated key, and a request of more than 50, are refused
+    // before the table is looked up: a table that doesn't exist gets these
+    // refusals too (eu-west-2 and us-west-2, 30 November 2026).
+    if let Some(fault) = tag_list_fault(&request.tags) {
+        return Err(fault);
+    }
+
     // With strict timing on, the request is served as on an active table,
     // so a table still being created is not reported CREATING again.
     crate::actions::pending_changes::served(table_name);
@@ -50,63 +58,49 @@ pub async fn execute<S: StorageBackend>(
     // Verify table exists
     if !storage.table_exists(table_name).await? {
         return Err(DynoxideError::ResourceNotFoundException(format!(
-            "Requested resource not found: ResourcArn: {arn} not found"
+            "Requested resource not found: ResourceArn: {arn} not found"
         )));
-    }
-
-    // The two refusals below were each captured alone, on a table that
-    // exists and with keys and values of ordinary length (eu-west-2,
-    // 29 November 2026). Where a request also has a fault checked above, a
-    // key or value of the wrong length or a table that doesn't exist,
-    // DynamoDB's choice between the two wasn't captured, and the fault above
-    // is the one reported, as it was before these two were checked at all.
-
-    // One request carries at most 50 tags, and one over the limit applies
-    // none of them: DynamoDB refused a request of 51 keys. Counting distinct
-    // keys is by inference from that, so a request that repeats a key and
-    // names 50 different ones is still taken, as it was before.
-    let distinct_keys: std::collections::BTreeSet<&str> =
-        request.tags.iter().map(|tag| tag.key.as_str()).collect();
-    if distinct_keys.len() > MAX_TAGS_PER_REQUEST {
-        return Err(DynoxideError::ValidationException(
-            "Number of Tags exceed the current limit for the provided ResourceArn".to_string(),
-        ));
     }
 
     helpers::with_write_transaction(storage, async {
         // A stream has tags of its own: tagging a stream's ARN leaves its
         // table's tags as they were, and an ARN whose label none of the
         // table's streams has is refused (eu-west-2, 29 November 2026). The
-        // stream's tags are merged and limited as a table's are, which was
+        // stream's tags are counted and merged as a table's are, which was
         // not captured.
         if let Some((_, label)) = crate::streams::parse_stream_arn(arn) {
+            let held = storage
+                .table_streams(table_name)
+                .await?
+                .into_iter()
+                .find(|stream| stream.label == label)
+                .map(|stream| stream.tags)
+                .ok_or_else(|| helpers::stream_arn_not_found(arn))?;
+            if too_many_held(&held, &request.tags) {
+                return Err(too_many_tags());
+            }
             if !storage
                 .set_stream_tags(table_name, label, &request.tags)
                 .await?
             {
                 return Err(helpers::stream_arn_not_found(arn));
             }
-        } else {
-            // The backend merges the tags into the table's and refuses a
-            // table that would hold more than 50, as it always has.
-            storage.set_tags(table_name, &request.tags).await?;
+            return Ok(());
         }
 
-        // A key with the reserved prefix is refused with the key named, and
-        // the request's other tags are not applied: DynamoDB refused a
-        // request whose first key was `aws:owner`. It is checked after the
-        // merge, and the refusal rolls the merge back, so that a request the
-        // backend refuses for the table's limit is still refused for that.
-        // Whether DynamoDB reports this ahead of a request over the limit of
-        // one request, and which of two reserved keys it names, weren't
-        // captured: the count comes first here, and the first key in the
-        // request's order is named.
-        if let Some(reserved) = (request.tags.iter()).find(|tag| is_reserved_key(&tag.key)) {
-            return Err(DynoxideError::ValidationException(format!(
-                "Tag Key cannot be prefixed with {RESERVED_KEY_PREFIX}, Key: {}",
-                reserved.key
-            )));
+        // A table holds at most 50 tags. A request that would take it past
+        // that applies none of its tags, and one that overwrites keys the
+        // table already holds is counted only for its new keys: a table
+        // holding 30 refused 30 new keys and took 30 of which 10 it held, and
+        // a table holding 50 refused one new key and took an overwrite
+        // (eu-west-2 and us-west-2, 30 November 2026). Counted inside the
+        // write transaction, so that another writer can't add tags between
+        // the count and the write.
+        let held = storage.get_tags(table_name).await?;
+        if too_many_held(&held, &request.tags) {
+            return Err(too_many_tags());
         }
+        storage.set_tags(table_name, &request.tags).await?;
         Ok(())
     })
     .await?;
@@ -114,11 +108,56 @@ pub async fn execute<S: StorageBackend>(
     Ok(TagResourceResponse {})
 }
 
-/// Whether `key` starts with the prefix DynamoDB keeps for its own tags. The
-/// lower-case prefix is the one that was captured, and the match is exact:
-/// `AWS:owner` is still taken.
+/// The refusal of a list of tags that holds a key with the reserved prefix,
+/// the same key twice, or more than 50 keys, for TagResource and for
+/// CreateTable's `Tags`, which DynamoDB refuses in the same words
+/// (eu-west-2 and us-west-2, 30 November 2026).
+///
+/// The tags are read in the order they were sent, and the first that is
+/// reserved or repeats an earlier key is the one reported: `[dup, dup,
+/// aws:reserved]` is refused for `dup`, and `[dup, aws:reserved, dup]` and
+/// `[aws:reserved, aws:reserved]` for the reserved key. Either comes ahead of
+/// the count, so 51 different keys with one of them sent twice are refused for
+/// the repeat. Only a list with neither fault is refused for its count.
+pub(crate) fn tag_list_fault(tags: &[Tag]) -> Option<DynoxideError> {
+    let mut seen = std::collections::BTreeSet::new();
+    for tag in tags {
+        if is_reserved_key(&tag.key) {
+            return Some(DynoxideError::ValidationException(format!(
+                "Tag Key cannot be prefixed with {RESERVED_KEY_PREFIX}, Key: {}",
+                tag.key
+            )));
+        }
+        if !seen.insert(tag.key.as_str()) {
+            return Some(DynoxideError::ValidationException(format!(
+                "Duplicate Tag Keys provided as input: Duplicate Tag Key found {}",
+                tag.key
+            )));
+        }
+    }
+    (seen.len() > MAX_TAGS).then(too_many_tags)
+}
+
+/// Whether `held` and `new` together have more than 50 different keys.
+fn too_many_held(held: &[Tag], new: &[Tag]) -> bool {
+    let keys: std::collections::BTreeSet<&str> = (held.iter().chain(new))
+        .map(|tag| tag.key.as_str())
+        .collect();
+    keys.len() > MAX_TAGS
+}
+
+fn too_many_tags() -> DynoxideError {
+    DynoxideError::ValidationException(
+        "Number of Tags exceed the current limit for the provided ResourceArn".to_string(),
+    )
+}
+
+/// Whether `key` starts with the prefix DynamoDB keeps for its own tags, in
+/// any case: `AWS:reserved` was refused as `aws:reserved` was, with the key
+/// named as sent (eu-west-2 and us-west-2, 30 November 2026).
 fn is_reserved_key(key: &str) -> bool {
-    key.starts_with(RESERVED_KEY_PREFIX)
+    key.get(..RESERVED_KEY_PREFIX.len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(RESERVED_KEY_PREFIX))
 }
 
 fn validate_tag(tag: &Tag) -> Result<()> {

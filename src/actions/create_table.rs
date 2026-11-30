@@ -706,12 +706,17 @@ fn validate_keys_and_indexes(request: &CreateTableRequest) -> Result<()> {
         ));
     }
 
-    // And an enabled stream must carry one: DynamoDB refuses the table
-    // rather than choosing a view type for it (eu-west-2, 29 November 2026).
+    // An enabled stream needs a view type (eu-west-2 and us-west-2, 30
+    // November 2026). It used to be created with NEW_AND_OLD_IMAGES. No
+    // capture orders this against another fault, so it is checked last, after
+    // the faults an earlier release already reported.
     if let Some(ref spec) = request.stream_specification
         && spec.stream_enabled
         && spec.stream_view_type.is_none()
     {
+        if let Some(fault) = enum_faults(request) {
+            return Err(fault);
+        }
         return Err(DynoxideError::ValidationException(
             "One or more parameter values were invalid: Table is being created with a stream \
                  enabled, UpdateViewType is required"

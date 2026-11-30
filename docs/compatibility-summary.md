@@ -61,7 +61,8 @@ Conformance fixes ship as patch releases (minor releases up to 1.8.0), so behavi
   - UpdateTable naming the same attribute twice in `AttributeDefinitions`;
   - CreateTable with more than 100 projected attributes across its indexes,
     with a key attribute name longer than 255 characters, with a
-    `StreamViewType` or an `SSEType` outside its enum, with `SSEType`
+    `StreamViewType` or an `SSEType` outside its enum, with an enabled
+    stream and no `StreamViewType`, with `SSEType`
     `AES256` or with an `SSEType` and `Enabled` false, or with `Tags`
     TagResource would refuse;
   - TagResource with a key that starts `aws:` in any case, or with a key sent

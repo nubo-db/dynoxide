@@ -548,6 +548,46 @@ fn a_stream_view_type_outside_the_enum_is_refused_whether_the_stream_is_on_or_of
     );
 }
 
+/// An enabled stream needs a view type. It used to be created with
+/// `NEW_AND_OLD_IMAGES`.
+#[test]
+fn an_enabled_stream_with_no_view_type_is_refused() {
+    let db = Database::memory().unwrap();
+    assert_eq!(
+        create(
+            &db,
+            with(
+                "Streamed",
+                json!({"StreamSpecification": {"StreamEnabled": true}})
+            )
+        ),
+        Err(validation(
+            "One or more parameter values were invalid: Table is being created with a stream \
+             enabled, UpdateViewType is required"
+        ))
+    );
+    assert!(!exists(&db, "Streamed"));
+
+    // An encryption type outside its enum is reported ahead of it, as it is
+    // ahead of a view type on a disabled stream.
+    assert_eq!(
+        create(
+            &db,
+            with(
+                "Streamed",
+                json!({
+                    "StreamSpecification": {"StreamEnabled": true},
+                    "SSESpecification": {"Enabled": true, "SSEType": "BOGUS"}
+                })
+            )
+        ),
+        Err(validation(&format!(
+            "1 validation error detected: {SSE_TYPE_OUTSIDE}"
+        )))
+    );
+    assert!(!exists(&db, "Streamed"));
+}
+
 #[test]
 fn an_sse_type_outside_the_enum_is_refused_whatever_enabled_says() {
     let db = Database::memory().unwrap();
@@ -820,6 +860,15 @@ mod over_http {
                     json!({"Tags": [{"Key": "dup", "Value": "a"}, {"Key": "dup", "Value": "b"}]}),
                 ),
                 "Duplicate Tag Keys provided as input: Duplicate Tag Key found dup".to_string(),
+            ),
+            (
+                with(
+                    "Refused",
+                    json!({"StreamSpecification": {"StreamEnabled": true}}),
+                ),
+                "One or more parameter values were invalid: Table is being created with a stream \
+                 enabled, UpdateViewType is required"
+                    .to_string(),
             ),
         ];
         for (body, message) in rows {

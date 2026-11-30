@@ -3,6 +3,7 @@
 
 use dynoxide::Database;
 use dynoxide::actions::create_table::CreateTableRequest;
+use dynoxide::actions::describe_table::DescribeTableRequest;
 use dynoxide::actions::query::QueryRequest;
 use dynoxide::actions::scan::ScanRequest;
 use dynoxide::errors::DynoxideError;
@@ -834,11 +835,10 @@ fn create_table_stream_enabled_with_view_type_succeeds() {
         .expect("enabled stream with a view type should succeed");
 }
 
-/// An enabled stream with no view type is refused: DynamoDB does not choose
-/// one (eu-west-2, 29 November 2026). Earlier releases created the table
-/// with `NEW_AND_OLD_IMAGES`.
+/// DynamoDB refuses an enabled stream with no view type (eu-west-2 and
+/// us-west-2, 30 November 2026), and no table is created.
 #[test]
-fn create_table_stream_enabled_without_view_type_rejected() {
+fn create_table_stream_enabled_without_view_type_is_refused() {
     let db = make_db();
     let req: CreateTableRequest = serde_json::from_value(serde_json::json!({
         "TableName": "StreamEnabledNoView",
@@ -847,12 +847,20 @@ fn create_table_stream_enabled_without_view_type_rejected() {
         "BillingMode": "PAY_PER_REQUEST",
         "StreamSpecification": {"StreamEnabled": true}
     }))
-    .expect("enabled stream with no view type deserialises; rejection happens at create_table");
-    match db.create_table(req) {
-        Err(DynoxideError::ValidationException(msg)) => assert_eq!(
-            msg,
-            "One or more parameter values were invalid: Table is being created with a stream enabled, UpdateViewType is required"
-        ),
-        other => panic!("Expected ValidationException, got: {other:?}"),
-    }
+    .unwrap();
+    let err = db
+        .create_table(req)
+        .expect_err("an enabled stream with no view type should be refused");
+    assert!(
+        matches!(&err, DynoxideError::ValidationException(message) if message
+            == "One or more parameter values were invalid: Table is being created with a \
+                stream enabled, UpdateViewType is required"),
+        "{err:?}"
+    );
+    assert!(
+        db.describe_table(DescribeTableRequest {
+            table_name: "StreamEnabledNoView".to_string(),
+        })
+        .is_err()
+    );
 }

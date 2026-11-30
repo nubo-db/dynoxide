@@ -745,9 +745,12 @@ The crate moves to `dynoxide-rs` 5.0.0: see Breaking (Rust API).
   `StreamSpecification` of `StreamEnabled: true` and no `StreamViewType`
   created the table with `NEW_AND_OLD_IMAGES`. It is now a
   `ValidationException`, `One or more parameter values were invalid: Table is
-  being created with a stream enabled, UpdateViewType is required`, as on
-  DynamoDB (eu-west-2, 2026-11-29), and no table is created. UpdateTable
-  enabling a stream with no view type wasn't captured and still defaults to
+  being created with a stream enabled, UpdateViewType is required`, and no
+  table is created, as DynamoDB answered in eu-west-2 on 29 November 2026 and
+  in eu-west-2 and us-west-2 on 30 November. Set `StreamViewType` to keep the
+  stream. It is checked after the faults earlier releases reported, and an
+  `SSEType` outside its enum is reported ahead of it. UpdateTable enabling a
+  stream with no view type wasn't captured and still defaults to
   `NEW_AND_OLD_IMAGES`.
 - **UpdateTable refuses to disable a stream the table doesn't have.**
   `StreamEnabled: false` on a table with no enabled stream was accepted and
@@ -1531,9 +1534,8 @@ The crate moves to `dynoxide-rs` 5.0.0: see Breaking (Rust API).
   also names a table that exists, or has a fault an earlier release
   reported, still reports that: no capture orders them. A stream view type
   outside the enum is reported ahead of a missing throughput, as it was in
-  the capture. An enabled stream with no view type is still created with
-  `NEW_AND_OLD_IMAGES`, where DynamoDB refuses it with `Table is being
-  created with a stream enabled, UpdateViewType is required`.
+  the capture. An enabled stream with no view type is now refused too: see
+  Behaviour changes.
 
 ### Changed
 

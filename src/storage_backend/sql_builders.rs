@@ -307,8 +307,8 @@ pub const TABLE_HAS_COLUMN: &str =
     "SELECT EXISTS (SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2)";
 
 /// The column of a GSI or LSI table that holds the digest ordering rows which
-/// share an index key. An index table without it was made before schema
-/// version 15.
+/// share an index key. An index table without it was made by a build from
+/// before the digest.
 pub const INDEX_TIE_HASH_COLUMN: &str = "tie_hash";
 
 /// Whether `name` is exactly one of Dynoxide's own tables.
@@ -1053,6 +1053,14 @@ pub fn count_items(table: DataTable<'_>) -> (String, Vec<SqlParam<'static>>) {
     )
 }
 
+/// Count the rows of an index table.
+pub fn count_index_rows(index: &IndexTable<'_>) -> (String, Vec<SqlParam<'static>>) {
+    (
+        format!("SELECT COUNT(*) FROM \"{}\"", index.escaped()),
+        Vec::new(),
+    )
+}
+
 /// Count all items in a data table and total their stored `item_size`, in one
 /// pass. Returns two integer columns: the count, then the byte total.
 pub fn item_count_and_size(table: DataTable<'_>) -> (String, Vec<SqlParam<'static>>) {
@@ -1121,21 +1129,38 @@ pub(crate) fn keys_without_hash_prefix(table: DataTable<'_>, after: bool, limit:
 /// for, and a page can end and resume inside a group of such rows without a
 /// sort. It has no default: every writer supplies it.
 pub fn create_gsi_table(index: &IndexTable<'_>) -> (String, Vec<SqlParam<'static>>) {
+    (index_table_batch(index, IndexKind::Gsi), Vec::new())
+}
+
+/// The statement that makes an index table and the one that makes its
+/// base-key index, each as SQLite keeps it in `sqlite_master`. The open that
+/// gives an earlier build's index table its tie digests runs them apart, so
+/// the table it makes is the one a fresh CreateTable makes, statement for
+/// statement.
+pub(crate) fn index_table_ddl(index: &IndexTable<'_>, kind: IndexKind) -> [String; 2] {
+    let [pk, sk, base_pk, base_sk] = index_key_columns(kind);
     let escaped = index.escaped();
-    let idx = format!("{}::base_key", index.escaped());
-    let sql = format!(
-        "CREATE TABLE \"{escaped}\" (
-                gsi_pk TEXT NOT NULL,
-                gsi_sk TEXT NOT NULL DEFAULT '',
+    let idx = format!("{escaped}::base_key");
+    [
+        format!(
+            "CREATE TABLE \"{escaped}\" (
+                {pk} TEXT NOT NULL,
+                {sk} TEXT NOT NULL DEFAULT '',
                 tie_hash TEXT NOT NULL,
-                table_pk TEXT NOT NULL,
-                table_sk TEXT NOT NULL DEFAULT '',
+                {base_pk} TEXT NOT NULL,
+                {base_sk} TEXT NOT NULL DEFAULT '',
                 item_json TEXT NOT NULL,
-                PRIMARY KEY (gsi_pk, gsi_sk, tie_hash, table_pk, table_sk)
-            );
-            CREATE INDEX IF NOT EXISTS \"{idx}\" ON \"{escaped}\" (table_pk, table_sk);"
-    );
-    (sql, Vec::new())
+                PRIMARY KEY ({pk}, {sk}, tie_hash, {base_pk}, {base_sk})
+            );"
+        ),
+        format!("CREATE INDEX IF NOT EXISTS \"{idx}\" ON \"{escaped}\" ({base_pk}, {base_sk});"),
+    ]
+}
+
+/// Both statements of [`index_table_ddl`] as the one batch CreateTable runs.
+fn index_table_batch(index: &IndexTable<'_>, kind: IndexKind) -> String {
+    let [table, index] = index_table_ddl(index, kind);
+    format!("{table}\n            {index}")
 }
 
 /// Drop a GSI table if it exists.
@@ -1191,21 +1216,7 @@ pub fn delete_gsi_item<'a>(
 /// Create an LSI table plus its base-key index (a two-statement batch). The
 /// `tie_hash` column is as on [`create_gsi_table`].
 pub fn create_lsi_table(index: &IndexTable<'_>) -> (String, Vec<SqlParam<'static>>) {
-    let escaped = index.escaped();
-    let idx = format!("{}::base_key", index.escaped());
-    let sql = format!(
-        "CREATE TABLE \"{escaped}\" (
-                pk TEXT NOT NULL,
-                sk TEXT NOT NULL DEFAULT '',
-                tie_hash TEXT NOT NULL,
-                base_pk TEXT NOT NULL,
-                base_sk TEXT NOT NULL DEFAULT '',
-                item_json TEXT NOT NULL,
-                PRIMARY KEY (pk, sk, tie_hash, base_pk, base_sk)
-            );
-            CREATE INDEX IF NOT EXISTS \"{idx}\" ON \"{escaped}\" (base_pk, base_sk);"
-    );
-    (sql, Vec::new())
+    (index_table_batch(index, IndexKind::Lsi), Vec::new())
 }
 
 /// Drop an LSI table if it exists.
@@ -1260,7 +1271,7 @@ pub fn delete_lsi_item<'a>(
 
 // --- Giving an earlier build's index table its tie digests ----------------
 
-/// The name an index table made before schema version 15 is set aside under
+/// The name an index table made before the tie digest is set aside under
 /// while its rows are copied into the table that replaces it. No DynamoDB
 /// table or index name can hold a colon, and a stored name is hex after its
 /// prefix, so nothing else has this name.
@@ -1312,24 +1323,72 @@ pub(crate) fn index_rows_set_aside(
     )
 }
 
-/// Copy one row of an index table set aside into the table that replaces it,
-/// with the digest bound as `?1`; the row is the one at the rowid bound as
-/// `?2`. A plain `INSERT`, so two rows that would share a key fail the copy
-/// rather than one replacing the other.
-pub(crate) fn copy_index_row_with_tie_hash(index: &IndexTable<'_>, kind: IndexKind) -> String {
+/// Make the table that holds the digests of the index table being copied, by
+/// the rowid of each row in the table set aside: one statement to clear away
+/// any a failed copy left on this connection, one to make it. It is a
+/// temporary table, so it is never written to the database file or its
+/// write-ahead log, and the transaction that makes it takes it away again if
+/// it rolls back.
+pub(crate) const MAKE_TIE_DIGESTS: [&str; 2] = [
+    "DROP TABLE IF EXISTS temp.tie_digests",
+    "CREATE TEMP TABLE tie_digests (old_rowid INTEGER PRIMARY KEY, tie_hash TEXT NOT NULL)",
+];
+
+/// Store one row's digest: the row's rowid in the table set aside as `?1`,
+/// its digest as `?2`.
+pub(crate) const STORE_TIE_DIGEST: &str =
+    "INSERT INTO temp.tie_digests (old_rowid, tie_hash) VALUES (?1, ?2)";
+
+/// Drop the table of digests once the rows have been copied.
+pub(crate) const DROP_TIE_DIGESTS: &str = "DROP TABLE temp.tie_digests";
+
+/// Copy every row of an index table set aside into the table that replaces
+/// it, each with the digest stored for its rowid and every other column as
+/// it is, in one statement.
+///
+/// The rows never leave SQLite: one statement for each row, which is what
+/// this step first did, cost a statement journal apiece and took most of the
+/// time. The join is a left one, so a row with no digest stored fails the
+/// copy on the column's `NOT NULL` instead of being left out. A plain
+/// `INSERT`, so two rows that would share a key fail it too rather than one
+/// replacing the other.
+pub(crate) fn copy_index_rows_with_tie_hash(index: &IndexTable<'_>, kind: IndexKind) -> String {
     let [pk, sk, base_pk, base_sk] = index_key_columns(kind);
     format!(
         "INSERT INTO \"{}\" ({pk}, {sk}, tie_hash, {base_pk}, {base_sk}, item_json) \
-         SELECT {pk}, {sk}, ?1, {base_pk}, {base_sk}, item_json FROM \"{}\" WHERE rowid = ?2",
+         SELECT o.{pk}, o.{sk}, d.tie_hash, o.{base_pk}, o.{base_sk}, o.item_json \
+         FROM \"{}\" AS o LEFT JOIN temp.tie_digests AS d ON d.old_rowid = o.rowid",
         index.escaped(),
         super::names::escape(&index_table_set_aside(index))
     )
 }
 
-/// Put an index table back the way a build before schema version 15 made it,
+/// The page cache size, in the form the pragma reports it: pages when
+/// positive, KiB when negative.
+pub(crate) const CACHE_SIZE: &str = "PRAGMA cache_size";
+
+/// The page cache while index tables are copied: 64 MiB. The copy appends to
+/// the new table and inserts into its primary key index all over, and at the
+/// 2 MiB SQLite starts with, that index is written out and read back many
+/// times over once it outgrows the cache.
+pub(crate) const COPY_CACHE_SIZE: i64 = -65_536;
+
+/// Set the page cache size, in the form [`CACHE_SIZE`] reports it.
+pub(crate) fn set_cache_size(size: i64) -> String {
+    format!("PRAGMA cache_size = {size}")
+}
+
+/// Write the whole write-ahead log into the database file and cut the log
+/// back to nothing. The wasm backend never switches a database to WAL mode,
+/// so only the native one runs it.
+#[cfg(any(feature = "native-sqlite", feature = "_has-encryption"))]
+pub(crate) const TRUNCATE_LOG: &str = "PRAGMA wal_checkpoint(TRUNCATE)";
+
+/// Put an index table back the way a build before the tie digest made it,
 /// keeping its rows: no tie digest, and keyed on the index key and the base
-/// key alone. For tests that open a database an earlier build wrote.
-#[cfg(test)]
+/// key alone. For tests, and the wasm harness, that open a database an
+/// earlier build wrote.
+#[cfg(any(test, feature = "wasm-harness"))]
 pub(crate) fn index_table_before_tie_order(index: &IndexTable<'_>, kind: IndexKind) -> String {
     let [pk, sk, base_pk, base_sk] = index_key_columns(kind);
     let table = index.escaped();
@@ -1351,6 +1410,12 @@ pub(crate) fn index_table_before_tie_order(index: &IndexTable<'_>, kind: IndexKi
          DROP TABLE \"{table}::as_made_now\";"
     )
 }
+
+/// The name of every table and index in the database, for the wasm harness
+/// to report what an open left behind.
+#[cfg(feature = "wasm-harness")]
+pub(crate) const SCHEMA_OBJECT_NAMES: &str =
+    "SELECT name FROM sqlite_master WHERE type IN ('table', 'index') ORDER BY name";
 
 /// Drop an index table set aside.
 pub(crate) fn drop_index_table_set_aside(index: &IndexTable<'_>) -> String {
@@ -2972,18 +3037,34 @@ mod tests {
             "SELECT rowid, base_pk, base_sk FROM \"T::lsi::l::before_tie_order\" WHERE rowid > ?1 ORDER BY rowid LIMIT 7"
         );
         assert_eq!(
-            copy_index_row_with_tie_hash(
+            copy_index_rows_with_tie_hash(
                 &IndexTable::named("T", IndexKind::Gsi, "g"),
                 IndexKind::Gsi
             ),
-            "INSERT INTO \"T::gsi::g\" (gsi_pk, gsi_sk, tie_hash, table_pk, table_sk, item_json) SELECT gsi_pk, gsi_sk, ?1, table_pk, table_sk, item_json FROM \"T::gsi::g::before_tie_order\" WHERE rowid = ?2"
+            "INSERT INTO \"T::gsi::g\" (gsi_pk, gsi_sk, tie_hash, table_pk, table_sk, item_json) SELECT o.gsi_pk, o.gsi_sk, d.tie_hash, o.table_pk, o.table_sk, o.item_json FROM \"T::gsi::g::before_tie_order\" AS o LEFT JOIN temp.tie_digests AS d ON d.old_rowid = o.rowid"
         );
         assert_eq!(
-            copy_index_row_with_tie_hash(
+            copy_index_rows_with_tie_hash(
                 &IndexTable::named("T", IndexKind::Lsi, "l"),
                 IndexKind::Lsi
             ),
-            "INSERT INTO \"T::lsi::l\" (pk, sk, tie_hash, base_pk, base_sk, item_json) SELECT pk, sk, ?1, base_pk, base_sk, item_json FROM \"T::lsi::l::before_tie_order\" WHERE rowid = ?2"
+            "INSERT INTO \"T::lsi::l\" (pk, sk, tie_hash, base_pk, base_sk, item_json) SELECT o.pk, o.sk, d.tie_hash, o.base_pk, o.base_sk, o.item_json FROM \"T::lsi::l::before_tie_order\" AS o LEFT JOIN temp.tie_digests AS d ON d.old_rowid = o.rowid"
+        );
+        // The two statements CreateTable runs as one batch, apart.
+        let [table, index] =
+            index_table_ddl(&IndexTable::named("T", IndexKind::Gsi, "g"), IndexKind::Gsi);
+        assert_eq!(
+            format!("{table}\n            {index}"),
+            create_gsi_table(&IndexTable::named("T", IndexKind::Gsi, "g")).0
+        );
+        assert!(table.starts_with("CREATE TABLE \"T::gsi::g\" (") && table.ends_with(");"));
+        assert_eq!(
+            index,
+            "CREATE INDEX IF NOT EXISTS \"T::gsi::g::base_key\" ON \"T::gsi::g\" (table_pk, table_sk);"
+        );
+        assert_eq!(
+            set_cache_size(COPY_CACHE_SIZE),
+            "PRAGMA cache_size = -65536"
         );
         assert_eq!(
             drop_index_table_set_aside(&IndexTable::named("T", IndexKind::Lsi, "l")),

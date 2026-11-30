@@ -418,13 +418,16 @@ async fn run_pre_19_names() -> std::result::Result<String, String> {
         rows.push(crate::storage_backend::GsiItemRow {
             gsi_pk: "S:x".to_string(),
             gsi_sk: String::new(),
-            tie_hash: crate::storage::index_tie_hash(&[&format!("S:{pk}")]),
+            tie_hash: String::new(),
             table_pk: format!("S:{pk}"),
             table_sk: String::new(),
             item_json,
         });
     }
     be.insert_gsi_items(&gsi, &rows).await.map_err(err)?;
+    be.index_table_before_tie_order(&gsi, IndexKind::Gsi)
+        .await
+        .map_err(err)?;
 
     // Back to the shape schema version 12 left: no physical name columns.
     for column in ["physical_name", "index_tables"] {
@@ -477,4 +480,206 @@ async fn run_missing_table() -> std::result::Result<String, String> {
         .map_err(err)?;
     be.close().await.map_err(err)?;
     Ok(format!("{{\"physicalName\":\"{encoded}\"}}"))
+}
+
+/// Leave behind a database whose index tables an earlier build made, for the
+/// browser spec to reopen through the engine.
+///
+/// The table, its local and its global index and their rows are written by
+/// this build. The two index tables are then put back the way a build before
+/// the tie digest made them, with no column for it, and the version is put
+/// back to the one before it. Each holds more rows than the copy reads at a
+/// time, so opening the database copies both over several pages.
+#[wasm_bindgen]
+pub async fn legacy_index_tie_order_fixture() -> Result<JsValue, JsValue> {
+    run_legacy_tie_order()
+        .await
+        .map(|s| JsValue::from_str(&s))
+        .map_err(|e| JsValue::from_str(&e))
+}
+
+const LEGACY_TIES_DB: &str = "dynoxide-legacy-tie.db";
+const LEGACY_TIES_TABLE: &str = "LegacyTies";
+/// Rows sharing one key in each index besides the six recorded ones.
+const LEGACY_TIES_FILL: usize = 1_100;
+
+/// The table sort key of the `i`th of those rows.
+fn legacy_ties_fill_key(i: usize) -> String {
+    format!("f{i:04}")
+}
+
+async fn run_legacy_tie_order() -> std::result::Result<String, String> {
+    use crate::storage_backend::sql_builders::INDEX_TIE_HASH_COLUMN;
+
+    let db = WasmDatabase::open(LEGACY_TIES_DB)
+        .await
+        .map_err(|e| e.to_string())?;
+    // OPFS persists across runs, so drop anything left by a prior run.
+    let _ = db
+        .delete_table(actions::delete_table::DeleteTableRequest {
+            table_name: LEGACY_TIES_TABLE.to_string(),
+        })
+        .await;
+    db.create_table(
+        serde_json::from_value(serde_json::json!({
+            "TableName": LEGACY_TIES_TABLE,
+            "BillingMode": "PAY_PER_REQUEST",
+            "AttributeDefinitions": [
+                {"AttributeName": "pk", "AttributeType": "S"},
+                {"AttributeName": "sk", "AttributeType": "S"},
+                {"AttributeName": "l", "AttributeType": "S"},
+                {"AttributeName": "g", "AttributeType": "S"}
+            ],
+            "KeySchema": [
+                {"AttributeName": "pk", "KeyType": "HASH"},
+                {"AttributeName": "sk", "KeyType": "RANGE"}
+            ],
+            "LocalSecondaryIndexes": [{
+                "IndexName": "l-all",
+                "KeySchema": [
+                    {"AttributeName": "pk", "KeyType": "HASH"},
+                    {"AttributeName": "l", "KeyType": "RANGE"}
+                ],
+                "Projection": {"ProjectionType": "ALL"}
+            }],
+            "GlobalSecondaryIndexes": [{
+                "IndexName": "g-all",
+                "KeySchema": [
+                    {"AttributeName": "g", "KeyType": "HASH"},
+                    {"AttributeName": "l", "KeyType": "RANGE"}
+                ],
+                "Projection": {"ProjectionType": "ALL"}
+            }]
+        }))
+        .map_err(|e| e.to_string())?,
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+
+    let mut keys: Vec<(&str, String)> = ["row-d", "row-f", "row-a", "row-c", "row-e", "row-b"]
+        .iter()
+        .map(|sk| ("tie", sk.to_string()))
+        .collect();
+    keys.extend((0..LEGACY_TIES_FILL).map(|i| ("fill", legacy_ties_fill_key(i))));
+    for (pk, sk) in &keys {
+        db.put_item(
+            serde_json::from_value(serde_json::json!({
+                "TableName": LEGACY_TIES_TABLE,
+                "Item": {"pk": {"S": pk}, "sk": {"S": sk}, "l": {"S": "t"}, "g": {"S": pk}}
+            }))
+            .map_err(|e| e.to_string())?,
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+    }
+    db.close().await.map_err(|e| e.to_string())?;
+
+    let be = WasmBridgeBackend::open(LEGACY_TIES_DB)
+        .await
+        .map_err(|e| e.to_string())?;
+    let meta = be
+        .get_table_metadata(LEGACY_TIES_TABLE)
+        .await
+        .map_err(|e| e.to_string())?
+        .ok_or("the fixture's table has no metadata")?;
+    let mut without_digest = 0;
+    for (index, kind) in [("l-all", IndexKind::Lsi), ("g-all", IndexKind::Gsi)] {
+        let index_table = meta.index_table(kind, index).map_err(|e| e.to_string())?;
+        be.index_table_before_tie_order(&index_table, kind)
+            .await
+            .map_err(|e| e.to_string())?;
+        if !be
+            .table_has_column(&index_table, INDEX_TIE_HASH_COLUMN)
+            .await
+            .map_err(|e| e.to_string())?
+        {
+            without_digest += 1;
+        }
+    }
+    be.record_schema_version(crate::storage_backend::schema::BEFORE_INDEX_TIE_ORDER)
+        .await
+        .map_err(|e| e.to_string())?;
+    be.close().await.map_err(|e| e.to_string())?;
+    Ok(format!(
+        "{{\"rows\":{},\"index_tables_without_digest\":{without_digest}}}",
+        keys.len()
+    ))
+}
+
+/// Report what opening the database of [`legacy_index_tie_order_fixture`]
+/// through the engine left: the recorded version against this build's, every
+/// table and index name, the SQLite table of each index, how many rows each
+/// holds and how many of the two have the digest column. Also the first five of the filler rows
+/// in the order the rule gives for each index, worked out here from the keys
+/// with MD5 and not read from the database, for the spec to compare a Query
+/// with.
+#[wasm_bindgen]
+pub async fn legacy_index_tie_order_check() -> Result<JsValue, JsValue> {
+    check_legacy_tie_order()
+        .await
+        .map(|s| JsValue::from_str(&s))
+        .map_err(|e| JsValue::from_str(&e))
+}
+
+async fn check_legacy_tie_order() -> std::result::Result<String, String> {
+    use crate::storage_backend::sql_builders::{INDEX_TIE_HASH_COLUMN, SCHEMA_VERSION};
+
+    let be = WasmBridgeBackend::open(LEGACY_TIES_DB)
+        .await
+        .map_err(|e| e.to_string())?;
+    let version = be
+        .recorded_schema_version()
+        .await
+        .map_err(|e| e.to_string())?;
+    let names = be.schema_object_names().await.map_err(|e| e.to_string())?;
+    let meta = be
+        .get_table_metadata(LEGACY_TIES_TABLE)
+        .await
+        .map_err(|e| e.to_string())?
+        .ok_or("the fixture's table has no metadata")?;
+    let mut with_digest = 0;
+    let mut counts = Vec::new();
+    let mut index_tables = Vec::new();
+    for (index, kind) in [("l-all", IndexKind::Lsi), ("g-all", IndexKind::Gsi)] {
+        let index_table = meta.index_table(kind, index).map_err(|e| e.to_string())?;
+        if be
+            .table_has_column(&index_table, INDEX_TIE_HASH_COLUMN)
+            .await
+            .map_err(|e| e.to_string())?
+        {
+            with_digest += 1;
+        }
+        counts.push(
+            be.count_index_rows(&index_table)
+                .await
+                .map_err(|e| e.to_string())?,
+        );
+        index_tables.push(index_table.name().to_string());
+    }
+    be.close().await.map_err(|e| e.to_string())?;
+
+    // The local index has the table's partition key in its own key, so its
+    // digest covers the sort key alone; the global index has neither, so its
+    // digest covers the partition key and then the sort key.
+    let first_five = |prefix: &str| -> Vec<String> {
+        let mut keyed: Vec<(String, String)> = (0..LEGACY_TIES_FILL)
+            .map(|i| {
+                let sk = legacy_ties_fill_key(i);
+                let digest = format!("{:x}", md5::compute(format!("Outliers{prefix}{sk}")));
+                (digest, sk)
+            })
+            .collect();
+        keyed.sort();
+        keyed.into_iter().take(5).map(|(_, sk)| sk).collect()
+    };
+    Ok(serde_json::json!({
+        "version_is_current": version == Some(SCHEMA_VERSION),
+        "names": names,
+        "index_tables": index_tables,
+        "index_rows": counts,
+        "index_tables_with_digest": with_digest,
+        "local_fill_first": first_five(""),
+        "global_fill_first": first_five("fill"),
+    })
+    .to_string())
 }

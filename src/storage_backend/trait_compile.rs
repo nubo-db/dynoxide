@@ -450,6 +450,10 @@ impl StorageBackend for TestBackend {
         unimplemented!()
     }
 
+    async fn count_index_rows(&self, _index: &IndexTable<'_>) -> Result<i64, BackendError> {
+        unimplemented!()
+    }
+
     async fn item_count_and_size(&self, _table: DataTable<'_>) -> Result<(i64, i64), BackendError> {
         unimplemented!()
     }
@@ -509,14 +513,30 @@ impl StorageBackend for TestBackend {
         &self,
         _index: &IndexTable<'_>,
         _kind: IndexKind,
-        _copy: &[(i64, String)],
+        _digests: &[(i64, String)],
         _after: Option<i64>,
         _limit: usize,
     ) -> Result<Vec<(i64, String, String)>, BackendError> {
         unimplemented!()
     }
 
-    async fn finish_index_rekey(&self, _index: &IndexTable<'_>) -> Result<(), BackendError> {
+    async fn finish_index_rekey(
+        &self,
+        _index: &IndexTable<'_>,
+        _kind: IndexKind,
+    ) -> Result<(), BackendError> {
+        unimplemented!()
+    }
+
+    async fn page_cache_size(&self) -> Result<i64, BackendError> {
+        unimplemented!()
+    }
+
+    async fn set_page_cache_size(&self, _size: i64) -> Result<(), BackendError> {
+        unimplemented!()
+    }
+
+    async fn truncate_log(&self) -> Result<(), BackendError> {
         unimplemented!()
     }
 

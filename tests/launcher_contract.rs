@@ -1306,3 +1306,242 @@ fn the_mcp_http_transport_refuses_the_launcher_flags_and_points_to_serve() {
         "dynoxide serve --mcp",
     );
 }
+
+// --- A database an earlier release wrote -----------------------------------
+
+/// The start of the stderr line a server writes before it copies the index
+/// tables of a database an earlier release wrote. `docs/launcher.md` gives it
+/// to launchers as the point to stop counting their ready timeout from, and
+/// the npm and Python launchers match on it.
+const UPGRADING: &str = "Dynoxide is upgrading this database";
+
+/// Put one index table of the file back the way releases up to 1.8.1 made
+/// it, keeping its rows: no column for the digest that orders rows sharing
+/// an index key, and a primary key of the index key and the table key alone.
+/// `columns` are the index key and table key columns, in that order.
+fn index_table_as_an_earlier_release_made_it(
+    conn: &rusqlite::Connection,
+    table: &str,
+    columns: [&str; 4],
+) {
+    let [pk, sk, base_pk, base_sk] = columns;
+    conn.execute_batch(&format!(
+        "ALTER TABLE \"{table}\" RENAME TO \"{table}::new\";
+         DROP INDEX \"{table}::base_key\";
+         CREATE TABLE \"{table}\" (
+             {pk} TEXT NOT NULL,
+             {sk} TEXT NOT NULL DEFAULT '',
+             {base_pk} TEXT NOT NULL,
+             {base_sk} TEXT NOT NULL DEFAULT '',
+             item_json TEXT NOT NULL,
+             PRIMARY KEY ({pk}, {sk}, {base_pk}, {base_sk})
+         );
+         CREATE INDEX \"{table}::base_key\" ON \"{table}\" ({base_pk}, {base_sk});
+         INSERT INTO \"{table}\" ({pk}, {sk}, {base_pk}, {base_sk}, item_json)
+             SELECT {pk}, {sk}, {base_pk}, {base_sk}, item_json FROM \"{table}::new\";
+         DROP TABLE \"{table}::new\";"
+    ))
+    .unwrap();
+}
+
+/// The table sort keys of the rows a Query over HTTP returns, every page of
+/// `limit` rows put together.
+fn queried_sort_keys(endpoint: &str, query: &serde_json::Value, limit: Option<u64>) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut query = query.clone();
+    if let Some(limit) = limit {
+        query["Limit"] = limit.into();
+    }
+    loop {
+        let (status, body) = dynamo(endpoint, "Query", &query.to_string());
+        assert_eq!(status, 200, "body: {body}");
+        let page: serde_json::Value = serde_json::from_str(&body).unwrap();
+        for item in page["Items"].as_array().unwrap() {
+            out.push(item["sk"]["S"].as_str().unwrap().to_owned());
+        }
+        match page.get("LastEvaluatedKey") {
+            Some(key) => query["ExclusiveStartKey"] = key.clone(),
+            None => return out,
+        }
+    }
+}
+
+/// A server started the way a launcher starts one, on a file whose index
+/// tables an earlier release made. It says on stderr that it is upgrading the
+/// database and that it has finished, and then answers over HTTP with rows
+/// sharing an index key in the order DynamoDB returned them: six rows of one
+/// partition sharing a key in a local index on `(pk, l)` and in a global
+/// index on `(g, l)`, recorded by Query in both directions in eu-west-2 and
+/// us-east-1 on 5 November 2026. The pages of one row and of four are not
+/// recorded page by page; they follow from the order being one order. A
+/// second start has nothing to upgrade and says nothing.
+#[test]
+fn a_database_an_earlier_release_wrote_is_upgraded_and_says_so_on_stderr() {
+    const LOCAL: [&str; 6] = ["row-b", "row-a", "row-c", "row-f", "row-d", "row-e"];
+    const GLOBAL: [&str; 6] = ["row-a", "row-f", "row-b", "row-e", "row-d", "row-c"];
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("earlier.db");
+    let path = path.to_str().unwrap();
+    {
+        let db = dynoxide::Database::new(path).unwrap();
+        db.create_table(
+            serde_json::from_value(serde_json::json!({
+                "TableName": "Ties",
+                "BillingMode": "PAY_PER_REQUEST",
+                "AttributeDefinitions": [
+                    {"AttributeName": "pk", "AttributeType": "S"},
+                    {"AttributeName": "sk", "AttributeType": "S"},
+                    {"AttributeName": "l", "AttributeType": "S"},
+                    {"AttributeName": "g", "AttributeType": "S"}
+                ],
+                "KeySchema": [
+                    {"AttributeName": "pk", "KeyType": "HASH"},
+                    {"AttributeName": "sk", "KeyType": "RANGE"}
+                ],
+                "LocalSecondaryIndexes": [{
+                    "IndexName": "l-all",
+                    "KeySchema": [
+                        {"AttributeName": "pk", "KeyType": "HASH"},
+                        {"AttributeName": "l", "KeyType": "RANGE"}
+                    ],
+                    "Projection": {"ProjectionType": "ALL"}
+                }],
+                "GlobalSecondaryIndexes": [{
+                    "IndexName": "g-all",
+                    "KeySchema": [
+                        {"AttributeName": "g", "KeyType": "HASH"},
+                        {"AttributeName": "l", "KeyType": "RANGE"}
+                    ],
+                    "Projection": {"ProjectionType": "ALL"}
+                }]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        for sk in ["row-d", "row-f", "row-a", "row-c", "row-e", "row-b"] {
+            db.put_item(
+                serde_json::from_value(serde_json::json!({
+                    "TableName": "Ties",
+                    "Item": {
+                        "pk": {"S": "tie"}, "sk": {"S": sk},
+                        "l": {"S": "t"}, "g": {"S": "tie"}
+                    }
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        }
+    }
+    {
+        let conn = rusqlite::Connection::open(path).unwrap();
+        // The SQLite table each index is stored in, as `_tables` records it.
+        let stored: String = conn
+            .query_row(
+                "SELECT index_tables FROM _tables WHERE table_name = 'Ties'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let stored: serde_json::Value = serde_json::from_str(&stored).unwrap();
+        index_table_as_an_earlier_release_made_it(
+            &conn,
+            stored["lsi:l-all"].as_str().unwrap(),
+            ["pk", "sk", "base_pk", "base_sk"],
+        );
+        index_table_as_an_earlier_release_made_it(
+            &conn,
+            stored["gsi:g-all"].as_str().unwrap(),
+            ["gsi_pk", "gsi_sk", "table_pk", "table_sk"],
+        );
+        // The version before this one, the last without the digest.
+        let changed = conn
+            .execute(
+                "UPDATE _config SET value = CAST(value AS INTEGER) - 1 WHERE key = 'schema_version'",
+                [],
+            )
+            .unwrap();
+        assert_eq!(changed, 1);
+    }
+
+    let args = [
+        "--port",
+        "0",
+        "--ready-json",
+        "--exit-with-parent",
+        "--db-path",
+        path,
+    ];
+    let mut first = Launched::spawn(serve(&args), Stdio::piped());
+    let endpoint = first.ready_line()["endpoint"].as_str().unwrap().to_owned();
+    let started = first.wait_for_stderr(UPGRADING);
+    assert!(
+        started.starts_with(&format!(
+            "{UPGRADING}: copying 2 secondary index tables (12 rows)"
+        )),
+        "{started}"
+    );
+    let finished = first.wait_for_stderr("Dynoxide finished upgrading this database");
+    assert!(
+        finished.starts_with(
+            "Dynoxide finished upgrading this database: 2 secondary index tables (12 rows) in "
+        ),
+        "{finished}"
+    );
+
+    let local = serde_json::json!({
+        "TableName": "Ties",
+        "IndexName": "l-all",
+        "KeyConditionExpression": "pk = :p AND l = :l",
+        "ExpressionAttributeValues": {":p": {"S": "tie"}, ":l": {"S": "t"}}
+    });
+    let global = serde_json::json!({
+        "TableName": "Ties",
+        "IndexName": "g-all",
+        "KeyConditionExpression": "g = :g AND l = :l",
+        "ExpressionAttributeValues": {":g": {"S": "tie"}, ":l": {"S": "t"}}
+    });
+    for (query, recorded) in [(&local, LOCAL), (&global, GLOBAL)] {
+        let index = query["IndexName"].as_str().unwrap();
+        for limit in [None, Some(1), Some(4)] {
+            assert_eq!(
+                queried_sort_keys(&endpoint, query, limit),
+                recorded,
+                "{index}, {limit:?} a page"
+            );
+            let mut backwards = query.clone();
+            backwards["ScanIndexForward"] = false.into();
+            let mut reversed = recorded.to_vec();
+            reversed.reverse();
+            assert_eq!(
+                queried_sort_keys(&endpoint, &backwards, limit),
+                reversed,
+                "{index} descending, {limit:?} a page"
+            );
+        }
+    }
+    // A write to both indexes goes through, which it could not on a table
+    // left without the digest column.
+    let put = r#"{"TableName":"Ties","Item":{"pk":{"S":"tie"},"sk":{"S":"row-g"},"l":{"S":"u"},"g":{"S":"tie"}}}"#;
+    let (status, body) = dynamo(&endpoint, "PutItem", put);
+    assert_eq!(status, 200, "body: {body}");
+
+    drop(first.child.stdin.take());
+    let status = first
+        .wait_exit(STOP_TIMEOUT)
+        .expect("the first server kept running");
+    assert!(status.success());
+    first.finish();
+
+    let mut second = Launched::spawn(serve(&args), Stdio::piped());
+    let endpoint = second.ready_line()["endpoint"].as_str().unwrap().to_owned();
+    assert_eq!(queried_sort_keys(&endpoint, &local, None), LOCAL);
+    drop(second.child.stdin.take());
+    assert!(second.wait_exit(STOP_TIMEOUT).is_some());
+    second.finish();
+    let stderr = second.stderr_text();
+    assert!(
+        !stderr.contains("upgrading"),
+        "a second start upgraded again: {stderr}"
+    );
+}

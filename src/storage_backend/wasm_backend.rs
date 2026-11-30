@@ -249,6 +249,37 @@ impl WasmBridgeBackend {
         &self.persistence_mode
     }
 
+    /// Put an index table back the way a build before the tie digest made
+    /// it, keeping its rows. For the harness fixture that leaves such a
+    /// database behind for the browser spec to open.
+    #[cfg(feature = "wasm-harness")]
+    pub(crate) async fn index_table_before_tie_order(
+        &self,
+        index: &IndexTable<'_>,
+        kind: IndexKind,
+    ) -> Result<(), BackendError> {
+        self.exec(
+            &sql_builders::index_table_before_tie_order(index, kind),
+            Vec::new(),
+        )
+        .await
+    }
+
+    /// The name of every table and index in the database. For the harness
+    /// check of what an open left behind.
+    #[cfg(feature = "wasm-harness")]
+    pub(crate) async fn schema_object_names(&self) -> Result<Vec<String>, BackendError> {
+        let rows = self
+            .query(sql_builders::SCHEMA_OBJECT_NAMES, Vec::new())
+            .await?;
+        let mut names = Vec::with_capacity(rows.length() as usize);
+        for i in 0..rows.length() {
+            let row: js_sys::Array = rows.get(i).unchecked_into();
+            names.push(col_text(&row, 0).unwrap_or_default());
+        }
+        Ok(names)
+    }
+
     /// Close the underlying SQLite connection. The wasm engine calls this
     /// before a re-open swaps in a new database, so the old connection (and the
     /// OPFS handles behind it) is released rather than leaked.
@@ -1356,6 +1387,16 @@ impl StorageBackend for WasmBridgeBackend {
         Ok(rows_to_triples(&rows))
     }
 
+    async fn count_index_rows(&self, index: &IndexTable<'_>) -> Result<i64, BackendError> {
+        let (sql, params) = sql_builders::count_index_rows(index);
+        let rows = self.query(&sql, params).await?;
+        if rows.length() == 0 {
+            return Ok(0);
+        }
+        let row: js_sys::Array = rows.get(0).unchecked_into();
+        Ok(col_i64(&row, 0))
+    }
+
     async fn count_items(&self, table: DataTable<'_>) -> Result<i64, BackendError> {
         let (sql, params) = sql_builders::count_items(table);
         let rows = self.query(&sql, params).await?;
@@ -1470,34 +1511,32 @@ impl StorageBackend for WasmBridgeBackend {
         for sql in sql_builders::set_index_table_aside(index) {
             self.exec(&sql, Vec::new()).await?;
         }
-        let (sql, params) = match kind {
-            IndexKind::Gsi => sql_builders::create_gsi_table(index),
-            IndexKind::Lsi => sql_builders::create_lsi_table(index),
-            IndexKind::Vector => unreachable!("a vector index table has no tie digest"),
-        };
-        self.exec(&sql, params).await
+        let [table, _] = sql_builders::index_table_ddl(index, kind);
+        self.exec(&table, Vec::new()).await?;
+        for sql in sql_builders::MAKE_TIE_DIGESTS {
+            self.exec(sql, Vec::new()).await?;
+        }
+        Ok(())
     }
 
     async fn rekey_index_rows(
         &self,
         index: &IndexTable<'_>,
         kind: IndexKind,
-        copy: &[(i64, String)],
+        digests: &[(i64, String)],
         after: Option<i64>,
         limit: usize,
     ) -> Result<Vec<(i64, String, String)>, BackendError> {
-        if !copy.is_empty() {
-            let rows = copy
+        if !digests.is_empty() {
+            // One crossing for the page, as the hash prefix fill makes.
+            let rows = digests
                 .iter()
                 .map(|(rowid, tie_hash)| {
-                    vec![SqlParam::text(tie_hash.as_str()), SqlParam::Integer(*rowid)]
+                    vec![SqlParam::Integer(*rowid), SqlParam::text(tie_hash.as_str())]
                 })
                 .collect();
-            self.exec_batch(
-                &sql_builders::copy_index_row_with_tie_hash(index, kind),
-                rows,
-            )
-            .await?;
+            self.exec_batch(sql_builders::STORE_TIE_DIGEST, rows)
+                .await?;
         }
         if limit == 0 {
             return Ok(Vec::new());
@@ -1519,9 +1558,44 @@ impl StorageBackend for WasmBridgeBackend {
         Ok(keys)
     }
 
-    async fn finish_index_rekey(&self, index: &IndexTable<'_>) -> Result<(), BackendError> {
+    async fn finish_index_rekey(
+        &self,
+        index: &IndexTable<'_>,
+        kind: IndexKind,
+    ) -> Result<(), BackendError> {
+        self.exec(
+            &sql_builders::copy_index_rows_with_tie_hash(index, kind),
+            Vec::new(),
+        )
+        .await?;
+        let [_, base_key_index] = sql_builders::index_table_ddl(index, kind);
+        self.exec(&base_key_index, Vec::new()).await?;
+        self.exec(sql_builders::DROP_TIE_DIGESTS, Vec::new())
+            .await?;
         self.exec(&sql_builders::drop_index_table_set_aside(index), Vec::new())
             .await
+    }
+
+    async fn page_cache_size(&self) -> Result<i64, BackendError> {
+        let rows = self.query(sql_builders::CACHE_SIZE, Vec::new()).await?;
+        if rows.length() == 0 {
+            return Err(BackendError::Other(
+                "PRAGMA cache_size returned no row".to_string(),
+            ));
+        }
+        let row: js_sys::Array = rows.get(0).unchecked_into();
+        Ok(col_i64(&row, 0))
+    }
+
+    async fn set_page_cache_size(&self, size: i64) -> Result<(), BackendError> {
+        self.exec(&sql_builders::set_cache_size(size), Vec::new())
+            .await
+    }
+
+    // This backend never switches a database to WAL mode, so there is no log
+    // to cut back.
+    async fn truncate_log(&self) -> Result<(), BackendError> {
+        Ok(())
     }
 
     // --- Introspection ---------------------------------------------------

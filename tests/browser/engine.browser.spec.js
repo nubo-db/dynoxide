@@ -1242,3 +1242,97 @@ test("a listed table whose SQLite table is gone is not found, and the reply name
   expect(result.error.type).toContain("ResourceNotFoundException");
   expect(JSON.stringify(result.error)).not.toContain("t::");
 });
+
+test("index tables an earlier version wrote gain the tie digest when the database opens (OPFS)", async ({ page }) => {
+  // The fixture (a --harness op) leaves a table whose local and global index
+  // tables are laid out as versions before the tie digest made them: no
+  // column for the digest that orders rows sharing an index key, and the
+  // schema version of the release before. Each holds 1,106 rows, more than
+  // the copy reads at a time. Opening it through the engine must copy both
+  // into the new layout, so the six `tie` rows come back in the order
+  // DynamoDB returned them (Query in both directions, eu-west-2 and us-east-1,
+  // 5 November 2026) and not in table key order, which is row-a to row-f.
+  //
+  // Like the multi-attribute fixture above, this needs a harness build and
+  // skips against the shipping one.
+  test.setTimeout(120_000);
+  const result = await page.evaluate(async () => {
+    const raw = globalThis.dynoxide.makeRawWorker();
+    let fixture;
+    try {
+      fixture = JSON.parse(await raw.call("legacyTieOrder"));
+    } catch (e) {
+      raw.terminate();
+      if (/UnsupportedOperation/.test(e.message)) return { skipped: true };
+      throw e;
+    }
+    raw.terminate();
+
+    const client = globalThis.dynoxide.makeClient({ name: "dynoxide-legacy-tie.db" });
+    await client.ready();
+    const sortKeys = async (index, condition, values, forward) => {
+      const out = [];
+      let start;
+      do {
+        const page = await client.execute("Query", {
+          TableName: "LegacyTies",
+          IndexName: index,
+          KeyConditionExpression: condition,
+          ExpressionAttributeValues: values,
+          ScanIndexForward: forward,
+          ...(start ? { ExclusiveStartKey: start } : {}),
+        });
+        out.push(...page.Items.map((i) => i.sk.S));
+        start = page.LastEvaluatedKey;
+      } while (start);
+      return out;
+    };
+    const local = (pk) => ["l-all", "pk = :p AND l = :l", { ":p": { S: pk }, ":l": { S: "t" } }];
+    const global = (g) => ["g-all", "g = :g AND l = :l", { ":g": { S: g }, ":l": { S: "t" } }];
+    const read = {
+      local: await sortKeys(...local("tie"), true),
+      localBackwards: await sortKeys(...local("tie"), false),
+      global: await sortKeys(...global("tie"), true),
+      globalBackwards: await sortKeys(...global("tie"), false),
+      localFill: await sortKeys(...local("fill"), true),
+      globalFill: await sortKeys(...global("fill"), true),
+    };
+    // A write to both indexes, which a table left without the column refuses.
+    await client.execute("PutItem", {
+      TableName: "LegacyTies",
+      Item: { pk: { S: "tie" }, sk: { S: "row-g" }, l: { S: "u" }, g: { S: "tie" } },
+    });
+    client.terminate();
+
+    const again = globalThis.dynoxide.makeRawWorker();
+    const check = JSON.parse(await again.call("legacyTieOrderCheck"));
+    again.terminate();
+    return { fixture, read, check };
+  });
+
+  test.skip(result.skipped === true, "needs a --harness build (npm run build:wasm:harness)");
+  expect(result.fixture).toEqual({ rows: 1106, index_tables_without_digest: 2 });
+  const local = ["row-b", "row-a", "row-c", "row-f", "row-d", "row-e"];
+  const global = ["row-a", "row-f", "row-b", "row-e", "row-d", "row-c"];
+  expect(result.read.local).toEqual(local);
+  expect(result.read.localBackwards).toEqual([...local].reverse());
+  expect(result.read.global).toEqual(global);
+  expect(result.read.globalBackwards).toEqual([...global].reverse());
+  // Every filler row was carried over, in the order the rule gives.
+  expect(result.read.localFill).toHaveLength(1100);
+  expect(new Set(result.read.localFill).size).toBe(1100);
+  expect(result.read.localFill.slice(0, 5)).toEqual(result.check.local_fill_first);
+  expect(result.read.globalFill).toHaveLength(1100);
+  expect(new Set(result.read.globalFill).size).toBe(1100);
+  expect(result.read.globalFill.slice(0, 5)).toEqual(result.check.global_fill_first);
+  expect(result.check.local_fill_first).not.toEqual(["f0000", "f0001", "f0002", "f0003", "f0004"]);
+
+  expect(result.check.version_is_current).toBe(true);
+  expect(result.check.index_tables_with_digest).toBe(2);
+  // The row written after the open is in both.
+  expect(result.check.index_rows).toEqual([1107, 1107]);
+  for (const table of result.check.index_tables) {
+    expect(result.check.names).toContain(`${table}::base_key`);
+  }
+  expect(result.check.names.filter((name) => name.includes("before_tie_order"))).toEqual([]);
+});

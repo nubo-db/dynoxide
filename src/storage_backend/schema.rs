@@ -40,7 +40,18 @@ pub const STREAM_HISTORY: u32 = 14;
 /// orders rows sharing an index key, and keys the index table on it. A
 /// database recorded below it holds index tables without the digest, whose
 /// rows are given it on open.
+///
+/// This version is recorded as the first index table is copied, not once the
+/// last one is, so a database recorded at it can still hold index tables
+/// without the digest: an open that was stopped part way leaves them. Every
+/// open looks for them, whatever version is recorded.
 pub const INDEX_TIE_ORDER: u32 = 15;
+
+/// The version a database is at when only the index tie digests are left to
+/// add: the one tests, and the wasm harness, record to stand for a file the
+/// release before wrote.
+#[cfg(any(test, feature = "wasm-harness"))]
+pub(crate) const BEFORE_INDEX_TIE_ORDER: u32 = INDEX_TIE_ORDER - 1;
 
 // The version this build writes is the version its last migration records.
 const _: () = assert!(SCHEMA_VERSION == INDEX_TIE_ORDER);
@@ -60,8 +71,12 @@ pub struct OpenMigrations {
     /// Create the stream history table and give each table with a stream a
     /// row for it.
     pub record_stream_history: bool,
-    /// Give every GSI and LSI table that lacks the tie digest its digests.
-    pub rekey_indexes_for_tie_order: bool,
+    /// Record [`INDEX_TIE_ORDER`]: the recorded version is below it. Whether
+    /// an index table needs its tie digests is not decided by the version.
+    /// Every open looks at every GSI and LSI table and copies each one made
+    /// without the digest, so this says only whether the version is still to
+    /// be recorded.
+    pub record_index_tie_order: bool,
     /// The file is open read-only. Only the hash prefix fill, the physical
     /// names, the stream history and the index re-key look at this: with
     /// nothing to change, each is skipped and the recorded version left as it
@@ -87,7 +102,7 @@ pub fn open_migrations(recorded: Option<u32>) -> OpenMigrations {
             fill_hash_prefixes: true,
             record_physical_names: true,
             record_stream_history: true,
-            rekey_indexes_for_tie_order: true,
+            record_index_tie_order: true,
             read_only: false,
             newer_than_this_build: None,
         },
@@ -97,7 +112,7 @@ pub fn open_migrations(recorded: Option<u32>) -> OpenMigrations {
             fill_hash_prefixes: version < HASH_PREFIXES,
             record_physical_names: version < PHYSICAL_NAMES,
             record_stream_history: version < STREAM_HISTORY,
-            rekey_indexes_for_tie_order: version < INDEX_TIE_ORDER,
+            record_index_tie_order: version < INDEX_TIE_ORDER,
             read_only: false,
             newer_than_this_build: (version > SCHEMA_VERSION).then_some(version),
         },
@@ -195,17 +210,114 @@ pub fn read_only_needs_stream_history() -> String {
 /// The `-wal` and `-shm` files are named for the reason
 /// [`read_only_needs_hash_prefixes`] gives.
 pub fn read_only_needs_index_tie_order() -> String {
+    "this database holds secondary indexes an earlier version of Dynoxide wrote, \
+     whose rows need the digest that orders rows sharing an index key before \
+     they can be read, and it is open read-only. Make the database file \
+     writable, and its -wal and -shm files beside it as well: a read-only open \
+     gives them the database file's permissions when it creates them or finds \
+     them empty. Then open it once so this build can bring those indexes up to \
+     date. The database has not been changed."
+        .to_string()
+}
+
+/// How the line an open writes to stderr starts when it is about to copy
+/// index tables an earlier build made, which can take minutes on a large
+/// database. A launcher waiting for the server's ready line looks for a line
+/// starting this way and stops counting its timeout: `docs/launcher.md`
+/// gives it as part of the launcher contract, so it is not to be reworded.
+pub const UPGRADING_LINE_START: &str = "Dynoxide is upgrading this database";
+
+/// The line an open writes to stderr before it copies `tables` index tables
+/// holding `rows` rows between them.
+pub fn upgrading_line(tables: usize, rows: i64) -> String {
     format!(
-        "this database holds secondary indexes written before schema version \
-         {INDEX_TIE_ORDER}, whose rows need the digest that orders rows sharing an \
-         index key before they can be read, and it is open read-only. Make the \
-         database file writable, and its -wal and -shm files beside it as well: a \
-         read-only open gives them the database file's permissions when it \
-         creates them or finds them empty. Then open it once so this build can \
-         bring it up to schema version {INDEX_TIE_ORDER}. The database has not \
-         been changed."
+        "{UPGRADING_LINE_START}: copying {} ({rows} rows) into the layout this \
+         version reads. A large database can take a while, and nothing else \
+         can use it until this is done.",
+        index_tables(tables)
     )
 }
+
+/// The line an open writes to stderr once those index tables are copied.
+pub fn upgraded_line(tables: usize, rows: i64, seconds: f64) -> String {
+    format!(
+        "Dynoxide finished upgrading this database: {} ({rows} rows) in {seconds:.1}s.",
+        index_tables(tables)
+    )
+}
+
+fn index_tables(tables: usize) -> String {
+    if tables == 1 {
+        "1 secondary index table".to_string()
+    } else {
+        format!("{tables} secondary index tables")
+    }
+}
+
+/// The line an open writes to stderr for an index a table's metadata lists
+/// that has no table in the database under the name looked for, when it
+/// brings the other index tables up to date.
+pub fn index_table_missing_line(table_name: &str, index_name: &str, looked_for: &str) -> String {
+    format!(
+        "Dynoxide found no table for index {index_name} of table {table_name} in this \
+         database (it looked for {looked_for:?}), so the upgrade left that index alone."
+    )
+}
+
+/// The line an open writes to stderr for an index of a table whose metadata
+/// records the SQLite table of each of its indexes but none for this one.
+/// Requests that need the index fail; the upgrade leaves it alone rather
+/// than look for it under the name an earlier build would have given it.
+pub fn index_table_unrecorded_line(table_name: &str, index_name: &str) -> String {
+    format!(
+        "Dynoxide found no table recorded for index {index_name} of table {table_name} \
+         in this database, so the upgrade left that index alone."
+    )
+}
+
+/// What an open says when copying an index table an earlier build made
+/// fails. `error` is the failure as the backend gave it and `database_bytes`
+/// the size of the database file.
+///
+/// A full disk gets its own words: SQLite says only `database or disk is
+/// full`, which names neither what was running nor how much room it wants.
+pub fn index_copy_failed(
+    table_name: &str,
+    index_name: &str,
+    rows: i64,
+    database_bytes: Option<u64>,
+    error: &str,
+) -> String {
+    let what = format!(
+        "upgrading this database stopped while copying index {index_name} of table \
+         {table_name} ({rows} rows) into the layout this version reads: {error}."
+    );
+    if !error.contains("database or disk is full") {
+        return format!(
+            "{what} That index and any after it are as they were, and the next open \
+             carries on from it."
+        );
+    }
+    let size = match database_bytes {
+        Some(bytes) => format!(" (the database file is {} MB)", bytes.div_ceil(1_000_000)),
+        None => String::new(),
+    };
+    format!(
+        "{what} The copy ran out of disk space. Each index is copied whole before \
+         the old copy is dropped, so the upgrade needs free space of about {} times \
+         the size of the largest index{size}, on the volume that holds the database. \
+         That index and any after it are as they were. Free some space and open the \
+         database again; the upgrade carries on from this index.",
+        INDEX_COPY_ROOM
+    )
+}
+
+/// The free space copying index tables takes at its peak, as a multiple of
+/// the size of the largest index: the write-ahead log holds the new copy of
+/// one index while the database file grows by a copy of its own, the later
+/// copies going into the pages the earlier ones freed. Measured at 576 MB on
+/// a 1,051 MB file with three indexes of 268 MB each.
+pub const INDEX_COPY_ROOM: &str = "2.2";
 
 /// Read a recorded schema version as [`parse_recorded`] does and refuse one a
 /// newer build wrote, as [`refuse_newer`] does: the version an open may go on
@@ -263,7 +375,7 @@ mod tests {
         fill_hash_prefixes: true,
         record_physical_names: true,
         record_stream_history: true,
-        rekey_indexes_for_tie_order: true,
+        record_index_tie_order: true,
         read_only: false,
         newer_than_this_build: None,
     };
@@ -290,7 +402,7 @@ mod tests {
                 fill_hash_prefixes: true,
                 record_physical_names: true,
                 record_stream_history: true,
-                rekey_indexes_for_tie_order: true,
+                record_index_tie_order: true,
                 read_only: false,
                 newer_than_this_build: None,
             }
@@ -307,7 +419,7 @@ mod tests {
                 fill_hash_prefixes: true,
                 record_physical_names: true,
                 record_stream_history: true,
-                rekey_indexes_for_tie_order: true,
+                record_index_tie_order: true,
                 read_only: false,
                 newer_than_this_build: None,
             }
@@ -324,7 +436,7 @@ mod tests {
                 fill_hash_prefixes: false,
                 record_physical_names: true,
                 record_stream_history: true,
-                rekey_indexes_for_tie_order: true,
+                record_index_tie_order: true,
                 read_only: false,
                 newer_than_this_build: None,
             }
@@ -341,7 +453,7 @@ mod tests {
                 fill_hash_prefixes: false,
                 record_physical_names: false,
                 record_stream_history: true,
-                rekey_indexes_for_tie_order: true,
+                record_index_tie_order: true,
                 read_only: false,
                 newer_than_this_build: None,
             }
@@ -349,7 +461,7 @@ mod tests {
     }
 
     #[test]
-    fn a_database_at_stream_history_only_rekeys_indexes() {
+    fn a_database_at_stream_history_only_records_the_tie_order() {
         assert_eq!(
             open_migrations(Some(STREAM_HISTORY)),
             OpenMigrations {
@@ -358,7 +470,7 @@ mod tests {
                 fill_hash_prefixes: false,
                 record_physical_names: false,
                 record_stream_history: false,
-                rekey_indexes_for_tie_order: true,
+                record_index_tie_order: true,
                 read_only: false,
                 newer_than_this_build: None,
             }
@@ -375,7 +487,7 @@ mod tests {
                 fill_hash_prefixes: false,
                 record_physical_names: false,
                 record_stream_history: false,
-                rekey_indexes_for_tie_order: false,
+                record_index_tie_order: false,
                 read_only: false,
                 newer_than_this_build: None,
             }
@@ -392,10 +504,55 @@ mod tests {
                 fill_hash_prefixes: false,
                 record_physical_names: false,
                 record_stream_history: false,
-                rekey_indexes_for_tie_order: false,
+                record_index_tie_order: false,
                 read_only: false,
                 newer_than_this_build: Some(SCHEMA_VERSION + 1),
             }
+        );
+    }
+
+    #[test]
+    fn the_upgrade_lines_say_what_is_copied() {
+        assert_eq!(
+            upgrading_line(3, 1_200_000),
+            "Dynoxide is upgrading this database: copying 3 secondary index tables \
+             (1200000 rows) into the layout this version reads. A large database can \
+             take a while, and nothing else can use it until this is done."
+        );
+        assert!(upgrading_line(1, 2).starts_with(UPGRADING_LINE_START));
+        assert_eq!(
+            upgraded_line(1, 2, 0.04),
+            "Dynoxide finished upgrading this database: 1 secondary index table (2 rows) in 0.0s."
+        );
+        // The finishing line must not read as the starting one to a launcher.
+        assert!(!upgraded_line(1, 2, 0.04).starts_with(UPGRADING_LINE_START));
+    }
+
+    #[test]
+    fn a_full_disk_is_named_with_the_room_the_copy_needs() {
+        let message = index_copy_failed(
+            "T",
+            "g",
+            7,
+            Some(1_051_000_000),
+            "backend: database or disk is full",
+        );
+        assert_eq!(
+            message,
+            "upgrading this database stopped while copying index g of table T (7 rows) \
+             into the layout this version reads: backend: database or disk is full. The \
+             copy ran out of disk space. Each index is copied whole before the old copy \
+             is dropped, so the upgrade needs free space of about 2.2 times the size of \
+             the largest index (the database file is 1051 MB), on the volume that holds \
+             the database. That index and any after it are as they were. Free some space \
+             and open the database again; the upgrade carries on from this index."
+        );
+        let other = index_copy_failed("T", "g", 7, None, "backend: no such table: x");
+        assert_eq!(
+            other,
+            "upgrading this database stopped while copying index g of table T (7 rows) \
+             into the layout this version reads: backend: no such table: x. That index \
+             and any after it are as they were, and the next open carries on from it."
         );
     }
 

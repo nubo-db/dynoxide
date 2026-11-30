@@ -532,6 +532,10 @@ impl StorageBackend for Storage {
         Storage::count_items(self, table).map_err(|e| self.backend_error(e))
     }
 
+    async fn count_index_rows(&self, index: &IndexTable<'_>) -> Result<i64, BackendError> {
+        Storage::count_index_rows(self, index).map_err(|e| self.backend_error(e))
+    }
+
     async fn item_count_and_size(&self, table: DataTable<'_>) -> Result<(i64, i64), BackendError> {
         Storage::item_count_and_size(self, table).map_err(|e| self.backend_error(e))
     }
@@ -618,18 +622,20 @@ impl StorageBackend for Storage {
         &self,
         index: &IndexTable<'_>,
         kind: IndexKind,
-        copy: &[(i64, String)],
+        digests: &[(i64, String)],
         after: Option<i64>,
         limit: usize,
     ) -> Result<Vec<(i64, String, String)>, BackendError> {
         use crate::storage_backend::sql_builders;
-        if !copy.is_empty() {
+        if !digests.is_empty() {
+            #[cfg(test)]
+            self.check_index_copy_fault().map_err(dyno_to_backend)?;
             let mut stmt = self
                 .conn()
-                .prepare_cached(&sql_builders::copy_index_row_with_tie_hash(index, kind))
+                .prepare_cached(sql_builders::STORE_TIE_DIGEST)
                 .map_err(|e| self.sqlite_error(error::from_rusqlite(e)))?;
-            for (rowid, tie_hash) in copy {
-                stmt.execute(rusqlite::params![tie_hash, rowid])
+            for (rowid, tie_hash) in digests {
+                stmt.execute(rusqlite::params![rowid, tie_hash])
                     .map_err(|e| self.sqlite_error(error::from_rusqlite(e)))?;
             }
         }
@@ -650,8 +656,24 @@ impl StorageBackend for Storage {
             .map_err(|e| self.sqlite_error(error::from_rusqlite(e)))
     }
 
-    async fn finish_index_rekey(&self, index: &IndexTable<'_>) -> Result<(), BackendError> {
-        Storage::finish_index_rekey(self, index).map_err(|e| self.backend_error(e))
+    async fn finish_index_rekey(
+        &self,
+        index: &IndexTable<'_>,
+        kind: IndexKind,
+    ) -> Result<(), BackendError> {
+        Storage::finish_index_rekey(self, index, kind).map_err(|e| self.backend_error(e))
+    }
+
+    async fn page_cache_size(&self) -> Result<i64, BackendError> {
+        Storage::page_cache_size(self).map_err(dyno_to_backend)
+    }
+
+    async fn set_page_cache_size(&self, size: i64) -> Result<(), BackendError> {
+        Storage::set_page_cache_size(self, size).map_err(dyno_to_backend)
+    }
+
+    async fn truncate_log(&self) -> Result<(), BackendError> {
+        Storage::truncate_log(self).map_err(dyno_to_backend)
     }
 
     async fn db_size_bytes(&self) -> Result<u64, BackendError> {

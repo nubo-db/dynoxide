@@ -19,9 +19,11 @@ use crate::storage_backend::{DataTable, IndexTable, StorageBackend};
 /// each table's stream in the stream history, then give the rows of its index
 /// tables their tie digest. A database a newer build wrote is refused.
 ///
-/// Each step is one write transaction that records the step's version as it
-/// commits, so an open that fails part way leaves the database as the last
-/// finished step left it, and the next open carries on from there.
+/// Each step but the last is one write transaction that records the step's
+/// version as it commits, so an open that fails part way leaves the database
+/// as the last finished step left it, and the next open carries on from
+/// there. The last step commits once for each index table (see
+/// [`rekey_indexes_for_tie_order`]).
 pub(crate) async fn run_open_migrations<S: StorageBackend>(
     storage: &S,
     plan: OpenMigrations,
@@ -108,49 +110,87 @@ pub(crate) async fn run_open_migrations<S: StorageBackend>(
             .await?;
         }
     }
-    if plan.rekey_indexes_for_tie_order {
-        if plan.read_only {
-            // As for the hash prefixes: with no index table to change the
-            // file is left as it is, and with one the open is refused.
-            if rekey_indexes_for_tie_order(storage, false).await? > 0 {
-                return Err(DynoxideError::InternalServerError(
-                    schema::read_only_needs_index_tie_order(),
-                ));
-            }
-        } else {
-            migrate_step(storage, schema::INDEX_TIE_ORDER, || async {
-                rekey_indexes_for_tie_order(storage, true).await.map(|_| ())
-            })
-            .await?;
+    // Whatever version is recorded, every index table is looked at: the
+    // version is recorded as the first table is copied, so an open stopped
+    // part way leaves a file at this version with tables still to copy.
+    let found = index_tables_before_tie_order(storage).await?;
+    if plan.record_index_tie_order || !found.old.is_empty() {
+        for line in &found.missing {
+            crate::stderr_line(format_args!("{line}"));
         }
+    }
+    if plan.read_only {
+        // As for the hash prefixes: with no index table to change the file
+        // is left as it is, and with one the open is refused.
+        if !found.old.is_empty() {
+            return Err(DynoxideError::InternalServerError(
+                schema::read_only_needs_index_tie_order(),
+            ));
+        }
+    } else if !found.old.is_empty() {
+        rekey_indexes_for_tie_order(storage, &found.old).await?;
+    } else if plan.record_index_tie_order {
+        // Nothing to copy, so only the version is left to record.
+        migrate_step(storage, schema::INDEX_TIE_ORDER, || async { Ok(()) }).await?;
     }
     Ok(())
 }
 
-/// Give the rows of every GSI and LSI table an earlier build made the digest
-/// that orders rows sharing an index key, or, when `write` is false, only
-/// look for such a table. Returns how many tables were changed; without
-/// `write`, 1 when any needs it and 0 when none does.
-///
-/// An index table made before schema version 15 has no column for the digest
-/// (see `IndexDef::tie_hash`) and is keyed without it. Its rows are copied
-/// into a table made as this build makes one, each with the digest a write of
-/// its item stores now, and the old table is dropped. Only the row's key
-/// columns are read to work the digest out, so the copy never parses an item,
-/// and every other column of every row is carried over as it is. The base
-/// table is not touched.
-///
-/// An index table that already has the column is left alone, so running this
-/// again changes nothing, and a database can hold both kinds: the step to
-/// schema version 10 remakes a multi-attribute GSI's table before this runs.
-/// An index table that is missing, as an interrupted CreateTable or
-/// DeleteTable can leave, is not made.
-async fn rekey_indexes_for_tie_order<S: StorageBackend>(storage: &S, write: bool) -> Result<usize> {
-    use crate::storage_backend::IndexKind;
-    use crate::storage_backend::sql_builders::INDEX_TIE_HASH_COLUMN;
+/// An index table an earlier build made, with what working out its rows'
+/// digests needs.
+struct OldIndexTable {
+    table_name: String,
+    /// The table's key attributes: partition key, then sort key.
+    partition_key: String,
+    sort_key: Option<String>,
+    def: super::gsi::IndexDef,
+    kind: IndexKind,
+    /// The SQLite table the index's rows are in.
+    index_table: IndexTable<'static>,
+}
 
-    const BATCH_SIZE: usize = 1000;
-    let mut changed = 0;
+/// What [`index_tables_before_tie_order`] found.
+struct IndexTablesFound {
+    /// The index tables without the tie digest, in the order they are copied.
+    old: Vec<OldIndexTable>,
+    /// A line for each index a table's metadata lists that has no table in
+    /// the database under the name looked for.
+    missing: Vec<String>,
+}
+
+/// Whether `index_table`, which SQLite holds, was made without the tie
+/// digest.
+async fn lacks_tie_digest<S: StorageBackend>(
+    storage: &S,
+    index_table: &IndexTable<'_>,
+) -> Result<bool> {
+    use crate::storage_backend::sql_builders::INDEX_TIE_HASH_COLUMN;
+    Ok(!storage
+        .table_has_column(index_table, INDEX_TIE_HASH_COLUMN)
+        .await?)
+}
+
+/// Find every GSI and LSI table an earlier build made: one with no column for
+/// the digest that orders rows sharing an index key (see
+/// `IndexDef::tie_hash`). Reads only, and costs two small queries for each
+/// index.
+///
+/// A table is told by its shape and not by the version the database records,
+/// so an index table that already has the column is passed over, and a
+/// database can hold both kinds: the step to schema version 10 remakes a
+/// multi-attribute GSI's table before this runs, and an open stopped part way
+/// through the copy leaves the tables it had not reached.
+///
+/// An index table that is missing, as an interrupted CreateTable or
+/// DeleteTable can leave, is not made. It is reported in `missing`, because
+/// the name looked for is worked out here: were index tables ever stored
+/// under another name, every one would be missing and none copied, and
+/// nothing else would say so.
+async fn index_tables_before_tie_order<S: StorageBackend>(storage: &S) -> Result<IndexTablesFound> {
+    let mut found = IndexTablesFound {
+        old: Vec::new(),
+        missing: Vec::new(),
+    };
     let sqlite_tables: HashSet<String> = storage.sqlite_table_names().await?.into_iter().collect();
     for table_name in storage.list_table_names().await? {
         let Some(meta) = storage.get_table_metadata(&table_name).await? else {
@@ -163,37 +203,153 @@ async fn rekey_indexes_for_tie_order<S: StorageBackend>(storage: &S, write: bool
         }
         let key_schema = super::helpers::parse_key_schema(&meta)?;
         let indexes = gsis
-            .iter()
+            .into_iter()
             .map(|def| (def, IndexKind::Gsi))
-            .chain(lsis.iter().map(|def| (def, IndexKind::Lsi)));
+            .chain(lsis.into_iter().map(|def| (def, IndexKind::Lsi)));
         for (def, kind) in indexes {
-            let index_table = meta.index_table(kind, &def.index_name)?;
-            if !sqlite_tables.contains(index_table.name())
-                || storage
-                    .table_has_column(&index_table, INDEX_TIE_HASH_COLUMN)
-                    .await?
-            {
+            let Ok(index_table) = meta.index_table(kind, &def.index_name) else {
+                found.missing.push(schema::index_table_unrecorded_line(
+                    &table_name,
+                    &def.index_name,
+                ));
                 continue;
+            };
+            let index_table = index_table.into_owned();
+            if !sqlite_tables.contains(index_table.name()) {
+                found.missing.push(schema::index_table_missing_line(
+                    &table_name,
+                    &def.index_name,
+                    index_table.name(),
+                ));
+            } else if lacks_tie_digest(storage, &index_table).await? {
+                found.old.push(OldIndexTable {
+                    table_name: table_name.clone(),
+                    partition_key: key_schema.partition_key.clone(),
+                    sort_key: key_schema.sort_key.clone(),
+                    def,
+                    kind,
+                    index_table,
+                });
             }
-            if !write {
-                return Ok(1);
-            }
-            storage.begin_index_rekey(&index_table, kind).await?;
-            // Each call copies the rows whose digests were worked out from
-            // the last page, then reads the next page of the old table's keys
-            // past it, in rowid order, as the hash prefix fill walks a table.
-            let mut copy: Vec<(i64, String)> = Vec::new();
+        }
+    }
+    Ok(found)
+}
+
+/// Give the rows of each index table in `old` the digest that orders rows
+/// sharing an index key, and record [`schema::INDEX_TIE_ORDER`].
+///
+/// Each table is copied in its own write transaction (see
+/// [`rekey_index_table`]), so an open that is stopped loses the work on one
+/// table at most, and the next open copies the tables that are left. The
+/// version is recorded in the first of those transactions and not after the
+/// last. The release before this one has no column for the digest in the
+/// rows it writes, so on a file with even one table copied its writes to that
+/// index would fail; recording the version with the first copy makes that
+/// release refuse the file from then on, as it refuses any file a newer
+/// build wrote. Until the first copy commits the file is as that release left
+/// it, and it can still open it.
+///
+/// A line on stderr says what is about to be copied and another that it is
+/// done: the copy can take minutes on a large database, and until then the
+/// database answers nothing. The page cache is made larger for the copy and
+/// put back after it, and the write-ahead log, which holds a whole table by
+/// the time its copy commits, is written into the database file and cut back
+/// to nothing, whether the copy finished or failed.
+async fn rekey_indexes_for_tie_order<S: StorageBackend>(
+    storage: &S,
+    old: &[OldIndexTable],
+) -> Result<()> {
+    use crate::storage_backend::sql_builders::COPY_CACHE_SIZE;
+
+    let mut counts = Vec::with_capacity(old.len());
+    for table in old {
+        counts.push(storage.count_index_rows(&table.index_table).await?);
+    }
+    let rows: i64 = counts.iter().sum();
+    crate::stderr_line(format_args!("{}", schema::upgrading_line(old.len(), rows)));
+    let started = web_time::Instant::now();
+
+    let cache_size = storage.page_cache_size().await?;
+    storage.set_page_cache_size(COPY_CACHE_SIZE).await?;
+    let mut copied = Ok(());
+    for (table, &rows) in old.iter().zip(&counts) {
+        if let Err(err) = rekey_index_table(storage, table).await {
+            let database_bytes = storage.db_size_bytes().await.ok();
+            copied = Err(DynoxideError::InternalServerError(
+                schema::index_copy_failed(
+                    &table.table_name,
+                    &table.def.index_name,
+                    rows,
+                    database_bytes,
+                    &err.to_string(),
+                ),
+            ));
+            break;
+        }
+    }
+    let restored = storage.set_page_cache_size(cache_size).await;
+    // Best effort: another connection reading the file can hold the log
+    // open, and that is no reason to fail an open whose copy is committed.
+    let _ = storage.truncate_log().await;
+    copied?;
+    restored?;
+    crate::stderr_line(format_args!(
+        "{}",
+        schema::upgraded_line(old.len(), rows, started.elapsed().as_secs_f64())
+    ));
+    Ok(())
+}
+
+/// Copy one index table an earlier build made into a table made as this
+/// build makes one, each row with the digest a write of its item stores now,
+/// and drop the old table, in one write transaction. A failure anywhere
+/// leaves the old table as it was, under its own name, so at no point the
+/// database can be left at are the rows in neither table.
+///
+/// Only a row's key columns leave SQLite, to have the digest worked out, a
+/// page at a time; the digests go into a temporary table, and one statement
+/// then copies every row with its digest and every other column as it is, so
+/// the copy never parses an item. The base-key index is made once the rows
+/// are in, which is quicker than keeping it up to date row by row. The base
+/// table is not touched.
+///
+/// The recorded version is read again once the transaction holds the write
+/// lock, as [`migrate_step`] reads it: a version a newer build recorded in
+/// the meantime is refused, and a table another process copied in the
+/// meantime is left alone. [`schema::INDEX_TIE_ORDER`] is recorded here when
+/// the recorded version is below it (see [`rekey_indexes_for_tie_order`]).
+async fn rekey_index_table<S: StorageBackend>(storage: &S, old: &OldIndexTable) -> Result<()> {
+    const BATCH_SIZE: usize = 1000;
+    let (index_table, kind) = (&old.index_table, old.kind);
+    with_write_transaction(storage, async {
+        let recorded = storage.recorded_schema_version().await?;
+        schema::refuse_newer_mid_migration(recorded).map_err(DynoxideError::InternalServerError)?;
+        // Another process may have copied the table, or dropped it with its
+        // table, while this open waited for the write lock.
+        if storage
+            .sqlite_table_names()
+            .await?
+            .iter()
+            .any(|name| name == index_table.name())
+            && lacks_tie_digest(storage, index_table).await?
+        {
+            storage.begin_index_rekey(index_table, kind).await?;
+            // Each call stores the digests worked out from the last page,
+            // then reads the next page of the old table's keys past it, in
+            // rowid order, as the hash prefix fill walks a table.
+            let mut digests: Vec<(i64, String)> = Vec::new();
             let mut after: Option<i64> = None;
             loop {
                 let keys = storage
-                    .rekey_index_rows(&index_table, kind, &copy, after, BATCH_SIZE)
+                    .rekey_index_rows(index_table, kind, &digests, after, BATCH_SIZE)
                     .await?;
-                copy = keys
+                digests = keys
                     .iter()
                     .map(|(rowid, base_pk, base_sk)| {
-                        let tie_hash = def.tie_hash(
-                            &key_schema.partition_key,
-                            key_schema.sort_key.as_deref(),
+                        let tie_hash = old.def.tie_hash(
+                            &old.partition_key,
+                            old.sort_key.as_deref(),
                             base_pk,
                             base_sk,
                         );
@@ -205,16 +361,21 @@ async fn rekey_indexes_for_tie_order<S: StorageBackend>(storage: &S, write: bool
                     None => break,
                 }
             }
-            if !copy.is_empty() {
+            if !digests.is_empty() {
                 storage
-                    .rekey_index_rows(&index_table, kind, &copy, None, 0)
+                    .rekey_index_rows(index_table, kind, &digests, None, 0)
                     .await?;
             }
-            storage.finish_index_rekey(&index_table).await?;
-            changed += 1;
+            storage.finish_index_rekey(index_table, kind).await?;
         }
-    }
-    Ok(changed)
+        if recorded.is_none_or(|recorded| recorded < schema::INDEX_TIE_ORDER) {
+            storage
+                .record_schema_version(schema::INDEX_TIE_ORDER)
+                .await?;
+        }
+        Ok(())
+    })
+    .await
 }
 
 /// Give every item without a stored hash prefix the prefix a write of its key
@@ -1352,7 +1513,7 @@ mod tests {
         assert_eq!(recorded(&path), current());
     }
 
-    // --- Schema version 15: the digest that orders rows sharing an index key
+    // --- The digest that orders rows sharing an index key
 
     /// The order a local index on `(pk, l)` and a global index on `(g, l)`
     /// return the six rows of table partition `tie`, by table sort key, all
@@ -1378,12 +1539,15 @@ mod tests {
         None,
         Some(5),
         Some(9),
-        Some(10),
-        Some(11),
-        Some(12),
+        Some(schema::MULTI_ATTRIBUTE_KEYS),
+        Some(schema::VECTOR_BILLED_SIZES),
+        Some(schema::HASH_PREFIXES),
         Some(schema::PHYSICAL_NAMES),
-        Some(schema::STREAM_HISTORY),
+        Some(BEFORE),
     ];
+
+    /// The version of a file that needs only the tie digests.
+    const BEFORE: u32 = schema::BEFORE_INDEX_TIE_ORDER;
 
     /// Create, with this build, a table with a local and a global index
     /// whose rows share index keys, a table with no sort key and a global
@@ -1507,8 +1671,8 @@ mod tests {
         .into_owned()
     }
 
-    /// Put the tie fixture's index tables back the way a build before schema
-    /// version 15 made them, keeping their rows, and record `version`.
+    /// Put the tie fixture's index tables back the way a build before the
+    /// tie digest made them, keeping their rows, and record `version`.
     fn before_tie_order(path: &str, version: Option<u32>) {
         let tables: Vec<_> = TIE_INDEXES
             .iter()
@@ -1661,8 +1825,8 @@ mod tests {
 
     #[test]
     fn a_second_open_after_the_tie_digest_step_changes_nothing() {
-        let (_tmp, path, _) = fresh_tie_fixture(Some(12));
-        before_tie_order(&path, Some(12));
+        let (_tmp, path, _) = fresh_tie_fixture(Some(BEFORE));
+        before_tie_order(&path, Some(BEFORE));
         drop(Database::new(&path).unwrap());
         let once = rows(&path);
         let schema_once = schema_objects(&path);
@@ -1673,7 +1837,7 @@ mod tests {
         conn.execute_batch("CREATE TABLE probe (n INTEGER)")
             .unwrap();
         for (table, index, kind) in TIE_INDEXES {
-            let index_table = IndexTable::pre_19(table, kind, index);
+            let index_table = tie_index_table(&path, table, index, kind);
             let index_table = index_table.name();
             for event in ["INSERT", "UPDATE", "DELETE"] {
                 conn.execute_batch(&format!(
@@ -1683,7 +1847,7 @@ mod tests {
                 .unwrap();
             }
         }
-        set_version(&conn, 12);
+        set_version(&conn, BEFORE);
         drop(conn);
 
         {
@@ -1711,7 +1875,7 @@ mod tests {
             &TIE_INDEXES
                 .iter()
                 .flat_map(|(table, index, kind)| {
-                    let index_table = IndexTable::pre_19(table, *kind, index);
+                    let index_table = tie_index_table(&path, table, index, *kind);
                     let index_table = index_table.name();
                     ["INSERT", "UPDATE", "DELETE"]
                         .map(|event| format!("DROP TRIGGER \"probe {event} {index_table}\";"))
@@ -1724,9 +1888,69 @@ mod tests {
         assert_eq!(rows(&path), once);
         assert_eq!(schema_objects(&path), schema_once);
 
-        // And an open at the current version doesn't look at all.
+        // An open at the current version looks too, and finds nothing.
         drop(Database::new(&path).unwrap());
         assert_eq!(rows(&path), once);
+    }
+
+    /// The version is recorded as the first index table is copied, so an open
+    /// that is stopped leaves a file at this build's version with index
+    /// tables still to copy. The next open copies them: which tables need it
+    /// is told from the tables, not from the version.
+    #[test]
+    fn index_tables_left_by_a_stopped_open_are_copied_by_the_next() {
+        let (_tmp, path, fresh) = fresh_tie_fixture(Some(schema::INDEX_TIE_ORDER));
+        let fresh_schema = schema_objects(&path);
+        let conn = Connection::open(&path).unwrap();
+        for (table, index, kind) in &TIE_INDEXES[1..] {
+            conn.execute_batch(&sql_builders::index_table_before_tie_order(
+                &tie_index_table(&path, table, index, *kind),
+                *kind,
+            ))
+            .unwrap();
+        }
+        drop(conn);
+        assert_eq!(recorded(&path), current());
+        assert_eq!(tables_with_tie_digest(&path), 1);
+
+        {
+            let db = Database::new(&path).unwrap();
+            assert_recorded_order(&db);
+        }
+        assert_eq!(recorded(&path), current());
+        assert_eq!(tables_with_tie_digest(&path), TIE_INDEXES.len());
+        assert_eq!(rows(&path), fresh);
+        assert_eq!(schema_objects(&path), fresh_schema);
+    }
+
+    /// Such a file open read-only is refused as one from before the digest
+    /// is, and left as it is.
+    #[cfg(unix)]
+    #[test]
+    fn a_read_only_file_left_by_a_stopped_open_is_refused_as_it_is() {
+        let (_tmp, path, _) = fresh_tie_fixture(Some(schema::INDEX_TIE_ORDER));
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch(&sql_builders::index_table_before_tie_order(
+                &tie_index_table(&path, "Flat", "by-g", IndexKind::Gsi),
+                IndexKind::Gsi,
+            ))
+            .unwrap();
+        set_mode(&path, 0o444);
+        let before = std::fs::read(&path).unwrap();
+
+        let message = match Database::new(&path) {
+            Ok(_) => panic!("a read-only file with an index to change opened"),
+            Err(e) => e.to_string(),
+        };
+        assert!(
+            message.contains(&schema::read_only_needs_index_tie_order()),
+            "{message}"
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert_eq!(recorded(&path), current());
+        assert_eq!(tables_with_tie_digest(&path), 2);
+        tidy_read_only(&path);
     }
 
     /// The step to schema version 10 remakes a multi-attribute GSI's table as
@@ -1747,7 +1971,7 @@ mod tests {
                 BEGIN INSERT INTO probe VALUES (1); END;",
         )
         .unwrap();
-        set_version(&conn, 12);
+        set_version(&conn, BEFORE);
         drop(conn);
         assert_eq!(tables_with_tie_digest(&path), 2);
 
@@ -1774,7 +1998,7 @@ mod tests {
     /// again from the base table, so the file here is at schema version 14.
     #[test]
     fn an_index_table_that_is_missing_is_not_made() {
-        let version = Some(schema::STREAM_HISTORY);
+        let version = Some(BEFORE);
         let (_tmp, path, _) = fresh_tie_fixture(version);
         let missing = tie_index_table(&path, "Ties", "g-all", IndexKind::Gsi);
         let flat: String = Connection::open(&path)
@@ -1879,7 +2103,7 @@ mod tests {
             let before_rows = index_rows(&path, "Ties", index, kind);
             let tied = before_rows.iter().filter(|row| row[2] == "S:tie").count();
             assert_eq!(tied, count, "the table's size is the one under test");
-            before_tie_order(&path, Some(12));
+            before_tie_order(&path, Some(BEFORE));
             // Rows whose base key doesn't read back, at the start, across a
             // page boundary and at the end of the old table.
             let conn = Connection::open(&path).unwrap();
@@ -1938,8 +2162,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_read_only_file_with_an_index_before_the_tie_digest_is_refused_as_it_is() {
-        let (_tmp, path, _) = fresh_tie_fixture(Some(12));
-        before_tie_order(&path, Some(12));
+        let (_tmp, path, _) = fresh_tie_fixture(Some(BEFORE));
+        before_tie_order(&path, Some(BEFORE));
         set_mode(&path, 0o444);
         let before = std::fs::read(&path).unwrap();
 
@@ -1952,7 +2176,7 @@ mod tests {
             "{message}"
         );
         assert_eq!(std::fs::read(&path).unwrap(), before);
-        assert_eq!(recorded(&path), Some("12".to_string()));
+        assert_eq!(recorded(&path), Some(BEFORE.to_string()));
         assert_eq!(tables_with_tie_digest(&path), 0);
 
         // Doing what the refusal says brings the file up to date.
@@ -1964,13 +2188,13 @@ mod tests {
         tidy_read_only(&path);
     }
 
-    /// A read-only file at version 12 with no index table to change, because
+    /// A read-only file from before the digest with no index table to change, because
     /// it has none or because each already holds the digest, opens as it is.
     #[cfg(unix)]
     #[test]
     fn a_read_only_file_with_no_index_to_change_opens_as_it_is() {
-        let (_tmp, path, _) = fresh_tie_fixture(Some(12));
-        set_version(&Connection::open(&path).unwrap(), 12);
+        let (_tmp, path, _) = fresh_tie_fixture(Some(BEFORE));
+        set_version(&Connection::open(&path).unwrap(), BEFORE);
         set_mode(&path, 0o444);
         let before = std::fs::read(&path).unwrap();
 
@@ -1979,7 +2203,7 @@ mod tests {
             assert_recorded_order(&db);
         }
         assert_eq!(std::fs::read(&path).unwrap(), before);
-        assert_eq!(recorded(&path), Some("12".to_string()));
+        assert_eq!(recorded(&path), Some(BEFORE.to_string()));
         tidy_read_only(&path);
 
         let tmp = tempfile::NamedTempFile::new().unwrap();
@@ -1994,12 +2218,12 @@ mod tests {
             })))
             .unwrap();
         }
-        set_version(&Connection::open(&path).unwrap(), 12);
+        set_version(&Connection::open(&path).unwrap(), BEFORE);
         set_mode(&path, 0o444);
         let before = std::fs::read(&path).unwrap();
         drop(Database::new(&path).unwrap());
         assert_eq!(std::fs::read(&path).unwrap(), before);
-        assert_eq!(recorded(&path), Some("12".to_string()));
+        assert_eq!(recorded(&path), Some(BEFORE.to_string()));
         tidy_read_only(&path);
     }
 }

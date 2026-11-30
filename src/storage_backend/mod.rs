@@ -813,6 +813,10 @@ pub trait StorageBackend: private::Sealed {
 
     async fn count_items(&self, table: DataTable<'_>) -> Result<i64, BackendError>;
 
+    /// The number of rows in an index table.
+    #[doc(hidden)]
+    async fn count_index_rows(&self, index: &IndexTable<'_>) -> Result<i64, BackendError>;
+
     /// The number of items in a data table and the sum of their stored
     /// `item_size`, which is the DynamoDB item size each write computed.
     async fn item_count_and_size(&self, table: DataTable<'_>) -> Result<(i64, i64), BackendError>;
@@ -869,11 +873,13 @@ pub trait StorageBackend: private::Sealed {
 
     /// Start giving an index table an earlier build made its tie digests:
     /// set the table aside under another name, with its base-key index
-    /// dropped, and make the table again as this build makes one, empty.
-    /// [`rekey_index_rows`](Self::rekey_index_rows) then copies the rows
-    /// across and [`finish_index_rekey`](Self::finish_index_rekey) drops the
-    /// table set aside. Owns no transaction: the open's migration step
-    /// supplies it, so a failure anywhere leaves the old table as it was.
+    /// dropped, make the table again as this build makes one, empty and
+    /// without its base-key index yet, and make the temporary table the
+    /// digests are kept in. [`rekey_index_rows`](Self::rekey_index_rows) then
+    /// stores each row's digest and
+    /// [`finish_index_rekey`](Self::finish_index_rekey) copies the rows
+    /// across. Owns no transaction: the open supplies one for each index
+    /// table, so a failure anywhere leaves the old table as it was.
     #[doc(hidden)]
     async fn begin_index_rekey(
         &self,
@@ -881,27 +887,53 @@ pub trait StorageBackend: private::Sealed {
         kind: IndexKind,
     ) -> Result<(), BackendError>;
 
-    /// Copy the rows in `copy`, each a `(rowid, tie_hash)` naming a row of the
-    /// index table set aside, into the new index table with that digest and
-    /// every other column as it is. Then return the
-    /// `(rowid, base table pk, base table sk)` of up to `limit` rows of the
-    /// table set aside, in rowid order, past the rowid `after` when it is
-    /// given. Nothing is written when `copy` is empty, and nothing is read
-    /// when `limit` is 0.
+    /// Store the digests in `digests`, each a `(rowid, tie_hash)` naming a
+    /// row of the index table set aside, for
+    /// [`finish_index_rekey`](Self::finish_index_rekey) to copy the rows
+    /// with. Then return the `(rowid, base table pk, base table sk)` of up to
+    /// `limit` rows of the table set aside, in rowid order, past the rowid
+    /// `after` when it is given. Nothing is written when `digests` is empty,
+    /// and nothing is read when `limit` is 0.
     #[doc(hidden)]
     async fn rekey_index_rows(
         &self,
         index: &IndexTable<'_>,
         kind: IndexKind,
-        copy: &[(i64, String)],
+        digests: &[(i64, String)],
         after: Option<i64>,
         limit: usize,
     ) -> Result<Vec<(i64, String, String)>, BackendError>;
 
-    /// Drop the index table [`begin_index_rekey`](Self::begin_index_rekey)
-    /// set aside, once its rows have been copied.
+    /// Copy every row of the index table
+    /// [`begin_index_rekey`](Self::begin_index_rekey) set aside into the new
+    /// one, each with the digest stored for it and every other column as it
+    /// is, in one statement; a row with no digest stored fails the copy. Then
+    /// make the new table's base-key index, and drop the digests and the
+    /// table set aside.
     #[doc(hidden)]
-    async fn finish_index_rekey(&self, index: &IndexTable<'_>) -> Result<(), BackendError>;
+    async fn finish_index_rekey(
+        &self,
+        index: &IndexTable<'_>,
+        kind: IndexKind,
+    ) -> Result<(), BackendError>;
+
+    /// The connection's page cache size, as `PRAGMA cache_size` gives it:
+    /// pages when positive, KiB when negative.
+    #[doc(hidden)]
+    async fn page_cache_size(&self) -> Result<i64, BackendError>;
+
+    /// Set the connection's page cache size, in the form
+    /// [`page_cache_size`](Self::page_cache_size) gives it. The open that
+    /// copies index tables makes the cache larger for the copy and puts it
+    /// back afterwards.
+    #[doc(hidden)]
+    async fn set_page_cache_size(&self, size: i64) -> Result<(), BackendError>;
+
+    /// Write the write-ahead log into the database file and cut the log back
+    /// to nothing, giving its disk space back. Does nothing on a database
+    /// with no write-ahead log.
+    #[doc(hidden)]
+    async fn truncate_log(&self) -> Result<(), BackendError>;
 
     // -----------------------------------------------------------------------
     // Introspection

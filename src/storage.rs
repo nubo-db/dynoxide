@@ -287,7 +287,8 @@ pub struct ScanParams<'a> {
     /// For index pagination: the tie digest of the base table key the cursor
     /// names, worked out from that key with `IndexDef::tie_hash`. An index
     /// orders rows sharing an index key by it, so the cursor needs it to
-    /// resume inside such a group.
+    /// resume inside such a group. An index read given both base key fields
+    /// and not this one is refused with an error.
     pub exclusive_start_tie_hash: Option<&'a str>,
 }
 
@@ -373,6 +374,12 @@ pub struct Storage {
     /// being there. `None` never fires.
     #[cfg(test)]
     schema_change_fault: RefCell<Option<u32>>,
+    /// Countdown to a forced failure of a write the copy of an index table
+    /// makes that is not a schema change: a page of digests stored, the
+    /// statement that copies the rows, the version recorded, the commit.
+    /// `None` never fires.
+    #[cfg(test)]
+    index_copy_fault: RefCell<Option<u32>>,
     /// Something a test runs when an open reaches a point, such as another
     /// process writing the file, before the open takes its next write lock.
     #[cfg(test)]
@@ -421,6 +428,8 @@ impl Storage {
             #[cfg(test)]
             schema_change_fault: RefCell::new(None),
             #[cfg(test)]
+            index_copy_fault: RefCell::new(None),
+            #[cfg(test)]
             open_hook: RefCell::new(None),
             clock: Arc::new(SystemClock),
         };
@@ -457,6 +466,13 @@ impl Storage {
         } else {
             sql
         }
+    }
+
+    /// Consume one step of the index copy countdown, erroring when it
+    /// reaches zero.
+    #[cfg(test)]
+    pub(crate) fn check_index_copy_fault(&self) -> Result<()> {
+        Self::count_down(&self.index_copy_fault, "injected index copy failure")
     }
 
     /// Run the test's open hook if it waits for `point`.
@@ -548,6 +564,8 @@ impl Storage {
             #[cfg(test)]
             schema_change_fault: RefCell::new(None),
             #[cfg(test)]
+            index_copy_fault: RefCell::new(None),
+            #[cfg(test)]
             open_hook: RefCell::new(None),
             clock: Arc::new(SystemClock),
         };
@@ -570,6 +588,7 @@ impl Storage {
             gsi_insert_fault: RefCell::new(None),
             item_size_fault: RefCell::new(None),
             schema_change_fault: RefCell::new(None),
+            index_copy_fault: RefCell::new(None),
             open_hook: RefCell::new(None),
             clock: Arc::new(SystemClock),
         };
@@ -593,6 +612,8 @@ impl Storage {
             item_size_fault: RefCell::new(None),
             #[cfg(test)]
             schema_change_fault: RefCell::new(None),
+            #[cfg(test)]
+            index_copy_fault: RefCell::new(None),
             #[cfg(test)]
             open_hook: RefCell::new(None),
             clock: Arc::new(SystemClock),
@@ -951,27 +972,65 @@ impl Storage {
     }
 
     /// Set an earlier build's index table aside and make it again, empty, as
-    /// this build makes one (see `StorageBackend::begin_index_rekey`).
+    /// this build makes one, with the table its digests are kept in (see
+    /// `StorageBackend::begin_index_rekey`).
     pub(crate) fn begin_index_rekey(
         &self,
         index: &IndexTable<'_>,
         kind: crate::storage_backend::IndexKind,
     ) -> Result<()> {
-        use crate::storage_backend::IndexKind;
         for sql in sql_builders::set_index_table_aside(index) {
             self.change_schema(&sql)?;
         }
-        let (sql, _) = match kind {
-            IndexKind::Gsi => sql_builders::create_gsi_table(index),
-            IndexKind::Lsi => sql_builders::create_lsi_table(index),
-            IndexKind::Vector => unreachable!("a vector index table has no tie digest"),
-        };
-        self.change_schema(&sql)
+        let [table, _] = sql_builders::index_table_ddl(index, kind);
+        self.change_schema(&table)?;
+        for sql in sql_builders::MAKE_TIE_DIGESTS {
+            self.conn.execute_batch(sql)?;
+        }
+        Ok(())
     }
 
-    /// Drop the index table `begin_index_rekey` set aside.
-    pub(crate) fn finish_index_rekey(&self, index: &IndexTable<'_>) -> Result<()> {
+    /// Copy the rows of the index table `begin_index_rekey` set aside, make
+    /// the new table's base-key index and drop the old table (see
+    /// `StorageBackend::finish_index_rekey`).
+    pub(crate) fn finish_index_rekey(
+        &self,
+        index: &IndexTable<'_>,
+        kind: crate::storage_backend::IndexKind,
+    ) -> Result<()> {
+        #[cfg(test)]
+        self.check_index_copy_fault()?;
+        self.conn.execute(
+            &sql_builders::copy_index_rows_with_tie_hash(index, kind),
+            [],
+        )?;
+        let [_, base_key_index] = sql_builders::index_table_ddl(index, kind);
+        self.change_schema(&base_key_index)?;
+        self.conn.execute_batch(sql_builders::DROP_TIE_DIGESTS)?;
         self.change_schema(&sql_builders::drop_index_table_set_aside(index))
+    }
+
+    /// The page cache size (see `StorageBackend::page_cache_size`).
+    pub(crate) fn page_cache_size(&self) -> Result<i64> {
+        Ok(self
+            .conn
+            .query_row(sql_builders::CACHE_SIZE, [], |row| row.get(0))?)
+    }
+
+    /// Set the page cache size (see `StorageBackend::set_page_cache_size`).
+    pub(crate) fn set_page_cache_size(&self, size: i64) -> Result<()> {
+        Ok(self
+            .conn
+            .execute_batch(&sql_builders::set_cache_size(size))?)
+    }
+
+    /// Write the write-ahead log into the database file and cut it back to
+    /// nothing (see `StorageBackend::truncate_log`). The pragma answers with
+    /// a row on any database, one in another journal mode included.
+    pub(crate) fn truncate_log(&self) -> Result<()> {
+        Ok(self
+            .conn
+            .query_row(sql_builders::TRUNCATE_LOG, [], |_| Ok(()))?)
     }
 
     /// The tables `_tables` lists whose data table is there. A table whose
@@ -1827,6 +1886,8 @@ impl Storage {
 
     /// Commit the current transaction.
     pub fn commit(&self) -> Result<()> {
+        #[cfg(test)]
+        self.check_index_copy_fault()?;
         self.conn.execute_batch(sql_builders::COMMIT)?;
         self.columns_added_in_transaction.set(false);
         Ok(())
@@ -1872,6 +1933,8 @@ impl Storage {
     /// Record `version` as the database's schema version, replacing any
     /// recorded one.
     pub(crate) fn record_schema_version(&self, version: u32) -> Result<()> {
+        #[cfg(test)]
+        self.check_index_copy_fault()?;
         let (sql, params) = sql_builders::set_schema_version(version);
         self.conn
             .execute(&sql, rusqlite::params_from_iter(params.iter()))?;
@@ -2058,6 +2121,12 @@ impl Storage {
             .collect::<std::result::Result<Vec<_>, _>>()?;
 
         Ok(rows)
+    }
+
+    /// Count the rows of an index table.
+    pub(crate) fn count_index_rows(&self, index: &IndexTable<'_>) -> Result<i64> {
+        let (sql, _) = sql_builders::count_index_rows(index);
+        Ok(self.conn.query_row(&sql, [], |row| row.get(0))?)
     }
 
     /// Count items in a table.
@@ -2368,6 +2437,8 @@ impl Storage {
             item_size_fault: RefCell::new(self.item_size_fault.take()),
             #[cfg(test)]
             schema_change_fault: RefCell::new(None),
+            #[cfg(test)]
+            index_copy_fault: RefCell::new(None),
             #[cfg(test)]
             open_hook: RefCell::new(None),
             clock: Arc::clone(&self.clock),
@@ -3872,6 +3943,7 @@ mod tests {
             gsi_insert_fault: RefCell::new(None),
             item_size_fault: RefCell::new(None),
             schema_change_fault: RefCell::new(None),
+            index_copy_fault: RefCell::new(None),
             open_hook: RefCell::new(None),
             clock: Arc::new(SystemClock),
         }
@@ -4712,7 +4784,7 @@ mod tests {
     }
 
     /// Put a GSI table of table `Legacy` back the way a build before schema
-    /// version 15 made it, with no tie digest, keeping its rows.
+    /// the tie digest made it, keeping its rows.
     fn gsi_table_before_tie_order(conn: &Connection, index: &str) {
         use crate::storage_backend::IndexKind;
         conn.execute_batch(&sql_builders::index_table_before_tie_order(
@@ -4741,8 +4813,7 @@ mod tests {
     /// - `bySingle`, one attribute of each kind, keyed as every version
     ///   keys it.
     ///
-    /// None of the three index tables has the tie digest, which came with
-    /// schema version 15.
+    /// None of the three index tables has the tie digest, which came later.
     ///
     /// Three named items come first, then `extra` more carrying every key
     /// attribute. Table `Vec` has a vector index and one item whose stored size
@@ -4905,6 +4976,7 @@ mod tests {
             gsi_insert_fault: RefCell::new(gsi_insert),
             item_size_fault: RefCell::new(item_size),
             schema_change_fault: RefCell::new(None),
+            index_copy_fault: RefCell::new(None),
             open_hook: RefCell::new(None),
             clock: Arc::new(SystemClock),
         };
@@ -4929,6 +5001,7 @@ mod tests {
             gsi_insert_fault: RefCell::new(None),
             item_size_fault: RefCell::new(None),
             schema_change_fault: RefCell::new(schema_change),
+            index_copy_fault: RefCell::new(None),
             open_hook: RefCell::new(hook),
             clock: Arc::new(SystemClock),
         };
@@ -5051,91 +5124,275 @@ mod tests {
         assert_eq!(recorded_version(storage.conn()), SCHEMA_VERSION.to_string());
     }
 
-    /// How many schema changes an open of `path` makes: the open is failed at
-    /// its first change, then its second, and so on until it gets through,
-    /// with `check` run after each failure.
-    fn schema_changes_of_an_open(path: &str, mut check: impl FnMut(&Connection, u32)) -> u32 {
-        let mut changes = 0;
-        loop {
-            match open_with_hook(path, Some(changes), None) {
-                Ok(storage) => {
-                    assert_eq!(recorded_version(storage.conn()), SCHEMA_VERSION.to_string());
-                    return changes;
-                }
-                Err(err) => {
-                    assert!(
-                        err.to_string()
-                            .contains("no such function: injected_schema_change_failure"),
-                        "{err}"
-                    );
-                    check(&Connection::open(path).unwrap(), changes);
-                    changes += 1;
-                    assert!(changes < 100, "the open never got through");
-                }
-            }
-        }
+    /// Open `path` as [`Storage::new`] does, with the index copy countdown
+    /// armed.
+    fn open_with_copy_fault(path: &str, successes: u32) -> Result<Storage> {
+        let mut storage = Storage {
+            conn: Connection::open(path)?,
+            metadata_cache: RefCell::new(HashMap::new()),
+            metadata_version: Cell::new(None),
+            no_other_connection: false,
+            physical_name_columns: Cell::new(false),
+            columns_added_in_transaction: Cell::new(false),
+            gsi_insert_fault: RefCell::new(None),
+            item_size_fault: RefCell::new(None),
+            schema_change_fault: RefCell::new(None),
+            index_copy_fault: RefCell::new(Some(successes)),
+            open_hook: RefCell::new(None),
+            clock: Arc::new(SystemClock),
+        };
+        storage.conn.busy_timeout(OPEN_BUSY_TIMEOUT)?;
+        storage.initialize()?;
+        Ok(storage)
     }
 
-    /// The step to schema version 15 sets each index table aside, makes it
-    /// again, copies its rows and drops the one set aside. A failure at any
-    /// of those leaves the file at version 14 with every index table as it
-    /// was: under its own name, with its rows and its base-key index.
+    /// The digest every row of an index of `Legacy` should hold, worked out
+    /// here and not by the code under test: the table's key is `pk` alone, a
+    /// string no index of it has in its own key, so the digest is the MD5 of
+    /// `Outliers` and the string.
+    fn legacy_digest(table_pk: &str) -> String {
+        let pk = table_pk.strip_prefix("S:").unwrap();
+        format!("{:x}", md5::compute(format!("Outliers{pk}")))
+    }
+
+    /// The `(table_pk, tie_hash)` of every row of an index of `Legacy`.
+    fn gsi_digests(conn: &Connection, index: &str) -> Vec<(String, String)> {
+        conn.prepare(&format!(
+            "SELECT table_pk, tie_hash FROM \"Legacy::gsi::{index}\" ORDER BY table_pk"
+        ))
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap()
+    }
+
+    /// Each index table an earlier build made is copied in a transaction of
+    /// its own: the table is set aside and made again, its rows' digests are
+    /// stored a page at a time, one statement copies the rows, the base-key
+    /// index is made and the old table dropped. The first of those
+    /// transactions also records this build's version.
+    ///
+    /// The open is failed at every one of those writes in turn, the commits
+    /// included, from the same starting file each time. Whichever write
+    /// fails, every index table is left whole: under its own name, with every
+    /// row and its base-key index, as the earlier build made it or as this
+    /// one does, and no table set aside. The tables copied before the failure
+    /// stay copied. The earlier version is recorded until the first table's
+    /// copy commits and this build's from then on, so a build that can't
+    /// write the new layout is never left a file it would take for its own.
+    /// The next open copies the tables that are left.
     #[test]
-    fn an_interrupted_tie_digest_step_leaves_the_database_as_it_was() {
-        let (_dir, path) = v9_snapshot_path();
+    fn an_interrupted_tie_digest_step_leaves_every_index_table_whole() {
+        use crate::storage_backend::schema::BEFORE_INDEX_TIE_ORDER;
+
+        let (dir, path) = v9_snapshot_path();
         // More rows than one page of the copy.
         write_v9_database(&path, 1_005);
         drop(Storage::new(&path).unwrap());
         let indexes = ["byKey", "byTwoHash", "bySingle"];
-        let to_version_14 = |conn: &Connection| {
-            conn.execute_batch("UPDATE _config SET value = '14' WHERE key = 'schema_version'")
-                .unwrap();
+        // The tables and indexes of one index table, as SQLite lists them.
+        let objects = |conn: &Connection, index: &str| -> Vec<(String, String, Option<String>)> {
+            conn.prepare(
+                "SELECT type, name, sql FROM sqlite_master WHERE tbl_name = ?1 ORDER BY type, name",
+            )
+            .unwrap()
+            .query_map([format!("Legacy::gsi::{index}")], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
         };
-        let snapshot = |conn: &Connection| {
-            let schema: Vec<(String, String, Option<String>)> = conn
-                .prepare("SELECT type, name, sql FROM sqlite_master ORDER BY type, name")
+        let everything = |conn: &Connection| -> Vec<(String, String)> {
+            conn.prepare("SELECT type, name FROM sqlite_master ORDER BY type, name")
                 .unwrap()
-                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
                 .unwrap()
                 .collect::<rusqlite::Result<_>>()
-                .unwrap();
-            (indexes.map(|index| gsi_rows(conn, index)), schema)
+                .unwrap()
         };
 
-        // The changes an open from version 14 makes with no index table to
-        // change.
-        to_version_14(&Connection::open(&path).unwrap());
-        let without = schema_changes_of_an_open(&path, |_, _| {});
-
-        let before = {
+        let (rows, new_objects, all_names) = {
+            let conn = Connection::open(&path).unwrap();
+            (
+                indexes.map(|index| gsi_rows(&conn, index)),
+                indexes.map(|index| objects(&conn, index)),
+                everything(&conn),
+            )
+        };
+        assert!(rows.iter().all(|rows| rows.len() > 1_000));
+        let old_objects = {
             let conn = Connection::open(&path).unwrap();
             for index in indexes {
                 gsi_table_before_tie_order(&conn, index);
             }
-            to_version_14(&conn);
-            snapshot(&conn)
+            conn.execute(
+                "UPDATE _config SET value = ?1 WHERE key = 'schema_version'",
+                [BEFORE_INDEX_TIE_ORDER.to_string()],
+            )
+            .unwrap();
+            indexes.map(|index| objects(&conn, index))
         };
-        assert!(before.0.iter().all(|rows| rows.len() > 1_000));
-        let with = schema_changes_of_an_open(&path, |conn, change| {
-            assert_eq!(recorded_version(conn), "14", "schema change {change}");
-            assert_eq!(snapshot(conn), before, "schema change {change}");
-        });
-        // Four for each index table: the rename, the dropped index, the new
-        // table with its index, and the drop.
-        assert_eq!(with, without + 4 * indexes.len() as u32);
+        assert_ne!(old_objects, new_objects);
+        // The file every failed open starts from. The last connection has
+        // closed, so the file holds everything and has no `-wal` beside it.
+        let pristine = dir.path().join("pristine.db");
+        std::fs::copy(&path, &pristine).unwrap();
+        let start_again = || {
+            for suffix in ["", "-wal", "-shm"] {
+                let _ = std::fs::remove_file(format!("{path}{suffix}"));
+            }
+            std::fs::copy(&pristine, &path).unwrap();
+        };
 
-        let conn = Connection::open(&path).unwrap();
-        let after = snapshot(&conn);
-        assert_eq!(after.0, before.0, "every row, every column it had");
-        assert_ne!(after.1, before.1);
-        assert!(
-            !after
-                .1
-                .iter()
-                .any(|(_, name, _)| name.contains("before_tie_order")),
-            "{:?}",
-            after.1
+        // What a failed open must leave: how many index tables it had copied.
+        let check_whole = |what: &str| -> usize {
+            let conn = Connection::open(&path).unwrap();
+            let mut copied = 0;
+            for (i, index) in indexes.iter().enumerate() {
+                assert_eq!(gsi_rows(&conn, index), rows[i], "{what}: rows of {index}");
+                let found = objects(&conn, index);
+                if found == new_objects[i] {
+                    assert_eq!(copied, i, "{what}: the tables are copied in order");
+                    copied += 1;
+                    for (table_pk, tie_hash) in gsi_digests(&conn, index) {
+                        assert_eq!(tie_hash, legacy_digest(&table_pk), "{what}: {index}");
+                    }
+                } else {
+                    assert_eq!(found, old_objects[i], "{what}: {index} is neither layout");
+                }
+            }
+            let names = everything(&conn);
+            assert_eq!(names, all_names, "{what}: something was left behind");
+            let version = if copied == 0 {
+                BEFORE_INDEX_TIE_ORDER
+            } else {
+                SCHEMA_VERSION
+            };
+            assert_eq!(recorded_version(&conn), version.to_string(), "{what}");
+            copied
+        };
+        let check_finished = |what: &str| {
+            drop(Storage::new(&path).unwrap());
+            assert_eq!(check_whole(what), indexes.len(), "{what}");
+        };
+
+        // Every schema change of the open in turn.
+        let mut schema_changes = 0;
+        let mut copied_at_failure = Vec::new();
+        loop {
+            start_again();
+            match open_with_hook(&path, Some(schema_changes), None) {
+                Ok(storage) => {
+                    drop(storage);
+                    break;
+                }
+                Err(err) => {
+                    let what = format!("schema change {schema_changes}");
+                    assert!(
+                        err.to_string()
+                            .contains("no such function: injected_schema_change_failure"),
+                        "{what}: {err}"
+                    );
+                    copied_at_failure.push(check_whole(&what));
+                    check_finished(&what);
+                    schema_changes += 1;
+                    assert!(schema_changes < 100, "the open never got through");
+                }
+            }
+        }
+        check_finished("no failure");
+        // Five for each index table: the rename, the dropped index, the new
+        // table, its base-key index and the drop. Any before them are the
+        // open's own, made before the copy starts.
+        let own = schema_changes as usize - 5 * indexes.len();
+        assert_eq!(
+            copied_at_failure[own..],
+            [0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2]
         );
+
+        // Every other write of the copy in turn: for each table two pages of
+        // digests, the statement that copies the rows and the commit, and
+        // for the first table the version.
+        let mut writes = 0;
+        let mut copied_at_failure = Vec::new();
+        loop {
+            start_again();
+            match open_with_copy_fault(&path, writes) {
+                Ok(storage) => {
+                    drop(storage);
+                    break;
+                }
+                Err(err) => {
+                    let what = format!("copy write {writes}");
+                    let message = err.to_string();
+                    assert!(message.contains("injected index copy failure"), "{message}");
+                    assert!(
+                        message.contains("upgrading this database stopped while copying index"),
+                        "{message}"
+                    );
+                    copied_at_failure.push(check_whole(&what));
+                    check_finished(&what);
+                    writes += 1;
+                    assert!(writes < 100, "the open never got through");
+                }
+            }
+        }
+        assert_eq!(
+            copied_at_failure,
+            [0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2],
+            "pages, copy, version and commit of the first table, then pages, copy and \
+             commit of each of the others"
+        );
+    }
+
+    /// The write-ahead log holds a whole index table by the time its copy
+    /// commits. It is written into the database file and cut back to nothing
+    /// once the copy is done, and when the copy fails.
+    #[test]
+    fn the_log_is_cut_back_after_the_index_copy_and_after_one_that_fails() {
+        use crate::storage_backend::schema::BEFORE_INDEX_TIE_ORDER;
+
+        let age = |path: &str| {
+            let conn = Connection::open(path).unwrap();
+            for index in ["byKey", "byTwoHash", "bySingle"] {
+                gsi_table_before_tie_order(&conn, index);
+            }
+            conn.execute(
+                "UPDATE _config SET value = ?1 WHERE key = 'schema_version'",
+                [BEFORE_INDEX_TIE_ORDER.to_string()],
+            )
+            .unwrap();
+        };
+        let log_bytes = |path: &str| std::fs::metadata(format!("{path}-wal")).unwrap().len();
+
+        let (_dir, path) = v9_snapshot_path();
+        write_v9_database(&path, 3_000);
+        drop(Storage::new(&path).unwrap());
+        age(&path);
+        // A second connection keeps the log from being removed as each open
+        // closes, as a server's own connection keeps it while it runs.
+        let other = Connection::open(&path).unwrap();
+        let _: i64 = other
+            .query_row("SELECT COUNT(*) FROM _tables", [], |r| r.get(0))
+            .unwrap();
+
+        // The second table's copy fails at its commit, with its rows written
+        // to the log.
+        assert!(open_with_copy_fault(&path, 9).is_err());
+        assert_eq!(log_bytes(&path), 0, "after a copy that failed");
+
+        let storage = Storage::new(&path).unwrap();
+        assert_eq!(log_bytes(&path), 0, "after the copy");
+        // The cache is back to what the connection opened with.
+        let fresh: i64 = Connection::open_in_memory()
+            .unwrap()
+            .query_row("PRAGMA cache_size", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(storage.page_cache_size().unwrap(), fresh);
+        drop(storage);
+        drop(other);
     }
 
     #[test]
@@ -5238,6 +5495,16 @@ mod tests {
             .unwrap()
         };
         assert_eq!(sort_keys, vec![composite("2"), composite("1")]);
+        // Every row of every index holds its tie digest. The snapshot's index
+        // tables had no column for one, so a restore that left the last step
+        // out would fail here on the column itself.
+        for (index, count) in [("byKey", 2), ("byTwoHash", 3), ("bySingle", 3)] {
+            let digests = gsi_digests(storage.conn(), index);
+            assert_eq!(digests.len(), count, "{index}");
+            for (table_pk, tie_hash) in digests {
+                assert_eq!(tie_hash, legacy_digest(&table_pk), "{index} {table_pk}");
+            }
+        }
     }
 
     /// A table of this database's own, so a restore that should have left the

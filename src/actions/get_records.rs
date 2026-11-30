@@ -198,11 +198,16 @@ pub async fn execute<S: StorageBackend>(
         });
     }
 
-    // A disabled stream's shard is closed, and a read that reaches its end
-    // returns no NextShardIterator, which is how a reader knows it has
-    // everything. An open shard always returns one, with an empty page too
-    // (eu-west-2, 29 November 2026). A page short of its limit has reached
-    // the end; a full one may not have, and the page after it says so.
+    // A disabled stream's shard is closed, and a read of it ends: a page
+    // comes back with no NextShardIterator, which is how a reader knows it
+    // has everything. An open shard always returns one, with an empty page
+    // too (both eu-west-2, 29 November 2026).
+    //
+    // Which page of a closed shard is the last was not captured, and is
+    // Dynoxide's choice: the first one short of its limit. A full page may
+    // not have reached the end, so it has an iterator, and the page after
+    // it says so. An iterator handed out while the shard was open ends the
+    // same way, which was not captured either.
     let next_shard_iterator = if closed && records.len() < limit.max(1) {
         None
     } else {

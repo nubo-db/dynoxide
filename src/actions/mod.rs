@@ -479,9 +479,10 @@ pub(crate) fn build_table_description(
     };
 
     // A table keeps its latest stream's ARN once that stream is disabled,
-    // though it no longer reports a StreamSpecification (eu-west-2,
-    // 29 November 2026). The label was not captured there, and stays with
-    // the ARN it is part of.
+    // though it no longer reports a StreamSpecification (DescribeTable,
+    // eu-west-2, 29 November 2026). The label was not captured there, and
+    // stays with the ARN it is part of. Nor was the description UpdateTable
+    // answers the disabling request with, which is this same one.
     let latest_stream_arn = meta
         .stream_label
         .as_ref()

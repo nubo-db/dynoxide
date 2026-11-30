@@ -66,8 +66,10 @@ pub async fn execute<S: StorageBackend>(
     }
 
     // Every stream of every table, a table's disabled streams beside the one
-    // it has enabled (eu-west-2, 29 November 2026, for one table's two), in
-    // table order and, within a table, oldest first.
+    // it has enabled. DynamoDB listed a table's disabled stream with the one
+    // enabled after it (eu-west-2, 29 November 2026). That a disabled stream
+    // is listed when it is the only one its table has, and the order, were
+    // not captured: tables in name order and, within a table, oldest first.
     let tables = match request.table_name {
         Some(ref table_name) => vec![table_name.clone()],
         None => storage.tables_with_streams().await?,

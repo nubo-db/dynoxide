@@ -731,13 +731,13 @@ The crate moves to `dynoxide-rs` 5.0.0: see Breaking (Rust API).
     refused with `Invalid AWS region`, though, because the ARN doesn't name
     `dynoxide`; the ARNs Dynoxide gave it work.
   - **An ARN passed to a stream or tag operation isn't held to a region.**
-    DescribeStream and GetShardIterator read the table name from the ARN and
-    nothing else, and the tag operations check the ARN's shape and table name
-    without comparing its region or account, all as they did before. An ARN
-    from an earlier release or from a client in another region still
-    resolves. DescribeStream echoes `StreamArn` as it was sent, so an ARN
-    passed with another region comes back with that region. ListStreams
-    matches `ExclusiveStartStreamArn` on its table and stream label.
+    DescribeStream and GetShardIterator read the table name and stream label
+    from the ARN, and the tag operations check the ARN's shape and read the
+    same two, none of them comparing its region or account. An ARN from an
+    earlier release or from a client in another region still resolves.
+    DescribeStream echoes `StreamArn` as it was sent, so an ARN passed with
+    another region comes back with that region. ListStreams matches
+    `ExclusiveStartStreamArn` on its table and stream label.
 - **CreateTable refuses a stream enabled with no view type.** A
   `StreamSpecification` of `StreamEnabled: true` and no `StreamViewType`
   created the table with `NEW_AND_OLD_IMAGES`. It is now a
@@ -756,6 +756,81 @@ The crate moves to `dynoxide-rs` 5.0.0: see Breaking (Rust API).
   It is now a `ValidationException`, `One or more parameter values were
   invalid: Limit cannot be greater than the maximum allowed size: 100`, as on
   DynamoDB (eu-west-2, 2026-11-29).
+- **A disabled stream stays, and enabling a stream again makes a second
+  one.** UpdateTable with `StreamEnabled: false` made the stream vanish:
+  DescribeStream and GetShardIterator answered `ResourceNotFoundException`,
+  ListStreams stopped listing it and DescribeTable lost `LatestStreamArn`.
+  Enabling a stream again gave the table a new ARN, and the stream under it
+  returned every record the earlier one held. Now, as on DynamoDB (eu-west-2,
+  2026-11-29):
+  - DescribeStream reports the disabled stream as `DISABLED`, with the view
+    type and the shard it had, and the shard has an `EndingSequenceNumber`.
+  - DescribeTable keeps the stream's ARN as `LatestStreamArn` and has no
+    `StreamSpecification`.
+  - The stream's records can still be read, and the read ends: a page comes
+    back with no `NextShardIterator`. A read past the end of an open shard
+    still returns one with its empty page.
+  - Enabling a stream again makes a new stream with a new ARN. The first
+    stays `DISABLED` with its own view type, and ListStreams lists both.
+
+  The rest wasn't captured and follows from the above:
+  - Each stream returns the records written while it was enabled and no
+    others, so a new stream starts empty, and each has a shard of its own.
+  - A closed shard ends at its last record's sequence number, where
+    DynamoDB's end was at or after it. The page with no `NextShardIterator`
+    is the first one short of its `Limit`, so a full page is followed by an
+    empty last one. A read from `LATEST` on a closed shard ends at once, and
+    an iterator handed out before the stream was disabled ends as one handed
+    out after does.
+  - ListStreams lists a disabled stream that is the only one its table has.
+    Tables come in name order and a table's streams oldest first.
+  - `LatestStreamLabel` stays with `LatestStreamArn`, and UpdateTable answers
+    the disabling request with the description DescribeTable then gives.
+  - Deleting a table deletes its streams, and a table created again under
+    the name gets a stream that starts empty. Two cases still return an
+    earlier table's records (#363): an iterator handed out before the table
+    was deleted and used once it exists again, and a stream in a database
+    file where an earlier release deleted the table and created it again.
+
+  A database file from an earlier release needs no migration. An open adds
+  one table to it, `_dynoxide::streams`, and an earlier release can still
+  open the file afterwards. A stream that release disabled, which it answered
+  as missing, is now listed and described as `DISABLED`, can be read, and
+  shows as its table's `LatestStreamArn`. Dynoxide keeps a disabled stream
+  for as long as its table exists, where DynamoDB documents that a stream's
+  records go after 24 hours.
+
+  The MCP tools follow. `describe_table`'s `stream_enabled` says whether a
+  stream is enabled now, `list_streams` takes `exclusive_start_stream_arn`
+  and `describe_stream` takes `exclusive_start_shard_id`. In the Rust API,
+  `storage::TableStream` and `Storage::table_streams`,
+  `Storage::tables_with_streams`, `Storage::set_stream_tags`,
+  `Storage::remove_stream_tags` and `Storage::delete_table_streams` are new.
+- **An open shard has a start and no end.** DescribeStream gave a shard no
+  `SequenceNumberRange` members until its first record, and from then on its
+  first and last records' numbers. A shard now has a `StartingSequenceNumber`
+  from the moment its stream is enabled, below its first record's number, and
+  no `EndingSequenceNumber` until the stream is disabled, as on DynamoDB
+  (eu-west-2, 2026-11-29).
+- **A stream ARN names one stream of its table.** DescribeStream and
+  GetShardIterator read only the table name from a stream ARN, so any label
+  reached the table's stream. A table can now have several streams, so the
+  label is read too, and an ARN whose label none of them has gets the two
+  missing-stream answers under Fixed below. That wasn't captured for these
+  two operations. It was for the tag operations, in the next entry.
+- **A stream has tags of its own.** TagResource, UntagResource and
+  ListTagsOfResource given a stream's ARN worked on its table's tags. They
+  now work on the stream's own, and neither shows in the other's list, as on
+  DynamoDB (eu-west-2, 2026-11-29). TagResource and ListTagsOfResource given
+  a stream ARN whose label none of the table's streams has now answer
+  `ResourceNotFoundException`, `Requested resource not found: ResourceArn:
+  <arn> not found`, as captured there. Tags already put on a table through
+  its stream's ARN stay on the table. Not captured:
+  - UntagResource refuses such an ARN too, with `Requested resource not
+    found`, its answer for a table that doesn't exist.
+  - A stream's tags are merged and limited to 50 as a table's are.
+  - A disabled stream keeps its tags and can still be tagged, and a stream
+    enabled after it starts with none.
 
 - **A Query or Scan of a global secondary index refuses a projection naming
   an attribute the index doesn't hold.** A `ProjectionExpression` or
@@ -1611,6 +1686,14 @@ The next crate release is `dynoxide-rs` 5.0.0.
 - `actions::describe_stream::StreamDescription` has a new public field,
   `key_schema`. Code that builds one with a struct literal needs to set it or
   add `..Default::default()`.
+- `Storage::enable_stream` and `Storage::disable_stream` keep the table's
+  earlier streams. `enable_stream` given a new label closes a stream the
+  table already has enabled and starts another. Given the label of the
+  table's latest stream it opens that stream again, and it returns an error
+  for a label one of the earlier streams has.
+- `TableDescription::latest_stream_arn` and `latest_stream_label` are set on
+  a table whose stream is disabled. Read `stream_specification` to tell
+  whether a stream is enabled.
 
 ## [1.8.2] - 2026-12-03
 

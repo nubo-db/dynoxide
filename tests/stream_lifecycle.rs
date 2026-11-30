@@ -370,7 +370,8 @@ async fn a_disabled_stream_is_still_described_listed_and_read(route: Route) {
     assert_eq!(numbers.len(), 3);
 
     // The table stops reporting a stream specification and keeps the ARN of
-    // the stream it had, in UpdateTable's answer and DescribeTable's.
+    // the stream it had. That was captured on DescribeTable. UpdateTable's
+    // answer to the disabling request was not, and is the same description.
     let updated = route.set_stream("Life", None).await;
     let described = route.describe_table("Life").await;
     for description in [&updated, &described] {
@@ -387,7 +388,8 @@ async fn a_disabled_stream_is_still_described_listed_and_read(route: Route) {
     }
 
     // The stream is DISABLED, with the view type, label and shard it had,
-    // and the shard is closed: it has an end, at the last record it took.
+    // and the shard is closed: it has an end. DynamoDB's was at or after the
+    // last record's number, and Dynoxide's is that number exactly.
     let disabled = route.describe_stream(&arn).await;
     assert_eq!(disabled["StreamStatus"], "DISABLED");
     assert_eq!(disabled["StreamViewType"], "NEW_AND_OLD_IMAGES");
@@ -408,7 +410,8 @@ async fn a_disabled_stream_is_still_described_listed_and_read(route: Route) {
         })
     );
 
-    // ListStreams still lists it.
+    // ListStreams still lists it. DynamoDB's list was captured once a
+    // second stream was enabled, not while the disabled one was the only one.
     assert_eq!(route.stream_arns("Life").await, std::slice::from_ref(&arn));
 
     // Its records are still read, in order and under the numbers they had,
@@ -422,8 +425,8 @@ async fn a_disabled_stream_is_still_described_listed_and_read(route: Route) {
         "NEW_AND_OLD_IMAGES"
     );
 
-    // A read from after its last record, and one from LATEST, return nothing
-    // and no iterator.
+    // A read from after its last record returns nothing and no iterator.
+    // One from LATEST was not captured, and does the same.
     for iterator in [
         route
             .iterator(&arn, "AFTER_SEQUENCE_NUMBER", Some(&numbers[2]))
@@ -446,6 +449,10 @@ on_both_routes!(
     a_disabled_stream_is_still_described_listed_and_read
 );
 
+/// DynamoDB's read of a closed shard ends with a page that has no
+/// NextShardIterator. Which page that is was not captured: here it is the
+/// first page short of its limit. Nor was an iterator handed out before the
+/// stream was disabled, which ends the same way.
 async fn a_closed_shard_ends_on_the_page_that_reaches_its_end(route: Route) {
     let arn = latest_stream_arn(&route.create("Paged", Some("KEYS_ONLY")).await);
     for pk in ["a", "b", "c"] {

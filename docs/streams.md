@@ -50,12 +50,13 @@ Data isn't split by region, so a client signing for another region reads the
 same stream and sees its own region in the ARN. A record stores no region, so
 its `awsRegion` is the region of the request that reads it.
 
-DescribeStream and GetShardIterator read the table name from a stream ARN and
-nothing else, so one carrying a different region still works, including the
-`arn:aws:dynamodb:dynoxide:...` ARNs that releases before 1.9.0 returned to
-every caller. DescribeStream echoes the ARN as it was sent. ListStreams matches
-`ExclusiveStartStreamArn` on its table and stream label. The Rust API, the MCP
-tools and the wasm build sign nothing, and still use the region `dynoxide`.
+DescribeStream and GetShardIterator read the table name and the stream label
+from a stream ARN, and not its region or account. One carrying a different
+region still works, including the `arn:aws:dynamodb:dynoxide:...` ARNs that
+releases before 1.9.0 returned to every caller. DescribeStream echoes the ARN as
+it was sent. ListStreams matches `ExclusiveStartStreamArn` on its table and
+stream label. The Rust API, the MCP tools and the wasm build sign nothing, and
+still use the region `dynoxide`.
 
 Each stream has one shard. Its ID has DynamoDB's shape, such as
 `shardId-00000001795697354493-ebb9c0b7`, and stays the same for the life of the
@@ -63,12 +64,48 @@ stream. Releases before 1.8.1 returned `shardId-00000001-` followed by the table
 name, and GetShardIterator still accepts that form. Any other ID is refused with
 `ResourceNotFoundException`, as DynamoDB refuses it.
 
+A shard has a `StartingSequenceNumber` from the moment its stream is enabled,
+below the number of the first record written to it, and no
+`EndingSequenceNumber` while the stream is enabled.
+
+## Disabling a stream and enabling another
+
 To change a stream's view type, disable the stream and enable it again. Enabling
 a stream that is already enabled fails with `ValidationException`, as it does on
-DynamoDB, and the new stream has a new ARN and shard ID. Unlike on DynamoDB, the
-new stream also returns the records the earlier one held, and so does a stream
-on a table recreated with the same name
-([#363](https://github.com/nubo-db/dynoxide/issues/363)).
+DynamoDB.
+
+A disabled stream stays, as it does on DynamoDB:
+
+- DescribeStream reports it as `DISABLED`, with the view type and shard it had.
+  The shard is closed: it has an `EndingSequenceNumber`.
+- DescribeTable has no `StreamSpecification` and keeps the stream's ARN as
+  `LatestStreamArn`.
+- Its records can still be read. GetRecords returns no `NextShardIterator` on
+  the page that ends the shard, which is the first page with fewer records than
+  its `Limit`. A reader that stops when it gets no `NextShardIterator` has read
+  everything. An open shard always returns one, with an empty page too.
+- Enabling a stream again makes a second stream, with its own ARN, shard and
+  view type. It starts empty, and the first stream keeps the records written
+  while it was enabled. ListStreams lists both, the older first.
+
+Dynoxide keeps a disabled stream and its records for as long as the table
+exists. Deleting the table deletes its streams, and a table created again under
+the name starts with none.
+
+Two cases still return an earlier table's records
+([#363](https://github.com/nubo-db/dynoxide/issues/363)): an iterator handed out
+before a table was deleted, used once a table of that name exists again, and a
+stream in a database file where a release before 1.9.0 deleted a table and
+created it again.
+
+A database file from a release before 1.9.0 needs no migration. A stream that
+release disabled was answered as missing, and is now listed as `DISABLED`.
+
+## Tags on a stream
+
+TagResource, UntagResource and ListTagsOfResource take a stream's ARN, and work
+on tags that belong to the stream. A stream's tags and its table's are separate,
+as on DynamoDB, and a disabled stream keeps its own.
 
 ## Streams with import
 

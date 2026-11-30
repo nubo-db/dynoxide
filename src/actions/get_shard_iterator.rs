@@ -166,8 +166,8 @@ pub async fn execute<S: StorageBackend>(
 
     let position = match (requested_position, stream.ending_sequence_number) {
         (Some(position), _) => position,
-        // LATEST on a stream that has ended: its end, after which it holds
-        // nothing.
+        // LATEST on a stream that has ended, which was not captured: its
+        // end, after which it holds nothing, so the read ends at once.
         (None, Some(end)) => end,
         (None, None) => {
             // LATEST: position at the shard's last record, so only later ones

@@ -122,7 +122,10 @@ pub async fn execute<S: StorageBackend>(
                 // A shard has a StartingSequenceNumber from the moment its
                 // stream is enabled, before any record is written to it, and
                 // an EndingSequenceNumber only once the stream is disabled,
-                // which closes it (eu-west-2, 29 November 2026).
+                // which closes it (eu-west-2, 29 November 2026). DynamoDB's
+                // end was at or after its last record's number. Dynoxide's
+                // is that number exactly, or the start of a shard that took
+                // no record.
                 sequence_number_range: SequenceNumberRange {
                     starting_sequence_number: Some(streams::format_sequence_number(
                         stream.starting_sequence_number,

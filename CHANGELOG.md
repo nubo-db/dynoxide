@@ -907,6 +907,11 @@ The crate moves to `dynoxide-rs` 5.0.0: see Breaking (Rust API).
   - A request with another fault as well is still answered for that fault:
     the entries are counted last, just before the write, and in a transaction
     only when nothing else cancels it.
+  - Which refusal a request over more than one of these limits gets. An item
+    over the limit with its index entries is refused for that ahead of an
+    oversized index key, and a BatchWriteItem over a limit in more than one
+    table is answered for the table whose name sorts first, so the same
+    request gets the same answer each time.
 
   A database written by an earlier release can hold an item that is over the
   limit with its index entries. It can be read, deleted, taken out of the

@@ -461,6 +461,48 @@ fn a_batch_over_a_limit_in_two_tables_is_answered_the_same_way_each_time() {
 }
 
 #[test]
+fn an_item_over_both_limits_is_refused_for_its_index_entries() {
+    // Not captured: each limit was captured on a request over that limit
+    // alone. An item over both is refused for its size with its entries.
+    let db = make_db();
+    let said = |result: Result<(), DynoxideError>| result.unwrap_err().to_string();
+    let long_key = json!({"S": "k".repeat(1025)});
+    let index_key_refusal = "One or more parameter values were invalid: Size limit exceeded \
+                             for Index Key li Actual Size: 1025 bytes Max Size: 1024 bytes \
+                             IndexName: lsi1";
+
+    let mut sound_size = item_of_size("small", 2_000);
+    sound_size["li"] = long_key.clone();
+    let mut over_both = item_of_size("big", 390_000);
+    over_both["li"] = long_key.clone();
+
+    assert_eq!(
+        said(put(&db, WITH_LSI, sound_size.clone())),
+        index_key_refusal
+    );
+    assert_eq!(said(put(&db, WITH_LSI, over_both.clone())), PUT_REFUSAL);
+    assert_eq!(
+        said(batch_put(&db, WITH_LSI, vec![sound_size])),
+        index_key_refusal
+    );
+    assert_eq!(said(batch_put(&db, WITH_LSI, vec![over_both])), PUT_REFUSAL);
+
+    seed(&db, WITH_LSI);
+    let update = |bytes: usize| {
+        db.update_item(from(json!({
+            "TableName": WITH_LSI,
+            "Key": {"pk": {"S": "r"}, "sk": {"N": "1"}},
+            "UpdateExpression": "SET li = :k, #d = :v",
+            "ExpressionAttributeNames": {"#d": "data"},
+            "ExpressionAttributeValues": {":k": long_key.clone(), ":v": data_for(bytes)}
+        })))
+        .map(|_| ())
+    };
+    assert_eq!(said(update(2_000)), index_key_refusal);
+    assert_eq!(said(update(390_000)), UPDATE_REFUSAL);
+}
+
+#[test]
 fn a_transacted_put_over_the_limit_with_its_entry_stops_the_whole_request() {
     // Not captured. A Put over 400KB is a ValidationException for the request
     // and not a cancellation, so this is too, and the sound action beside it

@@ -627,22 +627,22 @@ fn set_x(db: &Database, update: &str) -> Result<Value, String> {
     Ok(attributes["x"].clone())
 }
 
-/// A SET value nested `levels` deep in each way it can nest, with what it
-/// comes to for an item whose `a` is 1 and whose `l` is `[0]`, given `:v` of
-/// 1 and `:l` of `[9]`.
+/// A SET value nested `levels` deep in each way the UpdateExpression grammar
+/// lets it nest, with what it comes to for an item whose `a` is 1 and whose
+/// `l` is `[0]`, given `:v` of 1 and `:l` of `[9]`.
+///
+/// Three ways of nesting are refused before any depth is counted, each as
+/// DynamoDB refuses it (captured eu-west-2, 2026-11-29): parentheses holding
+/// nothing but another pair, a sum in parentheses with more added to it, and
+/// a `list_append` as the first operand of another.
 fn set_values_nested(levels: usize) -> Vec<(&'static str, String, Value)> {
-    let nines: Vec<Value> = std::iter::once(json!({"N": "0"}))
-        .chain(std::iter::repeat_n(json!({"N": "9"}), levels))
+    let nines: Vec<Value> = std::iter::repeat_n(json!({"N": "9"}), levels)
+        .chain(std::iter::once(json!({"N": "0"})))
         .collect();
     vec![
         (
-            "parentheses",
-            format!("SET x = {}:v{}", "(".repeat(levels), ")".repeat(levels)),
-            json!({"N": "1"}),
-        ),
-        (
-            "a sum nested on the left",
-            format!("SET x = {}a{}", "(".repeat(levels), " + :v)".repeat(levels)),
+            "parentheses around a sum",
+            format!("SET x = {}:v{}", "(a + ".repeat(levels), ")".repeat(levels)),
             json!({"N": (levels + 1).to_string()}),
         ),
         (
@@ -651,11 +651,11 @@ fn set_values_nested(levels: usize) -> Vec<(&'static str, String, Value)> {
             json!({"N": (levels + 1).to_string()}),
         ),
         (
-            "list_append in its first operand",
+            "list_append in its second operand",
             format!(
                 "SET x = {}l{}",
-                "list_append(".repeat(levels),
-                ", :l)".repeat(levels)
+                "list_append(:l, ".repeat(levels),
+                ")".repeat(levels)
             ),
             json!({"L": nines}),
         ),
@@ -684,9 +684,47 @@ fn a_set_value_nests_300_levels_and_no_further() {
             assert!(message.ends_with(NESTED_TOO_DEEPLY), "{shape}: {message}");
         }
         // As deep as 4,096 bytes of parentheses go.
-        let update = format!("SET x = {}:v{}", "(".repeat(2040), ")".repeat(2040));
+        let update = format!("SET x = {}:v{}", "(a + ".repeat(681), ")".repeat(681));
+        assert_eq!(update.len(), 4096);
         let message = set_x(&db, &update).unwrap_err();
         assert!(message.ends_with(NESTED_TOO_DEEPLY), "{message}");
+    });
+}
+
+/// The three ways of nesting the grammar refuses are refused at any depth, in
+/// their own words, the nesting limit's included.
+#[test]
+fn a_set_value_the_grammar_refuses_is_refused_at_any_depth() {
+    on_a_small_stack(|| {
+        let db = db();
+        for levels in [2, MAX_SET_NESTING, MAX_SET_NESTING + 1] {
+            let cases = [
+                (
+                    format!("SET x = {}:v{}", "(".repeat(levels), ")".repeat(levels)),
+                    "Invalid UpdateExpression: The expression has redundant parentheses;",
+                ),
+                (
+                    format!("SET x = {}a{}", "(".repeat(levels), " + :v)".repeat(levels)),
+                    "Invalid UpdateExpression: Syntax error; token: \"+\"",
+                ),
+                (
+                    format!(
+                        "SET x = {}l{}",
+                        "list_append(".repeat(levels),
+                        ", :l)".repeat(levels)
+                    ),
+                    "Invalid UpdateExpression: The function is not allowed to be used this way \
+                     in an expression; function: list_append",
+                ),
+            ];
+            for (update, refusal) in cases {
+                if update.len() > 4096 {
+                    continue;
+                }
+                let message = set_x(&db, &update).unwrap_err();
+                assert!(message.contains(refusal), "{levels}: {message}");
+            }
+        }
     });
 }
 
@@ -696,8 +734,8 @@ fn a_set_value_nests_300_levels_and_no_further() {
 fn function_calls_nested_as_deep_as_the_text_allows_run() {
     on_a_small_stack(|| {
         let db = db();
-        // `list_append(` and `, :l)` are 17 bytes a level.
-        let (_, update, expected) = set_values_nested(240).remove(3);
+        // `list_append(:l, ` and `)` are 17 bytes a level.
+        let (_, update, expected) = set_values_nested(240).remove(2);
         assert!(update.len() <= 4096 && update.len() > 4096 - 17);
         assert_eq!(set_x(&db, &update), Ok(expected));
 
@@ -768,7 +806,7 @@ fn a_transaction_update_holds_a_set_value_to_the_same_nesting() {
     on_a_small_stack(|| {
         let db = db();
         let run = |levels: usize| {
-            let update = format!("SET x = {}:v{}", "(".repeat(levels), ")".repeat(levels));
+            let update = format!("SET x = {}:v{}", "(a + ".repeat(levels), ")".repeat(levels));
             let body = json!({"TransactItems": [{"Update": {
                 "TableName": "Tbl",
                 "Key": {"pk": {"S": "p"}},

@@ -1762,6 +1762,83 @@ mod physical_name_tests {
         }
     }
 
+    /// The column names of `_tables`.
+    fn tables_columns(path: &str) -> Vec<String> {
+        Connection::open(path)
+            .unwrap()
+            .prepare("SELECT name FROM pragma_table_info('_tables')")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    }
+
+    /// Step 13 failing while it rebuilds an index leaves the file as schema
+    /// version 12 left it: no new columns, the shared table still there, every
+    /// row as it was. The handle it failed on reads metadata as before, and
+    /// the next open finishes the step.
+    #[test]
+    fn step_13_failing_part_way_leaves_the_file_at_12() {
+        let (_dir, path) = temp_path();
+        // Two GSIs whose names differ only in case, sharing one table before
+        // 1.9.0, so step 13 rebuilds both into tables of their own.
+        let mut users = gsi_table("Users", "byG");
+        users.request["GlobalSecondaryIndexes"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({
+                "IndexName": "BYG",
+                "KeySchema": [{"AttributeName": "g", "KeyType": "HASH"}],
+                "Projection": {"ProjectionType": "KEYS_ONLY"}
+            }));
+        write_pre_19_file(&path, 12, &[users, plain_table("Orders", 2)]);
+        let shared = pre_19_index_name("Users", IndexKind::Gsi, "byG");
+        let rows = contents(&path);
+        let columns = tables_columns(&path);
+        assert!(!columns.iter().any(|c| c == "physical_name"));
+
+        let storage = Storage::unmigrated(&path).unwrap();
+        storage.fail_gsi_insert_after(0);
+        let plan = schema::open_migrations(Some(12));
+        let error = pollster::block_on(super::run_open_migrations(&storage, plan)).unwrap_err();
+        assert!(error.to_string().contains("injected"), "{error}");
+
+        // The handle the step failed on still reads `_tables` as it is.
+        let meta = storage.get_table_metadata("Users").unwrap().unwrap();
+        assert_eq!(meta.physical_name, None);
+        assert_eq!(meta.index_tables, None);
+        drop(storage);
+
+        assert_eq!(recorded(&path).as_deref(), Some("12"));
+        assert_eq!(tables_columns(&path), columns);
+        assert_eq!(contents(&path), rows);
+        assert!(sqlite_tables(&path).contains(&shared));
+
+        let db = Database::new(&path).unwrap();
+        for index in ["byG", "BYG"] {
+            let items = db
+                .query(
+                    serde_json::from_value(json!({
+                        "TableName": "Users",
+                        "IndexName": index,
+                        "KeyConditionExpression": "g = :g",
+                        "ExpressionAttributeValues": {":g": {"S": "g0"}}
+                    }))
+                    .unwrap(),
+                )
+                .unwrap()
+                .items
+                .unwrap();
+            assert_eq!(items.len(), 3, "{index}");
+        }
+        drop(db);
+        assert_eq!(recorded(&path), current());
+        assert!(!sqlite_tables(&path).contains(&shared));
+        assert_eq!(index_tables(&path, "Users").len(), 2);
+        assert_eq!(assert_physical_names_hold(&path), 4);
+    }
+
     fn rows_of(
         rows: &[(String, Vec<Vec<rusqlite::types::Value>>)],
         table: &str,

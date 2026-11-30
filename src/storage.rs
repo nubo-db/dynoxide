@@ -1643,6 +1643,12 @@ impl Storage {
         // names tables no longer there.
         self.forget_metadata();
         self.conn.execute_batch(sql_builders::ROLLBACK)?;
+        // The physical name columns may have been added inside the
+        // transaction and seen by a read there, so ask again whether they are
+        // there now it is undone.
+        if self.physical_name_columns.get() {
+            self.reload_metadata_columns()?;
+        }
         Ok(())
     }
 

@@ -1083,3 +1083,41 @@ fn an_insert_that_is_not_well_formed_is_refused_for_that_ahead_of_an_oversized_i
         assert_eq!(stored(&db, pk), None, "{pk}");
     }
 }
+
+/// Not captured: a write whose condition breaks an operand rule, comparing an
+/// operand with itself, and which would set an index key value over the
+/// limit. The condition holds for the absent item, so nothing else stops the
+/// write. The operand rule refused it before the size limit was enforced, so
+/// it is the one reported, by PutItem, UpdateItem and both in a transaction.
+/// Nothing is written.
+#[test]
+fn a_conditions_operand_rule_is_reported_ahead_of_an_oversized_index_key() {
+    let db = make_db();
+    let condition = "attribute_not_exists(gpk) OR gpk = gpk";
+    let detail = "Invalid ConditionExpression: The first operand must be distinct from the \
+                  remaining operands for this operator or function; operator: =, first \
+                  operand: [gpk]";
+    let put = json!({
+        "TableName": TABLE, "Item": item("op", 2049), "ConditionExpression": condition
+    });
+    let update = json!({
+        "TableName": TABLE, "Key": key("op"),
+        "UpdateExpression": "SET gpk = :g", "ConditionExpression": condition,
+        "ExpressionAttributeValues": {":g": {"S": "g".repeat(2049)}}
+    });
+    let transact = |action: &str, body: &Value| {
+        answer(db.transact_write_items(from(json!({"TransactItems": [{action: body}]}))))
+    };
+    let answers = [
+        ("PutItem", answer(db.put_item(from(put.clone())))),
+        ("UpdateItem", answer(db.update_item(from(update.clone())))),
+        ("a transaction's Put", transact("Put", &put)),
+        ("a transaction's Update", transact("Update", &update)),
+    ];
+    for (route, said) in &answers {
+        assert!(said.starts_with("ValidationException("), "{route}: {said}");
+        assert!(said.contains(detail), "{route}: {said}");
+    }
+    assert_eq!(answers.len(), 4);
+    assert_eq!(stored(&db, "op"), None);
+}

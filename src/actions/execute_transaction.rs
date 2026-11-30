@@ -832,6 +832,7 @@ async fn execute_within_transaction<S: StorageBackend>(
                     capacity_mode,
                     resolved,
                     old_on_failure,
+                    None,
                 )
                 .await
             }
@@ -883,6 +884,19 @@ async fn execute_within_transaction<S: StorageBackend>(
 
     if failed {
         return Err(cancelled(cancellation_reasons));
+    }
+    // A refusal of a statement that used to run refuses the request once
+    // every statement has got as far as it used to. It is reported against
+    // its statement, as a refusal made while reading one is, and what the
+    // transaction wrote is rolled back.
+    if let Some((index, message)) = parsed
+        .iter()
+        .enumerate()
+        .find_map(|(index, (stmt, _))| Some((index, partiql::executor::held_refusal(stmt)?)))
+    {
+        return Err(DynoxideError::ValidationException(format!(
+            "Validation failed in TransactStatements[{index}]: {message}"
+        )));
     }
     Ok((responses, charges))
 }

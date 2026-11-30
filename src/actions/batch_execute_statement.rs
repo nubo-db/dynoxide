@@ -361,19 +361,27 @@ pub async fn execute<S: StorageBackend>(
 
     // Two statements against one item are rejected up front, reads included. A
     // statement whose key cannot be read off the request has no target and is
-    // left to fail on its own terms below. Neither does a SELECT refused for
-    // overlapping key conditions count as naming an item: it fails alone, and
-    // a sibling naming the same key runs (run on DynamoDB in eu-west-2,
-    // 2026-11-29).
+    // left to fail on its own terms below. A SELECT refused for overlapping
+    // key conditions is not a duplicate of a statement that runs: it fails
+    // alone, and a sibling naming the same key runs (run on DynamoDB in
+    // eu-west-2, 2026-11-29, for one such SELECT beside a plain one). Two
+    // refused SELECTs naming one key were not run, and are still duplicates
+    // of each other, as they always were.
     let mut seen_targets = HashSet::new();
+    let mut seen_refused = HashSet::new();
     let named = prepared
         .iter()
         .zip(&own_refusals)
         .zip(&overlaps)
-        .filter(|((_, refusal), overlap)| refusal.is_none() && overlap.is_none())
-        .filter_map(|((p, _), _)| p.target.as_ref());
-    for target in named {
-        if !seen_targets.insert(target) {
+        .filter(|((_, refusal), _)| refusal.is_none())
+        .filter_map(|((p, _), overlap)| Some((p.target.as_ref()?, overlap.is_some())));
+    for (target, refused) in named {
+        let seen = if refused {
+            &mut seen_refused
+        } else {
+            &mut seen_targets
+        };
+        if !seen.insert(target) {
             return Err(DynoxideError::ValidationException(
                 "Provided list of item keys contains duplicates".to_string(),
             ));
@@ -479,6 +487,7 @@ pub async fn execute<S: StorageBackend>(
                     });
                     continue;
                 }
+                let mut item_fault = None;
                 let run = partiql::executor::execute_written_page(
                     storage,
                     &stmt_req.statement,
@@ -490,7 +499,19 @@ pub async fn execute<S: StorageBackend>(
                     request.return_consumed_capacity.as_deref(),
                     table.as_deref().and_then(|t| tables.get(t)),
                     stmt_req.return_values_on_condition_check_failure.as_deref() == Some("ALL_OLD"),
+                    Some(&mut item_fault),
                 );
+                // A refusal of a statement that used to run fails its slot
+                // once the statement has got as far as it used to, and what
+                // an INSERT wrote goes with its transaction.
+                let held = partiql::executor::held_refusal(&stmt);
+                let run = async {
+                    let page = run.await?;
+                    match held {
+                        Some(message) => Err(DynoxideError::ValidationException(message)),
+                        None => Ok(page),
+                    }
+                };
                 // One transaction per statement, not per batch: a batch is not
                 // atomic across its statements, so each one commits or rolls
                 // back on its own, base write and index fan-out together.
@@ -578,17 +599,20 @@ pub async fn execute<S: StorageBackend>(
                         // alike (captured eu-west-2 and us-east-1, 2026-10-10),
                         // and with the refusal of an UPDATE of a key attribute
                         // (captured eu-west-2 and us-east-1, 10 October 2026).
-                        // So is an UPDATE that fails on the value it finds
-                        // stored: an operand of the wrong type (`SET s = s + 1`
-                        // on a string) and a path through a value that is not
-                        // a document (`SET m.x.y = 1` on a number), both run on
-                        // DynamoDB in eu-west-2, 2026-11-29.
-                        let failed_on_stored_value = code == "ValidationError"
-                            && (message == crate::expressions::OPERAND_TYPE
-                                || message == crate::expressions::INVALID_UPDATE_PATH);
+                        // So is an UPDATE that read its item and was refused
+                        // for what the item holds. Two statements were run on
+                        // DynamoDB, in eu-west-2 on 2026-11-29, one of each
+                        // kind: a sum with a stored string (`SET s = s + 1`)
+                        // and a SET path through a stored number (`SET m.x.y
+                        // = 1`). The rest of each kind is taken to follow and
+                        // was not run: a `list_append`, `set_add` or
+                        // `set_delete` on a stored value of the wrong type; a
+                        // path whose parent the item lacks, an index into a
+                        // value that is not a list, and a REMOVE path; and
+                        // any of them with a RETURNING clause.
                         let echoes_table = code != "ValidationError"
                             || refused_before_reading
-                            || failed_on_stored_value;
+                            || item_fault.is_some();
                         BatchStatementResponse {
                             error: Some(BatchStatementError {
                                 code,

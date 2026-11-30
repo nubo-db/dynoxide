@@ -7,7 +7,8 @@
 //!   type or a path through a value that is not a document, names its table in
 //!   the slot beside the error.
 //!
-//! Run on DynamoDB in eu-west-2, 2026-11-29.
+//! Run on DynamoDB in eu-west-2, 2026-11-29. Each test says whether its batch
+//! was run there as written, or extends one that was and was not run itself.
 
 use dynoxide::Database;
 use dynoxide::actions::batch_execute_statement::BatchExecuteStatementRequest;
@@ -96,6 +97,11 @@ fn things() -> Database {
         json!({"pk": {"S": "doc"}, "m": {"M": {"x": {"N": "1"}}}}),
     );
     put(&db, "Things", json!({"pk": {"S": "ctr"}, "n": {"N": "0"}}));
+    put(
+        &db,
+        "Things",
+        json!({"pk": {"S": "set"}, "ss": {"SS": ["a"]}}),
+    );
     db
 }
 
@@ -105,6 +111,7 @@ fn thing(db: &Database, pk: &str) -> Value {
     serde_json::to_value(db.get_item(request).unwrap().item.unwrap()).unwrap()
 }
 
+/// Run as written: the overlapping SELECT first, the plain one second.
 #[test]
 fn a_select_refused_for_overlapping_keys_fails_alone_beside_a_sibling_on_the_same_key() {
     let db = pairs();
@@ -128,6 +135,50 @@ fn a_select_refused_for_overlapping_keys_fails_alone_beside_a_sibling_on_the_sam
     );
 }
 
+/// Not run on DynamoDB: the same two members the other way round. The
+/// refused SELECT is taken to fail alone wherever it stands.
+#[test]
+fn a_select_refused_for_overlapping_keys_fails_alone_after_its_sibling_too() {
+    let db = pairs();
+    let slots = batch(
+        &db,
+        json!([
+            {"Statement": r#"SELECT * FROM "Pairs" WHERE pk = 'p' AND sk = '2'"#},
+            {"Statement": r#"SELECT * FROM "Pairs" WHERE pk = 'p' AND hue = 'red' OR pk = 'p' AND sk = '2'"#}
+        ]),
+    )
+    .unwrap();
+    assert_eq!(
+        slots,
+        json!([
+            {
+                "Item": {"pk": {"S": "p"}, "sk": {"S": "2"}, "hue": {"S": "red"}},
+                "TableName": "Pairs"
+            },
+            {"Error": {"Code": "ValidationError", "Message": OVERLAPPING}}
+        ])
+    );
+}
+
+/// Not run on DynamoDB: two SELECTs each refused for overlapping conditions
+/// on one key. The batch that was run held one. Two are answered as they
+/// always were, as duplicates, with or without a sibling that would run.
+#[test]
+fn two_refused_selects_naming_one_key_are_still_duplicates() {
+    let db = pairs();
+    let overlapping = json!({"Statement": r#"SELECT * FROM "Pairs" WHERE pk = 'p' AND hue = 'red' OR pk = 'p' AND sk = '2'"#});
+    let plain = json!({"Statement": r#"SELECT * FROM "Pairs" WHERE pk = 'p' AND sk = '2'"#});
+    assert_eq!(
+        batch(&db, json!([overlapping.clone(), overlapping.clone()])).unwrap_err(),
+        "Provided list of item keys contains duplicates"
+    );
+    assert_eq!(
+        batch(&db, json!([overlapping.clone(), overlapping, plain])).unwrap_err(),
+        "Provided list of item keys contains duplicates"
+    );
+}
+
+/// As it always was, and not run again.
 #[test]
 fn two_selects_of_one_item_are_still_duplicates() {
     let db = pairs();
@@ -138,6 +189,8 @@ fn two_selects_of_one_item_are_still_duplicates() {
     );
 }
 
+/// Run as written: `SET s = s + 1` on a stored string, and `SET m.x.y = 1`
+/// through a stored number, each beside the counter.
 #[test]
 fn an_update_that_fails_on_the_stored_value_names_its_table_beside_the_error() {
     let db = things();
@@ -201,6 +254,88 @@ fn an_update_that_fails_on_the_stored_value_names_its_table_beside_the_error() {
     assert_eq!(
         thing(&db, "ctr"),
         json!({"pk": {"S": "ctr"}, "n": {"N": "2"}})
+    );
+}
+
+/// Not run on DynamoDB: other UPDATEs that fail on the item they find. The
+/// two that were run failed for a stored value of the wrong type for the
+/// operation, and for a path the stored item can't hold. These fail for the
+/// same two reasons, and are taken to name their table as those did.
+#[test]
+fn other_updates_that_fail_on_the_stored_value_name_their_table_too() {
+    let db = things();
+    for (statement, message) in [
+        // A stored value of the wrong type for the operation.
+        (
+            r#"UPDATE "Things" SET h = list_append(n, [1]) WHERE pk = 'ctr'"#,
+            OPERAND_TYPE,
+        ),
+        (
+            r#"UPDATE "Things" SET ss = set_add(ss, <<1>>) WHERE pk = 'set'"#,
+            OPERAND_TYPE,
+        ),
+        (
+            r#"UPDATE "Things" SET h = if_not_exists(q, s) + 1 WHERE pk = 'str'"#,
+            OPERAND_TYPE,
+        ),
+        (
+            r#"UPDATE "Things" SET s = s + 1 WHERE pk = 'str' RETURNING ALL NEW *"#,
+            OPERAND_TYPE,
+        ),
+        // A path the stored item can't hold.
+        (
+            r#"UPDATE "Things" SET nope.x = 1 WHERE pk = 'ctr'"#,
+            INVALID_PATH,
+        ),
+        (
+            r#"UPDATE "Things" REMOVE nope.x WHERE pk = 'ctr'"#,
+            INVALID_PATH,
+        ),
+        (
+            r#"UPDATE "Things" SET s[0] = 1 WHERE pk = 'str'"#,
+            INVALID_PATH,
+        ),
+        (
+            r#"UPDATE "Things" REMOVE s[0] WHERE pk = 'str'"#,
+            INVALID_PATH,
+        ),
+        (
+            r#"UPDATE "Things" REMOVE n.x WHERE pk = 'ctr'"#,
+            INVALID_PATH,
+        ),
+    ] {
+        assert_eq!(
+            batch(&db, json!([{"Statement": statement}])).unwrap(),
+            json!([{
+                "Error": {"Code": "ValidationError", "Message": message},
+                "TableName": "Things"
+            }]),
+            "{statement}"
+        );
+    }
+}
+
+/// Not run on DynamoDB, and left as they were: an UPDATE that fails for
+/// another reason once it has its item names no table. That is decided by
+/// why it failed, not by what the error says.
+#[test]
+fn an_update_that_fails_for_another_reason_names_no_table() {
+    let db = things();
+    for statement in [
+        // An attribute the item doesn't have.
+        r#"UPDATE "Things" SET h = nope + 1 WHERE pk = 'ctr'"#,
+        // A result too large to store.
+        r#"UPDATE "Things" SET n = n + 99999999999999999999999999999999999999 + 99999999999999999999999999999999999999 WHERE pk = 'ctr'"#,
+        // Two paths that overlap.
+        r#"UPDATE "Things" SET h = 1, h.x = 2 WHERE pk = 'ctr'"#,
+    ] {
+        let slots = batch(&db, json!([{"Statement": statement}])).unwrap();
+        assert_eq!(slots[0]["Error"]["Code"], "ValidationError", "{statement}");
+        assert!(slots[0].get("TableName").is_none(), "{statement}: {slots}");
+    }
+    assert_eq!(
+        thing(&db, "ctr"),
+        json!({"pk": {"S": "ctr"}, "n": {"N": "0"}})
     );
 }
 

@@ -1973,6 +1973,35 @@ fn statement_refusal(error: DynoxideError) -> CheckFailure {
     }
 }
 
+/// DynamoDB's refusal of a statement that used to run, where the statement
+/// DynamoDB refused had nothing else wrong with it:
+///
+/// - an INSERT that is not well formed, for a table name in single quotes or
+///   a keyword as an attribute name;
+/// - a SELECT list naming two paths that come back under one name, `SELECT
+///   m.a.b, m.l[0].b`, which is `Duplicate identifiers in select clause: b`.
+///
+/// All run on DynamoDB in eu-west-2, 2026-11-29. Which refusal DynamoDB
+/// reports when the statement holds another fault was not run. So the
+/// statement is run as it always was, and whatever it was refused for it
+/// still is; this refusal is made in place of the answer of a statement that
+/// would have been carried out, and nothing it wrote is kept. ExecuteStatement
+/// reports it as the statement's error, a batch as its member's, and a
+/// transaction against the statement's index once no statement is cancelled.
+/// An `EXISTS(SELECT ...)` returns nothing under any name, so its list is
+/// not looked at.
+pub(crate) fn held_refusal(stmt: &Statement) -> Option<String> {
+    match stmt {
+        Statement::Insert {
+            refusal: Some(detail),
+            ..
+        } => Some(ParseError::Syntax(detail.to_string()).into_message()),
+        Statement::Select { projections, .. } => duplicate_identifier(projections)
+            .map(|name| format!("Duplicate identifiers in select clause: {name}")),
+        _ => None,
+    }
+}
+
 /// DynamoDB's refusal of an UPDATE or DELETE naming an index.
 const WRITE_ON_INDEX_REFUSAL: &str = "This operation is not supported on an index";
 
@@ -1989,6 +2018,9 @@ const WRITE_ON_INDEX_REFUSAL: &str = "This operation is not supported on an inde
 /// exists then fails carrying that item, as DynamoDB's does on all three
 /// PartiQL operations. A missing item never carries one (captured eu-west-2
 /// and us-east-1, 2026-10-10).
+///
+/// `item_fault`, when the caller passes one, is set when an UPDATE read its
+/// item and was refused for what the item holds, to the kind of refusal.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn execute_written_page<S: StorageBackend>(
     storage: &S,
@@ -2001,6 +2033,7 @@ pub(crate) async fn execute_written_page<S: StorageBackend>(
     capacity_mode: Option<&str>,
     resolved: Option<&ResolvedTable>,
     old_on_condition_failure: bool,
+    item_fault: Option<&mut Option<ItemFault>>,
 ) -> Result<StatementPage> {
     // A write takes a NextToken and runs as it would without one; only a
     // SELECT reads it (captured eu-west-2, 2026-11-11, for UPDATE, DELETE and
@@ -2069,6 +2102,7 @@ pub(crate) async fn execute_written_page<S: StorageBackend>(
             table_name,
             item,
             if_not_exists,
+            ..
         } => {
             let capacity = execute_insert(
                 storage,
@@ -2108,6 +2142,7 @@ pub(crate) async fn execute_written_page<S: StorageBackend>(
                 capacity_mode,
                 resolved,
                 old_on_condition_failure,
+                item_fault,
             )
             .await?;
             // RETURNING surfaces the requested projection of the updated item;
@@ -2207,10 +2242,30 @@ fn insert_nested_projection(result: &mut Item, path: &str, val: AttributeValue) 
     result.insert(projection_key(path), val);
 }
 
+/// The first name two of a SELECT list's paths would both come back under.
+///
+/// The statement that was run named `m.a.b` beside `m.l[0].b`: two paths
+/// through different parents ending in one name. Any two paths that come back
+/// under one name are taken to be refused the same way, and none of the
+/// others was run: an attribute named twice, a quoted and an unquoted
+/// spelling of one name, a top-level attribute beside a nested one of its
+/// name, and the like. Paths that end in a list index are not compared: what
+/// DynamoDB makes of `l[0], l[0]` is not captured, and it still returns one
+/// `l[0]`.
+fn duplicate_identifier(projections: &[String]) -> Option<String> {
+    // See `held_refusal` for when the refusal is made.
+    let mut seen = std::collections::HashSet::new();
+    projections
+        .iter()
+        .filter(|path| !path.ends_with(']'))
+        .map(|path| projection_key(path))
+        .find(|name| !seen.insert(name.clone()))
+}
+
 /// The key a projected path is returned under: its last name, with any list
 /// indexes after it. A quoted name is the name it quotes, so `"a.b"` comes
 /// back as `a.b` (captured eu-west-2 and us-east-1, 2026-10-10).
-pub(crate) fn projection_key(path: &str) -> String {
+fn projection_key(path: &str) -> String {
     if !path.contains('"') {
         // Use the leaf segment as the key
         return path.rsplit('.').next().unwrap_or(path).to_string();
@@ -4338,6 +4393,7 @@ async fn execute_update<S: StorageBackend>(
     capacity_mode: Option<&str>,
     resolved: Option<&ResolvedTable>,
     old_on_condition_failure: bool,
+    item_fault: Option<&mut Option<ItemFault>>,
 ) -> Result<(Option<Item>, WriteCapacity)> {
     // Resolved by the caller when a preparation pass already did it, which is
     // what stops a batch reading the same table's metadata and parsing the same
@@ -4432,45 +4488,60 @@ async fn execute_update<S: StorageBackend>(
     for clause in set_clauses {
         check_fixed_value(&clause.value, parameters)?;
     }
-    let mut overflow = None;
-    let mut writes = Vec::with_capacity(set_clauses.len());
-    for clause in set_clauses {
-        writes.push((
-            element_path(&clause.path),
-            &clause.path,
-            resolve_set_value(&clause.value, &before_item, parameters, &mut overflow)?,
-        ));
-    }
-    if let Some(overflow) = overflow {
-        return Err(overflow);
-    }
-    writes.sort_by(|(a, _, _), (b, _, _)| crate::expressions::update::compare_paths(a, b));
-    let mut removals = Vec::with_capacity(remove_paths.len());
-    for (elements, path, value) in writes {
-        match value {
-            Some(val) => set_nested_value(&mut item, path, val)?,
-            None => removals.push((elements, path)),
+    // From here the statement is applied to the item it read. A refusal for
+    // what the item holds is noted for the caller by its kind.
+    let mut fault = None;
+    let applied = (|| -> Result<()> {
+        let mut found = SetFindings::default();
+        let mut writes = Vec::with_capacity(set_clauses.len());
+        for clause in set_clauses {
+            let value = resolve_set_value(&clause.value, &before_item, parameters, &mut found);
+            if value.is_err() && found.mistyped {
+                fault = Some(ItemFault::Operand);
+            }
+            writes.push((element_path(&clause.path), &clause.path, value?));
         }
-    }
+        if let Some(overflow) = found.overflow {
+            return Err(overflow);
+        }
+        writes.sort_by(|(a, _, _), (b, _, _)| crate::expressions::update::compare_paths(a, b));
+        // Every refusal past this point is of a path the item can't be
+        // followed along.
+        fault = Some(ItemFault::Path);
+        let mut removals = Vec::with_capacity(remove_paths.len());
+        for (elements, path, value) in writes {
+            match value {
+                Some(val) => set_nested_value(&mut item, path, val)?,
+                None => removals.push((elements, path)),
+            }
+        }
 
-    // REMOVE goes last, highest path first, so that taking out `l[0]` does not
-    // move the element that `l[1]` names. A path the item did not have is left
-    // alone, even where a SET past the end has since put an element there; its
-    // parent must still be one the item had.
-    for path in remove_paths {
-        let elements = element_path(path);
-        if elements.is_empty()
-            || crate::expressions::resolve_path(&before_item, &elements).is_some()
-        {
-            removals.push((elements, path));
-        } else {
-            crate::expressions::check_update_parent(&before_item, &elements)
-                .map_err(DynoxideError::ValidationException)?;
+        // REMOVE goes last, highest path first, so that taking out `l[0]` does
+        // not move the element that `l[1]` names. A path the item did not have
+        // is left alone, even where a SET past the end has since put an
+        // element there; its parent must still be one the item had.
+        for path in remove_paths {
+            let elements = element_path(path);
+            if elements.is_empty()
+                || crate::expressions::resolve_path(&before_item, &elements).is_some()
+            {
+                removals.push((elements, path));
+            } else {
+                crate::expressions::check_update_parent(&before_item, &elements)
+                    .map_err(DynoxideError::ValidationException)?;
+            }
         }
-    }
-    removals.sort_by(|(a, _), (b, _)| crate::expressions::update::compare_paths(b, a));
-    for (_, path) in removals {
-        remove_nested_value(&mut item, path)?;
+        removals.sort_by(|(a, _), (b, _)| crate::expressions::update::compare_paths(b, a));
+        for (_, path) in removals {
+            remove_nested_value(&mut item, path)?;
+        }
+        Ok(())
+    })();
+    if let Err(refusal) = applied {
+        if let Some(slot) = item_fault {
+            *slot = fault;
+        }
+        return Err(refusal);
     }
 
     // Ensure keys are present
@@ -4995,7 +5066,7 @@ fn resolve_set_value(
     val: &SetValue,
     item: &Item,
     parameters: &[AttributeValue],
-    overflow: &mut Option<DynoxideError>,
+    found: &mut SetFindings,
 ) -> Result<Option<AttributeValue>> {
     if let SetValue::SetCall {
         delete,
@@ -5004,9 +5075,9 @@ fn resolve_set_value(
         refusal_at,
     } = val
     {
-        return resolve_set_call(*delete, path, members, refusal_at, item, parameters);
+        return resolve_set_call(*delete, path, members, refusal_at, item, parameters, found);
     }
-    resolve_set_operand(val, item, parameters, overflow).map(Some)
+    resolve_set_operand(val, item, parameters, found).map(Some)
 }
 
 /// `set_add` or `set_delete` against the set stored at `path`.
@@ -5024,6 +5095,7 @@ fn resolve_set_call(
     refusal_at: &str,
     item: &Item,
     parameters: &[AttributeValue],
+    found: &mut SetFindings,
 ) -> Result<Option<AttributeValue>> {
     let name = if delete { "SET_DELETE" } else { "SET_ADD" };
     let members = resolve_value(members, parameters)?;
@@ -5036,11 +5108,6 @@ fn resolve_set_call(
         )));
     }
     crate::validation::validate_parameter_value(&members)?;
-    let wrong_type = || {
-        DynoxideError::ValidationException(
-            "An operand in the update expression has an incorrect data type".to_string(),
-        )
-    };
     let result = match (resolve_nested_path(item, path), &members) {
         (None, _) => return Ok((!delete).then_some(members)),
         (Some(AttributeValue::SS(held)), AttributeValue::SS(change)) => {
@@ -5054,7 +5121,7 @@ fn resolve_set_call(
         (Some(AttributeValue::BS(held)), AttributeValue::BS(change)) => {
             AttributeValue::BS(combine_set_members(held, change, delete, Vec::clone))
         }
-        _ => return Err(wrong_type()),
+        _ => return Err(found.mistyped_operand()),
     };
     let empty = match &result {
         AttributeValue::SS(m) | AttributeValue::NS(m) => m.is_empty(),
@@ -5101,12 +5168,12 @@ fn resolve_set_operand(
     val: &SetValue,
     item: &Item,
     parameters: &[AttributeValue],
-    overflow: &mut Option<DynoxideError>,
+    found: &mut SetFindings,
 ) -> Result<AttributeValue> {
     match val {
         SetValue::SetCall { .. } => unreachable!("resolve_set_value handles a set call"),
-        SetValue::Simple(term) => term_value(term, item, parameters, overflow),
-        SetValue::Sum(terms) => arithmetic(terms, item, parameters, overflow),
+        SetValue::Simple(term) => term_value(term, item, parameters, found),
+        SetValue::Sum(terms) => arithmetic(terms, item, parameters, found),
     }
 }
 
@@ -5163,22 +5230,20 @@ fn term_value(
     term: &SetTerm,
     item: &Item,
     parameters: &[AttributeValue],
-    overflow: &mut Option<DynoxideError>,
+    found: &mut SetFindings,
 ) -> Result<AttributeValue> {
     match term {
         SetTerm::Value(value) => resolve_value(value, parameters),
-        SetTerm::Path(_) => attribute_of(term, item, |_| true),
-        SetTerm::ListAppend(first, second) => {
-            list_append(first, second, item, parameters, overflow)
-        }
+        SetTerm::Path(_) => attribute_of(term, item, |_| true, found),
+        SetTerm::ListAppend(first, second) => list_append(first, second, item, parameters, found),
         // The value is resolved even when the attribute is there, so one that
         // reads an attribute the item lacks is refused either way (captured
         // eu-west-2, 12 November 2026: `if_not_exists(n, nope)` with `n` held).
         SetTerm::IfNotExists(path, value) => {
-            let value = term_value(value, item, parameters, overflow)?;
+            let value = term_value(value, item, parameters, found)?;
             Ok(resolve_nested_path(item, path).cloned().unwrap_or(value))
         }
-        SetTerm::Sum(terms) => arithmetic(terms, item, parameters, overflow),
+        SetTerm::Sum(terms) => arithmetic(terms, item, parameters, found),
     }
 }
 
@@ -5190,17 +5255,17 @@ fn list_append(
     second: &SetTerm,
     item: &Item,
     parameters: &[AttributeValue],
-    overflow: &mut Option<DynoxideError>,
+    found: &mut SetFindings,
 ) -> Result<AttributeValue> {
     let static_first = fixed_of(first, parameters, "list_append", is_list)?;
     let static_second = fixed_of(second, parameters, "list_append", is_list)?;
     let list_a = match static_first {
         Some(list) => list,
-        None => read_of(first, item, parameters, is_list, overflow)?,
+        None => read_of(first, item, parameters, is_list, found)?,
     };
     let list_b = match static_second {
         Some(list) => list,
-        None => read_of(second, item, parameters, is_list, overflow)?,
+        None => read_of(second, item, parameters, is_list, found)?,
     };
     match (list_a, list_b) {
         (AttributeValue::L(mut la), AttributeValue::L(lb)) => {
@@ -5260,18 +5325,16 @@ fn read_of(
     item: &Item,
     parameters: &[AttributeValue],
     fits: fn(&AttributeValue) -> bool,
-    overflow: &mut Option<DynoxideError>,
+    found: &mut SetFindings,
 ) -> Result<AttributeValue> {
     let value = match term {
-        SetTerm::Path(_) => return attribute_of(term, item, fits),
-        _ => term_value(term, item, parameters, overflow)?,
+        SetTerm::Path(_) => return attribute_of(term, item, fits, found),
+        _ => term_value(term, item, parameters, found)?,
     };
     if fits(&value) {
         Ok(value)
     } else {
-        Err(DynoxideError::ValidationException(
-            crate::expressions::OPERAND_TYPE.to_string(),
-        ))
+        Err(found.mistyped_operand())
     }
 }
 
@@ -5281,6 +5344,7 @@ fn attribute_of(
     term: &SetTerm,
     item: &Item,
     fits: fn(&AttributeValue) -> bool,
+    found: &mut SetFindings,
 ) -> Result<AttributeValue> {
     let SetTerm::Path(path) = term else {
         unreachable!("only a path is read from the item here");
@@ -5290,10 +5354,40 @@ fn attribute_of(
             crate::expressions::MISSING_ATTRIBUTE.to_string(),
         )),
         Some(value) if fits(value) => Ok(value.clone()),
-        Some(_) => Err(DynoxideError::ValidationException(
-            crate::expressions::OPERAND_TYPE.to_string(),
-        )),
+        Some(_) => Err(found.mistyped_operand()),
     }
+}
+
+/// What resolving an UPDATE's SET values against its item turns up beside the
+/// values themselves.
+#[derive(Default)]
+struct SetFindings {
+    /// The first sum past what a number holds, refused once every SET has
+    /// been resolved.
+    overflow: Option<DynoxideError>,
+    /// Whether a value read from the item was refused for its type.
+    mistyped: bool,
+}
+
+impl SetFindings {
+    /// The refusal of an operand the item decides, an attribute or a call on
+    /// one, that is not of the type its operator or function takes.
+    fn mistyped_operand(&mut self) -> DynoxideError {
+        self.mistyped = true;
+        DynoxideError::ValidationException(crate::expressions::OPERAND_TYPE.to_string())
+    }
+}
+
+/// Why an UPDATE that read its item was refused for what the item holds.
+/// BatchExecuteStatement names the table on such a member (see there).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ItemFault {
+    /// A value read from the item is not of the type the operator or function
+    /// applied to it takes: `SET s = s + 1` where `s` holds a string.
+    Operand,
+    /// A SET or REMOVE path can't be followed through the item: `SET m.x.y =
+    /// 1` where `m.x` holds a number.
+    Path,
 }
 
 /// Terms added and subtracted, on numbers only. A term whose type is known
@@ -5313,7 +5407,7 @@ fn arithmetic(
     terms: &[SumTerm],
     item: &Item,
     parameters: &[AttributeValue],
-    overflow: &mut Option<DynoxideError>,
+    found: &mut SetFindings,
 ) -> Result<AttributeValue> {
     use bigdecimal::BigDecimal;
     use std::str::FromStr;
@@ -5334,7 +5428,7 @@ fn arithmetic(
     for (term, value) in terms.iter().zip(fixed) {
         let value = match value {
             Some(value) => value,
-            None => read_of(&term.term, item, parameters, is_number, overflow)?,
+            None => read_of(&term.term, item, parameters, is_number, found)?,
         };
         let AttributeValue::N(n) = value else {
             unreachable!("each operand was checked to be a number");
@@ -5344,10 +5438,10 @@ fn arithmetic(
             SetSign::Plus => total + n,
             SetSign::Minus => total - n,
         };
-        if overflow.is_none()
+        if found.overflow.is_none()
             && let Err(fault) = sum_in_range(&total)
         {
-            *overflow = Some(fault);
+            found.overflow = Some(fault);
         }
     }
     Ok(AttributeValue::N(format_bigdecimal(&total)))

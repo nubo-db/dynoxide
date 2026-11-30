@@ -258,7 +258,19 @@ pub async fn execute<S: StorageBackend>(
         // loaded one; otherwise the executor resolves the table itself, once.
         checked.table.as_ref(),
         request.return_values_on_condition_check_failure.as_deref() == Some("ALL_OLD"),
+        None,
     );
+    // A refusal of a statement that used to run is made once the statement
+    // has got as far as it used to, and what an INSERT wrote goes with the
+    // transaction below.
+    let held = partiql::executor::held_refusal(&stmt);
+    let run = async {
+        let page = run.await?;
+        match held {
+            Some(message) => Err(DynoxideError::ValidationException(message)),
+            None => Ok(page),
+        }
+    };
     // Base write, index fan-out and stream record are one atomic unit, as they
     // are on every other write path. Without it a fan-out that failed part way
     // left the base row committed and the indexes disagreeing with it. A read

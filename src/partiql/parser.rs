@@ -71,6 +71,10 @@ pub enum Statement {
         table_name: String,
         item: HashMap<String, PartiqlValue>,
         if_not_exists: bool,
+        /// What DynamoDB says is not well formed about a statement that is
+        /// otherwise read as it always was: a table name in single quotes, or
+        /// a keyword as an attribute name. See `executor::held_refusal`.
+        refusal: Option<&'static str>,
     },
     Update {
         table_name: String,
@@ -751,9 +755,15 @@ pub(crate) fn parse(input: &str) -> Result<Statement, ParseError> {
     })?;
     let fault =
         crate::partiql::executor::where_clause_refusal(&parsed.statement).or(parsed.set_refusal);
-    match fault {
-        Some(message) => Err(ParseError::Validation(message)),
-        None => Ok(parsed.statement),
+    if let Some(message) = fault {
+        return Err(ParseError::Validation(message));
+    }
+    match parsed.statement {
+        Statement::Insert {
+            refusal: Some(detail),
+            ..
+        } => Err(ParseError::Syntax(detail.to_string())),
+        statement => Ok(statement),
     }
 }
 
@@ -819,7 +829,13 @@ pub(crate) fn parse_statement(input: &str) -> Result<ParsedStatement, ParseFailu
             tokenizer.pos = 0;
             Err(refuse_non_dml(&mut tokenizer)?)
         }
-    }?;
+    };
+    // A bare word as an attribute's value ended the reading where it stood.
+    // DynamoDB refuses it in words of its own, with no syntax envelope.
+    if let Some(message) = tokenizer.bare_word.take() {
+        return Err(ParseFailure::Literal(message));
+    }
+    let statement = statement?;
 
     // Every token has to belong to the statement. Without this check a token
     // left over after the WHERE expression was dropped, so `WHERE pk = 1 foo`
@@ -2097,13 +2113,6 @@ fn parse_order_by(t: &mut Tokenizer) -> Result<Vec<OrderByTerm>, String> {
 fn parse_select(t: &mut Tokenizer) -> Result<Statement, ParseError> {
     // Parse projections
     let projections = parse_projections(t)?;
-    // Two paths that would come back under one name are refused once the
-    // statement has parsed: `m.a.b` beside `m.l[0].b` is `Duplicate
-    // identifiers in select clause: b` (run on DynamoDB in eu-west-2,
-    // 2026-11-29).
-    if let Some(name) = duplicate_identifier(&projections) {
-        t.note_term(format!("Duplicate identifiers in select clause: {name}"));
-    }
 
     // A select list with nothing after it (run on DynamoDB in eu-west-2,
     // 2026-11-29).
@@ -2157,18 +2166,6 @@ fn parse_select(t: &mut Tokenizer) -> Result<Statement, ParseError> {
         where_clause,
         order_by,
     })
-}
-
-/// The first name two of a SELECT list's paths would both come back under.
-/// Only paths that end in a name are compared; what DynamoDB makes of two
-/// that end in the same list index is not captured.
-fn duplicate_identifier(projections: &[String]) -> Option<String> {
-    let mut seen = std::collections::HashSet::new();
-    projections
-        .iter()
-        .filter(|path| !path.ends_with(']'))
-        .map(|path| crate::partiql::executor::projection_key(path))
-        .find(|name| !seen.insert(name.clone()))
 }
 
 fn parse_projections(t: &mut Tokenizer) -> Result<Vec<String>, String> {
@@ -2238,11 +2235,15 @@ fn parse_projections(t: &mut Tokenizer) -> Result<Vec<String>, String> {
 
 fn parse_insert(t: &mut Tokenizer) -> Result<Statement, ParseError> {
     expect_keyword(t, "INTO")?;
-    // Captured eu-west-2 and us-east-1, 2026-10-09. A table name in single
-    // quotes is a string, not a name, and refused the same way (run on
-    // DynamoDB in eu-west-2, 2026-11-29).
-    if t.peek_token()?.is_none_or(|tok| tok.starts_with('\'')) {
+    // Captured eu-west-2 and us-east-1, 2026-10-09.
+    let Some(name) = t.peek_token()? else {
         return Err(EXPECTED_SIMPLE_PATH.into());
+    };
+    // A table name in single quotes is a string, not a name, and refused the
+    // same way (run on DynamoDB in eu-west-2, 2026-11-29, with nothing else
+    // wrong with the statement).
+    if name.starts_with('\'') {
+        t.hold(EXPECTED_SIMPLE_PATH);
     }
     let target = parse_table_name(t)?;
     // Unlike UPDATE and DELETE, which parse a qualifier and reject it in
@@ -2305,6 +2306,7 @@ fn parse_insert(t: &mut Tokenizer) -> Result<Statement, ParseError> {
         table_name,
         item,
         if_not_exists,
+        refusal: t.held.take(),
     })
 }
 
@@ -4823,6 +4825,12 @@ fn read_value(t: &mut Tokenizer, depth: usize) -> Result<PartiqlValue, String> {
                 continue;
             }
             let key_tok = t.next_token()?.ok_or("Expected key in map literal")?;
+            // A map inside a list of an INSERT's item is part of the same
+            // literal, and its keys are held to the same rule. A map written
+            // in a SET or a WHERE clause is left as it was: neither was run.
+            if t.clause == LiteralClause::Value {
+                check_item_key(t, &key_tok);
+            }
             let key = unquote(&key_tok);
             t.note_key(&key);
             let colon = t.next_token()?.ok_or("Expected ':'")?;
@@ -5267,20 +5275,29 @@ fn ion_number(text: &str) -> Option<&'static str> {
     })
 }
 
-/// Refuse an item literal's attribute name written as a bare keyword: `{size:
-/// 'x'}` is `Unexpected keyword`, where `{'size': 'x'}` is stored (run on
-/// DynamoDB in eu-west-2, 2026-11-29). The literal words are left to the
-/// reader, as what DynamoDB says of one as a name is not captured.
-fn check_item_key(tok: &str) -> Result<(), String> {
+/// Refuse an attribute name in an INSERT's item literal written as a bare
+/// keyword: `{size: 'x'}` is `Unexpected keyword`, where `{'size': 'x'}` is
+/// stored (run on DynamoDB in eu-west-2, 2026-11-29).
+///
+/// `size` is the one word that was run as a name. The other words refused
+/// here are an extension of it: they are [`DOT_COMPONENT_KEYWORDS`], the words
+/// DynamoDB showed it reads as keywords by refusing each as a path's dot
+/// component (eu-west-2 and us-east-1, 2026-10-09). A word that capture found
+/// DynamoDB accepts there is accepted here. The four literal words `true`,
+/// `false`, `null` and `missing` are on the list and left to the reader, as
+/// what DynamoDB says of one as a name is not captured.
+///
+/// The refusal is held and the literal read on: see
+/// `executor::held_refusal`.
+fn check_item_key(t: &mut Tokenizer, tok: &str) {
     let lower = tok.to_ascii_lowercase();
     if !is_any(tok, &["TRUE", "FALSE", "NULL", "MISSING"])
         && DOT_COMPONENT_KEYWORDS
             .binary_search(&lower.as_str())
             .is_ok()
     {
-        return Err(UNEXPECTED_KEYWORD.to_string());
+        t.hold(UNEXPECTED_KEYWORD);
     }
-    Ok(())
 }
 
 /// Parse a `{ 'key': 'value', ... }` item literal into a DynamoDB attribute map.
@@ -5310,7 +5327,7 @@ fn parse_item_literal(
 
         // Parse key
         let key_tok = t.next_token()?.ok_or("Expected key in item literal")?;
-        check_item_key(&key_tok)?;
+        check_item_key(t, &key_tok);
         let key = unquote(&key_tok);
         t.note_key(&key);
 
@@ -5462,10 +5479,13 @@ fn parse_item_value(t: &mut Tokenizer, depth: usize) -> Result<AttributeValue, S
         // A bare word is a name, which DynamoDB can't store. It gives the
         // word when it is an attribute's whole value, with the path and where
         // it stands: `Unsupported data type: yes under key root at 1:55:3`
-        // (run on DynamoDB in eu-west-2, 2026-11-29). Deeper in it is taken
-        // to be called by its kind, as a call is; that was not run. Read as
-        // `NULL`, which is never used.
-        _ if is_name(&tok)
+        // (run on DynamoDB in eu-west-2, 2026-11-29). The statement that was
+        // run held nothing else at fault, so the reading stops at the word,
+        // as it always did, and whatever else the statement holds goes
+        // unreported; `parse_statement` gives the message. A word inside a
+        // nested map was not run, and is refused below as it always was.
+        _ if depth == 0
+            && is_name(&tok)
             && !tok.starts_with('"')
             && DOT_COMPONENT_KEYWORDS
                 .binary_search(&tok.to_ascii_lowercase().as_str())
@@ -5474,13 +5494,11 @@ fn parse_item_value(t: &mut Tokenizer, depth: usize) -> Result<AttributeValue, S
                 .peek_token()?
                 .is_some_and(|next| matches!(next.as_str(), "." | "[")) =>
         {
-            let name = if depth == 0 { tok.as_str() } else { "Id" };
             let path: String = t.value_path.concat();
             let at = t.position(t.span_at(t.pos - 1));
-            t.note_literal(format!(
-                "Unsupported data type: {name} under key root{path} at {at}"
-            ));
-            Ok(AttributeValue::NULL(true))
+            let message = format!("Unsupported data type: {tok} under key root{path} at {at}");
+            t.bare_word = Some(message.clone());
+            Err(message)
         }
         // A point or a sign with no number after it can't start a term (run
         // on DynamoDB in eu-west-2, 2026-11-29, for `.e5`).
@@ -5517,7 +5535,7 @@ fn parse_item_literal_partiql(
 
         // Parse key
         let key_tok = t.next_token()?.ok_or("Expected key in item literal")?;
-        check_item_key(&key_tok)?;
+        check_item_key(t, &key_tok);
         let key = unquote(&key_tok);
         t.note_key(&key);
 
@@ -5646,6 +5664,12 @@ struct Tokenizer {
     /// The first refusal of a `set_add` or `set_delete` call in an UPDATE's
     /// SET clause: reported after the WHERE clause's operands are checked.
     set_refusal: Option<String>,
+    /// DynamoDB's refusal of a bare word written as an attribute's value in
+    /// an INSERT's item, which ends the reading of the statement.
+    bare_word: Option<String>,
+    /// The first thing an INSERT holds that DynamoDB says is not well formed
+    /// and that used to be read: see `executor::held_refusal`.
+    held: Option<ExprError>,
     /// How deep the reader for a statement with no verb has nested.
     depth: usize,
     /// How many operators the WHERE clause has held so far.
@@ -5697,6 +5721,8 @@ impl Tokenizer {
             refusals: Vec::new(),
             operand_fault: false,
             set_refusal: None,
+            bare_word: None,
+            held: None,
             depth: 0,
             operators: 0,
             set_operators: 0,
@@ -5715,6 +5741,11 @@ impl Tokenizer {
         let name = self.tokens[index].to_lowercase();
         let at = self.position(self.span_at(index));
         self.note_term(format!("Unrecognized function: {name} at {at}"));
+    }
+
+    /// Keep the first refusal of an INSERT that used to be read, and read on.
+    fn hold(&mut self, detail: ExprError) {
+        self.held.get_or_insert(detail);
     }
 
     /// Note a refusal of a term as it is read: a function, a subquery or an

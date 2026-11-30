@@ -1,8 +1,9 @@
 //! Table names SQLite would confuse if it stored each table under its own
 //! name: names that differ only in case, Dynoxide's own tables, and names
-//! starting `sqlite_`. DynamoDB accepts all of them, and so does Dynoxide:
-//! each table and index is stored under a name of its own, and every read and
-//! write reaches only that table.
+//! starting `sqlite_`. DynamoDB was seen to accept the names that differ only
+//! in case (eu-west-2, 29 November 2026); the others are valid under its
+//! naming rules. Dynoxide accepts all of them: each table and index is stored
+//! under a name of its own, and every read and write reaches only that table.
 
 use dynoxide::Database;
 use serde_json::{Value, json};

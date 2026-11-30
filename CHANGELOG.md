@@ -33,6 +33,13 @@ The crate moves to `dynoxide-rs` 5.0.0: see Breaking (Rust API).
   releases keep the SQLite names they have, so a large file needs no copying
   on upgrade.
 
+  When several processes share a file, a request made through a table's
+  details from before another process deleted, recreated or changed it can
+  get `ResourceNotFoundException`. That request changes nothing, and the next
+  one sees the table as it now is. DeleteTable and UpdateTable read the
+  table's details again before they change anything, so they never act on an
+  out-of-date view of it.
+
 - **Database files move to schema version 13 on their first writable open.**
   1.3.0 to 1.8.x refuse a file once this release has opened it, and leave it
   as it is. 1.2.x and earlier don't check the version, so they must not open
@@ -61,16 +68,22 @@ The next crate release is `dynoxide-rs` 5.0.0.
   `TableMetadata::data_table()` and `TableMetadata::index_table()`.
 - `IndexWriteOp`'s variants carry `index: IndexTable<'static>` in place of
   `table_name` and `index_name`.
-- `StorageBackend` gains `sqlite_table_names`, `add_physical_name_columns`,
-  `set_physical_names` and `reload_metadata_columns`, and loses
-  `table_name_taken`. The trait is sealed, so only Dynoxide's own backends
-  implement it.
+- `StorageBackend` gains `fresh_table_metadata`, `sqlite_table_names`,
+  `add_physical_name_columns`, `set_physical_names`, `set_index_tables` and
+  `reload_metadata_columns`, and loses `table_name_taken`. The trait is
+  sealed, so only Dynoxide's own backends implement it.
 - `TableMetadata` gains the `physical_name` and `index_tables` fields and is
   now `#[non_exhaustive]`, so a column added later is not a breaking change.
   Code outside the crate can no longer build one with a struct literal; read
   it with `Storage::get_table_metadata`.
 - `sql_builders::escape_table_name` and `sql_builders::TABLE_NAME_TAKEN` are
-  removed, and `sql_builders::SCHEMA_VERSION` is 13.
+  removed, `sql_builders::get_table_metadata` takes a second argument,
+  `physical_names: bool`, saying whether to select the two new columns, and
+  `sql_builders::SCHEMA_VERSION` is 13.
+- SQL run through `Storage::conn()`, or on the file directly, that names a
+  table's data table as `"TableName"` no longer reaches a table created from
+  this release, which is stored under its encoded name. Read the name from
+  `TableMetadata::data_table()`, or from `physical_name` in `_tables`.
 - `BackendError` gains `MissingTable`, returned when a data or index table a
   request was about to use isn't there. `BackendError` is
   `#[non_exhaustive]`, so this alone breaks nothing.

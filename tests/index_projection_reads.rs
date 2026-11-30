@@ -1746,3 +1746,91 @@ mod over_http {
         assert_eq!(selected["ConsumedCapacity"], charged(6.0, 1.0));
     }
 }
+
+// ---------------------------------------------------------------------------
+// Beside a fault in the request's expressions
+// ---------------------------------------------------------------------------
+
+/// Not captured: a read of a global secondary index that names an attribute
+/// the index does not hold and has a fault in its expressions besides. A
+/// syntax error, a placeholder key DynamoDB refuses and a key condition it
+/// refuses are found before the index is looked at, and are reported. An
+/// operand rule refuses only a read that would otherwise have run, so the
+/// index's refusal comes first.
+#[test]
+fn an_expression_fault_is_reported_ahead_of_what_the_index_does_not_hold() {
+    let db = including();
+    let ahead_of_the_index = [
+        (
+            "a filter syntax error",
+            of_index(json!({
+                "ProjectionExpression": "dropped",
+                "FilterExpression": "kept = = :k",
+                "ExpressionAttributeValues": {":gk": {"S": "shared"}, ":k": {"S": "kept-1"}}
+            })),
+            "Invalid FilterExpression: Syntax error; token: \"=\", near: \"= = :k\"",
+        ),
+        (
+            "a placeholder key that is not a name",
+            of_index(json!({
+                "ProjectionExpression": "#d",
+                "ExpressionAttributeNames": {"#d": "dropped", "#a-b": "kept"}
+            })),
+            "ExpressionAttributeNames contains invalid key: Syntax error; key: \"#a-b\"",
+        ),
+        (
+            "an operator a key condition may not hold",
+            with(
+                of_index(json!({"ProjectionExpression": "dropped"})),
+                json!({"KeyConditionExpression": "gk <> :gk"}),
+            ),
+            "Invalid KeyConditionExpression: Invalid operator used in KeyConditionExpression",
+        ),
+    ];
+    for (case, body, message) in ahead_of_the_index {
+        let (kind, got) = query_refusal(&db, body);
+        assert_eq!(kind, VALIDATION, "{case}");
+        assert!(got.ends_with(message), "{case}: {got}");
+    }
+
+    let after_the_index = [
+        (
+            "a Query filter on an unheld attribute",
+            query_refusal(
+                &db,
+                of_index(json!({
+                    "FilterExpression": "dropped < :b",
+                    "ExpressionAttributeValues": {":gk": {"S": "shared"}, ":b": {"BOOL": true}}
+                })),
+            ),
+            FILTER_NOT_PROJECTED,
+        ),
+        (
+            "a Query projection of an unheld attribute",
+            query_refusal(
+                &db,
+                of_index(json!({
+                    "ProjectionExpression": "dropped",
+                    "FilterExpression": "kept < :b",
+                    "ExpressionAttributeValues": {":gk": {"S": "shared"}, ":b": {"BOOL": true}}
+                })),
+            ),
+            NOT_PROJECTED,
+        ),
+        (
+            "a Scan projection of an unheld attribute",
+            scan_refusal(
+                &db,
+                scan_of_index(json!({
+                    "ProjectionExpression": "dropped",
+                    "FilterExpression": "kept < :b",
+                    "ExpressionAttributeValues": {":b": {"BOOL": true}}
+                })),
+            ),
+            NOT_PROJECTED,
+        ),
+    ];
+    for (case, refusal, message) in after_the_index {
+        assert_eq!(refusal, (VALIDATION, message.to_string()), "{case}");
+    }
+}

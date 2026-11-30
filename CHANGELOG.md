@@ -100,7 +100,8 @@ The crate moves to `dynoxide-rs` 5.0.0: see Breaking (Rust API).
     lower above the upper, which the write operations already refused.
 
   Captured on DynamoDB in eu-west-2 on 2026-11-29, each in a request with
-  nothing else wrong: the operand type on all nine of those; the repeated
+  nothing else wrong: the operand type on all nine of those, with every
+  comparison and kind of value on PutItem and fewer on the others; the repeated
   operand on DeleteItem and in a Scan filter; the type name on DeleteItem, in
   a Query filter and on a transaction's ConditionCheck; `BETWEEN` bounds the
   wrong way round in a Query and a Scan filter, and of two types in a Scan

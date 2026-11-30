@@ -1300,11 +1300,12 @@ pub fn validate_operand_semantics(
 ///   condition and for `<>`, `>`, `begins_with` and `attribute_type` on a Scan
 ///   filter, with a top-level attribute, a nested one (`[info, label]`) and
 ///   ones given through `#names`;
-/// - the operand type for the four ordering comparisons with a BOOL, a NULL,
-///   a set, a list and a map on PutItem and on a Scan filter, with a BOOL or
-///   a NULL on a Query filter, and for `>` with a BOOL on UpdateItem,
-///   DeleteItem and each TransactWriteItems action; for BETWEEN, with two
-///   BOOL bounds on PutItem and with set bounds on a Scan filter;
+/// - the operand type: on PutItem, the four ordering comparisons with a BOOL,
+///   a NULL, a set, a list and a map, and BETWEEN with two BOOL bounds; on a
+///   Scan filter, the four with a BOOL, a NULL and a list, `<` and `>` with a
+///   set, `>` with a map, and BETWEEN with set bounds; on a Query filter,
+///   `<=` and `>=` with a BOOL and a NULL, and `<` with a set; and `>` with a
+///   BOOL on UpdateItem, DeleteItem and each TransactWriteItems action;
 /// - the type name on DeleteItem, a Query filter and a ConditionCheck.
 ///
 /// Everything else here follows from those without a capture of its own: each

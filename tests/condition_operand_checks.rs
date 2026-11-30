@@ -8,7 +8,9 @@
 //! nothing else wrong, is narrower:
 //!
 //! - an operand with no order: on all nine operations, with every ordering
-//!   comparison on PutItem and in a Scan filter and one or two on the rest;
+//!   comparison and each kind of value on PutItem, most of them in a Scan
+//!   filter, three comparisons in a Query filter and `>` with a BOOL on the
+//!   rest;
 //! - an operand repeated: on DeleteItem and in a Scan filter;
 //! - a type name DynamoDB doesn't have: on DeleteItem, in a Query filter and
 //!   on a transaction's ConditionCheck;

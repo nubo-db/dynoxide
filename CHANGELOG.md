@@ -1246,9 +1246,12 @@ The crate moves to `dynoxide-rs` 5.0.0: see Breaking (Rust API).
   the MCP tools and an embedded `Database` with its clones. A second
   `Database` opened on the same file, in the same process or another, sees
   every table and index as finished. A state applies only to the table and
-  index it began on, so when another engine on the file makes a new table or
-  index under the same name, the first engine treats it as finished once it
-  reads it, and a `DeleteTable` of it is accepted. Switching strict timing off
+  index it began on. When another engine on the file makes a new table or
+  index under the same name, the first engine keeps answering for its own
+  copy of the table's definition until it changes that definition itself
+  (an UpdateTable or UpdateTimeToLive, not an item write) and so reads it
+  again, and treats the new one as finished from then on. A `DeleteTable`
+  of the other engine's table is accepted. Switching strict timing off
   on one clone settles every state, even one another clone starts at the
   same moment. Tables made at startup by `--schema` or
   by `import` are ready when the server is. A vector index's lifecycle is

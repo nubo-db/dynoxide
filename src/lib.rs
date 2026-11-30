@@ -790,8 +790,12 @@ impl<S> Database<S> {
     /// transient state, including a change another clone makes at the same
     /// moment. The states are held in memory: another `Database` opened on
     /// the same file, in this process or another, sees every table and index
-    /// as finished, and a state never applies to a table or index that
-    /// another engine has made since under the same name.
+    /// as finished. Each `Database` keeps its own copy of a table's
+    /// definition and reads it again only after it changes that definition
+    /// itself (with `UpdateTable` or `UpdateTimeToLive`, say; item writes
+    /// don't count). When another engine replaces a table or index under the
+    /// same name, this one keeps answering for what it last read until then.
+    /// From that read on, a state begun on the old table or index is dropped.
     ///
     /// ```
     /// # fn main() -> dynoxide::errors::Result<()> {

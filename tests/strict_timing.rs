@@ -668,41 +668,52 @@ fn add_index(db: &Database, table: &str, attribute: &str, kind: &str) {
 #[test]
 fn an_index_one_engine_is_building_is_not_held_once_another_engine_replaces_it() {
     let (_dir, first, second) = two_engines();
-    create(&first, "Built");
-    wait_until_active(&first, "Built");
-    add_index(&first, "Built", "s", "S");
-    second
-        .update_table(
+    // Replaced by one keyed on another attribute, and by one keyed on the
+    // same attribute declared as another type.
+    for (table, replaced_key) in [("Built", "n"), ("Retyped", "s")] {
+        create(&first, table);
+        wait_until_active(&first, table);
+        add_index(&first, table, "s", "S");
+        second
+            .update_table(
+                serde_json::from_value(json!({
+                    "TableName": table,
+                    "GlobalSecondaryIndexUpdates": [{"Delete": {"IndexName": "by-key"}}]
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        add_index(&second, table, replaced_key, "N");
+        read_afresh(&first, table);
+
+        let described = describe(&first, table).unwrap();
+        let index = described["GlobalSecondaryIndexes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|g| g["IndexName"] == "by-key")
+            .unwrap();
+        assert_eq!(
+            index["KeySchema"][0]["AttributeName"], replaced_key,
+            "{table}"
+        );
+        assert_eq!(index["IndexStatus"], "ACTIVE", "{table}");
+        assert_eq!(described["TableStatus"], "ACTIVE", "{table}");
+        // The new index is active, so it refuses a key of the wrong type,
+        // which an index being built takes.
+        let wrong_type = first.put_item(
             serde_json::from_value(json!({
-                "TableName": "Built",
-                "GlobalSecondaryIndexUpdates": [{"Delete": {"IndexName": "by-key"}}]
+                "TableName": table,
+                "Item": {"pk": {"S": "a"}, replaced_key: {"S": "not a number"}}
             }))
             .unwrap(),
-        )
-        .unwrap();
-    add_index(&second, "Built", "n", "N");
-    read_afresh(&first, "Built");
-
-    let described = describe(&first, "Built").unwrap();
-    let index = described["GlobalSecondaryIndexes"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|g| g["IndexName"] == "by-key")
-        .unwrap();
-    assert_eq!(index["KeySchema"][0]["AttributeName"], "n");
-    assert_eq!(index["IndexStatus"], "ACTIVE");
-    assert_eq!(described["TableStatus"], "ACTIVE");
-    // The new index is active, so it refuses a key of the wrong type, which
-    // an index being built takes.
-    let wrong_type = first.put_item(
-        serde_json::from_value(json!({
-            "TableName": "Built",
-            "Item": {"pk": {"S": "a"}, "n": {"S": "not a number"}}
-        }))
-        .unwrap(),
-    );
-    assert_eq!(refusal(wrong_type.unwrap_err()).0, "ValidationException");
+        );
+        assert_eq!(
+            refusal(wrong_type.unwrap_err()).0,
+            "ValidationException",
+            "{table}"
+        );
+    }
 }
 
 #[test]

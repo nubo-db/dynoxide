@@ -45,8 +45,8 @@
 //! and the request that arms a change does not count against it.
 //!
 //! A change belongs to the table it was armed on, known by its table id, and
-//! an index build to the index's key schema and projection as well as its
-//! name. Another engine on the same file can delete the table and make a new
+//! an index build to the index's key schema, key attribute types and
+//! projection as well as its name. Another engine on the same file can delete the table and make a new
 //! one of the same name, or replace the index. When a request finds a table
 //! that isn't the one a change was armed on, the change is dropped, and a
 //! deleted name is let go once a lookup finds a table under it. Switching
@@ -76,7 +76,7 @@ use std::sync::{Arc, Mutex};
 
 use super::TableDescription;
 use crate::storage::TableMetadata;
-use crate::types::GlobalSecondaryIndex;
+use crate::types::{AttributeDefinition, GlobalSecondaryIndex};
 
 /// How many describes of its table an index added through `UpdateTable` stays
 /// pending for. Two, because DynamoDB shows the index `CREATING` to a describe
@@ -138,30 +138,40 @@ struct OnTable {
     /// same file can delete the table and make a new one of the same name,
     /// which has an id of its own, and nothing pending here applies to it.
     table_id: Option<String>,
-    /// For each index being built, its key schema and projection as they
-    /// were when it was armed. Another engine can drop the index and add one
-    /// of the same name, and an index that differs from these is not the one
-    /// being built. An index given back exactly the same key schema and
-    /// projection can't be told apart.
+    /// For each index being built, its key schema, key attribute types and
+    /// projection as they were when it was armed. Another engine can drop the
+    /// index and add one of the same name, and an index that differs from
+    /// these is not the one being built. An index given back exactly the same
+    /// key schema, types and projection can't be told apart.
     index_shapes: HashMap<String, Option<String>>,
     /// The last request counted against the table, so a request that names
     /// it more than once counts once.
     last_request: u64,
 }
 
-/// The key schema and projection of one global secondary index, as stored,
-/// or `None` when the table doesn't define it.
-fn index_shape(gsis: &[GlobalSecondaryIndex], index_name: &str) -> Option<String> {
-    gsis.iter()
-        .find(|gsi| gsi.index_name == index_name)
-        .and_then(|gsi| serde_json::to_string(&(&gsi.key_schema, &gsi.projection)).ok())
-}
-
-fn defined_indexes(meta: &TableMetadata) -> Vec<GlobalSecondaryIndex> {
-    meta.gsi_definitions
+/// The key schema, the declared type of each key attribute and the
+/// projection of one global secondary index, as stored, or `None` when the
+/// table doesn't define it.
+fn index_shape(meta: &TableMetadata, index_name: &str) -> Option<String> {
+    let gsis: Vec<GlobalSecondaryIndex> = meta
+        .gsi_definitions
         .as_deref()
         .and_then(|json| serde_json::from_str(json).ok())
-        .unwrap_or_default()
+        .unwrap_or_default();
+    let gsi = gsis.into_iter().find(|gsi| gsi.index_name == index_name)?;
+    let defined: Vec<AttributeDefinition> =
+        serde_json::from_str(&meta.attribute_definitions).unwrap_or_default();
+    let key_types: Vec<_> = gsi
+        .key_schema
+        .iter()
+        .map(|key| {
+            defined
+                .iter()
+                .find(|d| d.attribute_name == key.attribute_name)
+                .map(|d| &d.attribute_type)
+        })
+        .collect();
+    serde_json::to_string(&(&gsi.key_schema, key_types, &gsi.projection)).ok()
 }
 
 /// Bring what is held in step with a table that has just been looked up.
@@ -182,10 +192,9 @@ fn settle_for(held: &mut Held, meta: &TableMetadata) {
     if table.index_shapes.is_empty() {
         return;
     }
-    let gsis = defined_indexes(meta);
     let shapes = &table.index_shapes;
     table.subjects.retain(|subject, _| match subject {
-        Subject::Index(name) => shapes.get(name).cloned().flatten() == index_shape(&gsis, name),
+        Subject::Index(name) => shapes.get(name).cloned().flatten() == index_shape(meta, name),
         _ => true,
     });
 }
@@ -335,7 +344,7 @@ impl PendingChanges {
             if let Subject::Index(name) = &subject {
                 table
                     .index_shapes
-                    .insert(name.clone(), index_shape(&defined_indexes(meta), name));
+                    .insert(name.clone(), index_shape(meta, name));
             }
             if describes == 0 {
                 table.subjects.remove(&subject);
@@ -1193,6 +1202,34 @@ mod tests {
         registry.arm(&with_index("t", "gk"), index("g"), 2, 0);
         assert!(registry.on_table(&with_index("t", "gk")).index("g"));
         assert!(!registry.on_table(&with_index("t", "other")).index("g"));
+        assert!(registry.nothing_armed());
+    }
+
+    /// `with_index(name, attribute)` with the attribute declared as `kind`.
+    fn with_typed_index(name: &str, attribute: &str, kind: &str) -> TableMetadata {
+        TableMetadata {
+            attribute_definitions: serde_json::json!([
+                {"AttributeName": attribute, "AttributeType": kind}
+            ])
+            .to_string(),
+            ..with_index(name, attribute)
+        }
+    }
+
+    #[test]
+    fn an_index_build_does_not_apply_to_an_index_keyed_on_the_same_attribute_as_another_type() {
+        let registry = strict();
+        registry.arm(&with_typed_index("t", "gk", "S"), index("g"), 2, 0);
+        assert!(
+            registry
+                .on_table(&with_typed_index("t", "gk", "S"))
+                .index("g")
+        );
+        assert!(
+            !registry
+                .on_table(&with_typed_index("t", "gk", "N"))
+                .index("g")
+        );
         assert!(registry.nothing_armed());
     }
 

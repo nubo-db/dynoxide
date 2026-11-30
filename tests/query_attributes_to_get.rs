@@ -140,6 +140,26 @@ async fn send(url: &str, body: &Value) -> (u16, Value) {
     (status, resp.json().await.unwrap())
 }
 
+/// The capture itself (DynamoDB in eu-west-2, 2026-11-29): a Query of a
+/// global secondary index through `KeyConditions`, its `AttributesToGet` an
+/// empty list, with nothing else wrong. The same Query naming the projected
+/// attribute returns it.
+#[tokio::test]
+async fn a_query_of_a_global_index_with_an_empty_attributes_to_get_is_refused_as_captured() {
+    let url = start_server().await;
+    let (status, body) = send(&url, &query(true, json!(["kept"]))).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["Items"], json!([{"kept": {"S": "kept-value"}}]));
+    let (status, body) = send(&url, &query(true, json!([]))).await;
+    assert_eq!(status, 400, "{body}");
+    assert_eq!(
+        body["__type"],
+        "com.amazon.coral.validate#ValidationException"
+    );
+    assert_eq!(body["message"], EMPTY_LIST);
+}
+
+/// The Query of the table itself is inferred from the capture above.
 #[tokio::test]
 async fn a_query_sent_with_an_empty_attributes_to_get_is_refused() {
     let url = start_server().await;

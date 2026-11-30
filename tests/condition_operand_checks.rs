@@ -571,6 +571,29 @@ fn a_function_name_in_another_case_is_not_that_function() {
     }
 }
 
+/// The capture itself (DynamoDB in eu-west-2, 2026-11-29): `Size` and `SIZE`
+/// on the left of a comparison in a Scan's FilterExpression, each refused by
+/// the name it was written with, while `size` runs.
+#[test]
+fn size_in_another_case_is_refused_in_a_scan_filter_as_captured() {
+    let db = db();
+    let scan = |filter: &str| {
+        db.scan(request(json!({
+            "TableName": "Tbl", "ConsistentRead": true, "FilterExpression": filter,
+            "ExpressionAttributeValues": {":n": {"N": "1"}}
+        })))
+    };
+    assert_eq!(
+        refusal(scan("Size(tag) = :n"), "Size"),
+        "Invalid FilterExpression: Invalid function name; function: Size"
+    );
+    assert_eq!(
+        refusal(scan("SIZE(tag) = :n"), "SIZE"),
+        "Invalid FilterExpression: Invalid function name; function: SIZE"
+    );
+    assert_eq!(scan("size(tag) = :n").unwrap().count, 1);
+}
+
 /// Not captured: DynamoDB was asked about `Size(tag)`, not about the word on
 /// its own. Dynoxide read `size` in any case as the start of the function and
 /// reported whatever followed where the `(` should be, and that answer is
@@ -602,10 +625,72 @@ fn size_with_no_argument_list_is_a_syntax_error_at_what_follows() {
     }
 }
 
+/// The capture itself (DynamoDB in eu-west-2, 2026-11-29): `size()` of a
+/// string, a binary, a set, a list and a map, each in parentheses of its own
+/// on the left of `=` in a Scan's FilterExpression, selecting the item whose
+/// attribute is that size. Dynoxide answered each with a syntax error at the
+/// second `)`.
+#[test]
+fn size_in_parentheses_runs_in_a_scan_filter_as_captured() {
+    let db = Database::memory().unwrap();
+    db.create_table(request(json!({
+        "TableName": "Sizes",
+        "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
+        "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}],
+        "BillingMode": "PAY_PER_REQUEST"
+    })))
+    .unwrap();
+    for (pk, s, b, ss, l, m) in [
+        (
+            "match",
+            "abc",
+            "WFk=",
+            json!(["p", "q", "r"]),
+            json!([{"N": "1"}, {"N": "2"}]),
+            json!({"x": {"N": "1"}, "y": {"N": "2"}}),
+        ),
+        (
+            "other",
+            "abcdef",
+            "WFlaQUI=",
+            json!(["p", "q", "r", "s"]),
+            json!([{"N": "1"}, {"N": "2"}, {"N": "3"}]),
+            json!({"x": {"N": "1"}, "y": {"N": "2"}, "z": {"N": "3"}}),
+        ),
+    ] {
+        db.put_item(request(json!({
+            "TableName": "Sizes",
+            "Item": {
+                "pk": {"S": pk}, "s": {"S": s}, "b": {"B": b}, "ss": {"SS": ss},
+                "l": {"L": l}, "m": {"M": m}
+            }
+        })))
+        .unwrap();
+    }
+    for (attribute, size) in [("s", 3), ("b", 2), ("ss", 3), ("l", 2), ("m", 2)] {
+        let filter = format!("(size({attribute})) = :n");
+        let scan = db
+            .scan(request(json!({
+                "TableName": "Sizes", "ConsistentRead": true, "FilterExpression": filter,
+                "ExpressionAttributeValues": {":n": {"N": size.to_string()}}
+            })))
+            .unwrap_or_else(|err| panic!("{filter}: {err:?}"));
+        let found: Vec<Value> = scan
+            .items
+            .unwrap()
+            .iter()
+            .map(|item| serde_json::to_value(&item["pk"]).unwrap())
+            .collect();
+        assert_eq!(found, [json!({"S": "match"})], "{filter}");
+    }
+}
+
+/// Inferred from the capture above, which is of `(size(x)) = :n` in a Scan's
+/// FilterExpression only: a path or a value in parentheses, an operand of
+/// BETWEEN, IN or a function in them, and the same on every other operation
+/// that takes a condition.
 #[test]
 fn an_operand_may_stand_in_parentheses() {
-    // `(size(tag)) = :n` was a syntax error at the second `)`. The forms
-    // after it are inferred from that one.
     let db = db();
     for (expr, values) in [
         ("(size(tag)) = :n", json!({":n": {"N": "1"}})),

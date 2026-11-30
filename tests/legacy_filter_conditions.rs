@@ -382,11 +382,47 @@ fn not_contains_does_not_match_an_item_without_the_attribute() {
 const REVERSED_BETWEEN: &str = "One or more parameter values were invalid: The BETWEEN condition \
     was provided a range where the lower bound is greater than the upper bound";
 
+/// The capture itself (DynamoDB in eu-west-2, 2026-11-29): a `ScanFilter`
+/// BETWEEN on a binary attribute, its bounds `0x80` then `0x01`, refused;
+/// the same bounds the right way round match the item. Dynoxide ran the
+/// reversed filter, which matched nothing.
+#[test]
+fn a_scan_filter_between_with_reversed_binary_bounds_is_refused_as_captured() {
+    let db = Database::memory().unwrap();
+    db.create_table(request(json!({
+        "TableName": "Bin",
+        "KeySchema": [{"AttributeName": "id", "KeyType": "HASH"}],
+        "AttributeDefinitions": [{"AttributeName": "id", "AttributeType": "S"}],
+        "BillingMode": "PAY_PER_REQUEST"
+    })))
+    .unwrap();
+    db.put_item(request(json!({
+        "TableName": "Bin", "Item": {"id": {"S": "item1"}, "bin": {"B": "AQ=="}}
+    })))
+    .unwrap();
+    let between = |lower: &str, upper: &str| {
+        db.scan(request(json!({
+            "TableName": "Bin",
+            "ScanFilter": {"bin": {
+                "ComparisonOperator": "BETWEEN",
+                "AttributeValueList": [{"B": lower}, {"B": upper}]
+            }}
+        })))
+    };
+    let err = between("gA==", "AQ==").unwrap_err();
+    assert_eq!(
+        err.error_type(),
+        "com.amazon.coral.validate#ValidationException"
+    );
+    assert_eq!(err.to_string(), REVERSED_BETWEEN);
+    assert_eq!(between("AQ==", "gA==").unwrap().count, 1);
+}
+
 #[test]
 fn a_legacy_filter_between_with_reversed_bounds_is_refused() {
-    // Captured for a ScanFilter with binary bounds on DynamoDB in eu-west-2,
-    // 2026-11-29; strings, numbers and the QueryFilter are read by the same
-    // rule. Dynoxide ran the filter, which matched nothing.
+    // Inferred from the capture above, which is of a ScanFilter with binary
+    // bounds and one condition: bounds that are strings or numbers, and the
+    // same on a QueryFilter.
     let db = db();
     for (lower, upper) in [
         (json!({"B": "gA=="}), json!({"B": "AQ=="})),

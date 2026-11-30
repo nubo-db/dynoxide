@@ -1283,7 +1283,9 @@ The crate moves to `dynoxide-rs` 5.0.0: see Breaking (Rust API).
   - **A deleted table is `DELETING` until it has been described twice.** The
     table's data goes with the request, as before, and DeleteTable answers
     `DELETING` in both modes. With strict timing on, the first DescribeTable
-    reports the table as DeleteTable answered it, and the second gets
+    describes the table as it was, `DELETING`, with the key schema, indexes
+    and creation time that DeleteTable's own answer leaves out, and the
+    second gets
     `ResourceNotFoundException`. Until the state ends, another DeleteTable
     gets `ResourceInUseException` with `Attempt to change a resource which is
     still in use: Table is being deleted: <table>`.

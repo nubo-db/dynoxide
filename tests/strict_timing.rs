@@ -434,8 +434,20 @@ fn a_deleted_table_is_described_as_deleting_once_and_then_not_found() {
     assert_eq!(answered["TableStatus"], "DELETING");
     assert_eq!(delete_table(&db, "Gone"), Err(being_deleted("Gone")));
 
-    // The describe reports what DeleteTable answered.
-    assert_eq!(describe(&db, "Gone").unwrap(), answered);
+    // The describe reports the table as DescribeTable describes one, DELETING
+    // and with the keys and creation time DeleteTable's own answer leaves out.
+    let described = describe(&db, "Gone").unwrap();
+    assert_eq!(described["TableStatus"], "DELETING");
+    assert_eq!(described["TableArn"], answered["TableArn"]);
+    assert_eq!(described["TableId"], answered["TableId"]);
+    assert_eq!(
+        described["KeySchema"],
+        json!([{"AttributeName": "pk", "KeyType": "HASH"}])
+    );
+    assert!(described["CreationDateTime"].is_number());
+    assert_eq!(described["GlobalSecondaryIndexes"][0]["IndexName"], "by-gk");
+    assert!(answered.get("KeySchema").is_none());
+    assert!(answered.get("GlobalSecondaryIndexes").is_none());
     assert_eq!(delete_table(&db, "Gone"), Err(being_deleted("Gone")));
 
     // The second describe no longer finds the table, and neither does

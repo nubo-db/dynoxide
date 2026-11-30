@@ -266,6 +266,11 @@ pub async fn execute<S: StorageBackend>(
         &changes,
     );
     desc.table_status = "DELETING".to_string();
+    // What DescribeTable reports while the name is held, with strict timing
+    // on: the table as DescribeTable describes it, keys, indexes and creation
+    // time included, but DELETING. Only DeleteTable's own answer was captured
+    // without those members.
+    let described = super::pending_changes::strict_timing().then(|| desc.clone());
     // DynamoDB describes the table it is deleting with its name, id, ARN and
     // status, zero counts, its throughput, both billing summaries and
     // `DeletionProtectionEnabled`, and with none of the members cleared here.
@@ -284,12 +289,14 @@ pub async fn execute<S: StorageBackend>(
     desc.local_secondary_indexes = None;
     desc.vector_indexes = None;
 
-    // With strict timing on, the name stays held as DELETING, with this
-    // answer as its description, until it has been described twice, deleted
+    // With strict timing on, the name stays held as DELETING, with the
+    // description kept above, until it has been described twice, deleted
     // eight more times, or answered by any other request as a table that is
     // not there. Held only once the table has gone, so a delete that failed
     // leaves nothing held.
-    super::pending_changes::hold_deleted_table(&request.table_name, &desc);
+    if let Some(described) = described {
+        super::pending_changes::hold_deleted_table(&request.table_name, &described);
+    }
 
     Ok(DeleteTableResponse {
         table_description: desc,

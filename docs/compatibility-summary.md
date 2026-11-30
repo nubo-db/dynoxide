@@ -469,19 +469,27 @@ DynamoDB reports for that `Scan` has not been captured. A `Scan` of an LSI that
 fetches from the table, because it names an attribute the index does not carry or
 asks for `Select: ALL_ATTRIBUTES`, reports both arms as the PartiQL read does.
 
-A PartiQL `SELECT` whose partition key value can't be the key, such as `pk = true`
-on a string key beside a sort-key range written as two comparisons, names no
-partition. It is read and charged as a scan of the whole table: at least half a
-read unit for each partition DynamoDB keeps the table in, which is four for an
-on-demand table and `ceil(RCU / 3000 + WCU / 1000)` for a provisioned one, so 2
-units on a small on-demand table and 4 with `ConsistentRead`.
+Two PartiQL `SELECT` shapes pin the partition key and are still answered by
+DynamoDB with a scan of the whole table: a sort-key range written as two
+comparisons (`pk = 'k' AND sk >= 'a' AND sk <= 'b'`, or an OR of such ranges),
+and ANDed pairs that each OR a sort-key equality with a condition on another
+attribute. Each is charged as that scan, whatever it returns and whether or not
+the partition key value can be the key: every partition DynamoDB keeps the table
+in is rounded up to 4 KB by itself, and an empty one costs one unit. An on-demand
+table is taken to be in four partitions and a provisioned one in
+`ceil(RCU / 3000 + WCU / 1000)`, so a small on-demand table costs 2 units and 4
+with `ConsistentRead`, and 100 rows of 1 KB cost 13.5 and 27 (captured eu-west-2
+and us-east-1, 5, 6 and 13 November 2026). The rows returned, their order and the
+paging are those of the keyed read; the order DynamoDB returns them in is not
+captured. A table that has grown past the partitions it was created with is not
+modelled.
 
 One read-side gap remains, and it is not specific to indexes: `Scan`, and a
 PartiQL read with no key condition, are charged on the rows they read alone,
-without that per-partition minimum. A small on-demand table costs 0.5 to scan
-here and 2 on DynamoDB. A sort-key range written as two comparisons beside a
-partition key that can be the key is a scan on DynamoDB too, and is read and
-charged by key here.
+rounded once and without the unit for an empty partition. A small on-demand
+table costs 0.5 to scan here and 2 on DynamoDB, and 100 rows of 1 KB cost 12.5
+here and 13.5 there. Other clauses DynamoDB scans beside a partition key, such
+as `contains(sk, ...)` and `size(sk) = 5`, are read and charged by key here.
 
 ---
 

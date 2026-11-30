@@ -368,27 +368,45 @@ The crate moves to `dynoxide-rs` 5.0.0: see Breaking (Rust API).
   path's. It is now refused with `Duplicate identifiers in select clause: b`,
   as DynamoDB refused it in eu-west-2 on 29 November 2026. Paths that end in a
   list index come back under their own names and are not compared.
-- **A PartiQL SELECT whose partition key value can't be the key is charged as
-  a read of the whole table.** `pk = true` or `pk = 1` on a string key, beside
-  closed sort-key ranges written as two comparisons, such as `pk = true AND
-  ((sk >= 'a' AND sk <= 'b') OR (sk >= 'c' AND sk <= 'd'))`, returns nothing
-  and was charged half a unit for each range, or one with `ConsistentRead`. It
-  names no partition, so it is
-  now read and charged as a scan with the clause as its filter: on a small
-  on-demand table 2 read units, or 4 with `ConsistentRead`, however many
-  ranges there are, as DynamoDB charged in eu-west-2 and us-east-1 on 4 and 5
-  November 2026. The floor is half a unit for each partition DynamoDB keeps
-  the table in: four for an on-demand table and `ceil(RCU / 3000 + WCU /
-  1000)` for a provisioned one, which was captured for Scan on 6 November 2026
-  and not for this statement. A table holding more than that is charged on
-  what was read. A clause with a filter beside the range, or with two
-  equalities on the sort key, is read the same way, and under a `Limit` the
-  statement now pages through the table with a `NextToken` as a scan does,
-  where it returned no token; none of those was captured. The same range
-  beside a partition key that can be the key is
-  a scan on DynamoDB too, and is still read and charged by key here; Scan and
-  a SELECT with no key condition are still charged on what they read alone.
-  (#288)
+- **A PartiQL SELECT that DynamoDB answers with a scan is charged as a scan of
+  the whole table.** Two shapes pin the partition key and are still scanned by
+  DynamoDB, with the clause as the scan's filter: a sort-key range written as
+  two comparisons, `pk = 'k' AND sk >= 'a' AND sk <= 'b'`, or an OR of such
+  ranges; and ANDed pairs that each OR a sort-key equality with a condition on
+  another attribute, `pk = 'k' AND (sk = 's0' OR x = 0) AND (sk = 's1' OR x =
+  1)`. Both were charged by key, half a unit for a small read; `pk = 1` on a
+  string key was charged half a unit for each range.
+  - **What is charged now.** What a scan of the table cost DynamoDB, which
+    rounds each of the table's partitions up to 4 KB by itself and charges one
+    unit for an empty one. Eventually consistent, then with `ConsistentRead`:
+    2 and 4 on a small on-demand table, 0.5 and 1 on a provisioned 5/5 table
+    of six rows, 13.5 and 27 on 100 rows of 1 KB, 125.5 and 251 on 1,000.
+    An on-demand table is taken to be in four partitions and a provisioned
+    one in `ceil(RCU / 3000 + WCU / 1000)`, with a key placed among them as
+    the parallel scans captured on 6 November 2026 placed it.
+  - **Captured**, in eu-west-2 and us-east-1 on 5, 6 and 13 November 2026:
+    one, two and three ranges beside a partition key with rows in the range,
+    with none, one that isn't in the table, and `true` or `1` on a string key;
+    and two and nine pairs beside a partition key that has rows.
+  - **Only the charge changes.** The rows returned, their order and the
+    paging are as they were. Nothing captured shows the order DynamoDB
+    returns matching rows in for these statements. No capture has a `Limit`:
+    a statement answered in one page costs what it costs without one, so
+    `pk = true` beside a range is still one empty page with no `NextToken`,
+    and a page that does leave a `NextToken` is charged on the rows it read.
+  - **Charged the same way and not captured:** a strict bound (`sk > 'a' AND
+    sk < 'b'`), four or more ranges, any other number of pairs, a condition
+    on another attribute beside one range, the pairs beside a partition key
+    value that can't be the key, other values that can't be the key and
+    other key types, provisioned capacities other than 5/5, and the same
+    statements on an index, which is charged by the index's own partitions.
+  - **Not changed.** `BETWEEN`, and one bound beside a filter, are read and
+    charged by key, as DynamoDB charged them. Beside a partition key value
+    that can't be the key, any other clause Dynoxide accepts (two equalities
+    on the sort key, two lower bounds, `BETWEEN` with a further bound, `pk IN
+    [true]`) still costs half a unit. Scan and a SELECT with no key condition
+    are still charged on the rows they read, rounded once: 12.5 and 25 on
+    that 100-row table, where DynamoDB charged both 13.5 and 27. (#288)
 
 - **BatchWriteItem with an empty `RequestItems` is refused as a missing one
   again.** `{"RequestItems": {}}` answers `The requestItems parameter is
@@ -1088,10 +1106,18 @@ The next crate release is `dynoxide-rs` 5.0.0.
 - **A SELECT with many ANDed OR pairs that each name the sort key runs.**
   `pk = 'k' AND (sk = 's0' OR x = 0) AND ... AND (sk = 's8' OR x = 8)`, nine
   pairs, was refused with `WHERE clause is too complex to evaluate`, where two
-  pairs ran. It now runs, as it did on DynamoDB in eu-west-2 and us-east-1
-  between 3 and 5 November 2026. A clause whose key conditions come to more
-  than 256 OR branches is checked for overlapping sort-key conditions branch
-  by branch, and is still refused when none of the first 256 settles it.
+  pairs ran. It now runs and returns no rows, as on DynamoDB in eu-west-2 and
+  us-east-1 between 3 and 5 November 2026, where it cost 2 read units on a
+  table of four small rows: a scan of the whole table, which is what it is
+  charged here (see Behaviour changes). A clause whose key conditions come to
+  more than 256 OR branches is checked for overlapping sort-key conditions
+  branch by branch, and is still refused when none of the first 256 settles
+  it. That lets other wide clauses run that were refused, none of them
+  captured: pairs of two sort-key equalities, of `sk <` and `sk >`, of `sk <>`
+  and a filter, pairs with a third arm, and two wide alternations on the sort
+  key. Each reads its partition and is charged for that read and for 256
+  one-unit branches, which is what the same clause one pair narrower costs at
+  most when its rows are small.
 - **A SELECT on an index may filter on an attribute the index doesn't carry
   when the key is named inside each OR branch.** `(pk = 'P' AND lsk = 1 AND
   not_projected = 'a') OR (pk = 'P' AND lsk = 3 AND projected = 'b')` on a

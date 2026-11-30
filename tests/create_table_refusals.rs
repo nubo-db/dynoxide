@@ -157,6 +157,83 @@ fn a_request_built_in_code_is_refused_for_the_same_name() {
     assert!(!exists(&db, "OverTheLimit"));
 }
 
+/// Not observed: the length is counted in UTF-16 units, as a table name's
+/// is. DynamoDB was sent 256 ASCII characters.
+#[test]
+fn a_key_attribute_names_length_is_counted_in_utf16_units() {
+    let db = Database::memory().unwrap();
+    // 128 characters outside the basic plane are 256 units.
+    let over = "\u{1F600}".repeat(128);
+    assert_eq!(
+        create(
+            &db,
+            json!({
+                "TableName": "OverInUnits",
+                "KeySchema": hash_key(&over),
+                "AttributeDefinitions": string_attribute(&over),
+                "BillingMode": "PAY_PER_REQUEST"
+            }),
+        ),
+        Err(validation(&name_too_long(&over)))
+    );
+    // 255 two-byte characters are 255 units, and 510 bytes.
+    let at_limit = "\u{e9}".repeat(255);
+    assert!(
+        create(
+            &db,
+            json!({
+                "TableName": "AtTheLimitInUnits",
+                "KeySchema": hash_key(&at_limit),
+                "AttributeDefinitions": string_attribute(&at_limit),
+                "BillingMode": "PAY_PER_REQUEST"
+            }),
+        )
+        .is_ok()
+    );
+}
+
+/// Not observed: an over-long name beside a fault of another kind. The
+/// length is listed with the faults of the `validation errors detected` kind,
+/// which Dynoxide reports ahead of the others, so the length is what is
+/// reported where the other fault was before.
+#[test]
+fn an_over_long_name_is_reported_ahead_of_a_fault_checked_later() {
+    let db = Database::memory().unwrap();
+    let name = "k".repeat(256);
+    let in_the_key_schema = format!(
+        "1 validation error detected: Value '{name}' at 'keySchema.1.member.attributeName' \
+         failed to satisfy constraint: Member must have length less than or equal to 255"
+    );
+    // The key has no definition, which is a fault of its own.
+    assert_eq!(
+        create(
+            &db,
+            json!({
+                "TableName": "TwoFaults",
+                "KeySchema": hash_key(&name),
+                "AttributeDefinitions": string_attribute("pk"),
+                "BillingMode": "PAY_PER_REQUEST"
+            }),
+        ),
+        Err(validation(&in_the_key_schema))
+    );
+    // On demand, with a throughput it can't have.
+    assert_eq!(
+        create(
+            &db,
+            json!({
+                "TableName": "TwoFaults",
+                "KeySchema": hash_key(&name),
+                "AttributeDefinitions": string_attribute(&name),
+                "BillingMode": "PAY_PER_REQUEST",
+                "ProvisionedThroughput": {"ReadCapacityUnits": 5, "WriteCapacityUnits": 5}
+            }),
+        ),
+        Err(validation(&name_too_long(&name)))
+    );
+    assert!(!exists(&db, "TwoFaults"));
+}
+
 // --- A table class DynamoDB doesn't have -----------------------------------
 
 #[test]
@@ -306,9 +383,11 @@ fn a_request_built_in_code_reports_the_throughput_fault_first_too() {
     assert!(!exists(&db, "Faulty"));
 }
 
-/// DynamoDB refuses a request with no billing mode and no throughput whatever
-/// else it holds. Dynoxide takes one that is otherwise in order, and stores
-/// the table as provisioned with no throughput.
+/// Not observed: a request whose only fault is that it has no billing mode
+/// and no throughput. The one request DynamoDB was sent with neither had a
+/// key schema fault as well, so its refusal doesn't say what DynamoDB does
+/// with this one. Dynoxide takes it, as it did before, and stores the table
+/// as provisioned with no throughput.
 #[test]
 fn a_request_in_order_apart_from_its_missing_throughput_is_still_taken() {
     let db = Database::memory().unwrap();

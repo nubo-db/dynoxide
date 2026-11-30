@@ -1030,8 +1030,12 @@ const MAX_ATTRIBUTE_NAME_LENGTH: usize = 255;
 /// The fault for the attribute name of the list member at `member`, such as
 /// `keySchema.1`, when it is over the limit. A 256-character key attribute is
 /// listed once for the key schema and once for its definition (eu-west-2,
-/// 29 November 2026). The length is counted as the table name's is, which no
-/// capture settles for a name outside ASCII.
+/// 29 November 2026). The length is counted in UTF-16 units, as the table
+/// name's is, which no capture settles: the name sent was 256 ASCII
+/// characters, in a request with no other fault. The fault is collected with
+/// the request's other constraint faults, so it is reported ahead of the
+/// faults checked after them, such as a key with no definition. That order
+/// is an extension of the capture too.
 fn attribute_name_length_error(name: &str, member: &str) -> Option<String> {
     (crate::validation::length_in_utf16_units(name) > MAX_ATTRIBUTE_NAME_LENGTH).then(|| {
         format!(

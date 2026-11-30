@@ -381,7 +381,11 @@ The crate moves to `dynoxide-rs` 5.0.0: see Breaking (Rust API).
   the table in: four for an on-demand table and `ceil(RCU / 3000 + WCU /
   1000)` for a provisioned one, which was captured for Scan on 6 November 2026
   and not for this statement. A table holding more than that is charged on
-  what was read. The same range beside a partition key that can be the key is
+  what was read. A clause with a filter beside the range, or with two
+  equalities on the sort key, is read the same way, and under a `Limit` the
+  statement now pages through the table with a `NextToken` as a scan does,
+  where it returned no token; none of those was captured. The same range
+  beside a partition key that can be the key is
   a scan on DynamoDB too, and is still read and charged by key here; Scan and
   a SELECT with no key condition are still charged on what they read alone.
   (#288)
@@ -1070,9 +1074,9 @@ The next crate release is `dynoxide-rs` 5.0.0.
   Unexpected token after expression` or another syntax error, and now give
   what DynamoDB gave in eu-west-2 on 29 November 2026:
   - `DROP TABLE "t"`: `Unsupported operation: DropTable`;
-  - a `LIMIT` clause, `SELECT * FROM "Things" LIMIT 1`: `Unsupported clause:
-    LIMIT at 1:30:1`, the line, column and length of the token after `LIMIT`.
-    Page a SELECT with the request's `Limit`;
+  - a `LIMIT` clause, `... LIMIT 1`: `Unsupported clause: LIMIT at`, then
+    where the token after `LIMIT` is. The capture has a one-character token
+    there. Page a SELECT with the request's `Limit`;
   - `RETURNING` on an INSERT: `RETURNING is not supported in INSERT`. In
     BatchExecuteStatement that is the statement's own error and the rest of
     the batch runs;

@@ -417,6 +417,49 @@ fn a_request_built_in_code_reports_the_throughput_fault_first_too() {
     assert!(!exists(&db, "Faulty"));
 }
 
+/// With no billing mode and no throughput, a fault checked after the key
+/// definitions is still reported for itself, as it was before: no capture
+/// orders one against the missing throughput.
+#[test]
+fn a_later_fault_is_reported_for_itself_when_the_throughput_is_missing() {
+    let db = Database::memory().unwrap();
+    let rows = [
+        (
+            json!({"LocalSecondaryIndexes": []}),
+            "One or more parameter values were invalid: List of LocalSecondaryIndexes is empty",
+        ),
+        (
+            json!({"GlobalSecondaryIndexes": []}),
+            "One or more parameter values were invalid: List of GlobalSecondaryIndexes is empty",
+        ),
+        (
+            json!({"AttributeDefinitions": [
+                {"AttributeName": "pk", "AttributeType": "S"},
+                {"AttributeName": "spare", "AttributeType": "S"}
+            ]}),
+            "One or more parameter values were invalid: Number of attributes in KeySchema does \
+             not exactly match number of attributes defined in AttributeDefinitions",
+        ),
+        (
+            json!({"StreamSpecification": {"StreamEnabled": false, "StreamViewType": "KEYS_ONLY"}}),
+            "One or more parameter values were invalid: Table is being created with a stream \
+             disabled, UpdateViewType should not be specified",
+        ),
+    ];
+    for (extra, message) in rows {
+        let mut request = json!({
+            "TableName": "Later",
+            "KeySchema": hash_key("pk"),
+            "AttributeDefinitions": string_attribute("pk")
+        });
+        for (member, value) in extra.as_object().unwrap() {
+            request[member] = value.clone();
+        }
+        assert_eq!(create(&db, request), Err(validation(message)), "{extra}");
+    }
+    assert!(!exists(&db, "Later"));
+}
+
 /// A request whose only fault is that it has no billing mode and no
 /// throughput. DynamoDB refuses it with the missing throughput (eu-west-2 and
 /// us-west-2, 30 November 2026). Dynoxide still takes it, as it did before,

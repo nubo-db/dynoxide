@@ -1984,6 +1984,8 @@ The next crate release is `dynoxide-rs` 5.0.0.
   and a table class keeps `LatestStreamArn`, `LatestStreamLabel`,
   `StreamSpecification` and `TableClassSummary`, as they are answered.
   Keeping the encryption and on-demand throughput members is by extension.
+  None of the 30 November answers had `TableThroughputModeSummary`,
+  DescribeTable's included, and Dynoxide still gives it.
 - **A DeleteTable that fails part way leaves the table whole.** The table's
   SQLite tables were dropped one statement at a time and its metadata row
   deleted afterwards, so a failure in between left a table that was still
@@ -2004,22 +2006,23 @@ The next crate release is `dynoxide-rs` 5.0.0.
     validation error detected` message for an enum. UpdateTable now answers
     the same, `standard` and an empty string included, and ahead of a table
     that doesn't exist, as eu-west-2 and us-west-2 did on 30 November 2026.
-  - A request with no `BillingMode` and no `ProvisionedThroughput` that is
-    refused for a fault checked after the throughput answers `One or more
+  - A request with no `BillingMode` and no `ProvisionedThroughput` whose key
+    schema names an attribute the definitions don't have answers `One or more
     parameter values were invalid: ReadCapacityUnits and WriteCapacityUnits
-    must both be specified when BillingMode is PROVISIONED`. It used to report
-    the later fault. The capture was of a key schema naming an undefined
-    attribute, which used to answer `Invalid KeySchema: Some index key
-    attribute have no definition`. The same now holds for a fault in the
-    indexes, the count of attribute definitions or the stream specification,
-    which are checked after the throughput when `BillingMode` is
-    `PROVISIONED` too. The missing throughput is not reported ahead of a
-    `TableClass` DynamoDB doesn't have, a fault in `OnDemandThroughput`, a
-    table that already exists or the faults CreateTable now checks after the
-    table lookup. More than 50 tags and a stream view type outside its enum
-    were each reported ahead of it in eu-west-2 and us-west-2 on 30 November
-    2026. Dynoxide still creates the table when the missing throughput is the
-    request's only fault, though DynamoDB refused such a request that day.
+    must both be specified when BillingMode is PROVISIONED`. It used to answer
+    `Invalid KeySchema: Some index key attribute have no definition`. The
+    capture was of an empty `AttributeDefinitions` and a key schema naming
+    one attribute twice; a single key the definitions don't have is answered
+    the same way by extension. A fault checked later, in the indexes, the
+    count of attribute definitions or the stream specification, is still
+    reported for itself, as no capture orders it against the throughput. So
+    are a `TableClass` DynamoDB doesn't have, a fault in `OnDemandThroughput`,
+    a table that already exists and the faults CreateTable now checks after
+    the table lookup. More than 50 tags and a stream view type outside its
+    enum were each reported ahead of the missing throughput in eu-west-2 and
+    us-west-2 on 30 November 2026. Dynoxide still creates the table when the
+    missing throughput is the request's only fault, though DynamoDB refused
+    such a request that day.
 - **`TableClassSummary` carries `LastUpdateDateTime` after a class change.**
   DescribeTable gave `TableClass` alone. Once UpdateTable has changed the
   class it gives the time of the last change as well, as eu-west-2 did on 29

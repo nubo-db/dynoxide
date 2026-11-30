@@ -1023,31 +1023,76 @@ pub(crate) fn mixed_parameters_refusal(
 pub fn validate_expression_params(
     ctx: &ExpressionParamContext<'_>,
 ) -> std::result::Result<Option<HashMap<String, AttributeValue>>, ClassifiedValidationError> {
-    validate_expression_params_wording(ctx, EmptySetWording::NamesItsKey)
+    validate_expression_params_wording(ctx, ExpressionValueRules::Shared)
 }
 
-/// [`validate_expression_params`] for UpdateItem, which refuses an empty set
-/// among its values in the set's own words on the current layer, with no
-/// `ExpressionAttributeValues contains invalid value` wrapper and no key
-/// (captured eu-west-2, 2026-11-29).
+/// [`validate_expression_params`] for UpdateItem, which differs in two ways.
+/// It refuses an empty set among its values in the set's own words on the
+/// current layer, with no `ExpressionAttributeValues contains invalid value`
+/// wrapper and no key (captured eu-west-2, 2026-11-29). And it lets through a
+/// value nested 32 levels, one level deeper than an item may store, when the
+/// ConditionExpression uses it and the UpdateExpression does not (eu-west-2
+/// since 2026-11-14), which is why it takes the two expressions.
 pub fn validate_update_expression_params(
     ctx: &ExpressionParamContext<'_>,
+    update_expression: Option<&str>,
+    condition_expression: Option<&str>,
 ) -> std::result::Result<Option<HashMap<String, AttributeValue>>, ClassifiedValidationError> {
-    validate_expression_params_wording(ctx, EmptySetWording::Alone)
+    validate_expression_params_wording(
+        ctx,
+        ExpressionValueRules::UpdateItem {
+            update_expression,
+            condition_expression,
+        },
+    )
 }
 
-/// How an empty set among `ExpressionAttributeValues` is refused.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum EmptySetWording {
-    /// `ExpressionAttributeValues contains invalid value: ... for key :v`.
-    NamesItsKey,
-    /// The set's own refusal and nothing else, on the current layer.
-    Alone,
+/// Whose rules a request's `ExpressionAttributeValues` are read by.
+#[derive(Clone, Copy)]
+enum ExpressionValueRules<'a> {
+    /// An empty set is refused as `ExpressionAttributeValues contains invalid
+    /// value: ... for key :v`, and a value nested 32 levels is too deep.
+    Shared,
+    /// UpdateItem's: an empty set gets its own refusal and nothing else on
+    /// the current layer, and a value nested 32 levels is accepted where only
+    /// the condition uses it.
+    UpdateItem {
+        update_expression: Option<&'a str>,
+        condition_expression: Option<&'a str>,
+    },
+}
+
+impl ExpressionValueRules<'_> {
+    /// Whether a value is one UpdateItem's ConditionExpression uses and its
+    /// UpdateExpression does not, so the update cannot store it.
+    fn only_the_condition_uses(self, placeholder: &str) -> bool {
+        match self {
+            Self::Shared => false,
+            Self::UpdateItem {
+                update_expression,
+                condition_expression,
+            } => {
+                condition_expression.is_some_and(|e| uses_placeholder(e, placeholder))
+                    && !update_expression.is_some_and(|e| uses_placeholder(e, placeholder))
+            }
+        }
+    }
+}
+
+/// Whether an expression uses a `:value` placeholder. Read from the text, as
+/// this runs before the expression is parsed: the placeholder has to be a
+/// whole token, so `:d` is not found in `:deep`.
+fn uses_placeholder(expression: &str, placeholder: &str) -> bool {
+    placeholder.len() > 1
+        && expression.match_indices(placeholder).any(|(at, found)| {
+            !expression[at + found.len()..]
+                .starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
+        })
 }
 
 fn validate_expression_params_wording(
     ctx: &ExpressionParamContext<'_>,
-    empty_set: EmptySetWording,
+    rules: ExpressionValueRules<'_>,
 ) -> std::result::Result<Option<HashMap<String, AttributeValue>>, ClassifiedValidationError> {
     let has_expressions = !ctx.expression_params.is_empty();
     let has_names = ctx.expression_attribute_names.is_some();
@@ -1141,7 +1186,7 @@ fn validate_expression_params_wording(
             // Validate parsed values (NULL:false, empty sets, duplicates, numbers)
             for key in &value_keys {
                 if let Some(value) = parsed.get(key.as_str()) {
-                    validate_expression_attribute_value(key, value, ctx.layer, empty_set)?;
+                    validate_expression_attribute_value(key, value, ctx.layer, rules)?;
                 }
             }
             parsed_values = Some(parsed);
@@ -1158,7 +1203,7 @@ fn validate_expression_params_wording(
             check_long_refused_key("ExpressionAttributeValues", ':', key)?;
         }
         for key in &value_keys {
-            validate_expression_attribute_value(key, &values[key.as_str()], ctx.layer, empty_set)?;
+            validate_expression_attribute_value(key, &values[key.as_str()], ctx.layer, rules)?;
         }
     }
 
@@ -1188,14 +1233,15 @@ fn validate_expression_attribute_value(
     key: &str,
     value: &AttributeValue,
     layer: crate::validation::ValueLayer,
-    empty_set: EmptySetWording,
+    rules: ExpressionValueRules<'_>,
 ) -> std::result::Result<(), ClassifiedValidationError> {
     use crate::validation::ValueLayer;
     // An empty set, in the envelope: named by its key, or in the set's own
     // words alone where the operation refuses it that way.
     let empty_set = |refusal: &str| {
         let refusal = format!("One or more parameter values were invalid: {refusal}");
-        if empty_set == EmptySetWording::Alone && layer == ValueLayer::Current {
+        if matches!(rules, ExpressionValueRules::UpdateItem { .. }) && layer == ValueLayer::Current
+        {
             ClassifiedValidationError::enveloped(refusal)
         } else {
             ClassifiedValidationError::enveloped(crate::serde_errors::named_value_refusal(
@@ -1209,16 +1255,27 @@ fn validate_expression_attribute_value(
     // eu-west-2, 2026-10-09); the reads send it bare.
     // From 63 levels a second check refuses the value naming its key, bare
     // (us-east-1 and eu-west-2, 2026-10-09).
+    // UpdateItem no longer refuses a value nested exactly 32 levels, one more
+    // than an item may store, when only its ConditionExpression uses it: the
+    // condition is evaluated against it like any other (eu-west-2 since
+    // 2026-11-14). Nothing captured moves its answer for a value the
+    // UpdateExpression uses, for one nested 33 levels, or for PutItem and
+    // DeleteItem at 32, so those are refused here as before.
     if crate::validation::validate_nesting_depth(value).is_err() {
-        if crate::validation::nesting_depth(value) > crate::validation::SECOND_NESTING_LIMIT {
+        let depth = crate::validation::nesting_depth(value);
+        if depth > crate::validation::SECOND_NESTING_LIMIT {
             return Err(ClassifiedValidationError::bare(format!(
                 "ExpressionAttributeValues contains invalid value: {} for key {key}",
                 crate::validation::NESTING_LIMIT_MESSAGE
             )));
         }
-        return Err(ClassifiedValidationError::enveloped(
-            crate::validation::NESTING_LIMIT_MESSAGE,
-        ));
+        let compared =
+            depth == crate::validation::MAX_NESTING_DEPTH && rules.only_the_condition_uses(key);
+        if !compared {
+            return Err(ClassifiedValidationError::enveloped(
+                crate::validation::NESTING_LIMIT_MESSAGE,
+            ));
+        }
     }
     // Check for empty/unsupported datatypes
     match value {

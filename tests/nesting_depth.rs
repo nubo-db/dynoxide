@@ -122,7 +122,10 @@ fn stored_item_nesting_message_is_enveloped() {
 fn expression_value_nesting_message_is_enveloped_on_single_item_writes() {
     // A 32-level ExpressionAttributeValues entry on PutItem, UpdateItem and
     // DeleteItem. Captured us-east-1 and eu-west-2, 2026-10-09; UpdateItem
-    // also in 31 of 33 regions on 2026-10-07.
+    // also in 31 of 33 regions on 2026-10-07. Since 2026-11-14 eu-west-2 lets
+    // through a 32-level value that only UpdateItem's condition uses, so that
+    // one row sits a level deeper, where nothing captured since says the
+    // answer has changed.
     let db = make_db();
     create_table(&db);
     put_with_data(&db, "k1", AttributeValue::S("x".into())).unwrap();
@@ -150,7 +153,7 @@ fn expression_value_nesting_message_is_enveloped_on_single_item_writes() {
         .unwrap_err();
     assert_eq!(err.to_string(), ENVELOPED_NEST, "UpdateItem SET");
 
-    let err = update_with_deep_condition(&db, 32).unwrap_err();
+    let err = update_with_deep_condition(&db, 33).unwrap_err();
     assert_eq!(err.to_string(), ENVELOPED_NEST, "UpdateItem condition");
 
     let err = db
@@ -241,7 +244,12 @@ fn condition_eav_accepts_31_levels_and_evaluates() {
 }
 
 #[test]
-fn condition_eav_rejects_32_levels() {
+fn condition_eav_accepts_32_levels_and_evaluates() {
+    // A value one level deeper than an item may store is no longer refused on
+    // UpdateItem when only the condition uses it: the condition is evaluated
+    // and, against an item with no `data`, fails. eu-west-2 has answered this
+    // way since 2026-11-14. It refused the value, in the envelope, when
+    // captured on 2026-10-09.
     let db = make_db();
     create_table(&db);
     db.put_item(PutItemRequest {
@@ -253,8 +261,116 @@ fn condition_eav_rejects_32_levels() {
 
     let err = update_with_deep_condition(&db, 32).unwrap_err();
     assert!(
-        err.to_string().contains(NEST_MSG),
-        "expected nesting ValidationException, got: {err}"
+        matches!(
+            err,
+            dynoxide::errors::DynoxideError::ConditionalCheckFailedException(..)
+        ),
+        "expected a conditional failure, got: {err:?}"
+    );
+
+    // And when the condition holds, the update is applied.
+    put_with_data(&db, "k1", deep_map(31)).unwrap();
+    db.update_item(UpdateItemRequest {
+        table_name: "Tbl".to_string(),
+        key: HashMap::from([("pk".to_string(), AttributeValue::S("k1".into()))]),
+        update_expression: Some("SET touched = :t".into()),
+        condition_expression: Some("#d <> :deep".into()),
+        expression_attribute_names: Some(HashMap::from([("#d".to_string(), "data".to_string())])),
+        expression_attribute_values: Some(HashMap::from([
+            (":t".to_string(), AttributeValue::S("y".into())),
+            (":deep".to_string(), deep_map(32)),
+        ])),
+        ..Default::default()
+    })
+    .expect("a 32-level value is compared, not refused");
+}
+
+#[test]
+fn condition_eav_rejects_33_levels() {
+    // Not captured since UpdateItem began accepting 32 levels: the refusal it
+    // gave from 32 levels on 2026-10-09 is kept from 33.
+    let db = make_db();
+    create_table(&db);
+    db.put_item(PutItemRequest {
+        table_name: "Tbl".to_string(),
+        item: HashMap::from([("pk".to_string(), AttributeValue::S("k1".into()))]),
+        ..Default::default()
+    })
+    .unwrap();
+
+    let err = update_with_deep_condition(&db, 33).unwrap_err();
+    assert_eq!(err.to_string(), ENVELOPED_NEST);
+}
+
+#[test]
+fn a_32_level_value_the_update_expression_uses_is_still_refused() {
+    // Only a value the condition alone uses has been seen to get through at
+    // 32 levels. One the UpdateExpression uses keeps the refusal captured on
+    // 2026-10-09, ahead of the condition, whether or not the condition uses
+    // it too.
+    let db = make_db();
+    create_table(&db);
+    put_with_data(&db, "k1", AttributeValue::S("x".into())).unwrap();
+    let update = |update: &str, condition: Option<&str>, deep: &str, flat: &str| {
+        db.update_item(UpdateItemRequest {
+            table_name: "Tbl".to_string(),
+            key: HashMap::from([("pk".to_string(), AttributeValue::S("k1".into()))]),
+            update_expression: Some(update.into()),
+            condition_expression: condition.map(Into::into),
+            expression_attribute_names: Some(HashMap::from([(
+                "#d".to_string(),
+                "data".to_string(),
+            )])),
+            expression_attribute_values: Some(HashMap::from([
+                (deep.to_string(), deep_map(32)),
+                (flat.to_string(), AttributeValue::S("never".into())),
+            ])),
+            ..Default::default()
+        })
+    };
+
+    // Stored, with a condition on another value that would fail.
+    let err = update("SET d = :deep", Some("#d = :other"), ":deep", ":other").unwrap_err();
+    assert_eq!(err.to_string(), ENVELOPED_NEST, "stored");
+
+    // Stored and compared.
+    let err = update(
+        "SET d = :deep, e = :other",
+        Some("#d = :deep"),
+        ":deep",
+        ":other",
+    )
+    .unwrap_err();
+    assert_eq!(err.to_string(), ENVELOPED_NEST, "stored and compared");
+
+    // Kept as a fallback the update may never use.
+    let err = update(
+        "SET #d = if_not_exists(#d, :deep)",
+        Some("#d = :other"),
+        ":deep",
+        ":other",
+    )
+    .unwrap_err();
+    assert_eq!(err.to_string(), ENVELOPED_NEST, "a fallback");
+
+    // A placeholder is matched whole. Here the condition's `:d` is the deep
+    // value and the update's `:deep` is not, so the condition is evaluated.
+    let err = update("SET e = :deep", Some("#d = :d"), ":d", ":deep").unwrap_err();
+    assert!(
+        matches!(
+            err,
+            dynoxide::errors::DynoxideError::ConditionalCheckFailedException(..)
+        ),
+        "the condition's :d is not the update's :deep, got: {err:?}"
+    );
+
+    // And here the update's `:deep` is the deep value and the condition's
+    // `:d` is not.
+    let err = update("SET e = :deep", Some("#d = :d"), ":deep", ":d").unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        ENVELOPED_NEST,
+        "the update's :deep is not the condition's :d"
     );
 }
 

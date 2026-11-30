@@ -2088,3 +2088,38 @@ async fn a_transaction_checks_its_actions_one_at_a_time_in_request_order() {
         wrong.join("\n")
     );
 }
+
+// ---- UpdateItem compares a value nested 32 levels ----------------------------
+
+#[tokio::test]
+async fn update_item_evaluates_a_condition_against_a_value_nested_32_levels() {
+    // eu-west-2 has let this value through to the condition since 2026-11-14,
+    // where it refused it on 2026-10-09: against an item whose `data` is a
+    // string the comparison is false, so the answer is a failed condition. One
+    // level deeper keeps the refusal, which has not been captured since.
+    let url = start().await;
+    create_table(&url, "Deep").await;
+    put_base_item(&url).await;
+    let update = |depth: usize| {
+        format!(
+            r##"{{"TableName":"Deep","Key":{{"pk":{{"S":"base"}}}},"UpdateExpression":"SET touched = :t","ConditionExpression":"#d = :deep","ExpressionAttributeNames":{{"#d":"data"}},"ExpressionAttributeValues":{{":t":{{"S":"y"}},":deep":{}}}}}"##,
+            deep_map(depth)
+        )
+    };
+
+    for depth in [31, 32] {
+        let (status, body) = send(&url, "UpdateItem", update(depth)).await;
+        assert_eq!(status, 400, "{depth} levels: {body}");
+        assert_eq!(
+            body["__type"], "com.amazonaws.dynamodb.v20120810#ConditionalCheckFailedException",
+            "{depth} levels: {body}"
+        );
+    }
+
+    let (status, body) = send(&url, "UpdateItem", update(33)).await;
+    assert_validation(
+        status,
+        &body,
+        &format!("1 validation error detected: {NEST}"),
+    );
+}

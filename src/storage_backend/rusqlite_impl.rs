@@ -672,6 +672,13 @@ impl StorageBackend for Storage {
         Storage::next_stream_sequence_number(self, table_name).map_err(|e| self.backend_error(e))
     }
 
+    async fn stream_for_write(
+        &self,
+        meta: &TableMetadata,
+    ) -> Result<Option<(String, i64)>, BackendError> {
+        Storage::stream_for_write(self, &meta.table_name).map_err(|e| self.backend_error(e))
+    }
+
     async fn get_stream_records(
         &self,
         table_name: &str,

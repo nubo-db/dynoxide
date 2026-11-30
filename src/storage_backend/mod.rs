@@ -886,6 +886,18 @@ pub trait StorageBackend: private::Sealed {
 
     async fn next_stream_sequence_number(&self, table_name: &str) -> Result<i64, BackendError>;
 
+    /// The stream a write to `meta`'s table records in: its view type and the
+    /// sequence number the next record takes, or `None` when the table has
+    /// no enabled stream. Called inside the write's transaction. A backend
+    /// that keeps streams doesn't go by `meta`'s stream fields, since `meta`
+    /// can be a copy from before another process sharing the file changed
+    /// the stream: it answers from what the file holds when the write is made.
+    #[doc(hidden)]
+    async fn stream_for_write(
+        &self,
+        meta: &TableMetadata,
+    ) -> Result<Option<(String, i64)>, BackendError>;
+
     async fn get_stream_records(
         &self,
         table_name: &str,

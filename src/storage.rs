@@ -282,6 +282,12 @@ pub struct Storage {
     /// In-memory cache of table metadata to avoid repeated SQLite reads.
     /// Safe to use `RefCell` because `Storage` is always behind `Arc<Mutex<>>`.
     metadata_cache: RefCell<HashMap<String, TableMetadata>>,
+    /// `PRAGMA data_version` as it was just before the first row now in
+    /// `metadata_cache` was read, or `None` while the cache has been empty
+    /// since it was last cleared. The pragma changes only when another
+    /// connection commits, so while it still reads this value every cached
+    /// row is as `_tables` holds it: this connection drops a row it changes.
+    metadata_version: Cell<Option<i64>>,
     /// Whether `_tables` has the `physical_name` and `index_tables` columns,
     /// which a database recorded before schema version 13 lacks until the
     /// open's step adds them. Decides the column list metadata reads select.
@@ -343,6 +349,7 @@ impl Storage {
         let mut storage = Self {
             conn,
             metadata_cache: RefCell::new(HashMap::new()),
+            metadata_version: Cell::new(None),
             physical_name_columns: Cell::new(false),
             columns_added_in_transaction: Cell::new(false),
             #[cfg(test)]
@@ -466,6 +473,7 @@ impl Storage {
         let mut storage = Self {
             conn,
             metadata_cache: RefCell::new(HashMap::new()),
+            metadata_version: Cell::new(None),
             physical_name_columns: Cell::new(false),
             columns_added_in_transaction: Cell::new(false),
             #[cfg(test)]
@@ -490,6 +498,7 @@ impl Storage {
         let storage = Self {
             conn: Connection::open(path)?,
             metadata_cache: RefCell::new(HashMap::new()),
+            metadata_version: Cell::new(None),
             physical_name_columns: Cell::new(false),
             columns_added_in_transaction: Cell::new(false),
             gsi_insert_fault: RefCell::new(None),
@@ -508,6 +517,7 @@ impl Storage {
         let mut storage = Self {
             conn,
             metadata_cache: RefCell::new(HashMap::new()),
+            metadata_version: Cell::new(None),
             physical_name_columns: Cell::new(false),
             columns_added_in_transaction: Cell::new(false),
             #[cfg(test)]
@@ -858,7 +868,7 @@ impl Storage {
                     row.get(0)
                 })?;
         self.physical_name_columns.set(present);
-        self.metadata_cache.borrow_mut().clear();
+        self.forget_metadata();
         Ok(())
     }
 
@@ -1043,6 +1053,12 @@ impl Storage {
             return Ok(Some(cached.clone()));
         }
 
+        // The first row into an empty cache notes the data version first, so
+        // a commit by another connection after it is seen as a change.
+        let version = match self.metadata_version.get() {
+            Some(version) => version,
+            None => self.data_version()?,
+        };
         let found = self.read_metadata(|columns| {
             let (sql, params) = sql_builders::get_table_metadata(table_name, columns);
             let mut stmt = self.conn.prepare(&sql)?;
@@ -1056,8 +1072,19 @@ impl Storage {
             self.metadata_cache
                 .borrow_mut()
                 .insert(table_name.to_string(), meta.clone());
+            self.metadata_version.set(Some(version));
         }
         Ok(found)
+    }
+
+    /// `PRAGMA data_version`: a number that changes when another connection,
+    /// in this process or another, commits to the file, and not when this one
+    /// does.
+    fn data_version(&self) -> Result<i64> {
+        Ok(self
+            .conn
+            .prepare_cached(sql_builders::DATA_VERSION)?
+            .query_row([], |row| row.get(0))?)
     }
 
     /// Run `read`, a read of `_tables` rows, told whether to select the
@@ -1651,6 +1678,7 @@ impl Storage {
     /// `_tables`.
     pub(crate) fn forget_metadata(&self) {
         self.metadata_cache.borrow_mut().clear();
+        self.metadata_version.set(None);
     }
 
     /// The schema version the database records, or `None` when it records
@@ -2138,7 +2166,7 @@ impl Storage {
             let backup = rusqlite::backup::Backup::new(&staged.conn, &mut self.conn)?;
             run_backup(&backup)?;
         }
-        self.metadata_cache.borrow_mut().clear();
+        self.forget_metadata();
         Ok(())
     }
 
@@ -2153,6 +2181,7 @@ impl Storage {
             // deleted when it is closed.
             conn: Connection::open("")?,
             metadata_cache: RefCell::new(HashMap::new()),
+            metadata_version: Cell::new(None),
             physical_name_columns: Cell::new(false),
             columns_added_in_transaction: Cell::new(false),
             // A countdown armed on this database fires in the migration that
@@ -2348,11 +2377,7 @@ impl Storage {
     fn read_streams(&self, sql: &str, params: impl rusqlite::Params) -> Result<Vec<TableStream>> {
         let mut stmt = match self.conn.prepare(sql) {
             Ok(stmt) => stmt,
-            Err(rusqlite::Error::SqliteFailure(_, Some(message)))
-                if message == sql_builders::STREAM_HISTORY_MISSING =>
-            {
-                return Ok(Vec::new());
-            }
+            Err(e) if is_stream_history_missing(&e) => return Ok(Vec::new()),
             Err(e) => return Err(e.into()),
         };
         let rows = stmt
@@ -2528,6 +2553,62 @@ impl Storage {
                 });
         let next = result.unwrap_or(1);
         Ok(next.max(crate::streams::sequence_number_floor(self.clock())))
+    }
+
+    /// The stream a write to `table_name` records in: its view type and the
+    /// sequence number the next record takes, never below the clock's floor,
+    /// or `None` when the table has no enabled stream. Called inside the
+    /// write's transaction.
+    ///
+    /// The table's cached row answers when no other connection has committed
+    /// since the cache was filled, which `PRAGMA data_version` says: the row
+    /// is then as `_tables` holds it, and `_tables` changes with the stream
+    /// history in one transaction. Otherwise another process may have
+    /// enabled, disabled or replaced the stream, so the cache is dropped and
+    /// the stream history answers.
+    pub(crate) fn stream_for_write(&self, table_name: &str) -> Result<Option<(String, i64)>> {
+        let version = self.data_version()?;
+        match self.metadata_version.get() {
+            Some(seen) if seen == version => {
+                let cached = self.metadata_cache.borrow().get(table_name).map(|meta| {
+                    meta.stream_enabled.then(|| {
+                        meta.stream_view_type
+                            .clone()
+                            .unwrap_or_else(|| "NEW_AND_OLD_IMAGES".to_string())
+                    })
+                });
+                if let Some(view_type) = cached {
+                    return match view_type {
+                        Some(view_type) => Ok(Some((
+                            view_type,
+                            self.next_stream_sequence_number(table_name)?,
+                        ))),
+                        None => Ok(None),
+                    };
+                }
+            }
+            Some(_) => self.forget_metadata(),
+            None => {}
+        }
+        self.stream_from_history(table_name)
+    }
+
+    /// As [`Self::stream_for_write`], read from the stream history. A file
+    /// below schema version 14 opened read-only has no history and no stream.
+    fn stream_from_history(&self, table_name: &str) -> Result<Option<(String, i64)>> {
+        use rusqlite::OptionalExtension;
+        let mut stmt = match self.conn.prepare_cached(sql_builders::STREAM_FOR_WRITE) {
+            Ok(stmt) => stmt,
+            Err(e) if is_stream_history_missing(&e) => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        let stream = stmt
+            .query_row([table_name], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            })
+            .optional()?;
+        let floor = crate::streams::sequence_number_floor(self.clock());
+        Ok(stream.map(|(view_type, next)| (view_type, next.max(floor))))
     }
 
     /// Get stream records for a shard starting after a given sequence number.
@@ -3102,6 +3183,14 @@ fn is_missing_table(err: &rusqlite::Error) -> bool {
     crate::storage_backend::error::missing_table(message).is_some()
 }
 
+/// Whether `err` is SQLite reporting that the stream history table isn't
+/// there, as on a file below schema version 14 opened read-only.
+#[cfg(any(feature = "native-sqlite", feature = "_has-encryption"))]
+fn is_stream_history_missing(err: &rusqlite::Error) -> bool {
+    matches!(err, rusqlite::Error::SqliteFailure(_, Some(message))
+        if message == sql_builders::STREAM_HISTORY_MISSING)
+}
+
 /// Refuse a database a newer build wrote, reading it and nothing more: a
 /// version it records must be one this build knows. An open and a restore
 /// check this before they write anything, so a refused file, or a refused
@@ -3592,6 +3681,7 @@ mod tests {
         Storage {
             conn,
             metadata_cache: RefCell::new(HashMap::new()),
+            metadata_version: Cell::new(None),
             physical_name_columns: Cell::new(false),
             columns_added_in_transaction: Cell::new(false),
             gsi_insert_fault: RefCell::new(None),
@@ -4605,6 +4695,7 @@ mod tests {
         let mut storage = Storage {
             conn: Connection::open(path)?,
             metadata_cache: RefCell::new(HashMap::new()),
+            metadata_version: Cell::new(None),
             physical_name_columns: Cell::new(false),
             columns_added_in_transaction: Cell::new(false),
             gsi_insert_fault: RefCell::new(gsi_insert),
@@ -4627,6 +4718,7 @@ mod tests {
         let mut storage = Storage {
             conn: Connection::open(path)?,
             metadata_cache: RefCell::new(HashMap::new()),
+            metadata_version: Cell::new(None),
             physical_name_columns: Cell::new(false),
             columns_added_in_transaction: Cell::new(false),
             gsi_insert_fault: RefCell::new(None),

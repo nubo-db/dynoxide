@@ -595,6 +595,22 @@ pub fn next_stream_sequence_number(table_name: &str) -> (String, Vec<SqlParam<'_
     )
 }
 
+/// A number that changes when another connection commits to the database,
+/// and not when this one does.
+pub const DATA_VERSION: &str = "PRAGMA data_version";
+
+/// The stream a write to a table name records in, read inside the write's own
+/// transaction, for a write whose cached table metadata another process
+/// sharing the file may have made stale: one row when the name has an
+/// enabled stream, with that stream's view type and the number the next
+/// record takes before the clock's floor, and no row otherwise. The lookup
+/// goes through the index on enabled streams, and the highest record is only
+/// read when there is a stream to record in. `?1` is the table name.
+pub const STREAM_FOR_WRITE: &str = "SELECT view_type, \
+     (SELECT COALESCE(MAX(CAST(sequence_number AS INTEGER)), 0) + 1 FROM _stream_records \
+     WHERE table_name = ?1) \
+     FROM \"_dynoxide::streams\" WHERE table_name = ?1 AND ends_at IS NULL";
+
 /// The records of one shard after a sequence number, and up to and including
 /// `up_to` when a stream has ended there, oldest first.
 pub fn stream_records<'a>(
@@ -2641,5 +2657,76 @@ mod tests {
             .execute(ADD_VECTOR_INDEX_DEFINITIONS_COLUMN, [])
             .unwrap_err();
         assert!(!is_duplicate_column_error(&err.to_string()));
+    }
+
+    /// Each step of a statement's query plan: its id, its parent's and what
+    /// it does.
+    fn query_plan_steps(conn: &rusqlite::Connection, sql: &str) -> Vec<(i64, i64, String)> {
+        let mut statement = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+        let width = statement.parameter_count();
+        let params: Vec<&str> = vec!["Evt"; width];
+        statement
+            .query_map(rusqlite::params_from_iter(params), |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(3)?))
+            })
+            .unwrap()
+            .collect::<std::result::Result<_, _>>()
+            .unwrap()
+    }
+
+    fn query_plan(conn: &rusqlite::Connection, sql: &str) -> Vec<String> {
+        query_plan_steps(conn, sql)
+            .into_iter()
+            .map(|(_, _, detail)| detail)
+            .collect()
+    }
+
+    /// What the stream decision a write makes rests on: the data version
+    /// stays put across this connection's own commits, and moves when another
+    /// connection commits, which a write transaction this one then begins
+    /// sees.
+    #[test]
+    fn the_data_version_moves_only_for_another_connections_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("version.db");
+        let here = rusqlite::Connection::open(&path).unwrap();
+        here.execute_batch("PRAGMA journal_mode = WAL; CREATE TABLE t (x INTEGER);")
+            .unwrap();
+        let there = rusqlite::Connection::open(&path).unwrap();
+        let version = |conn: &rusqlite::Connection| -> i64 {
+            conn.query_row(DATA_VERSION, [], |row| row.get(0)).unwrap()
+        };
+
+        let start = version(&here);
+        here.execute_batch("BEGIN IMMEDIATE; INSERT INTO t VALUES (1); COMMIT;")
+            .unwrap();
+        assert_eq!(version(&here), start);
+
+        there.execute_batch("INSERT INTO t VALUES (2)").unwrap();
+        here.execute_batch(BEGIN).unwrap();
+        let inside = version(&here);
+        here.execute_batch(COMMIT).unwrap();
+        assert_ne!(inside, start);
+        assert_eq!(version(&here), inside);
+    }
+
+    #[test]
+    fn a_write_finds_its_tables_enabled_stream_through_the_index_on_enabled_streams() {
+        // Every write to every table makes this lookup, stream or not, so it
+        // must be one index search, not a scan of the stream history.
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(INIT_SCHEMA).unwrap();
+        let plan = query_plan(&conn, STREAM_FOR_WRITE);
+        assert!(
+            plan.iter()
+                .any(|d| d.starts_with("SEARCH") && d.contains("_dynoxide::streams::open")),
+            "{plan:?}"
+        );
+        assert!(
+            !plan.iter().any(
+                |d| d.contains("SCAN \"_dynoxide::streams\"") || d == "SCAN _dynoxide::streams"
+            ),
+            "{plan:?}"
+        );
     }
 }

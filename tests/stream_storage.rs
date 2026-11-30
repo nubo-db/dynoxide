@@ -1036,6 +1036,220 @@ fn a_stream_another_process_enabled_is_not_replaced_and_one_it_disabled_is_not_d
     assert_every_record_in_one_stream(&here, &path, "Evt", "the other process");
 }
 
+/// Each record a stream returns from TRIM_HORIZON, as its key, event name,
+/// view type, and whether it carries a new and an old image.
+fn record_images(db: &Database, arn: &str) -> Vec<(String, String, String, bool, bool)> {
+    let shard_id = describe(db, arn)["Shards"][0]["ShardId"].clone();
+    let request =
+        json!({"StreamArn": arn, "ShardId": shard_id, "ShardIteratorType": "TRIM_HORIZON"});
+    let iterator = db
+        .get_shard_iterator(serde_json::from_value(request).unwrap())
+        .unwrap()
+        .shard_iterator
+        .unwrap();
+    let request = json!({"ShardIterator": iterator});
+    db.get_records(serde_json::from_value(request).unwrap())
+        .unwrap()
+        .records
+        .into_iter()
+        .map(|record| {
+            let keys = serde_json::to_value(&record.dynamodb.keys).unwrap();
+            (
+                keys["pk"]["S"].as_str().unwrap().to_string(),
+                record.event_name,
+                record.dynamodb.stream_view_type,
+                record.dynamodb.new_image.is_some(),
+                record.dynamodb.old_image.is_some(),
+            )
+        })
+        .collect()
+}
+
+fn record(
+    key: &str,
+    event: &str,
+    view_type: &str,
+    new: bool,
+    old: bool,
+) -> (String, String, String, bool, bool) {
+    (
+        key.to_string(),
+        event.to_string(),
+        view_type.to_string(),
+        new,
+        old,
+    )
+}
+
+fn stored_records(path: &str) -> i64 {
+    count(path, "SELECT count(*) FROM _stream_records")
+}
+
+/// This handle reads the table while its stream has both images, and keeps
+/// what it read. The other process disables the stream, then enables one
+/// with keys only. Whether a write records, and what, is decided from the
+/// stream the file has when the write is made.
+#[test]
+fn a_write_through_a_handle_that_missed_a_change_to_keys_only_records_keys_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = temp_path(&dir);
+    let here = Database::new(&path).unwrap();
+    let there = Database::new(&path).unwrap();
+    create(&here, "Evt", Some("NEW_AND_OLD_IMAGES"));
+    put(&here, "Evt", "a");
+    let first = stream_arns(&here, "Evt").remove(0);
+
+    // With the stream disabled, a write records nothing.
+    set_stream(&there, "Evt", None).unwrap();
+    put(&here, "Evt", "unstreamed");
+    assert_eq!(stored_records(&path), 1);
+
+    let second = enable(&there, "Evt", "KEYS_ONLY");
+    put(&here, "Evt", "b");
+    delete_item(&here, "Evt", "a");
+    assert_eq!(
+        record_images(&there, &second),
+        [
+            record("b", "INSERT", "KEYS_ONLY", false, false),
+            record("a", "REMOVE", "KEYS_ONLY", false, false),
+        ]
+    );
+    assert_eq!(
+        record_images(&there, &first),
+        [record("a", "INSERT", "NEW_AND_OLD_IMAGES", true, false)]
+    );
+    assert_every_record_in_one_stream(&here, &path, "Evt", "the other process");
+}
+
+/// This handle reads the table while it has no stream. The other process
+/// enables one, and the write made through this handle after that is
+/// recorded in it.
+#[test]
+fn a_write_through_a_handle_that_missed_a_new_stream_is_recorded_in_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = temp_path(&dir);
+    let here = Database::new(&path).unwrap();
+    let there = Database::new(&path).unwrap();
+    create(&here, "Evt", None);
+    put(&here, "Evt", "a");
+
+    let arn = enable(&there, "Evt", "NEW_IMAGE");
+    put(&here, "Evt", "b");
+    put(&here, "Evt", "a");
+    assert_eq!(
+        record_images(&there, &arn),
+        [
+            record("b", "INSERT", "NEW_IMAGE", true, false),
+            record("a", "MODIFY", "NEW_IMAGE", true, false),
+        ]
+    );
+    assert_every_record_in_one_stream(&here, &path, "Evt", "the other process");
+}
+
+/// BatchWriteItem reads each table's details before it writes. Both tables'
+/// streams changed after this handle read them, and each write is recorded
+/// as its table's stream now is.
+#[test]
+fn a_batch_through_a_handle_that_missed_changes_to_two_streams_records_each_as_it_now_is() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = temp_path(&dir);
+    let here = Database::new(&path).unwrap();
+    let there = Database::new(&path).unwrap();
+    let mut arns = Vec::new();
+    for table in ["One", "Two"] {
+        create(&here, table, Some("NEW_AND_OLD_IMAGES"));
+        put(&here, table, "a");
+    }
+    for table in ["One", "Two"] {
+        set_stream(&there, table, None).unwrap();
+        arns.push(enable(&there, table, "KEYS_ONLY"));
+    }
+
+    let request = json!({"RequestItems": {
+        "One": [{"PutRequest": {"Item": {"pk": {"S": "a"}}}}],
+        "Two": [{"PutRequest": {"Item": {"pk": {"S": "a"}}}}]
+    }});
+    here.batch_write_item(serde_json::from_value(request).unwrap())
+        .unwrap();
+    for (table, arn) in ["One", "Two"].into_iter().zip(&arns) {
+        assert_eq!(
+            record_images(&there, arn),
+            [record("a", "MODIFY", "KEYS_ONLY", false, false)],
+            "{table}"
+        );
+        assert_every_record_in_one_stream(&here, &path, table, "the batch");
+    }
+}
+
+/// The TTL sweep keeps the table's details it read. A deletion it makes after
+/// another process changed the stream is recorded as the stream now is.
+#[test]
+fn a_ttl_deletion_through_a_handle_that_missed_a_stream_change_records_as_the_stream_now_is() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = temp_path(&dir);
+    let here = Database::new(&path).unwrap();
+    let there = Database::new(&path).unwrap();
+    create(&here, "Evt", Some("NEW_AND_OLD_IMAGES"));
+    let request = json!({
+        "TableName": "Evt",
+        "TimeToLiveSpecification": {"AttributeName": "ttl", "Enabled": true}
+    });
+    here.update_time_to_live(serde_json::from_value(request).unwrap())
+        .unwrap();
+    for key in ["gone", "gone too"] {
+        let request = json!({"TableName": "Evt", "Item": {"pk": {"S": key}, "ttl": {"N": "1000"}}});
+        here.put_item(serde_json::from_value(request).unwrap())
+            .unwrap();
+    }
+
+    // Each expired item is deleted in a transaction of its own, the second
+    // after the first has seen the change.
+    set_stream(&there, "Evt", None).unwrap();
+    let second = enable(&there, "Evt", "KEYS_ONLY");
+    assert_eq!(here.sweep_ttl().unwrap(), 2);
+    let mut removed = record_images(&there, &second);
+    removed.sort();
+    assert_eq!(
+        removed,
+        [
+            record("gone", "REMOVE", "KEYS_ONLY", false, false),
+            record("gone too", "REMOVE", "KEYS_ONLY", false, false),
+        ]
+    );
+    assert_every_record_in_one_stream(&here, &path, "Evt", "the sweep");
+}
+
+/// An import that records stream records reads the stream the file has, as a
+/// single write does.
+#[test]
+fn an_import_through_a_handle_that_missed_a_new_stream_is_recorded_in_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = temp_path(&dir);
+    let here = Database::new(&path).unwrap();
+    let there = Database::new(&path).unwrap();
+    create(&here, "Evt", None);
+    put(&here, "Evt", "a");
+
+    let arn = enable(&there, "Evt", "KEYS_ONLY");
+    let items = vec![
+        dynoxide::item! { "pk" => "b" },
+        dynoxide::item! { "pk" => "a" },
+    ];
+    let options = dynoxide::ImportOptions {
+        record_streams: true,
+        ..Default::default()
+    };
+    here.import_items("Evt", items, options).unwrap();
+    assert_eq!(
+        record_images(&there, &arn),
+        [
+            record("b", "INSERT", "KEYS_ONLY", false, false),
+            record("a", "MODIFY", "KEYS_ONLY", false, false),
+        ]
+    );
+    assert_every_record_in_one_stream(&here, &path, "Evt", "the import");
+}
+
 /// UpdateTable reads whether the table has a stream once before it takes the
 /// write lock and again once it holds it. A trigger stands in for another
 /// process that changes the stream between the two, writing both the history

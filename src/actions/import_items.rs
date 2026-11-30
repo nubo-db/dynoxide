@@ -234,19 +234,22 @@ async fn execute_inner<S: StorageBackend>(
 
     // The whole import is one transaction: any failure rolls everything back.
     let outcome = helpers::with_write_transaction(storage, async {
-        // Pre-fetch the next stream sequence number once (fix: O(n) → O(1))
-        let mut next_seq = if options.record_streams && meta.stream_enabled {
-            storage.next_stream_sequence_number(table_name).await?
+        // The stream the import records in, and the next sequence number, read
+        // once, inside the transaction, rather than taken from table metadata
+        // another process may have made stale.
+        let stream = if options.record_streams {
+            storage.stream_for_write(&meta).await?
         } else {
-            0
+            None
         };
+        let recording = stream.is_some();
+        let (view_type, mut next_seq) = stream.unwrap_or_default();
 
         let mut base_rows: Vec<BaseItemRow> = Vec::with_capacity(item_count.min(FLUSH_BATCH));
 
         // The item each key held last in this import, so a stream record for a
         // key written twice carries the item it replaced. Base rows flush in
         // batches, so storage alone can miss one written earlier in the import.
-        let recording = options.record_streams && meta.stream_enabled;
         let mut imported: std::collections::HashMap<(String, String), crate::types::Item> =
             std::collections::HashMap::new();
 
@@ -436,7 +439,7 @@ async fn execute_inner<S: StorageBackend>(
                     serde_json::to_string(&keys).unwrap_or_default()
                 };
                 let (new_image, old_image) =
-                    crate::streams::stream_images(&meta, old_item.as_ref(), Some(&*item));
+                    crate::streams::stream_images(&view_type, old_item.as_ref(), Some(&*item));
                 let event_name = if old_item.is_some() {
                     "MODIFY"
                 } else {

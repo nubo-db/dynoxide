@@ -214,18 +214,14 @@ pub fn extract_keys_with_schema(
     keys
 }
 
-/// The new and old images a stream record carries, as JSON, under the table's
-/// `StreamViewType`. Shared by every writer of stream records, so an import
-/// records what a live write would.
+/// The new and old images a stream record carries, as JSON, under its
+/// stream's `StreamViewType`. Shared by every writer of stream records, so an
+/// import records what a live write would.
 pub(crate) fn stream_images(
-    meta: &TableMetadata,
+    view_type: &str,
     old_item: Option<&Item>,
     new_item: Option<&Item>,
 ) -> (Option<String>, Option<String>) {
-    let view_type = meta
-        .stream_view_type
-        .as_deref()
-        .unwrap_or("NEW_AND_OLD_IMAGES");
     let to_json = |i: &Item| serde_json::to_string(i).unwrap_or_default();
 
     let new_image = match view_type {
@@ -239,12 +235,17 @@ pub(crate) fn stream_images(
     (new_image, old_image)
 }
 
-/// Record a stream event if streams are enabled on the table.
+/// Record a stream event if the table has a stream enabled.
 ///
 /// `old_item` and `new_item` are the item before and after the operation.
 /// For INSERT: old_item is None, new_item is Some.
 /// For MODIFY: both are Some.
 /// For REMOVE: old_item is Some, new_item is None.
+///
+/// Called inside the write's transaction. Whether the table has a stream, and
+/// its view type, are read there (see `StorageBackend::stream_for_write`),
+/// not taken from `meta`, which may be a copy from before another process
+/// sharing the file enabled, disabled or replaced the stream.
 #[allow(clippy::too_many_arguments)]
 pub async fn record_stream_event<S: StorageBackend>(
     storage: &S,
@@ -252,10 +253,6 @@ pub async fn record_stream_event<S: StorageBackend>(
     old_item: Option<&Item>,
     new_item: Option<&Item>,
 ) -> Result<()> {
-    if !meta.stream_enabled {
-        return Ok(());
-    }
-
     let event_name = match (old_item, new_item) {
         (None, Some(_)) => "INSERT",
         (Some(_), Some(_)) => "MODIFY",
@@ -263,16 +260,17 @@ pub async fn record_stream_event<S: StorageBackend>(
         (None, None) => return Ok(()),
     };
 
+    let Some((view_type, seq_num)) = storage.stream_for_write(meta).await? else {
+        return Ok(());
+    };
+
     // Get key attributes from whichever image is available
     let ref_item = new_item.or(old_item).unwrap();
     let keys = extract_keys(ref_item, &meta.key_schema);
     let keys_json = serde_json::to_string(&keys).unwrap_or_default();
 
-    let (new_image_json, old_image_json) = stream_images(meta, old_item, new_item);
+    let (new_image_json, old_image_json) = stream_images(&view_type, old_item, new_item);
 
-    let seq_num = storage
-        .next_stream_sequence_number(&meta.table_name)
-        .await?;
     let sid = shard_id(&meta.table_name);
     let now = storage.clock().now_unix_secs() as i64;
 

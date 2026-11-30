@@ -542,6 +542,13 @@ impl StorageBackend for TestBackend {
         unimplemented!()
     }
 
+    async fn stream_for_write(
+        &self,
+        _meta: &TableMetadata,
+    ) -> Result<Option<(String, i64)>, BackendError> {
+        unimplemented!()
+    }
+
     async fn get_stream_records(
         &self,
         _table_name: &str,

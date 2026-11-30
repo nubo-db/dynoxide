@@ -1241,6 +1241,18 @@ The next crate release is `dynoxide-rs` 5.0.0.
   found only when the finished item is built. GetItem, Query and Scan are
   unchanged.
 
+- **A write records its stream record as the stream is when the write is
+  made, when another process sharing the file changed the stream.** A
+  process that had read a table before another process changed its stream
+  went by what it had read: once the stream was switched to `KEYS_ONLY` its
+  records still carried item images, a write after another process enabled
+  a stream wasn't recorded in it, and one after the stream was disabled was
+  stored where no stream reads it. Each write now checks inside its
+  transaction whether another connection has committed to the file since the
+  table was read, and if one has, reads the stream from the file. This covers
+  PutItem, UpdateItem, DeleteItem, BatchWriteItem, TransactWriteItems,
+  PartiQL writes, TTL deletions and imports that record stream records.
+
 - **A list index in an UpdateExpression may have whitespace inside its
   brackets.** `SET l[ 1 ] = :v` was a syntax error and is now read as
   `l[1]`, as DynamoDB read it in eu-west-2 and us-west-2 on 29 November 2026.

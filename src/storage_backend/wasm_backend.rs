@@ -1460,6 +1460,20 @@ impl StorageBackend for WasmBridgeBackend {
         Err(unsupported("streams"))
     }
 
+    // This backend records no stream. A table whose metadata says it has one
+    // (a file a native build wrote) has its writes refused, as they always
+    // have been here, and any other table's writes record nothing.
+    async fn stream_for_write(
+        &self,
+        meta: &TableMetadata,
+    ) -> Result<Option<(String, i64)>, BackendError> {
+        if meta.stream_enabled {
+            Err(unsupported("streams"))
+        } else {
+            Ok(None)
+        }
+    }
+
     async fn get_stream_records(
         &self,
         _table_name: &str,

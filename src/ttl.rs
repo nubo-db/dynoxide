@@ -261,9 +261,7 @@ async fn delete_expired_item<S: StorageBackend>(
         )
         .await?;
         // Generate stream REMOVE record with TTL service identity
-        if meta.stream_enabled {
-            record_ttl_stream_event(storage, meta, &defs.key_schema, item).await?;
-        }
+        record_ttl_stream_event(storage, meta, &defs.key_schema, item).await?;
         Ok(())
     })
     .await
@@ -289,31 +287,25 @@ fn is_expired(item: &Item, ttl_attr: &str, now_epoch_secs: u64) -> bool {
 }
 
 /// Record a stream REMOVE event for a TTL deletion, with the DynamoDB service
-/// user identity to distinguish from manual deletes.
+/// user identity to distinguish from manual deletes, when the table has a
+/// stream enabled. As for any write, the stream and its view type are read
+/// inside the deletion's transaction, not taken from the table metadata the
+/// sweep holds, which another process may have made stale.
 async fn record_ttl_stream_event<S: StorageBackend>(
     storage: &S,
     meta: &TableMetadata,
     key_schema: &KeySchema,
     old_item: &Item,
 ) -> Result<()> {
-    let view_type = meta
-        .stream_view_type
-        .as_deref()
-        .unwrap_or("NEW_AND_OLD_IMAGES");
+    let Some((view_type, seq_num)) = storage.stream_for_write(meta).await? else {
+        return Ok(());
+    };
 
     let keys = streams::extract_keys_with_schema(old_item, key_schema);
     let keys_json = serde_json::to_string(&keys).unwrap_or_default();
 
-    let old_image_json = match view_type {
-        "OLD_IMAGE" | "NEW_AND_OLD_IMAGES" => {
-            Some(serde_json::to_string(old_item).unwrap_or_default())
-        }
-        _ => None,
-    };
+    let (_, old_image_json) = streams::stream_images(&view_type, Some(old_item), None);
 
-    let seq_num = storage
-        .next_stream_sequence_number(&meta.table_name)
-        .await?;
     let sid = streams::shard_id(&meta.table_name);
     let now = storage.clock().now_unix_secs() as i64;
 

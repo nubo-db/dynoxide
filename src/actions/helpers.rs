@@ -1112,73 +1112,56 @@ pub fn validate_expression_params(
     validate_expression_params_wording(ctx, ExpressionValueRules::Shared)
 }
 
+/// [`validate_expression_params`] for PutItem and DeleteItem, which let
+/// through a value nested 32 levels, one level deeper than an item may store:
+/// their ConditionExpression is evaluated against it (eu-west-2 and
+/// us-west-2, 30 November 2026). One nested 33 levels is still refused.
+pub fn validate_write_expression_params(
+    ctx: &ExpressionParamContext<'_>,
+) -> std::result::Result<Option<HashMap<String, AttributeValue>>, ClassifiedValidationError> {
+    validate_expression_params_wording(ctx, ExpressionValueRules::SingleItemWrite)
+}
+
 /// [`validate_expression_params`] for UpdateItem, which differs in two ways.
 /// It refuses an empty set among its values in the set's own words on the
 /// current layer, with no `ExpressionAttributeValues contains invalid value`
-/// wrapper and no key (captured eu-west-2, 2026-11-29). And it lets through a
-/// value nested 32 levels, one level deeper than an item may store, when the
-/// ConditionExpression uses it and the UpdateExpression does not (eu-west-2
-/// since 2026-11-14), which is why it takes the two expressions.
+/// wrapper and no key (captured eu-west-2, 2026-11-29). And, like PutItem and
+/// DeleteItem, it lets through a value nested 32 levels, whatever uses it
+/// (eu-west-2 and us-west-2, 30 November 2026): a condition compares it, an
+/// `if_not_exists` that keeps the stored value never writes it, and an update
+/// that would store it is refused when the item is built, with the short
+/// nesting message.
 pub fn validate_update_expression_params(
     ctx: &ExpressionParamContext<'_>,
-    update_expression: Option<&str>,
-    condition_expression: Option<&str>,
 ) -> std::result::Result<Option<HashMap<String, AttributeValue>>, ClassifiedValidationError> {
-    validate_expression_params_wording(
-        ctx,
-        ExpressionValueRules::UpdateItem {
-            update_expression,
-            condition_expression,
-        },
-    )
+    validate_expression_params_wording(ctx, ExpressionValueRules::UpdateItem)
 }
 
 /// Whose rules a request's `ExpressionAttributeValues` are read by.
-#[derive(Clone, Copy)]
-enum ExpressionValueRules<'a> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ExpressionValueRules {
     /// An empty set is refused as `ExpressionAttributeValues contains invalid
     /// value: ... for key :v`, and a value nested 32 levels is too deep.
     Shared,
+    /// PutItem's and DeleteItem's: as `Shared`, except that a value nested 32
+    /// levels is accepted.
+    SingleItemWrite,
     /// UpdateItem's: an empty set gets its own refusal and nothing else on
-    /// the current layer, and a value nested 32 levels is accepted where only
-    /// the condition uses it.
-    UpdateItem {
-        update_expression: Option<&'a str>,
-        condition_expression: Option<&'a str>,
-    },
+    /// the current layer, and a value nested 32 levels is accepted.
+    UpdateItem,
 }
 
-impl ExpressionValueRules<'_> {
-    /// Whether a value is one UpdateItem's ConditionExpression uses and its
-    /// UpdateExpression does not, so the update cannot store it.
-    fn only_the_condition_uses(self, placeholder: &str) -> bool {
-        match self {
-            Self::Shared => false,
-            Self::UpdateItem {
-                update_expression,
-                condition_expression,
-            } => {
-                condition_expression.is_some_and(|e| uses_placeholder(e, placeholder))
-                    && !update_expression.is_some_and(|e| uses_placeholder(e, placeholder))
-            }
-        }
+impl ExpressionValueRules {
+    /// Whether a value nested exactly 32 levels is let through, to be
+    /// compared by a condition or refused if an update would store it.
+    fn accepts_32_levels(self) -> bool {
+        self != Self::Shared
     }
-}
-
-/// Whether an expression uses a `:value` placeholder. Read from the text, as
-/// this runs before the expression is parsed: the placeholder has to be a
-/// whole token, so `:d` is not found in `:deep`.
-fn uses_placeholder(expression: &str, placeholder: &str) -> bool {
-    placeholder.len() > 1
-        && expression.match_indices(placeholder).any(|(at, found)| {
-            !expression[at + found.len()..]
-                .starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
-        })
 }
 
 fn validate_expression_params_wording(
     ctx: &ExpressionParamContext<'_>,
-    rules: ExpressionValueRules<'_>,
+    rules: ExpressionValueRules,
 ) -> std::result::Result<Option<HashMap<String, AttributeValue>>, ClassifiedValidationError> {
     let has_expressions = !ctx.expression_params.is_empty();
     let has_names = ctx.expression_attribute_names.is_some();
@@ -1319,15 +1302,14 @@ fn validate_expression_attribute_value(
     key: &str,
     value: &AttributeValue,
     layer: crate::validation::ValueLayer,
-    rules: ExpressionValueRules<'_>,
+    rules: ExpressionValueRules,
 ) -> std::result::Result<(), ClassifiedValidationError> {
     use crate::validation::ValueLayer;
     // An empty set, in the envelope: named by its key, or in the set's own
     // words alone where the operation refuses it that way.
     let empty_set = |refusal: &str| {
         let refusal = format!("One or more parameter values were invalid: {refusal}");
-        if matches!(rules, ExpressionValueRules::UpdateItem { .. }) && layer == ValueLayer::Current
-        {
+        if rules == ExpressionValueRules::UpdateItem && layer == ValueLayer::Current {
             ClassifiedValidationError::enveloped(refusal)
         } else {
             ClassifiedValidationError::enveloped(crate::serde_errors::named_value_refusal(
@@ -1341,15 +1323,10 @@ fn validate_expression_attribute_value(
     // eu-west-2, 2026-10-09); the reads send it bare.
     // From 63 levels a second check refuses the value naming its key, bare
     // (us-east-1 and eu-west-2, 2026-10-09).
-    // UpdateItem no longer refuses a value nested exactly 32 levels, one more
-    // than an item may store, when only its ConditionExpression uses it. In
-    // eu-west-2 since 2026-11-14 such a request is answered for its condition
-    // failing, or for its table not existing, where the depth was refused
-    // first. Those two answers are the captures; that the update is applied
-    // when the condition holds follows from them and was not captured.
-    // Nothing captured moves the answer for a value the UpdateExpression
-    // uses, for one nested 33 levels, or for PutItem and DeleteItem at 32, so
-    // those are refused here as before.
+    // PutItem, DeleteItem and UpdateItem let through a value nested exactly
+    // 32 levels, one more than an item may store, and refuse one nested 33 in
+    // the envelope (eu-west-2 and us-west-2, 30 November 2026). The reads are
+    // unchanged.
     if crate::validation::validate_nesting_depth(value).is_err() {
         let depth = crate::validation::nesting_depth(value);
         if depth > crate::validation::SECOND_NESTING_LIMIT {
@@ -1358,9 +1335,9 @@ fn validate_expression_attribute_value(
                 crate::validation::NESTING_LIMIT_MESSAGE
             )));
         }
-        let compared =
-            depth == crate::validation::MAX_NESTING_DEPTH && rules.only_the_condition_uses(key);
-        if !compared {
+        let let_through =
+            depth == crate::validation::MAX_NESTING_DEPTH && rules.accepts_32_levels();
+        if !let_through {
             return Err(ClassifiedValidationError::enveloped(
                 crate::validation::NESTING_LIMIT_MESSAGE,
             ));

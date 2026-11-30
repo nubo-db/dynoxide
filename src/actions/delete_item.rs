@@ -272,7 +272,7 @@ async fn execute_inner<S: StorageBackend>(
         // PutItem and UpdateItem do: the nesting rejection, mixing expression
         // and non-expression parameters, either map without an expression and
         // either map empty (us-east-1 and eu-west-2, 2026-10-09).
-        if let Some(parsed_eav) = helpers::validate_expression_params(&ctx)
+        if let Some(parsed_eav) = helpers::validate_write_expression_params(&ctx)
             .map_err(crate::validation::ClassifiedValidationError::into_tagged)?
         {
             request.expression_attribute_values = Some(parsed_eav);

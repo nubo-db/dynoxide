@@ -257,7 +257,7 @@ async fn execute_inner<S: StorageBackend>(
         };
         // Raw EAV not used for PutItem HTTP path. Enveloped families are
         // tagged for the request-validation envelope.
-        helpers::validate_expression_params(&ctx)
+        helpers::validate_write_expression_params(&ctx)
             .map_err(crate::validation::ClassifiedValidationError::into_tagged)?;
     }
 

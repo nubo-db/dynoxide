@@ -460,12 +460,8 @@ async fn execute_inner<S: StorageBackend>(
             ]),
         };
         // Enveloped families are tagged for the request-validation envelope.
-        helpers::validate_update_expression_params(
-            &ctx,
-            request.update_expression.as_deref(),
-            request.condition_expression.as_deref(),
-        )
-        .map_err(crate::validation::ClassifiedValidationError::into_tagged)?;
+        helpers::validate_update_expression_params(&ctx)
+            .map_err(crate::validation::ClassifiedValidationError::into_tagged)?;
     }
 
     // What the request's values come to, placeholder names included, read

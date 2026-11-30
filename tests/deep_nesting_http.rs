@@ -2096,7 +2096,8 @@ async fn update_item_evaluates_a_condition_against_a_value_nested_32_levels() {
     // eu-west-2 has let this value through to the condition since 2026-11-14,
     // where it refused it on 2026-10-09: against an item whose `data` is a
     // string the comparison is false, so the answer is a failed condition. One
-    // level deeper keeps the refusal, which has not been captured since.
+    // level deeper keeps the refusal (eu-west-2 and us-west-2, 30 November
+    // 2026).
     let url = start().await;
     create_table(&url, "Deep").await;
     put_base_item(&url).await;
@@ -2122,4 +2123,58 @@ async fn update_item_evaluates_a_condition_against_a_value_nested_32_levels() {
         &body,
         &format!("1 validation error detected: {NEST}"),
     );
+}
+
+#[tokio::test]
+async fn put_delete_and_update_let_a_value_nested_32_levels_through() {
+    // Captured in eu-west-2 and us-west-2 on 30 November 2026. PutItem and
+    // DeleteItem compare the value in their condition and are applied; an
+    // UpdateItem that would store it is refused for the finished item, with
+    // the short message; 33 levels are refused in the envelope on all three.
+    let url = start().await;
+    create_table(&url, "Deep").await;
+    let values = |depth: usize| format!(r#"{{":d":{}}}"#, deep_map(depth));
+    let put = |depth: usize| {
+        format!(
+            r#"{{"TableName":"Deep","Item":{{"pk":{{"S":"base"}},"v":{{"S":"put"}}}},"ConditionExpression":"attribute_exists(pk) OR :d = :d","ExpressionAttributeValues":{}}}"#,
+            values(depth)
+        )
+    };
+    let delete = |depth: usize| {
+        format!(
+            r#"{{"TableName":"Deep","Key":{{"pk":{{"S":"base"}}}},"ConditionExpression":"attribute_exists(pk) OR :d = :d","ExpressionAttributeValues":{}}}"#,
+            values(depth)
+        )
+    };
+    let update = |depth: usize| {
+        format!(
+            r#"{{"TableName":"Deep","Key":{{"pk":{{"S":"base"}}}},"UpdateExpression":"SET deep = :d","ExpressionAttributeValues":{}}}"#,
+            values(depth)
+        )
+    };
+    let enveloped = format!("1 validation error detected: {NEST}");
+
+    put_base_item(&url).await;
+    let (status, body) = send(&url, "PutItem", put(32)).await;
+    assert_eq!(status, 200, "PutItem at 32 levels: {body}");
+    let (status, body) = send(&url, "DeleteItem", delete(32)).await;
+    assert_eq!(status, 200, "DeleteItem at 32 levels: {body}");
+    assert!(!item_exists(&url, "base").await, "the delete was applied");
+
+    put_base_item(&url).await;
+    let (status, body) = send(&url, "UpdateItem", update(32)).await;
+    assert_validation(
+        status,
+        &body,
+        "Nesting Levels have exceeded supported limits",
+    );
+
+    for (operation, request) in [
+        ("PutItem", put(33)),
+        ("DeleteItem", delete(33)),
+        ("UpdateItem", update(33)),
+    ] {
+        let (status, body) = send(&url, operation, request).await;
+        assert_validation(status, &body, &enveloped);
+    }
 }

@@ -2051,9 +2051,10 @@ fn test_set_rejects_deep_missing_intermediate() {
 // ---------------------------------------------------------------------------
 // Expression size limit (4096 bytes) - rejected on each expression surface.
 // The message ends at `size;` with no figure, on every surface captured in
-// us-east-1 and eu-west-2 on 2026-10-09, except a Scan FilterExpression and a
-// transaction's ConditionExpression, where us-east-1 still appends
-// `expression size: <n>` and eu-west-2 doesn't.
+// us-east-1 and eu-west-2 on 2026-10-09. A Scan FilterExpression and a
+// transaction's ConditionExpression still appended `expression size: <n>` in
+// us-east-1 that day; eu-west-2 didn't, then or on 2026-11-29, and its newer
+// answer is the one held here.
 // ---------------------------------------------------------------------------
 
 // Each expression surface prefixes the size error with `Invalid <Type>Expression:`,
@@ -2216,8 +2217,8 @@ fn test_expression_size_message_on_the_other_surfaces() {
         "Invalid FilterExpression: Expression size has exceeded the maximum allowed size;"
     );
 
-    // Scan's FilterExpression keeps the figure: us-east-1 sends it, eu-west-2
-    // doesn't, and Dynoxide follows us-east-1.
+    // Scan's FilterExpression reads the same, as eu-west-2 sent it on
+    // 2026-11-29 (us-east-1 still appended the figure on 2026-10-09).
     let err = db
         .scan(
             serde_json::from_value(serde_json::json!({
@@ -2230,8 +2231,7 @@ fn test_expression_size_message_on_the_other_surfaces() {
         .unwrap_err();
     assert_eq!(
         err.to_string(),
-        "Invalid FilterExpression: Expression size has exceeded the maximum allowed size; \
-         expression size: 4097"
+        "Invalid FilterExpression: Expression size has exceeded the maximum allowed size;"
     );
 
     // BatchGetItem and TransactGetItems projections: bare, no figure.

@@ -1266,7 +1266,7 @@ fn validate_condition_syntax(
 
 fn validate_condition_size(expression: Option<&str>) -> Result<()> {
     if let Some(expr) = expression {
-        crate::expressions::check_expression_size_with_figure(expr).map_err(|e| {
+        crate::expressions::check_expression_size(expr).map_err(|e| {
             DynoxideError::ValidationException(format!("Invalid ConditionExpression: {e}"))
         })?;
     }

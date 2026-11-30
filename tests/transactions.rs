@@ -2167,18 +2167,17 @@ fn test_transact_update_empty_binary_sort_key_is_top_level_validation() {
 // DynamoDB checks the actions in request order, each for its expressions and its
 // Put item, before it looks up a table, checks for duplicate targets or reads a
 // key. Captured in us-east-1, us-east-2, us-west-2, sa-east-1, eu-west-1,
-// eu-central-1, ap-northeast-1 and ap-southeast-2, 2026-10-08.
+// eu-central-1, ap-northeast-1 and ap-southeast-2, 2026-10-08. Those regions
+// ended the ConditionExpression size message with `expression size: <n>`;
+// eu-west-2 ended it at `size;` on 2026-10-09 and again on 2026-11-29, and
+// that newer answer is the one held here.
 
 const NESTING_MSG: &str = "Nesting Levels have exceeded supported limits: \
                            Attributes in the item have nested levels beyond supported limit";
 const ITEM_SIZE_MSG: &str = "Item size has exceeded the maximum allowed size";
 
-fn condition_size_msg(len: usize) -> String {
-    format!(
-        "Invalid ConditionExpression: Expression size has exceeded the maximum allowed size; \
-         expression size: {len}"
-    )
-}
+const CONDITION_SIZE_MSG: &str =
+    "Invalid ConditionExpression: Expression size has exceeded the maximum allowed size;";
 
 /// `attribute_not_exists(c0000) AND attribute_not_exists(c0001) ...`, padded to
 /// exactly `len` bytes. True against any item that has none of the names.
@@ -2274,7 +2273,7 @@ fn test_transact_oversized_condition_check_is_top_level_validation() {
         }}]),
     )
     .unwrap_err();
-    assert_top_level_validation(err, &condition_size_msg(4495));
+    assert_top_level_validation(err, CONDITION_SIZE_MSG);
 }
 
 #[test]
@@ -2287,7 +2286,7 @@ fn test_transact_oversized_expression_on_each_action_is_top_level_validation() {
         (
             json!({"Put": {"TableName": "Table1", "Item": {"pk": {"S": "p"}},
                 "ConditionExpression": over}}),
-            condition_size_msg(4097),
+            CONDITION_SIZE_MSG.to_string(),
         ),
         (
             // The UpdateExpression form carries no size figure, in every region.
@@ -2301,12 +2300,12 @@ fn test_transact_oversized_expression_on_each_action_is_top_level_validation() {
             json!({"Update": {"TableName": "Table1", "Key": {"pk": {"S": "u"}},
                 "UpdateExpression": "SET x = :v", "ConditionExpression": over,
                 "ExpressionAttributeValues": {":v": {"S": "x"}}}}),
-            condition_size_msg(4097),
+            CONDITION_SIZE_MSG.to_string(),
         ),
         (
             json!({"Delete": {"TableName": "Table1", "Key": {"pk": {"S": "a"}},
                 "ConditionExpression": over}}),
-            condition_size_msg(4097),
+            CONDITION_SIZE_MSG.to_string(),
         ),
     ];
     for (action, expected) in cases {
@@ -2329,7 +2328,7 @@ fn test_transact_oversized_second_action_writes_nothing() {
         ]),
     )
     .unwrap_err();
-    assert_top_level_validation(err, &condition_size_msg(4097));
+    assert_top_level_validation(err, CONDITION_SIZE_MSG);
     assert_eq!(get_val(&db, "Table1", "first"), None);
 }
 
@@ -2401,7 +2400,7 @@ fn test_transact_oversized_expression_is_checked_before_tables_and_keys() {
     ];
     for items in cases {
         let err = transact(&db, items).unwrap_err();
-        assert_top_level_validation(err, &condition_size_msg(4097));
+        assert_top_level_validation(err, CONDITION_SIZE_MSG);
     }
 }
 
@@ -2462,11 +2461,11 @@ fn test_transact_up_front_checks_take_actions_in_request_order() {
     let big = json!({"Put": {"TableName": "Table1",
         "Item": {"pk": {"S": "big"}, "pad": {"S": "x".repeat(400 * 1024)}}}});
     let cases = [
-        (json!([oversized, deep]), condition_size_msg(4097)),
+        (json!([oversized, deep]), CONDITION_SIZE_MSG.to_string()),
         (json!([deep, oversized]), NESTING_MSG.to_string()),
         (json!([big, deep]), ITEM_SIZE_MSG.to_string()),
         (json!([deep, big]), NESTING_MSG.to_string()),
-        (json!([oversized, big]), condition_size_msg(4097)),
+        (json!([oversized, big]), CONDITION_SIZE_MSG.to_string()),
     ];
     for (items, expected) in cases {
         let err = transact(&db, items).unwrap_err();
@@ -2842,7 +2841,8 @@ fn test_transact_unused_value_is_reported_ahead_of_tables_keys_and_duplicates() 
 fn test_transact_unused_value_takes_its_place_in_request_order() {
     // Across actions the first failing action wins; within one action the
     // expression size and syntax come first. Captured us-east-1 and eu-west-2,
-    // 2026-10-09 (the size message's figure is the us-east-1 form).
+    // 2026-10-09 (the size message ends at `size;`, as eu-west-2 sent it then
+    // and on 2026-11-29).
     let db = Database::memory().unwrap();
     create_test_table(&db, "Table1");
     put_item(&db, "Table1", "a", "v");
@@ -2851,8 +2851,7 @@ fn test_transact_unused_value_takes_its_place_in_request_order() {
         "Item": {"pk": {"S": "deep"}, "data": deep_value(32)}}});
     let oversized = json!({"ConditionCheck": {"TableName": "Table1",
         "Key": {"pk": {"S": "b"}}, "ConditionExpression": condition_of_len(4097)}});
-    let size_msg = "Invalid ConditionExpression: Expression size has exceeded the maximum \
-                    allowed size; expression size: 4097";
+    let size_msg = CONDITION_SIZE_MSG;
     let syntax_msg = r#"Invalid ConditionExpression: Syntax error; token: "<EOF>", near: "(""#;
     let cases = [
         (

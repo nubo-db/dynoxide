@@ -1300,6 +1300,8 @@ async fn test_query_filter_expression_oversize_bare() {
     .await;
 }
 
+// The Scan message ends at `size;` like the Query one, as eu-west-2 sent it
+// on 2026-11-29; us-east-1 still appended `expression size: <n>` on 2026-10-09.
 #[tokio::test]
 async fn test_scan_filter_expression_oversize_bare() {
     let (url, _handle) = start_test_server().await;
@@ -1317,7 +1319,7 @@ async fn test_scan_filter_expression_oversize_bare() {
     assert_validation_error(
         resp,
         "Invalid FilterExpression: \
-         Expression size has exceeded the maximum allowed size; expression size: 4200",
+         Expression size has exceeded the maximum allowed size;",
     )
     .await;
 }

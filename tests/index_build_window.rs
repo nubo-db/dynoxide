@@ -1058,6 +1058,9 @@ fn by_default_a_new_index_is_ready_when_the_request_returns() {
     let announced = create_index(&db).unwrap();
     assert_eq!(announced["TableStatus"], "ACTIVE");
     assert_eq!(index_of(&announced, INDEX)["IndexStatus"], "ACTIVE");
+    // The answer counts what the request indexed. With strict timing on it
+    // reports 0 until the index is active.
+    assert_eq!(index_of(&announced, INDEX)["ItemCount"], 4);
 
     // Read at once, and held to its key type at once.
     assert_eq!(query_index(&db, "backfill").unwrap().len(), 4);
@@ -1069,10 +1072,12 @@ fn by_default_a_new_index_is_ready_when_the_request_returns() {
         Err(validation(MISTYPED_KEY))
     );
 
-    // The first describe already reports it active.
+    // The first describe already reports it active, and describes the index
+    // just as the answer did.
     let table = describe(&db);
     assert_eq!(table["TableStatus"], "ACTIVE");
     assert_eq!(index_of(&table, INDEX)["IndexStatus"], "ACTIVE");
+    assert_eq!(index_of(&table, INDEX), index_of(&announced, INDEX));
 
     // Another index can be asked for and dropped straight away, and so can
     // the table.

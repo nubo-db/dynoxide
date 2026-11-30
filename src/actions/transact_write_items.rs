@@ -559,59 +559,67 @@ fn build_write_capacity(
 ///
 /// A replay that changes `ReturnConsumedCapacity`, or adds
 /// `ReturnItemCollectionMetrics`, is a mismatch (run on DynamoDB in
-/// eu-west-2, 2026-11-29, for TOTAL then NONE and for SIZE added). An option
-/// left out is taken to be `NONE`, as ExecuteTransaction's
-/// `ReturnValuesOnConditionCheckFailure` is; that is not captured here.
+/// eu-west-2, 2026-11-29, for TOTAL then NONE and for SIZE added). Either
+/// option left out is taken to be `NONE`, which is not captured. That goes
+/// for these two options only: an action's
+/// `ReturnValuesOnConditionCheckFailure` left out, then sent as `NONE`, is a
+/// mismatch as it was before, and that is not captured either.
 ///
-/// A number counts by its value, however it is spelt: `1` then `1.0` under one
-/// token replays (captured eu-west-2 and us-east-1, 2026-10-09 and
-/// 2026-10-10). The members of a number set are compared in the order sent.
+/// A set is matched as a set. Under one token, a Put whose item held
+/// `NS ["1","2"]` and then `NS ["1.0","2"]` replayed, and so did a number set
+/// and a string set with their members in another order, and an item with its
+/// attributes in another order (captured eu-west-2 and us-east-1, 2026-10-09,
+/// each on a top-level attribute of a Put's item). The order is dealt with by
+/// how a set is serialised and the material hashed; the spelling of a number
+/// set's members is dealt with here. A number set inside a list or a map, or
+/// in an expression's values, is matched the same way, which extends the
+/// capture.
+///
+/// A number outside a set is matched as it is spelt, so `{"N":"1"}` then
+/// `{"N":"1.0"}` is a mismatch, wherever it stands. That is not captured for
+/// this operation and is as it was before. The nearest capture is of a
+/// PartiQL `NextToken` (see `hash_parameters` in the PartiQL executor), which
+/// took a number by value and scale, and only a set's members by value alone.
 #[cfg(any(feature = "native-sqlite", feature = "_has-encryption"))]
 pub(crate) fn token_material(request: &TransactWriteItemsRequest) -> impl Serialize {
-    fn by_value(value: &mut AttributeValue) {
+    fn sets_by_value(value: &mut AttributeValue) {
         match value {
-            AttributeValue::N(n) => *n = types::normalize_dynamo_number(n),
             AttributeValue::NS(set) => {
                 for n in set {
                     *n = types::normalize_dynamo_number(n);
                 }
             }
-            AttributeValue::L(list) => list.iter_mut().for_each(by_value),
-            AttributeValue::M(map) => map.values_mut().for_each(by_value),
+            AttributeValue::L(list) => list.iter_mut().for_each(sets_by_value),
+            AttributeValue::M(map) => map.values_mut().for_each(sets_by_value),
             _ => {}
         }
     }
-    fn all_by_value(values: &mut HashMap<String, AttributeValue>) {
-        values.values_mut().for_each(by_value);
+    fn all_sets_by_value(values: &mut HashMap<String, AttributeValue>) {
+        values.values_mut().for_each(sets_by_value);
     }
     let mut items = request.transact_items.clone();
     for item in &mut items {
+        // A key cannot hold a set, so only an item and an expression's values
+        // are walked.
         if let Some(put) = &mut item.put {
-            all_by_value(&mut put.item);
-            put.expression_attribute_values
-                .iter_mut()
-                .for_each(all_by_value);
+            all_sets_by_value(&mut put.item);
         }
-        if let Some(update) = &mut item.update {
-            all_by_value(&mut update.key);
-            update
-                .expression_attribute_values
-                .iter_mut()
-                .for_each(all_by_value);
-        }
-        if let Some(delete) = &mut item.delete {
-            all_by_value(&mut delete.key);
-            delete
-                .expression_attribute_values
-                .iter_mut()
-                .for_each(all_by_value);
-        }
-        if let Some(check) = &mut item.condition_check {
-            all_by_value(&mut check.key);
-            check
-                .expression_attribute_values
-                .iter_mut()
-                .for_each(all_by_value);
+        let values = [
+            item.put
+                .as_mut()
+                .map(|put| &mut put.expression_attribute_values),
+            item.update
+                .as_mut()
+                .map(|update| &mut update.expression_attribute_values),
+            item.delete
+                .as_mut()
+                .map(|delete| &mut delete.expression_attribute_values),
+            item.condition_check
+                .as_mut()
+                .map(|check| &mut check.expression_attribute_values),
+        ];
+        for values in values.into_iter().flatten().flatten() {
+            all_sets_by_value(values);
         }
     }
     let option = |value: &Option<String>| value.clone().unwrap_or_else(|| "NONE".to_string());

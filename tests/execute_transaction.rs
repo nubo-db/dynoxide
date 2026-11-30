@@ -845,6 +845,35 @@ fn a_left_out_mode_counts_as_none_in_the_token_match() {
     assert_eq!(counter_value(&db, "Counters", "c1"), 2);
 }
 
+/// Not captured, and as it was before: a number set among a statement's
+/// parameters is matched as it is written, so a member respelt under one
+/// token is a mismatch here, where TransactWriteItems replays a respelt
+/// member of a number set in an item.
+#[test]
+fn a_respelt_number_set_parameter_is_a_mismatch_in_the_token_match() {
+    let db = Database::memory().unwrap();
+    create_test_table(&db, "Counters");
+    seed_counter(&db, "Counters", "c1");
+    let call = |members: [&str; 2]| {
+        db.execute_transaction(ExecuteTransactionRequest {
+            transact_statements: vec![ParameterizedStatement {
+                parameters: Some(vec![AttributeValue::NS(
+                    members.iter().map(|m| m.to_string()).collect(),
+                )]),
+                ..stmt("UPDATE \"Counters\" SET s = ? WHERE pk = 'c1'")
+            }],
+            client_request_token: Some("respelt-set".to_string()),
+            return_consumed_capacity: None,
+        })
+    };
+    call(["1", "2"]).unwrap();
+    call(["1", "2"]).unwrap();
+    assert!(matches!(
+        call(["1.0", "2"]),
+        Err(DynoxideError::IdempotentParameterMismatchException(_))
+    ));
+}
+
 /// A tokenless transaction is never cached: repeated calls re-execute.
 #[test]
 fn test_execute_transaction_tokenless_reexecutes() {

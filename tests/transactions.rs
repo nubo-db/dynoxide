@@ -1310,9 +1310,10 @@ fn test_transact_write_replay_with_changed_return_options_is_a_mismatch() {
     assert_eq!(counter(), "2");
 }
 
-/// An option left out is taken to match one given as `NONE`, as
-/// ExecuteTransaction's ReturnValuesOnConditionCheckFailure does. Not
-/// captured for TransactWriteItems.
+/// Either of the request's two return options left out is taken to match one
+/// given as `NONE`. Not captured. It goes for these two options only: an
+/// action's ReturnValuesOnConditionCheckFailure left out, then sent as `NONE`,
+/// is a mismatch (see the HTTP tests).
 #[test]
 fn test_transact_write_replay_treats_an_option_left_out_as_none() {
     let db = Database::memory().unwrap();
@@ -1330,56 +1331,6 @@ fn test_transact_write_replay_treats_an_option_left_out_as_none() {
     request(json!({})).unwrap();
     request(json!({"ReturnConsumedCapacity": "NONE"})).unwrap();
     request(json!({"ReturnItemCollectionMetrics": "NONE"})).unwrap();
-}
-
-/// A number spelt another way is the same request: `1` then `1.0` under one
-/// token replays (captured eu-west-2 and us-east-1, 2026-10-09 and
-/// 2026-10-10). A string that reads the same as a number is not a number, so
-/// respelling it is a different request.
-#[test]
-fn test_transact_write_replay_reads_a_respelt_number_as_the_same_request() {
-    let db = Database::memory().unwrap();
-    create_test_table(&db, "Txn");
-    let request = |token: &str, n: serde_json::Value| {
-        let req = json!({
-            "ClientRequestToken": token,
-            "TransactItems": [{"Update": {
-                "TableName": "Txn",
-                "Key": {"pk": {"S": "counter"}},
-                "UpdateExpression": "ADD n :one SET s = :set, m = :map",
-                "ExpressionAttributeValues": {
-                    ":one": n,
-                    ":set": {"NS": ["2", "3.50"]},
-                    ":map": {"M": {"inner": {"L": [{"N": "1e2"}]}}}
-                }
-            }}]
-        });
-        db.transact_write_items(serde_json::from_value(req).unwrap())
-    };
-    request("numbers", json!({"N": "1"})).unwrap();
-    request("numbers", json!({"N": "1.0"})).unwrap();
-    request("numbers", json!({"N": "01"})).unwrap();
-    assert_token_mismatch(request("numbers", json!({"N": "2"})).unwrap_err());
-    let get: serde_json::Value = json!({"TableName": "Txn", "Key": {"pk": {"S": "counter"}}});
-    let item = db
-        .get_item(serde_json::from_value(get).unwrap())
-        .unwrap()
-        .item
-        .unwrap();
-    assert_eq!(item.get("n"), Some(&AttributeValue::N("1".to_string())));
-
-    let put = |value: &str| {
-        let req = json!({
-            "ClientRequestToken": "strings",
-            "TransactItems": [{"Put": {
-                "TableName": "Txn",
-                "Item": {"pk": {"S": "s"}, "val": {"S": value}}
-            }}]
-        });
-        db.transact_write_items(serde_json::from_value(req).unwrap())
-    };
-    put("1").unwrap();
-    assert_token_mismatch(put("1.0").unwrap_err());
 }
 
 /// A token whose first use was cancelled is not used up. Run on DynamoDB in

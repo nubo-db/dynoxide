@@ -264,11 +264,17 @@ The next crate release is `dynoxide-rs` 5.0.0.
   different request parameters within the idempotency window`, where it read
   `An error occurred (IdempotentParameterMismatchException)`. The MCP tools and
   the wasm build carry the same message.
-- **A number spelt another way is the same TransactWriteItems request.** A
-  replay that sent `{"N": "1.0"}` where the first call sent `{"N": "1"}` was a
-  mismatch. Numbers and number sets are now compared by value, so it replays,
-  as it did on DynamoDB in eu-west-2 and us-east-1 in October 2026. A string
-  that happens to look like a number is still compared as written. (#233)
+- **A number set with a member spelt another way is the same TransactWriteItems
+  request.** Under one `ClientRequestToken`, a Put whose item held
+  `{"NS": ["1.0", "2"]}` where the first call's held `{"NS": ["1", "2"]}` was
+  a mismatch. A number set's members are now compared by value, so it replays,
+  as it did on DynamoDB in eu-west-2 and us-east-1 on 9 October 2026. That
+  capture was of a top-level attribute of a Put's item. A number set inside a
+  list or a map, or among an expression's values, is matched the same way,
+  which has not been captured. Two things are left as they were, and neither
+  has been captured: a number outside a set is compared as written, so
+  `{"N": "1"}` then `{"N": "1.0"}` is a mismatch, and ExecuteTransaction
+  compares a number set among a statement's parameters as written. (#233)
 - **A transacted key that doesn't fit its table's schema is the only reason
   reported.** When one action's key had the wrong type and another action's
   condition failed, the cancellation listed both. It now gives `None` for

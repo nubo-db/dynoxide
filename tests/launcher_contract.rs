@@ -1344,6 +1344,61 @@ fn index_table_as_an_earlier_release_made_it(
     .unwrap();
 }
 
+/// Write a database file with this build: table `Ties`, keyed on
+/// `(pk, sk)`, with a local index `l-all` on `(pk, l)` and a global index
+/// `g-all` on `(g, l)`, and six rows of partition `tie` that share a key in
+/// both.
+fn ties_file(path: &str) {
+    let db = dynoxide::Database::new(path).unwrap();
+    db.create_table(
+        serde_json::from_value(serde_json::json!({
+            "TableName": "Ties",
+            "BillingMode": "PAY_PER_REQUEST",
+            "AttributeDefinitions": [
+                {"AttributeName": "pk", "AttributeType": "S"},
+                {"AttributeName": "sk", "AttributeType": "S"},
+                {"AttributeName": "l", "AttributeType": "S"},
+                {"AttributeName": "g", "AttributeType": "S"}
+            ],
+            "KeySchema": [
+                {"AttributeName": "pk", "KeyType": "HASH"},
+                {"AttributeName": "sk", "KeyType": "RANGE"}
+            ],
+            "LocalSecondaryIndexes": [{
+                "IndexName": "l-all",
+                "KeySchema": [
+                    {"AttributeName": "pk", "KeyType": "HASH"},
+                    {"AttributeName": "l", "KeyType": "RANGE"}
+                ],
+                "Projection": {"ProjectionType": "ALL"}
+            }],
+            "GlobalSecondaryIndexes": [{
+                "IndexName": "g-all",
+                "KeySchema": [
+                    {"AttributeName": "g", "KeyType": "HASH"},
+                    {"AttributeName": "l", "KeyType": "RANGE"}
+                ],
+                "Projection": {"ProjectionType": "ALL"}
+            }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    for sk in ["row-d", "row-f", "row-a", "row-c", "row-e", "row-b"] {
+        db.put_item(
+            serde_json::from_value(serde_json::json!({
+                "TableName": "Ties",
+                "Item": {
+                    "pk": {"S": "tie"}, "sk": {"S": sk},
+                    "l": {"S": "t"}, "g": {"S": "tie"}
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    }
+}
+
 /// The table sort keys of the rows a Query over HTTP returns, every page of
 /// `limit` rows put together.
 fn queried_sort_keys(endpoint: &str, query: &serde_json::Value, limit: Option<u64>) -> Vec<String> {
@@ -1383,56 +1438,7 @@ fn a_database_an_earlier_release_wrote_is_upgraded_and_says_so_on_stderr() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("earlier.db");
     let path = path.to_str().unwrap();
-    {
-        let db = dynoxide::Database::new(path).unwrap();
-        db.create_table(
-            serde_json::from_value(serde_json::json!({
-                "TableName": "Ties",
-                "BillingMode": "PAY_PER_REQUEST",
-                "AttributeDefinitions": [
-                    {"AttributeName": "pk", "AttributeType": "S"},
-                    {"AttributeName": "sk", "AttributeType": "S"},
-                    {"AttributeName": "l", "AttributeType": "S"},
-                    {"AttributeName": "g", "AttributeType": "S"}
-                ],
-                "KeySchema": [
-                    {"AttributeName": "pk", "KeyType": "HASH"},
-                    {"AttributeName": "sk", "KeyType": "RANGE"}
-                ],
-                "LocalSecondaryIndexes": [{
-                    "IndexName": "l-all",
-                    "KeySchema": [
-                        {"AttributeName": "pk", "KeyType": "HASH"},
-                        {"AttributeName": "l", "KeyType": "RANGE"}
-                    ],
-                    "Projection": {"ProjectionType": "ALL"}
-                }],
-                "GlobalSecondaryIndexes": [{
-                    "IndexName": "g-all",
-                    "KeySchema": [
-                        {"AttributeName": "g", "KeyType": "HASH"},
-                        {"AttributeName": "l", "KeyType": "RANGE"}
-                    ],
-                    "Projection": {"ProjectionType": "ALL"}
-                }]
-            }))
-            .unwrap(),
-        )
-        .unwrap();
-        for sk in ["row-d", "row-f", "row-a", "row-c", "row-e", "row-b"] {
-            db.put_item(
-                serde_json::from_value(serde_json::json!({
-                    "TableName": "Ties",
-                    "Item": {
-                        "pk": {"S": "tie"}, "sk": {"S": sk},
-                        "l": {"S": "t"}, "g": {"S": "tie"}
-                    }
-                }))
-                .unwrap(),
-            )
-            .unwrap();
-        }
-    }
+    ties_file(path);
     {
         let conn = rusqlite::Connection::open(path).unwrap();
         // The SQLite table each index is stored in, as `_tables` records it.
@@ -1543,5 +1549,55 @@ fn a_database_an_earlier_release_wrote_is_upgraded_and_says_so_on_stderr() {
     assert!(
         !stderr.contains("upgrading"),
         "a second start upgraded again: {stderr}"
+    );
+}
+
+/// CreateTable lists an index before it makes the index's table, and
+/// DeleteTable drops the table before it unlists the index, so a file can
+/// list an index that has no table. A start names each one on stderr, on a
+/// file already at this build's version as much as on one being upgraded,
+/// and carries on: the other index still reads.
+#[test]
+fn an_index_with_no_table_in_the_file_is_named_on_stderr() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("gone.db");
+    let path = path.to_str().unwrap();
+    ties_file(path);
+    rusqlite::Connection::open(path)
+        .unwrap()
+        .execute_batch("DROP TABLE \"Ties::gsi::g-all\"")
+        .unwrap();
+
+    let args = [
+        "--port",
+        "0",
+        "--ready-json",
+        "--exit-with-parent",
+        "--db-path",
+        path,
+    ];
+    let mut server = Launched::spawn(serve(&args), Stdio::piped());
+    let endpoint = server.ready_line()["endpoint"].as_str().unwrap().to_owned();
+    let line = server.wait_for_stderr("Dynoxide found no table for index");
+    assert!(
+        line.starts_with("Dynoxide found no table for index g-all of table Ties in this database")
+            && line.contains("\"Ties::gsi::g-all\""),
+        "{line}"
+    );
+    let local = serde_json::json!({
+        "TableName": "Ties",
+        "IndexName": "l-all",
+        "KeyConditionExpression": "pk = :p AND l = :l",
+        "ExpressionAttributeValues": {":p": {"S": "tie"}, ":l": {"S": "t"}}
+    });
+    assert_eq!(queried_sort_keys(&endpoint, &local, None).len(), 6);
+    drop(server.child.stdin.take());
+    assert!(server.wait_exit(STOP_TIMEOUT).is_some());
+    server.finish();
+    let stderr = server.stderr_text();
+    assert!(!stderr.contains(UPGRADING), "nothing to upgrade: {stderr}");
+    assert!(
+        !stderr.contains("l-all"),
+        "the local index is there: {stderr}"
     );
 }

@@ -255,12 +255,11 @@ fn index_tables(tables: usize) -> String {
 }
 
 /// The line an open writes to stderr for an index a table's metadata lists
-/// that has no table in the database under the name looked for, when it
-/// brings the other index tables up to date.
+/// that has no table in the database under the name looked for.
 pub fn index_table_missing_line(table_name: &str, index_name: &str, looked_for: &str) -> String {
     format!(
         "Dynoxide found no table for index {index_name} of table {table_name} in this \
-         database (it looked for {looked_for:?}), so the upgrade left that index alone."
+         database (it looked for {looked_for:?}), and left that index as it is."
     )
 }
 

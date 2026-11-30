@@ -114,10 +114,11 @@ pub(crate) async fn run_open_migrations<S: StorageBackend>(
     // version is recorded as the first table is copied, so an open stopped
     // part way leaves a file at this version with tables still to copy.
     let found = index_tables_before_tie_order(storage).await?;
-    if plan.record_index_tie_order || !found.old.is_empty() {
-        for line in &found.missing {
-            crate::stderr_line(format_args!("{line}"));
-        }
+    // Said at every open, whatever version is recorded: an index table kept
+    // under another name than the one worked out here is passed over as
+    // missing, and a file at this version is where that would go unseen.
+    for line in &found.missing {
+        crate::stderr_line(format_args!("{line}"));
     }
     if plan.read_only {
         // As for the hash prefixes: with no index table to change the file

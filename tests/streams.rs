@@ -1342,6 +1342,85 @@ fn a_shard_iterator_from_an_earlier_release_still_reads() {
     assert_eq!(record_keys(&get_records(&db, &iterator)), ["a"]);
 }
 
+/// The label an iterator names, read from the token itself, or `None` for
+/// one that names none.
+fn iterator_label(iterator: &str) -> Option<String> {
+    use base64::Engine as _;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(iterator)
+        .unwrap();
+    let token: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    token["stream_label"].as_str().map(str::to_string)
+}
+
+fn stream_label(db: &Database, table: &str) -> String {
+    let arn = get_stream_arn(db, table);
+    arn.rsplit_once("/stream/").unwrap().1.to_string()
+}
+
+/// An iterator from a release before 1.9.0 names no stream. One positioned
+/// part way through a stream that has since been disabled reads the rest of
+/// that stream and then ends; one at the start reads the table's current
+/// stream. Either way the next iterator names the stream it read.
+#[test]
+fn an_iterator_that_names_no_stream_reads_the_stream_that_holds_its_position() {
+    use dynoxide::actions::get_shard_iterator::encode_shard_iterator;
+
+    let db = Database::memory().unwrap();
+    create_stream_table(&db, "Evt", "NEW_IMAGE");
+    put_item(&db, "Evt", "a", "1");
+    put_item(&db, "Evt", "b", "2");
+    let first = stream_label(&db, "Evt");
+    let after_a: i64 = sequence_numbers(&db, "Evt")[0]
+        .parse::<i128>()
+        .map(|public| (public - 100_000_000_000_000_000_000) as i64)
+        .unwrap();
+    let from_the_start = encode_shard_iterator("Evt", "shardId-00000001-Evt", 0);
+    let part_way = encode_shard_iterator("Evt", "shardId-00000001-Evt", after_a);
+    assert_eq!(iterator_label(&from_the_start), None);
+
+    // Before any change, both read the one stream, and the next iterator
+    // names it.
+    let page = get_records(&db, &from_the_start);
+    assert_eq!(record_keys(&page), ["a", "b"]);
+    assert_eq!(
+        iterator_label(page.next_shard_iterator.as_deref().unwrap()),
+        Some(first.clone())
+    );
+
+    set_stream(&db, "Evt", false);
+    set_stream(&db, "Evt", true);
+    put_item(&db, "Evt", "c", "3");
+    let second = stream_label(&db, "Evt");
+    assert_ne!(second, first);
+
+    let page = get_records(&db, &part_way);
+    assert_eq!(record_keys(&page), ["b"]);
+    assert!(page.next_shard_iterator.is_none());
+
+    let page = get_records(&db, &from_the_start);
+    assert_eq!(record_keys(&page), ["c"]);
+    let next = page.next_shard_iterator.unwrap();
+    assert_eq!(iterator_label(&next), Some(second));
+    put_item(&db, "Evt", "d", "4");
+    assert_eq!(record_keys(&get_records(&db, &next)), ["d"]);
+}
+
+#[test]
+fn every_iterator_this_build_hands_out_names_its_stream() {
+    let db = Database::memory().unwrap();
+    create_stream_table(&db, "Evt", "NEW_IMAGE");
+    put_item(&db, "Evt", "a", "1");
+    let label = stream_label(&db, "Evt");
+    let id = described_shard_id(&db, "Evt");
+    for kind in ["TRIM_HORIZON", "LATEST"] {
+        let iterator = iterator_for(&db, "Evt", &id, kind);
+        assert_eq!(iterator_label(&iterator), Some(label.clone()), "{kind}");
+        let next = get_records(&db, &iterator).next_shard_iterator.unwrap();
+        assert_eq!(iterator_label(&next), Some(label.clone()), "{kind}");
+    }
+}
+
 #[test]
 fn a_stream_with_no_stored_label_still_gets_a_valid_shard_id() {
     let dir = tempfile::tempdir().unwrap();

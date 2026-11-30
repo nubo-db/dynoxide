@@ -149,11 +149,12 @@ pub(crate) fn format_sequence_number(stored: i64) -> String {
 }
 
 /// The stored sequence number a public one names, or `None` when it could
-/// not have been issued.
+/// not have been issued. The lowest, stored 0, is never a record's, but it is
+/// the StartingSequenceNumber of a table's first stream, which a reader may
+/// hand back with AT_ or AFTER_SEQUENCE_NUMBER.
 pub(crate) fn parse_sequence_number(public: &str) -> Option<i64> {
     let value: u128 = public.parse().ok()?;
-    let stored = i64::try_from(value.checked_sub(SEQUENCE_NUMBER_OFFSET)?).ok()?;
-    (stored > 0).then_some(stored)
+    i64::try_from(value.checked_sub(SEQUENCE_NUMBER_OFFSET)?).ok()
 }
 
 /// The floor for a new stored sequence number: microseconds since the epoch,
@@ -297,7 +298,9 @@ mod tests {
 
     #[test]
     fn a_sequence_number_round_trips_through_its_public_form() {
-        for stored in [1, 1_761_000_000_000_000, i64::MAX] {
+        // 0 is the start of a table's first stream, issued as its
+        // StartingSequenceNumber.
+        for stored in [0, 1, 1_761_000_000_000_000, i64::MAX] {
             let public = format_sequence_number(stored);
             assert_eq!(public.len(), 21, "{public}");
             assert_eq!(parse_sequence_number(&public), Some(stored));
@@ -311,7 +314,7 @@ mod tests {
             "5",
             "abc",
             "000000000000000000000",
-            "100000000000000000000",
+            "099999999999999999999",
             "999999999999999999999999999999999999999",
         ] {
             assert_eq!(parse_sequence_number(public), None, "{public}");

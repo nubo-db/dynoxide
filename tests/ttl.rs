@@ -331,6 +331,81 @@ fn test_ttl_deletion_generates_stream_remove_record() {
     assert_ne!(id, &insert_record.event_id);
 }
 
+/// The records a stream returns from TRIM_HORIZON, as (event name, view
+/// type, whether it has a user identity).
+fn stream_events(db: &Database, stream_arn: &str) -> Vec<(String, String, bool)> {
+    let iterator = db
+        .get_shard_iterator(GetShardIteratorRequest {
+            stream_arn: stream_arn.to_string(),
+            shard_id: shard_id(db, stream_arn.to_string()),
+            shard_iterator_type: "TRIM_HORIZON".to_string(),
+            sequence_number: None,
+        })
+        .unwrap()
+        .shard_iterator
+        .unwrap();
+    db.get_records(GetRecordsRequest {
+        shard_iterator: iterator,
+        limit: None,
+    })
+    .unwrap()
+    .records
+    .into_iter()
+    .map(|record| {
+        (
+            record.event_name,
+            record.dynamodb.stream_view_type,
+            record.user_identity.is_some(),
+        )
+    })
+    .collect()
+}
+
+#[test]
+fn a_ttl_deletion_lands_in_the_stream_enabled_when_it_runs() {
+    let db = Database::memory().unwrap();
+    create_test_table_with_streams(&db, "TestTable");
+    enable_ttl(&db, "TestTable", "ttl");
+    put_item_with_ttl(&db, "TestTable", "item1", 1000);
+    for specification in [
+        serde_json::json!({"StreamEnabled": false}),
+        serde_json::json!({"StreamEnabled": true, "StreamViewType": "KEYS_ONLY"}),
+    ] {
+        let request = serde_json::json!({
+            "TableName": "TestTable",
+            "StreamSpecification": specification
+        });
+        db.update_table(serde_json::from_value(request).unwrap())
+            .unwrap();
+    }
+    assert_eq!(db.sweep_ttl().unwrap(), 1);
+
+    let streams = db
+        .list_streams(ListStreamsRequest {
+            table_name: Some("TestTable".to_string()),
+            exclusive_start_stream_arn: None,
+            limit: None,
+        })
+        .unwrap()
+        .streams;
+    assert_eq!(streams.len(), 2);
+    // Newest first: the stream enabled when the sweep ran holds the REMOVE,
+    // with the sweep's identity and that stream's view type, and the earlier
+    // one holds only the INSERT.
+    assert_eq!(
+        stream_events(&db, &streams[0].stream_arn),
+        [("REMOVE".to_string(), "KEYS_ONLY".to_string(), true)]
+    );
+    assert_eq!(
+        stream_events(&db, &streams[1].stream_arn),
+        [(
+            "INSERT".to_string(),
+            "NEW_AND_OLD_IMAGES".to_string(),
+            false
+        )]
+    );
+}
+
 #[test]
 fn test_ttl_deletion_no_stream_when_disabled() {
     let db = Database::memory().unwrap();

@@ -991,3 +991,169 @@ on_both_routes!(
     a_streams_tags_behave_as_a_tables_do_and_stay_with_the_stream_over_http,
     a_streams_tags_behave_as_a_tables_do_and_stay_with_the_stream
 );
+
+// ------------------------------------------------------------------
+// Iterators and stream boundaries
+// ------------------------------------------------------------------
+
+/// Not captured beyond a TRIM_HORIZON iterator: an iterator taken on a
+/// stream before it is disabled, at its start or part way through, reads the
+/// rest of that stream once another has been enabled and written to, and
+/// then ends.
+async fn an_iterator_taken_before_a_disable_reads_to_its_streams_end(route: Route) {
+    let first = latest_stream_arn(&route.create("Kept", Some("NEW_IMAGE")).await);
+    route.put("Kept", "a", "1").await;
+    route.put("Kept", "b", "2").await;
+    let (written, _) = route.read(&first).await;
+    let numbers: Vec<String> = sequence_numbers(&written)
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+    let from_start = route.iterator(&first, "TRIM_HORIZON", None).await;
+    let part_way = route
+        .iterator(&first, "AFTER_SEQUENCE_NUMBER", Some(&numbers[0]))
+        .await;
+    let at_end = route.iterator(&first, "LATEST", None).await;
+
+    route.set_stream("Kept", None).await;
+    let second = latest_stream_arn(&route.set_stream("Kept", Some("NEW_IMAGE")).await);
+    route.put("Kept", "c", "3").await;
+
+    for (iterator, expected) in [
+        (from_start, vec!["a", "b"]),
+        (part_way, vec!["b"]),
+        (at_end, vec![]),
+    ] {
+        let page = route.page(&iterator, None).await;
+        assert_eq!(keys(page["Records"].as_array().unwrap()), expected);
+        assert!(page.get("NextShardIterator").is_none(), "{page}");
+    }
+    let (records, ended) = route.read(&second).await;
+    assert_eq!(keys(&records), ["c"]);
+    assert!(!ended);
+}
+
+on_both_routes!(
+    an_iterator_taken_before_a_disable_reads_to_its_streams_end_typed,
+    an_iterator_taken_before_a_disable_reads_to_its_streams_end_over_http,
+    an_iterator_taken_before_a_disable_reads_to_its_streams_end
+);
+
+/// A shard's StartingSequenceNumber is accepted back with AT_ and
+/// AFTER_SEQUENCE_NUMBER, a table's first stream's included, and reads from
+/// the stream's first record. A sequence number from another stream of the
+/// table reads within the ARN's stream only, which was not captured.
+async fn a_shards_starting_sequence_number_can_be_read_from(route: Route) {
+    let first = latest_stream_arn(&route.create("Start", Some("KEYS_ONLY")).await);
+    route.put("Start", "a", "1").await;
+    route.put("Start", "b", "2").await;
+    route.set_stream("Start", None).await;
+    let second = latest_stream_arn(&route.set_stream("Start", Some("KEYS_ONLY")).await);
+    route.put("Start", "c", "3").await;
+
+    for (arn, expected) in [(&first, vec!["a", "b"]), (&second, vec!["c"])] {
+        let start = shard(&route.describe_stream(arn).await)["SequenceNumberRange"]
+            ["StartingSequenceNumber"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        for kind in ["AT_SEQUENCE_NUMBER", "AFTER_SEQUENCE_NUMBER"] {
+            let iterator = route.iterator(arn, kind, Some(&start)).await;
+            let page = route.page(&iterator, None).await;
+            assert_eq!(
+                keys(page["Records"].as_array().unwrap()),
+                expected,
+                "{kind} {start}"
+            );
+        }
+    }
+
+    // The first record of the earlier stream, given with the later stream's
+    // ARN, reads the later stream from its start.
+    let (old, _) = route.read(&first).await;
+    let iterator = route
+        .iterator(
+            &second,
+            "AT_SEQUENCE_NUMBER",
+            Some(sequence_numbers(&old)[0]),
+        )
+        .await;
+    let page = route.page(&iterator, None).await;
+    assert_eq!(keys(page["Records"].as_array().unwrap()), ["c"]);
+}
+
+on_both_routes!(
+    a_shards_starting_sequence_number_can_be_read_from_typed,
+    a_shards_starting_sequence_number_can_be_read_from_over_http,
+    a_shards_starting_sequence_number_can_be_read_from
+);
+
+/// A stream that took no record ends where it starts, whether it was
+/// disabled or its table deleted (eu-west-2, 26 November 2026, for a closed
+/// shard with no records).
+async fn a_stream_with_no_records_ends_where_it_starts(route: Route) {
+    let disabled = latest_stream_arn(&route.create("Quiet", Some("KEYS_ONLY")).await);
+    route.set_stream("Quiet", None).await;
+    let deleted = latest_stream_arn(&route.create("Brief", Some("NEW_IMAGE")).await);
+    route.ok("DeleteTable", json!({"TableName": "Brief"})).await;
+
+    for arn in [&disabled, &deleted] {
+        let described = route.describe_stream(arn).await;
+        assert_eq!(described["StreamStatus"], "DISABLED");
+        let range = &shard(&described)["SequenceNumberRange"];
+        assert_eq!(
+            sequence_number(&range["StartingSequenceNumber"], "the start"),
+            sequence_number(&range["EndingSequenceNumber"], "the end")
+        );
+        assert_eq!(route.read(arn).await, (Vec::new(), true));
+    }
+}
+
+on_both_routes!(
+    a_stream_with_no_records_ends_where_it_starts_typed,
+    a_stream_with_no_records_ends_where_it_starts_over_http,
+    a_stream_with_no_records_ends_where_it_starts
+);
+
+/// ListStreams with a Limit of 1 walks a table's streams newest first, one
+/// to a page, and the last page has no LastEvaluatedStreamArn.
+async fn a_tables_streams_are_walked_one_page_at_a_time(route: Route) {
+    let mut made = vec![latest_stream_arn(
+        &route.create("Walk", Some("KEYS_ONLY")).await,
+    )];
+    for _ in 0..3 {
+        route.set_stream("Walk", None).await;
+        made.push(latest_stream_arn(
+            &route.set_stream("Walk", Some("KEYS_ONLY")).await,
+        ));
+    }
+    made.reverse();
+
+    let mut walked = Vec::new();
+    let mut start: Option<String> = None;
+    loop {
+        let mut request = json!({"TableName": "Walk", "Limit": 1});
+        if let Some(start) = &start {
+            request["ExclusiveStartStreamArn"] = json!(start);
+        }
+        let page = route.ok("ListStreams", request).await;
+        let streams = page["Streams"].as_array().unwrap();
+        assert!(streams.len() <= 1, "{page}");
+        walked.extend(
+            streams
+                .iter()
+                .map(|stream| stream["StreamArn"].as_str().unwrap().to_string()),
+        );
+        match page.get("LastEvaluatedStreamArn").and_then(Value::as_str) {
+            Some(last) => start = Some(last.to_string()),
+            None => break,
+        }
+    }
+    assert_eq!(walked, made);
+}
+
+on_both_routes!(
+    a_tables_streams_are_walked_one_page_at_a_time_typed,
+    a_tables_streams_are_walked_one_page_at_a_time_over_http,
+    a_tables_streams_are_walked_one_page_at_a_time
+);

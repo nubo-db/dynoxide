@@ -420,6 +420,65 @@ fn assert_previous_layout_reads_off(db: &Database, off: &str) {
     assert_eq!(read(db, off), (vec!["x0".to_string()], true));
 }
 
+/// The first change to a stream in such a file writes the rows for the
+/// streams the file already had and makes the change, together. Stopped part
+/// way, the file is as the earlier release left it, and the same change goes
+/// through once the fault has gone.
+#[test]
+fn a_first_change_to_such_a_file_that_stops_part_way_leaves_it_as_it_was() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = temp_path(&dir);
+    let (live, off) = write_previous_layout(&path);
+    // The open adds the table, empty. Every write to it now fails.
+    drop(Database::new(&path).unwrap());
+    fail_on(&path, "stop_row", &format!("INSERT ON {STREAMS_TABLE}"));
+    let rows = format!("SELECT count(*) FROM {STREAMS_TABLE}");
+    let before = (table_row(&path, "Live"), table_row(&path, "Off"));
+
+    // Disabling the stream the file has enabled, and enabling one beside the
+    // stream it has disabled: on the store with no transaction around the
+    // call, and then through UpdateTable, which has one.
+    {
+        let store = Storage::new(&path).unwrap();
+        let stopped = [
+            store.disable_stream("Live"),
+            store.enable_stream("Off", "NEW_IMAGE", "4000000000.000000001"),
+        ];
+        for result in stopped {
+            let error = result.unwrap_err();
+            assert!(error.to_string().contains("stopped here"), "{error}");
+            assert_eq!(count(&path, &rows), 0);
+            assert_eq!((table_row(&path, "Live"), table_row(&path, "Off")), before);
+        }
+    }
+    {
+        let db = Database::new(&path).unwrap();
+        for (table, view_type) in [("Live", None), ("Off", Some("NEW_IMAGE"))] {
+            let error = set_stream(&db, table, view_type).unwrap_err();
+            assert!(error.to_string().contains("stopped here"), "{error}");
+            assert_eq!(count(&path, &rows), 0);
+            assert_eq!((table_row(&path, "Live"), table_row(&path, "Off")), before);
+        }
+        assert_previous_layout_reads(&db, &live, &off);
+    }
+    let db = Database::new(&path).unwrap();
+    assert_previous_layout_reads(&db, &live, &off);
+
+    sql(&path, "DROP TRIGGER stop_row");
+    set_stream(&db, "Live", None).unwrap();
+    assert_eq!(
+        read(&db, &live),
+        (vec!["k0".to_string(), "k1".to_string()], true)
+    );
+    let second = set_stream(&db, "Off", Some("NEW_IMAGE")).unwrap()["LatestStreamArn"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(stream_arns(&db, "Off"), [off.clone(), second.clone()]);
+    assert_eq!(read(&db, &off), (vec!["x0".to_string()], true));
+    assert_eq!(read(&db, &second), (Vec::<String>::new(), false));
+}
+
 /// A release from before stream labels were stored leaves an enabled stream
 /// with none. Its ARN ends `/stream/`, and that stays its ARN once it is
 /// disabled.

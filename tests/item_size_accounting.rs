@@ -221,33 +221,33 @@ fn the_set_clauses_of_an_update_add_together() {
 }
 
 #[test]
-fn two_plain_set_clauses_keep_the_charge_captured_on_9_october() {
-    // Captured against eu-west-2 on 9 October 2026 and not measured since.
-    // No statement of 21 November put two plain SET clauses together, so the
-    // charge of 9 October is still the newest measurement of this one: three
-    // for the statement and nineteen for each clause, with the key left out.
-    // It has probably gone, as it has from a single clause, but nobody has
-    // measured that.
+fn two_plain_set_clauses_stop_at_a_finished_item_of_exactly_400kb() {
+    // Measured again in eu-west-2 and us-west-2 on 30 November 2026: two plain
+    // SET clauses stop at a finished item of 409,600, with nothing added for
+    // the second clause. The capture of 9 October 2026 had them stop at a
+    // finished item of 409,562, under a charge of three for the statement and
+    // nineteen for each clause, with the key left out. DynamoDB no longer
+    // answers that way.
     //
-    //   charge = 3 + (19 + "b" (1) + blob) + (19 + "c" (1) + 1)
+    //   finished = pk (2 + 1) + "v1" (2 + 1) + "v2" (2) + blob
     let db = make_db();
-    let ceiling = 409_556;
+    let ceiling = 409_592;
 
     let run = |pk: &str, blob_len: usize| {
         update(
             &db,
             pk,
-            "SET b = :v, c = :w",
+            "SET v1 = :v1, v2 = :v2",
             vec![
-                (":v", AttributeValue::S("x".repeat(blob_len))),
-                (":w", AttributeValue::S("z".to_string())),
+                (":v1", AttributeValue::S("z".to_string())),
+                (":v2", AttributeValue::S("y".repeat(blob_len))),
             ],
         )
     };
 
-    run("k", ceiling).expect("at the two-clause ceiling");
+    run("k", ceiling).expect("a finished item of exactly 409,600");
     assert_eq!(
-        run("k2", ceiling + 1).expect_err("one byte over"),
+        run("l", ceiling + 1).expect_err("one byte over"),
         UPDATE_REFUSAL
     );
 }
@@ -604,15 +604,15 @@ fn a_set_of_a_lists_first_element_is_capped_at_the_finished_item() {
 
 #[test]
 fn a_set_into_a_map_stops_where_a_set_of_the_whole_map_does() {
-    // Measured against eu-west-2 on 21 November 2026, as a comparison only:
+    // Measured against eu-west-2 on 21 November 2026, as a comparison:
     // `SET d.#leaf = :pad` is accepted up to the padding at which `SET d = :m`
     // of the same document is, and refused one byte over. Where the two stop
-    // was not measured, and neither statement was among those sent that day
-    // (a map as the value, a target inside a map), so both keep the charge of
-    // 9 October, which puts them at the same padding:
+    // was measured in eu-west-2 and us-west-2 on 30 November 2026: a SET of a
+    // map value and a SET through a path into a map each stop at a finished
+    // item of 409,600, which puts them at the same padding. The charge of
+    // 9 October 2026 put both at 409,569; DynamoDB no longer answers that way.
     //
-    //   SET d = :m          3 + 19 + "d" (1) + map (3 + "leaf" (4) + 1 + blob)
-    //   SET d.#leaf = :pad  3 + 19 + "d" (1) + step (4 + "leaf" (4)) + blob
+    //   finished = pk (2 + 1) + "d" (1) + map (3 + "leaf" (4) + 1 + blob)
     let db = make_db();
     let whole = |len: usize| {
         AttributeValue::M(HashMap::from([(
@@ -620,7 +620,7 @@ fn a_set_into_a_map_stops_where_a_set_of_the_whole_map_does() {
             AttributeValue::S("x".repeat(len)),
         )]))
     };
-    let ceiling = 409_569;
+    let ceiling = 409_588;
 
     update(&db, "k", "SET d = :m", vec![(":m", whole(ceiling))])
         .expect("the whole map at its ceiling");

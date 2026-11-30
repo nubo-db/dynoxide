@@ -937,6 +937,13 @@ The crate moves to `dynoxide-rs` 5.0.0: see Breaking (Rust API).
   so the values are sized last, just before the write: a request with another
   fault as well, from an unused value to a failing condition, is still
   answered for that fault.
+- **`if_not_exists` can no longer fall back to a `list_append`.**
+  `SET c = if_not_exists(c, list_append(:a, :b))` was accepted. It is now
+  refused with `1 validation error detected: Invalid UpdateExpression: The
+  function is not allowed to be used this way in an expression; function:
+  list_append`, as DynamoDB refused it in eu-west-2 and us-west-2 on
+  30 November 2026 with `c` present. The Update of a transaction refuses it
+  too because it shares the parser, which was not captured.
 
 ### Changed
 
@@ -988,27 +995,31 @@ The next crate release is `dynoxide-rs` 5.0.0.
   exceeded the maximum allowed size`. It is now `ResourceNotFoundException`,
   as in eu-west-2 on 29 November 2026. BatchWriteItem still reports the size
   first, as DynamoDB does.
-- **UpdateItem sizes six statements the way DynamoDB now does.** An
-  UpdateItem was held to a charge worked out from its statement: three bytes,
-  nineteen for each SET clause and more for each function, with the key left
-  out. So `SET b = :v` at a one-byte key stopped at a finished item of 409,581
-  bytes. On 21 November 2026 eu-west-2 stored that item at 409,600, key
-  included, and held the statement only to what its SET clauses write: each
-  target attribute's name plus the value it is given, counted at every use.
-  Six statements were measured that day, all given strings: `SET b = :v`,
-  `SET l[0] = :v`, `SET c = if_not_exists(c, :v)`, two such `if_not_exists`
-  clauses (the second also given a number), and
-  `SET b = :v, c = if_not_exists(c, :v)`. Dynoxide now answers that way for
-  those six, whatever the names, the key or the attribute `if_not_exists`
-  reads. Three variations were not sent and are taken to be the same
-  statement: another list index, an alias for the plain SET's target, and an
-  `if_not_exists` whose target the item does not hold. Every other statement
-  keeps the charge captured on 9 October 2026, which is still the newest
-  measurement of it: two plain SET clauses or more, three clauses, a value
-  that is not a string, a target inside a map, ADD, REMOVE, DELETE,
-  arithmetic, `list_append`, parentheses or a path as the value. The charge
-  has probably gone from those too, because every region was found storing
-  updates it refused, but which of its parts went has not been measured.
+- **UpdateItem is held to the two size limits DynamoDB uses.** An UpdateItem
+  was held to a charge worked out from its statement: three bytes, nineteen
+  for each SET clause and more for each function, with the key left out. So
+  `SET b = :v` at a one-byte key stopped at a finished item of 409,581 bytes.
+  DynamoDB was measured again in eu-west-2 and us-west-2 on 30 November 2026,
+  over 196 statements, and the two regions agreed on every one. It holds an
+  update to two limits, and Dynoxide now does the same:
+  - The finished item, key included, may be at most 409,600 bytes. Nothing is
+    added for the statement.
+  - The statement may be at most 409,600 bytes, summed over its SET and ADD
+    clauses: the attribute names in each target path, with an alias counted
+    as the name it stands for and a list index free, and each value operand
+    as the request gives it, counted at every use. A path used as a value,
+    REMOVE and DELETE count nothing. The statement is sized before the item
+    is read, so it is refused ahead of a condition that fails, as it was on
+    9 October 2026.
+
+  Both are refused with `Item size to update has exceeded the maximum allowed
+  size`. Of the 90 updates captured on 9 October 2026, 78 now stop later and
+  12 where they did. A value given to `if_not_exists` is counted at its size
+  whatever its type, as measured for a string, a number, binary, a boolean,
+  null, a list, a map and a string set. An update
+  given in AttributeUpdates is held to the finished item alone, as before.
+  The Update of a transaction and a PartiQL UPDATE are held to the finished
+  item alone as before: the statement limit was not measured on them.
 - **UpdateItem evaluates a condition against a value nested 32 levels.** A
   value in `ExpressionAttributeValues` nested 32 levels, one more than an item
   may store, was refused for its depth. eu-west-2 has let such a value through

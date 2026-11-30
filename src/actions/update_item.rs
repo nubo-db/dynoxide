@@ -760,18 +760,17 @@ async fn execute_inner<S: StorageBackend>(
     // item and is refused ahead of the condition, a SET on a key attribute
     // and anything else that only shows once the update is applied. Request
     // validation above still answers first. The order was captured against
-    // eu-west-2 on 9 October 2026. The figure is what the SET clauses write
-    // for the forms measured again on 21 November 2026, and the 9 October
-    // charge for the rest; see `UpdateExpr::size_held_to_limit`. The legacy
-    // AttributeUpdates parameter has no such figure, only the finished
-    // item's.
+    // eu-west-2 on 9 October 2026, and the figure, what the SET and ADD
+    // clauses are given, in eu-west-2 and us-west-2 on 30 November 2026; see
+    // `UpdateExpr::statement_size`. The legacy AttributeUpdates parameter has
+    // no such figure, only the finished item's.
     if let Some(ref update_expr) = request.update_expression {
         let parsed = crate::expressions::update::parse(update_expr)
             .map_err(DynoxideError::ValidationException)?;
-        let held = parsed
-            .size_held_to_limit(&tracker)
+        let size = parsed
+            .statement_size(&tracker)
             .map_err(DynoxideError::ValidationException)?;
-        if held > types::MAX_ITEM_SIZE {
+        if size > types::MAX_ITEM_SIZE {
             return Err(DynoxideError::ValidationException(
                 "Item size to update has exceeded the maximum allowed size".to_string(),
             ));
@@ -942,8 +941,9 @@ async fn execute_inner<S: StorageBackend>(
             helpers::validate_updated_index_keys(&old_item, &item, &meta)?;
 
             // The finished item is held to the limit, key and untouched
-            // attributes included, as well as the statement's own figure,
-            // checked before the transaction.
+            // attributes included, with nothing added for the statement's
+            // shape (eu-west-2 and us-west-2, 30 November 2026), as well as
+            // the statement's own size, checked before the transaction.
             let item_size = types::item_size(&item);
             if item_size > types::MAX_ITEM_SIZE {
                 return Err(DynoxideError::ValidationException(

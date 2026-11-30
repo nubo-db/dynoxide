@@ -1,51 +1,43 @@
-//! The UpdateItem size probes captured against eu-west-2, replayed against
-//! the engine: the 90 of 9 October 2026, and the limits measured again on
-//! 21 November 2026 for six of the statements the first set covered.
+//! The UpdateItem size captures, replayed against the engine.
 //!
-//! Each case of 9 October is an UpdateItem whose padding was bisected against
-//! DynamoDB's update gate. eu-west-2 accepted the finished item at
-//! `accepted_finished` bytes and refused it one byte larger, every accepted
-//! item was read back, and the finished size was calibrated with PutItem,
-//! which is flat at 409,600. A case accepted below 409,600 was held there by
-//! a charge worked out from the statement: three bytes, a fixed cost for each
-//! clause, and the key left out.
+//! DynamoDB holds an UpdateItem to two limits, measured in eu-west-2 and
+//! us-west-2 on 30 November 2026, where the two regions agreed on every case:
 //!
-//! On 21 November 2026 every region was storing updates that charge refused,
-//! and eu-west-2 was measured again on six statements, all given strings: a
-//! plain SET of an attribute, a plain SET of a list's first element, one
-//! `if_not_exists`, two of them (the second also given a number), and a plain
-//! SET beside an `if_not_exists`. For those the charge was gone, leaving the
-//! finished item (key included) and what the SET clauses write. So the
-//! replay splits the 90 four ways, and every case asserts its own ceiling:
-//! accepted there, refused one byte over with nothing changed.
+//! - The finished item, key included, is at most 409,600 bytes, with nothing
+//!   added for the statement.
+//! - The statement is at most 409,600 bytes, summed over its SET and ADD
+//!   clauses: the attribute names in each target path (an alias counted as
+//!   the name it stands for, a list index free) and each value operand as the
+//!   request gives it. A path used as a value, REMOVE and DELETE count
+//!   nothing.
 //!
-//! - 76 are statements nobody has measured since: ADD, REMOVE, DELETE,
-//!   arithmetic, `list_append`, a path as the value, parentheses, a target in
-//!   a map or more than one step deep, two plain SET clauses or more, three
-//!   clauses, or a value that is not a string. They are replayed exactly as
-//!   captured. The charge has probably gone from these too, but which of its
-//!   parts went is a guess until someone measures them.
-//! - 5 are statements measured again (`MEASURED_AGAIN`). Their acceptances
-//!   and stored items still stand; four now stop later, at a ceiling worked
-//!   out here from the 21 November rule, and the fifth was held by the
-//!   finished item at 409,600 both times.
-//! - 5 are one of those statements with something beside it that was not sent
-//!   on 21 November (`TAKEN_AS_THE_SAME`): ReturnValues, a
-//!   ConditionExpression of another shape, an alias for the plain target, or
-//!   an `if_not_exists` whose target the item does not hold. They follow the
-//!   21 November rule by inference. On 9 October none of the four moved the
-//!   ceiling, and the charge is worked out before the item is read, so no
-//!   rule made from the request alone could tell them apart.
-//! - 4 use the legacy AttributeUpdates parameter, which was always held by
-//!   the finished item alone.
+//! They replace the charge captured on 9 October 2026 (three bytes, a fixed
+//! cost for each clause, and the key left out) and the limits measured on
+//! 21 November 2026 for six statements. Three replays follow.
 //!
-//! The fixture writes the padding as `{"$pad": "<char>"}` wherever it appears
-//! (in the request and in the finished item), and this file expands it to the
-//! length eu-west-2 accepted (`padding`). The padding comes from the capture,
-//! not from the engine's own sizing, so a case also checks that the engine
-//! sizes the finished item at the figure DynamoDB measured. Each case runs
-//! against a fresh copy of its seed item.
+//! - `update_item_size_rule.json` holds every case captured on 30 November
+//!   2026. Each is accepted at the padding DynamoDB accepted, with the stored
+//!   item the size DynamoDB read back, and refused one byte over, or refused
+//!   in the words DynamoDB used.
+//! - `update_item_size_captures.json` holds the 90 cases of 9 October 2026,
+//!   from eu-west-2. Each is still accepted at the padding eu-west-2 accepted
+//!   then and stored as it stored it, and now stops at the ceiling in
+//!   [`CEILINGS`], worked out from the rule above apart from the engine: 78
+//!   stop later than on 9 October, and 12 were held by the finished item then
+//!   as now. [`MEASURED_AGAIN`] lists the 32 whose form was sent again on
+//!   30 November 2026, so were measured again then. For the other 54 sent
+//!   as an UpdateExpression, the ceiling follows from the rule measured on
+//!   30 November. The 4 sent as AttributeUpdates were held by the finished
+//!   item alone then and still are.
+//! - The limits measured on 21 November 2026 still hold under the rule.
+//!
+//! A fixture writes the padding as `{"$pad": "<char>"}` wherever it appears
+//! (in the request, the seed and the finished item). The 30 November fixture
+//! adds `"less": n`, for a string `n` shorter than the padding, and writes a
+//! padded binary value as `{"$padB": <byte>, "less": n}`. The padding comes
+//! from the capture, not from the engine's own sizing.
 
+use base64::Engine;
 use dynoxide::Database;
 use dynoxide::actions::create_table::CreateTableRequest;
 use dynoxide::actions::delete_item::DeleteItemRequest;
@@ -58,61 +50,164 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 
 const FIXTURE: &str = include_str!("fixtures/update_item_size_captures.json");
+const RULE_FIXTURE: &str = include_str!("fixtures/update_item_size_rule.json");
 const REFUSAL: &str = "Item size to update has exceeded the maximum allowed size";
 const KEY: &str = "a";
 const TABLE: &str = "Captures";
 
-/// The cases of 9 October whose statement eu-west-2 was sent again on
-/// 21 November 2026, with the padding each is accepted up to now. Every case
-/// runs at the key `pk = "a"`, three bytes, and none of these ceilings comes
-/// from the engine:
+/// The largest padding each case of 9 October is accepted at under the rule
+/// measured on 30 November 2026, every case at the key `pk = "a"` (three
+/// bytes). Worked out by bisecting the two limits over the fixture's finished
+/// item and request, outside the engine. For example:
 ///
 /// - `C0`, `SET b = :pad` on no row: the finished item, 409,600 - 3 (key) - 1
 ///   (`b`).
-/// - `C1`, the same beside an untouched `u` of 10 bytes: 409,600 - 3 - 11 - 1.
-/// - `P3`, `SET b = :pad, c = if_not_exists(c, :v)` on an item whose `c` is
-///   1,000 bytes: the finished item was at 409,600 on 9 October already.
-/// - `P3s`, the same with `c` of 10 bytes: the finished item,
-///   409,600 - 3 - 11 - 1. What the clauses write (`b`, the padding, `c` and
-///   the one-byte `:v`) is 12 bytes short of binding.
-/// - `M4`, the same with `:s` of 100 bytes and `c` of one: what the clauses
-///   write, 409,600 - 1 (`b`) - 1 (`c`) - 100 (`:s`). The finished item is 96
-///   bytes short of binding.
-const MEASURED_AGAIN: &[(&str, usize)] = &[
+/// - `M4`, `SET b = :pad, c = if_not_exists(c, :s)` with `:s` of 100 bytes
+///   and `c` of one: the statement, 409,600 - 1 (`b`) - 1 (`c`) - 100 (`:s`).
+///   The finished item is 96 bytes short of binding.
+/// - `V2`, the same with a second `if_not_exists` given `:s` too: the
+///   statement counts `:s` twice.
+const CEILINGS: &[(&str, usize)] = &[
     ("C0", 409_596),
     ("C1", 409_585),
+    ("P1a", 407_592),
+    ("P1b", 407_592),
+    ("P2", 408_595),
     ("P3", 408_595),
+    ("P4", 408_591),
+    ("P5", 408_595),
+    ("P6", 408_593),
+    ("P7r", 409_593),
+    ("P7a", 409_593),
+    ("P7b", 409_590),
+    ("P7c", 409_593),
+    ("P7d", 409_594),
+    ("P8a", 409_596),
+    ("P8b", 409_585),
+    ("P9", 408_590),
     ("P3s", 409_585),
+    ("P3n", 409_585),
+    ("P4s", 409_581),
+    ("P5s", 409_589),
+    ("P6s", 409_089),
+    ("P6n", 409_593),
+    ("P9s", 409_083),
+    ("P7e", 409_593),
+    ("P7f", 409_593),
+    ("P7g", 409_584),
+    ("P7h", 409_584),
+    ("P7i", 409_593),
+    ("P7j", 409_593),
+    ("P1s", 409_572),
+    ("P1t", 409_565),
+    ("P7k", 409_584),
+    ("P1u", 409_569),
+    ("N1", 409_389),
+    ("N1b", 409_549),
+    ("N2", 409_565),
+    ("N3", 409_565),
+    ("N4", 409_564),
+    ("N5", 409_570),
+    ("N6", 409_550),
+    ("T1", 409_581),
+    ("T2", 409_561),
+    ("T3", 409_572),
+    ("T4", 409_569),
+    ("T5", 409_573),
+    ("RM1", 409_596),
+    ("RM2", 409_580),
+    ("RM3", 409_580),
+    ("RM4", 409_572),
+    ("RM5", 409_572),
+    ("RM6", 409_584),
+    ("D1", 409_581),
+    ("D2", 409_584),
+    ("D3", 409_589),
+    ("G1", 409_593),
+    ("A1", 409_584),
+    ("A2", 409_588),
+    ("V2", 409_397),
+    ("P8c", 409_566),
+    ("X2", 409_566),
+    ("TY1", 409_498),
+    ("TY2", 409_594),
+    ("TY3", 409_594),
+    ("TY4", 409_591),
+    ("TY5", 409_448),
+    ("TY6", 409_579),
+    ("P8d", 409_593),
+    ("L1", 409_579),
+    ("L2", 409_579),
+    ("L3", 409_579),
+    ("L4", 409_573),
+    ("L5", 409_579),
+    ("M1", 409_493),
+    ("M2", 409_491),
+    ("M3", 409_539),
     ("M4", 409_498),
-];
-
-/// The cases of 9 October that are one of those statements with something
-/// beside it that 21 November did not send. They follow the same rule by
-/// inference, each to the finished item:
-///
-/// - `F1` (ReturnValues ALL_NEW), `F2` (a ConditionExpression without a
-///   value), `F3` (a ConditionExpression with one) and `F4` (the target
-///   written as an alias): `SET b = :pad` on no row, 409,600 - 3 - 1.
-/// - `P3n`, `SET b = :pad, c = if_not_exists(c, :v)` on an item without `c`,
-///   so the 10-byte `:v` is stored: 409,600 - 3 - 1 (`b`) - 11 (`c`).
-const TAKEN_AS_THE_SAME: &[(&str, usize)] = &[
+    ("X1", 409_575),
     ("F1", 409_596),
     ("F2", 409_596),
     ("F3", 409_596),
     ("F4", 409_596),
-    ("P3n", 409_585),
+    ("F5", 409_584),
+    ("F6", 409_565),
+    ("NA1", 409_580),
+    ("NA2", 409_584),
+    ("NA3", 409_572),
+    ("NA4", 409_569),
+    ("NA5", 409_582),
+    ("T6", 409_567),
 ];
 
-/// Which measurement a case of 9 October answers to now.
+/// The cases of 9 October whose form was sent again on 30 November 2026,
+/// each with the case of `update_item_size_rule.json` that has it: the same
+/// kinds of clause, each target at the same depth and each value of the same
+/// type, with the padding in a plain SET. Names, sizes, the order of the
+/// clauses and whether a target was already there may differ.
+const MEASURED_AGAIN: &[(&str, &str)] = &[
+    ("C0", "A1"),
+    ("C1", "A3"),
+    ("P1a", "L2"),
+    ("P1s", "L2"),
+    ("P1t", "L2"),
+    ("P1b", "B1"),
+    ("P2", "B2"),
+    ("P7r", "K7"),
+    ("P3", "J2"),
+    ("P3s", "J2"),
+    ("P3n", "J2"),
+    ("M4", "J2"),
+    ("RM1", "E3"),
+    ("P5", "H2"),
+    ("P5s", "H2"),
+    ("D1", "H2"),
+    ("D3", "H2"),
+    ("P6", "G2"),
+    ("P6s", "G2"),
+    ("P6n", "F3"),
+    ("A1", "F3"),
+    ("P7a", "I2"),
+    ("P7g", "I2"),
+    ("P7h", "I2"),
+    ("P7k", "I2"),
+    ("P9s", "C4"),
+    ("T4", "C4"),
+    ("T1", "D5"),
+    ("T2", "D5"),
+    ("T6", "D5"),
+    ("TY6", "D5"),
+    ("L1", "J4"),
+];
+
+/// How a case of 9 October comes by its ceiling now.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 enum Ruling {
-    /// The 9 October charge: nothing newer has measured this statement.
-    AsCaptured,
-    /// The 21 November measurement of this statement.
+    /// Its form was sent again on 30 November 2026.
     MeasuredAgain,
-    /// The 21 November measurement of this statement without what this case
-    /// sends beside it: an inference.
-    TakenAsTheSame,
+    /// Its form was not sent again: the ceiling follows from the rule
+    /// measured on 30 November 2026.
+    FollowsFromTheRule,
     /// AttributeUpdates: the finished item alone, then and now.
     Legacy,
 }
@@ -263,26 +358,22 @@ impl Case<'_> {
     }
 
     fn ruling(&self) -> Ruling {
-        let listed = |list: &[(&str, usize)]| list.iter().any(|(id, _)| *id == self.id);
         if self.request.get("UpdateExpression").is_none() {
             Ruling::Legacy
-        } else if listed(MEASURED_AGAIN) {
+        } else if MEASURED_AGAIN.iter().any(|(id, _)| *id == self.id) {
             Ruling::MeasuredAgain
-        } else if listed(TAKEN_AS_THE_SAME) {
-            Ruling::TakenAsTheSame
         } else {
-            Ruling::AsCaptured
+            Ruling::FollowsFromTheRule
         }
     }
 
-    /// The largest padding accepted now: the captured one, unless the
-    /// statement was measured again and found to stop later.
+    /// The largest padding accepted now.
     fn ceiling(&self) -> usize {
-        MEASURED_AGAIN
+        CEILINGS
             .iter()
-            .chain(TAKEN_AS_THE_SAME)
             .find(|(id, _)| *id == self.id)
-            .map_or(self.padding, |(_, ceiling)| *ceiling)
+            .unwrap_or_else(|| panic!("{} has no ceiling", self.id))
+            .1
     }
 
     /// Accepted at `len` and stored as the capture's finished item padded to
@@ -358,10 +449,26 @@ impl Case<'_> {
 }
 
 #[test]
-fn every_captured_update_answers_to_the_newest_measurement_of_its_statement() {
+fn every_case_of_9_october_stops_where_the_rule_of_30_november_puts_it() {
     let fixture: Value = serde_json::from_str(FIXTURE).expect("fixture parses");
     let cases = fixture["cases"].as_array().expect("cases");
-    assert!(cases.len() >= 90, "the fixture holds {} cases", cases.len());
+    assert_eq!(cases.len(), 90, "the fixture holds {} cases", cases.len());
+    assert_eq!(CEILINGS.len(), cases.len(), "one ceiling for each case");
+
+    // Every form said to have been sent again is a case of 30 November.
+    let rule: Value = serde_json::from_str(RULE_FIXTURE).expect("fixture parses");
+    let measured: Vec<&str> = rule["cases"]
+        .as_array()
+        .expect("cases")
+        .iter()
+        .map(|case| case["id"].as_str().unwrap())
+        .collect();
+    for (id, shape) in MEASURED_AGAIN {
+        assert!(
+            measured.iter().any(|m| m.starts_with(&format!("{shape} "))),
+            "{id} is matched to {shape}, which 30 November did not send"
+        );
+    }
 
     let db = make_db();
     let mut failures = Vec::new();
@@ -385,7 +492,7 @@ fn every_captured_update_answers_to_the_newest_measurement_of_its_statement() {
     }
     assert!(
         failures.is_empty(),
-        "{} of {} captured updates disagree with eu-west-2:\n{}",
+        "{} of {} cases of 9 October disagree with the capture or the rule:\n{}",
         failures.len(),
         cases.len(),
         failures.join("\n")
@@ -396,18 +503,19 @@ fn every_captured_update_answers_to_the_newest_measurement_of_its_statement() {
     assert_eq!(
         rulings,
         HashMap::from([
-            ((Ruling::AsCaptured, false), 76),
-            ((Ruling::MeasuredAgain, true), 4),
-            ((Ruling::MeasuredAgain, false), 1),
-            ((Ruling::TakenAsTheSame, true), 5),
+            ((Ruling::MeasuredAgain, true), 27),
+            ((Ruling::MeasuredAgain, false), 5),
+            ((Ruling::FollowsFromTheRule, true), 51),
+            ((Ruling::FollowsFromTheRule, false), 3),
             ((Ruling::Legacy, false), 4),
         ])
     );
 }
 
-/// One limit on what the SET clauses write, as eu-west-2 measured it on
-/// 21 November 2026: the statement, the item it was sent against, and the
-/// largest padded value accepted. One byte more was refused.
+/// One limit on an update, as eu-west-2 measured it on 21 November 2026,
+/// which still holds under the rule measured on 30 November 2026: the
+/// statement, the item it was sent against, and the largest padded value
+/// accepted. One byte more was refused.
 struct Measured {
     what: &'static str,
     expression: &'static str,
@@ -507,7 +615,7 @@ impl Measured {
 }
 
 #[test]
-fn what_the_set_clauses_write_stops_where_eu_west_2_measured_on_21_november_2026() {
+fn the_limits_measured_on_21_november_2026_still_hold() {
     let x = || json!({ "S": "x" });
     let pad = || json!({ "S": { "$pad": "v" } });
     let kept = |expression: &'static str, what: &'static str, seed: Value, max: usize| Measured {
@@ -646,4 +754,177 @@ fn a_value_used_only_in_the_condition_is_not_sized() {
         .unwrap()
         .item;
     assert_eq!(stored, Some(item));
+}
+
+/// Expand a template of `update_item_size_rule.json` at a padding of `x`:
+/// `{"$pad": c, "less": n}` is `c` repeated `x - n` times, and
+/// `{"$padB": b, "less": n}` is `x - n` bytes of `b`, in base64.
+fn expand_rule(value: &Value, x: usize) -> Value {
+    match value {
+        Value::Object(map) => {
+            let less = map.get("less").and_then(Value::as_u64).map(|n| n as usize);
+            if let (Some(Value::String(ch)), Some(less)) = (map.get("$pad"), less) {
+                return Value::String(ch.repeat(x - less));
+            }
+            if let (Some(byte), Some(less)) = (map.get("$padB").and_then(Value::as_u64), less) {
+                let bytes = vec![u8::try_from(byte).expect("a byte"); x - less];
+                return Value::String(base64::engine::general_purpose::STANDARD.encode(bytes));
+            }
+            Value::Object(
+                map.iter()
+                    .map(|(k, v)| (k.clone(), expand_rule(v, x)))
+                    .collect(),
+            )
+        }
+        Value::Array(items) => Value::Array(items.iter().map(|v| expand_rule(v, x)).collect()),
+        other => other.clone(),
+    }
+}
+
+/// A case of `update_item_size_rule.json`, run against a fresh copy of its
+/// seed item on a table keyed as the capture's was.
+struct RuleCase<'a>(&'a Value);
+
+impl RuleCase<'_> {
+    fn id(&self) -> &str {
+        self.0["id"].as_str().unwrap()
+    }
+
+    fn table(&self) -> &'static str {
+        if self.0["key"].get("sk").is_some() {
+            "Composite"
+        } else {
+            "Hash"
+        }
+    }
+
+    fn seeded(&self, x: usize) -> HashMap<String, AttributeValue> {
+        let mut item = expand_rule(&self.0["seed"], x);
+        for (name, value) in self.0["key"].as_object().unwrap() {
+            item[name] = value.clone();
+        }
+        serde_json::from_value(item).expect("seed")
+    }
+
+    fn stored(&self, db: &Database) -> HashMap<String, AttributeValue> {
+        db.get_item(
+            serde_json::from_value(json!({
+                "TableName": self.table(),
+                "Key": self.0["key"],
+                "ConsistentRead": true,
+            }))
+            .unwrap(),
+        )
+        .unwrap()
+        .item
+        .unwrap_or_default()
+    }
+
+    /// Store the seed at a padding of `x`, then send the update at it.
+    fn send(&self, db: &Database, x: usize) -> Result<(), String> {
+        db.put_item(PutItemRequest {
+            table_name: self.table().to_string(),
+            item: self.seeded(x),
+            ..Default::default()
+        })
+        .map_err(|e| format!("the seed was refused: {e}"))?;
+        let mut request = json!({
+            "TableName": self.table(),
+            "Key": self.0["key"],
+            "UpdateExpression": self.0["expression"],
+        });
+        if let Some(names) = self.0.get("names") {
+            request["ExpressionAttributeNames"] = names.clone();
+        }
+        if let Some(values) = self.0.get("values") {
+            request["ExpressionAttributeValues"] = expand_rule(values, x);
+        }
+        serde_json::from_value::<UpdateItemRequest>(request)
+            .map_err(|e| e.to_string())
+            .and_then(|request| db.update_item(request).map_err(|e| e.to_string()))
+            .map(|_| ())
+    }
+
+    fn check(&self, db: &Database) -> Option<String> {
+        let id = self.id();
+        let at = |field: &str| self.0[field].as_u64().map(|x| x as usize);
+        if let Some(error) = self.0["error"].as_str() {
+            return match self.send(db, at("at").unwrap()) {
+                Err(e) if e == error => None,
+                other => Some(format!("{id}: expected `{error}`, got {other:?}")),
+            };
+        }
+        let accepted = at("accepted").unwrap();
+        if let Err(e) = self.send(db, accepted) {
+            return Some(format!("{id}: refused at {accepted}: {e}"));
+        }
+        let size = item_size(&self.stored(db));
+        if Some(size) != at("finished_bytes") {
+            return Some(format!(
+                "{id}: stored {size} bytes at {accepted}, where DynamoDB stored {:?}",
+                at("finished_bytes")
+            ));
+        }
+        let refused = at("refused")?;
+        match self.send(db, refused) {
+            Err(e) if e == REFUSAL => {}
+            other => {
+                return Some(format!(
+                    "{id}: at {refused} expected the refusal, got {other:?}"
+                ));
+            }
+        }
+        if canonical_item(&self.stored(db)) != canonical_item(&self.seeded(refused)) {
+            return Some(format!("{id}: the refused update changed the stored item"));
+        }
+        None
+    }
+}
+
+#[test]
+fn every_case_captured_on_30_november_2026_gets_dynamodbs_answer() {
+    let fixture: Value = serde_json::from_str(RULE_FIXTURE).expect("fixture parses");
+    let cases = fixture["cases"].as_array().expect("cases");
+
+    let db = Database::memory().unwrap();
+    for (table, sort_key) in [("Hash", false), ("Composite", true)] {
+        let mut key_schema = vec![json!({"AttributeName": "pk", "KeyType": "HASH"})];
+        let mut definitions = vec![json!({"AttributeName": "pk", "AttributeType": "S"})];
+        if sort_key {
+            key_schema.push(json!({"AttributeName": "sk", "KeyType": "RANGE"}));
+            definitions.push(json!({"AttributeName": "sk", "AttributeType": "S"}));
+        }
+        db.create_table(
+            serde_json::from_value(json!({
+                "TableName": table,
+                "KeySchema": key_schema,
+                "AttributeDefinitions": definitions,
+                "BillingMode": "PAY_PER_REQUEST",
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    }
+
+    let failures: Vec<String> = cases
+        .iter()
+        .filter_map(|case| RuleCase(case).check(&db))
+        .collect();
+    assert!(
+        failures.is_empty(),
+        "{} of {} cases disagree with DynamoDB:\n{}",
+        failures.len(),
+        cases.len(),
+        failures.join("\n")
+    );
+    // So that the replay cannot pass over nothing: every case, the two
+    // refused in other words, and the twenty with nothing larger to send.
+    let count = |field: &str| cases.iter().filter(|c| c.get(field).is_some()).count();
+    let unrefused = cases
+        .iter()
+        .filter(|c| c["refused"].is_null() && c.get("error").is_none());
+    assert_eq!(
+        (cases.len(), count("error"), unrefused.count()),
+        (196, 2, 20)
+    );
 }

@@ -105,262 +105,100 @@ pub struct DeleteAction {
 }
 
 impl UpdateExpr {
-    /// The figure a standalone `UpdateItem` is held to the 400KB limit by,
-    /// beside the size of the finished item.
+    /// The size a standalone `UpdateItem` holds this statement to, beside the
+    /// size of the finished item. Both limits are 409,600 bytes and both are
+    /// refused in the same words.
     ///
-    /// DynamoDB has been measured twice. On 9 October 2026 every statement
-    /// carried a charge worked out from the request (`request_charge`). On
-    /// 21 November 2026 six statements were sent again and the charge was gone
-    /// from each: what held them was the finished item and the size of what
-    /// their SET clauses write (`remeasured_size`).
-    ///
-    /// A statement answers to the later measurement only when it is one of
-    /// those six. Every other statement keeps the 9 October charge whole, two
-    /// plain SET clauses together included, because that is still the newest
-    /// measurement of it. The charge has probably gone from those too: the
-    /// sweep that prompted the second measurement found every region storing
-    /// updates the charge refused. But nobody has measured which of its parts
-    /// went, so they answer as they were last seen to.
-    pub fn size_held_to_limit(
-        &self,
-        tracker: &TrackedExpressionAttributes,
-    ) -> Result<usize, String> {
-        match self.remeasured_size(tracker)? {
-            Some(size) => Ok(size),
-            None => self.request_charge(tracker),
-        }
-    }
-
-    /// The size of what this statement's SET clauses write, or `None` unless
-    /// it is one of the statements eu-west-2 was measured on again on
-    /// 21 November 2026:
-    ///
-    /// ```text
-    /// SET b = :s
-    /// SET l[0] = :s
-    /// SET c = if_not_exists(c, :s)
-    /// SET c = if_not_exists(c, :s), d = if_not_exists(d, :s)
-    /// SET c = if_not_exists(c, :s), d = if_not_exists(d, :n)
-    /// SET b = :s, c = if_not_exists(c, :s)
-    /// ```
-    ///
-    /// with `:s` a string and `:n` a number. Each clause counts the name of the
-    /// attribute it writes to, with a `#name` placeholder counted as the name
-    /// it stands for, plus the size of the value it is given, once for each
-    /// use. Nothing else enters it: not the key, not a placeholder's own
-    /// spelling, not the path `if_not_exists` reads, not the item's other
-    /// attributes and not a value used only in the ConditionExpression. So a
+    /// The figure is summed over the SET and ADD clauses. Each counts the
+    /// UTF-8 bytes of every attribute name in its target path, with a `#name`
+    /// placeholder counted as the name it stands for and a list index counted
+    /// as nothing, plus the size of every value operand it is given, once for
+    /// each use. A value counts as it is given, not as it lands: the number an
+    /// arithmetic or an ADD is given rather than the result, each list handed
+    /// to `list_append` with its own bytes, and an `if_not_exists` default
+    /// whether or not it is used. REMOVE and DELETE clauses count nothing, and
+    /// neither do the key, a path read as an operand or the value read through
+    /// it, a placeholder's own name or a value only the condition uses. So a
     /// statement can be refused while the item it would leave stays small.
     ///
-    /// The measurements varied the names, the key, the attribute
-    /// `if_not_exists` reads and whether the item held other attributes. They
-    /// did not vary the list index, alias a plain SET's target, or send
-    /// `if_not_exists` against an item without its target; those are taken to
-    /// be the same statement. A value of any other type was not sent, and
-    /// sends the statement back to the 9 October charge, as does any other
-    /// combination of clauses.
-    fn remeasured_size(
-        &self,
-        tracker: &TrackedExpressionAttributes,
-    ) -> Result<Option<usize>, String> {
-        if !(self.add_actions.is_empty()
-            && self.remove_actions.is_empty()
-            && self.delete_actions.is_empty())
-        {
-            return Ok(None);
-        }
-        let (mut plain, mut indexed, mut fallbacks) = (0, 0, 0);
+    /// Measured in eu-west-2 and us-west-2 on 30 November 2026, by bisection
+    /// at a one-byte and at a 100-byte key across every kind of clause, path
+    /// and value type: both regions gave the same answer for every shape, and
+    /// a repeat run agreed with the first. That replaced two earlier
+    /// measurements, of 9 October and 21 November 2026, under which every
+    /// clause carried a fixed charge of its own and the key was left out.
+    ///
+    /// Names and values must already be validated; one that does not resolve
+    /// is an error.
+    pub fn statement_size(&self, tracker: &TrackedExpressionAttributes) -> Result<usize, String> {
         let mut size = 0;
         for action in &self.set_actions {
-            let Some((target, steps)) = action.path.split_first() else {
-                return Ok(None);
-            };
-            let (value, takes_a_number) = match (steps, &action.value) {
-                ([], SetValue::Operand(SetOperand::ValueRef(name))) => {
-                    plain += 1;
-                    (name, false)
-                }
-                ([PathElement::Index(_)], SetValue::Operand(SetOperand::ValueRef(name))) => {
-                    indexed += 1;
-                    (name, false)
-                }
-                ([], SetValue::Operand(SetOperand::IfNotExists(read, fallback)))
-                    if read.len() == 1 =>
-                {
-                    let SetOperand::ValueRef(name) = fallback.as_ref() else {
-                        return Ok(None);
-                    };
-                    fallbacks += 1;
-                    (name, true)
-                }
-                _ => return Ok(None),
-            };
-            let value = tracker.resolve_value(value)?;
-            match value {
-                AttributeValue::S(_) => {}
-                AttributeValue::N(_) if takes_a_number => {}
-                _ => return Ok(None),
-            }
-            size += element_charge(target, tracker)? + value.size();
-        }
-        let sent = matches!(
-            (plain, indexed, fallbacks),
-            (1, 0, 0) | (0, 1, 0) | (0, 0, 1) | (0, 0, 2) | (1, 0, 1)
-        );
-        Ok(sent.then_some(size))
-    }
-
-    /// What DynamoDB charged a standalone `UpdateItem` for this statement on
-    /// 9 October 2026, which still stands for every statement not measured
-    /// since (see `size_held_to_limit`).
-    ///
-    /// The charge comes from the request alone. Nothing the table already
-    /// stores enters it: an attribute the statement leaves alone, the rest of a
-    /// map or list it writes into, the members a set already holds and the value
-    /// a path operand reads are all free. Each clause is charged for its target
-    /// path and for the operands it is written with, never for the value it
-    /// produces:
-    ///
-    /// ```text
-    /// statement              3 + every clause
-    /// SET target = expr      19 + target + expr
-    /// ADD target :v          19 + target + size of :v
-    /// REMOVE target          1 + target
-    /// DELETE target :v       1 + target (the members removed are free)
-    ///
-    /// target                 first element, plus 4 + element for each later one
-    /// path operand           1, plus 14 + element for every element
-    /// element                UTF-8 bytes of the resolved name, or the digits
-    ///                        of a list index
-    ///
-    /// :v                     the value's size, at every use
-    /// a + b                  34 + a + b
-    /// a - b                  37 + a + b
-    /// if_not_exists(p, v)    39 + path operand p + v
-    /// list_append(a, b)      37 + a + b
-    /// ( x )                  x
-    /// ```
-    ///
-    /// Captured against eu-west-2 on 9 October 2026 by bisecting the update
-    /// gate across 86 statements, with every accepted item read back and the
-    /// next byte refused. The ConditionExpression and ReturnValues add nothing,
-    /// and a `#name` placeholder is charged at the length of the name it stands
-    /// for. Names and values must already be validated; one that does not
-    /// resolve is an error.
-    fn request_charge(&self, tracker: &TrackedExpressionAttributes) -> Result<usize, String> {
-        const STATEMENT: usize = 3;
-        const WRITES_A_VALUE: usize = 19;
-        const CLEARS: usize = 1;
-
-        let mut charge = STATEMENT;
-        for action in &self.set_actions {
-            charge += WRITES_A_VALUE
-                + target_charge(&action.path, tracker)?
-                + set_value_charge(&action.value, tracker)?;
+            size += target_size(&action.path, tracker)? + set_value_size(&action.value, tracker)?;
         }
         for action in &self.add_actions {
-            charge += WRITES_A_VALUE
-                + target_charge(&action.path, tracker)?
+            size += target_size(&action.path, tracker)?
                 + tracker.resolve_value(&action.value_ref)?.size();
         }
-        for path in &self.remove_actions {
-            charge += CLEARS + target_charge(path, tracker)?;
-        }
-        for action in &self.delete_actions {
-            charge += CLEARS + target_charge(&action.path, tracker)?;
-        }
-        Ok(charge)
+        Ok(size)
     }
 }
 
-/// The length a path element counts for under either measure.
-fn element_charge(
-    element: &PathElement,
-    tracker: &TrackedExpressionAttributes,
-) -> Result<usize, String> {
-    Ok(match element {
-        PathElement::Attribute(name) if name.starts_with('#') => tracker.resolve_name(name)?.len(),
-        PathElement::Attribute(name) => name.len(),
-        PathElement::Index(index) => index.to_string().len(),
-    })
-}
-
-/// A path the statement writes to: its first element, then four bytes plus
-/// the element for each step after it.
-fn target_charge(
+/// The attribute names in a target path, each at the UTF-8 bytes of the name
+/// it resolves to. A list index counts nothing.
+fn target_size(
     path: &[PathElement],
     tracker: &TrackedExpressionAttributes,
 ) -> Result<usize, String> {
-    const STEP: usize = 4;
-    let mut charge = 0;
-    for (i, element) in path.iter().enumerate() {
-        charge += element_charge(element, tracker)? + if i == 0 { 0 } else { STEP };
-    }
-    Ok(charge)
-}
-
-/// A path the statement reads from. Charged for the path alone; the value it
-/// reads is free.
-fn path_operand_charge(
-    path: &[PathElement],
-    tracker: &TrackedExpressionAttributes,
-) -> Result<usize, String> {
-    const OPERAND: usize = 1;
-    const STEP: usize = 14;
-    let mut charge = OPERAND;
+    let mut size = 0;
     for element in path {
-        charge += STEP + element_charge(element, tracker)?;
+        size += match element {
+            PathElement::Attribute(name) if name.starts_with('#') => {
+                tracker.resolve_name(name)?.len()
+            }
+            PathElement::Attribute(name) => name.len(),
+            PathElement::Index(_) => 0,
+        };
     }
-    Ok(charge)
+    Ok(size)
 }
 
-fn set_value_charge(
+/// The value operands of a SET clause's value, each at its size.
+fn set_value_size(
     value: &SetValue,
     tracker: &TrackedExpressionAttributes,
 ) -> Result<usize, String> {
-    const PLUS: usize = 34;
-    const MINUS: usize = 37;
-    const IF_NOT_EXISTS: usize = 39;
-    const LIST_APPEND: usize = 37;
-
-    // The value is read left to right through a list of what is still to
-    // come, so its charge costs the same stack however deeply it nests.
+    // The value is read through a list of what is still to come, so its size
+    // costs the same stack however deeply it nests.
     enum Part<'a> {
         Value(&'a SetValue),
         Operand(&'a SetOperand),
     }
-    let mut charge = 0;
+    let mut size = 0;
     let mut pending = vec![Part::Value(value)];
     while let Some(part) = pending.pop() {
         match part {
             Part::Value(SetValue::Operand(operand)) => pending.push(Part::Operand(operand)),
-            Part::Value(SetValue::Plus(a, b)) => {
-                charge += PLUS;
+            Part::Value(SetValue::Plus(a, b) | SetValue::Minus(a, b)) => {
                 pending.push(Part::Operand(b));
                 pending.push(Part::Operand(a));
             }
-            Part::Value(SetValue::Minus(a, b)) => {
-                charge += MINUS;
-                pending.push(Part::Operand(b));
-                pending.push(Part::Operand(a));
-            }
-            Part::Operand(SetOperand::Path(path)) => charge += path_operand_charge(path, tracker)?,
+            // A path is read from the stored item; neither it nor what it
+            // holds counts.
+            Part::Operand(SetOperand::Path(_)) => {}
             Part::Operand(SetOperand::ValueRef(name)) => {
-                charge += tracker.resolve_value(name)?.size()
+                size += tracker.resolve_value(name)?.size()
             }
-            Part::Operand(SetOperand::IfNotExists(path, fallback)) => {
-                charge += IF_NOT_EXISTS + path_operand_charge(path, tracker)?;
-                pending.push(Part::Operand(fallback));
+            Part::Operand(SetOperand::IfNotExists(_, fallback)) => {
+                pending.push(Part::Operand(fallback))
             }
             Part::Operand(SetOperand::ListAppend(a, b)) => {
-                charge += LIST_APPEND;
                 pending.push(Part::Operand(b));
                 pending.push(Part::Operand(a));
             }
             Part::Operand(SetOperand::Group(inner)) => pending.push(Part::Value(inner)),
         }
     }
-    Ok(charge)
+    Ok(size)
 }
 
 /// Parse an UpdateExpression string.
@@ -502,8 +340,10 @@ fn parse_raw_path(stream: &mut TokenStream) -> Result<Vec<PathElement>, String> 
 }
 
 /// Refuse `list_append(list_append(a, b), c)`: a `list_append` cannot be the
-/// first operand of another (captured eu-west-2, 2026-11-29).
-/// `list_append(if_not_exists(a, b), c)` is fine.
+/// first operand of another (captured eu-west-2, 2026-11-29). Nor can it be
+/// the value `if_not_exists` falls back to: `if_not_exists(c,
+/// list_append(:a, :b))` is refused in the same words (captured eu-west-2 and
+/// us-west-2, 2026-11-30). `list_append(if_not_exists(a, b), c)` is fine.
 fn refuse_nested_list_append(expr: &UpdateExpr) -> Result<(), String> {
     fn value_nests(value: &SetValue) -> bool {
         match value {
@@ -516,7 +356,9 @@ fn refuse_nested_list_append(expr: &UpdateExpr) -> Result<(), String> {
     fn operand_nests(operand: &SetOperand) -> bool {
         match operand {
             SetOperand::Path(_) | SetOperand::ValueRef(_) => false,
-            SetOperand::IfNotExists(_, default) => operand_nests(default),
+            SetOperand::IfNotExists(_, default) => {
+                matches!(**default, SetOperand::ListAppend(..)) || operand_nests(default)
+            }
             SetOperand::ListAppend(first, second) => {
                 matches!(**first, SetOperand::ListAppend(..))
                     || operand_nests(first)
@@ -1703,7 +1545,7 @@ fn format_number(n: &bigdecimal::BigDecimal) -> String {
 }
 
 #[cfg(test)]
-mod charge_tests {
+mod statement_size_tests {
     use super::parse;
     use crate::expressions::TrackedExpressionAttributes;
     use crate::types::AttributeValue;
@@ -1718,289 +1560,126 @@ mod charge_tests {
         HashMap::from([
             (":v1".to_string(), s(1)),
             (":v10".to_string(), s(10)),
-            (":s100".to_string(), s(100)),
+            (":w".to_string(), s(1_000)),
+            (":half".to_string(), s(500)),
+            (":zero".to_string(), AttributeValue::N("0".to_string())),
             (":one".to_string(), AttributeValue::N("1".to_string())),
             (
                 ":big".to_string(),
-                AttributeValue::N("12345678901234567890".to_string()),
+                AttributeValue::N("12345678901234567890123456789012345678".to_string()),
             ),
-            (":lst".to_string(), list(vec![s(10)])),
+            (":big_list".to_string(), list(vec![s(1_000)])),
+            (":half_list".to_string(), list(vec![s(500)])),
             (":empty".to_string(), list(vec![])),
             (":b100".to_string(), AttributeValue::B(vec![7; 100])),
             (":true".to_string(), AttributeValue::BOOL(true)),
             (":null".to_string(), AttributeValue::NULL(true)),
             (
-                ":ns".to_string(),
-                AttributeValue::NS(vec!["1".to_string(), "22".to_string(), "333".to_string()]),
+                ":ss".to_string(),
+                AttributeValue::SS(vec!["e".repeat(1_000)]),
             ),
             (
-                ":bs".to_string(),
-                AttributeValue::BS(vec![vec![1; 100], vec![2; 50]]),
+                ":two".to_string(),
+                AttributeValue::SS(vec!["e".repeat(1_000), "f".repeat(500)]),
             ),
+            (":l10".to_string(), list(vec![s(10)])),
             (
-                ":map".to_string(),
-                AttributeValue::M(HashMap::from([("a".to_string(), s(100))])),
-            ),
-            (
-                ":mixed".to_string(),
-                list(vec![s(100), AttributeValue::N("5".to_string())]),
+                ":m10".to_string(),
+                AttributeValue::M(HashMap::from([("k".to_string(), s(10))])),
             ),
         ])
     }
 
     fn names() -> HashMap<String, String> {
         HashMap::from([
-            ("#t".to_string(), "abcdefghij".to_string()),
-            ("#b".to_string(), "b".to_string()),
-            ("#e".to_string(), "\u{20ac}\u{20ac}".to_string()),
-            ("#a".to_string(), "\u{e9}".to_string()),
-            ("#m".to_string(), "\u{1f600}".to_string()),
+            ("#aaaaaaaaaa".to_string(), "m".to_string()),
+            ("#bbbbbbbbbb".to_string(), "x".to_string()),
+            ("#nnnnnnnnnn".to_string(), "n".to_string()),
         ])
     }
 
-    /// The charge of one statement, resolving only the names and values it uses.
-    fn charge(expr: &str) -> usize {
+    fn size(expr: &str) -> usize {
         let names = Some(names());
         let values = Some(values());
         let tracker = TrackedExpressionAttributes::without_tracking(&names, &values);
         parse(expr)
             .unwrap_or_else(|e| panic!("parse {expr:?}: {e}"))
-            .request_charge(&tracker)
-            .unwrap_or_else(|e| panic!("charge {expr:?}: {e}"))
-    }
-
-    /// The figure one statement is held to the limit by, from whichever
-    /// measurement covers it.
-    fn held(expr: &str) -> usize {
-        let names = Some(names());
-        let values = Some(values());
-        let tracker = TrackedExpressionAttributes::without_tracking(&names, &values);
-        parse(expr)
-            .unwrap_or_else(|e| panic!("parse {expr:?}: {e}"))
-            .size_held_to_limit(&tracker)
+            .statement_size(&tracker)
             .unwrap_or_else(|e| panic!("size {expr:?}: {e}"))
     }
 
-    /// The six statements eu-west-2 was measured on again on 21 November
-    /// 2026: each figure is the target attribute's name plus the value given,
-    /// with none of the fixed costs below. The ceilings themselves are
-    /// replayed against the engine in `tests/update_item_size_captures.rs`.
+    /// What each form adds to the statement, from the figures eu-west-2 and
+    /// us-west-2 gave on 30 November 2026: the statement carried a padded
+    /// `SET c = if_not_exists(c, :v)` on an item holding `c`, beside the form,
+    /// and the limit moved by exactly what the form counts here. The figures
+    /// below leave the padded clause out.
     #[test]
-    fn a_statement_measured_on_21_november_counts_names_and_values() {
+    fn each_form_counts_its_target_names_and_the_values_it_is_given() {
         let cases: &[(&str, usize)] = &[
-            ("SET b = :v1", 1 + 1),
-            ("SET l[0] = :v10", 1 + 10),
-            ("SET c = if_not_exists(c, :s100)", 1 + 100),
+            // A SET counts its target's name and its value.
+            ("SET c = if_not_exists(c, :v1)", 1 + 1),
+            ("SET d = :v1", 1 + 1),
+            ("SET d = :w", 1 + 1_000),
+            // Every name in a nested path, an alias as the name it stands
+            // for, and a list index as nothing.
+            ("SET m.x = :v1", 1 + 1 + 1),
+            ("SET m.y.x = :v1", 3 + 1),
+            ("SET #aaaaaaaaaa.#bbbbbbbbbb = :v1", 2 + 1),
+            ("SET m.l[0] = :v1", 2 + 1),
+            ("SET l[3] = :w", 1 + 1_000),
+            // REMOVE and DELETE count nothing.
+            ("REMOVE w", 0),
+            ("REMOVE m.x, l[0]", 0),
+            ("DELETE s :ss", 0),
+            // ADD counts its target and the value given, not the result.
+            ("ADD n :zero", 1 + 1),
+            ("ADD n :big", 1 + 20),
+            ("ADD #nnnnnnnnnn :big", 1 + 20),
+            ("ADD s :ss", 1 + 1_000),
+            ("ADD s :two", 1 + 1_500),
+            // Arithmetic counts each number given.
+            ("SET n = n + :zero", 1 + 1),
+            ("SET n = n + :big", 1 + 20),
+            ("SET n = n - :big", 1 + 20),
+            ("SET n = :big + :one", 1 + 20 + 2),
+            ("SET n = if_not_exists(n, :big) + :one", 1 + 20 + 2),
+            ("SET n = (n + :big)", 1 + 20),
+            // list_append counts each list given, with its own three bytes.
+            ("SET l = list_append(l, :big_list)", 1 + 1_004),
             (
-                "SET abcdefghij = if_not_exists(abcdefghij, :s100)",
-                10 + 100,
+                "SET l = list_append(:big_list, :half_list)",
+                1 + 1_004 + 504,
             ),
-            // An alias counts as the name it stands for.
-            ("SET #t = if_not_exists(#t, :s100)", 10 + 100),
-            // The path if_not_exists reads is free.
-            ("SET c = if_not_exists(abcdefghij, :s100)", 1 + 100),
+            (
+                "SET d = list_append(if_not_exists(d, :empty), :big_list)",
+                1 + 3 + 1_004,
+            ),
+            // A value read from the item counts nothing.
+            ("SET d = e", 1),
+            ("SET d = m.x", 1),
+            // Every type at its size.
+            ("SET d = :b100", 1 + 100),
+            ("SET d = if_not_exists(d, :true)", 1 + 1),
+            ("SET d = if_not_exists(d, :null)", 1 + 1),
+            ("SET d = :l10", 1 + 14),
+            ("SET d = :m10", 1 + 15),
             // A value counts at every use, and the clauses add up.
+            ("SET a = :w, b = :w", 2 * (1 + 1_000)),
             (
-                "SET c = if_not_exists(c, :s100), d = if_not_exists(d, :s100)",
-                2 * (1 + 100),
-            ),
-            (
-                "SET c = if_not_exists(c, :s100), d = if_not_exists(d, :one)",
-                (1 + 100) + (1 + 2),
-            ),
-            (
-                "SET b = :v10, c = if_not_exists(c, :s100)",
-                (1 + 10) + (1 + 100),
-            ),
-            // Not sent that day, and taken to be the same statement: the two
-            // clauses the other way round, an alias for a plain target and
-            // another list index.
-            (
-                "SET c = if_not_exists(c, :s100), b = :v10",
-                (1 + 100) + (1 + 10),
-            ),
-            ("SET #e = :v10", 6 + 10),
-            ("SET l[10] = :v10", 1 + 10),
-        ];
-        for (expr, expected) in cases {
-            assert_eq!(held(expr), *expected, "{expr}");
-        }
-    }
-
-    /// Any other statement keeps the whole 9 October charge, the statement's
-    /// three and each clause's fixed cost included: that is still the newest
-    /// measurement of it.
-    #[test]
-    fn any_other_statement_keeps_the_charge_captured_on_9_october() {
-        let cases: &[(&str, usize)] = &[
-            ("ADD n :one", 3 + 19 + 1 + 2),
-            ("REMOVE r", 3 + 1 + 1),
-            ("DELETE ss :v10", 3 + 1 + 2),
-            // One such clause sends the whole statement there.
-            ("SET b = :v1 REMOVE r", 3 + (19 + 1 + 1) + (1 + 1)),
-            ("SET b = :v1 ADD n :one", 3 + (19 + 1 + 1) + (19 + 1 + 2)),
-            ("SET b = :v1 DELETE ss :v10", 3 + (19 + 1 + 1) + (1 + 2)),
-            (
-                "SET b = :v1, n = n + :one",
-                3 + (19 + 1 + 1) + (19 + 1 + 34 + 16 + 2),
-            ),
-            ("SET n = :v1 - :v10", 3 + 19 + 1 + 37 + 1 + 10),
-            ("SET n = (n + :one)", 3 + 19 + 1 + 34 + 16 + 2),
-            ("SET c = big", 3 + 19 + 1 + 18),
-            ("SET l = list_append(l, :lst)", 3 + 19 + 1 + 37 + 16 + 14),
-            // A target in a map, or more than one step deep.
-            ("SET m.x = :v10", 3 + 19 + 6 + 10),
-            ("SET m.#e = :v10", 3 + 19 + 11 + 10),
-            ("SET m.a.x = :v10", 3 + 19 + 11 + 10),
-            ("SET l[0].x = :v10", 3 + 19 + 11 + 10),
-            // if_not_exists reading a nested path, or written through one.
-            ("SET c = if_not_exists(m.z, :v1)", 3 + 19 + 1 + 39 + 31 + 1),
-            (
-                "SET m.x = if_not_exists(m.x, :v1)",
-                3 + 19 + 6 + 39 + 31 + 1,
-            ),
-            // A combination of clauses that was not sent on 21 November, even
-            // one made of clauses that were: two plain SETs, a list index
-            // beside anything, three clauses.
-            ("SET b = :v1, c = :v1", 3 + 2 * (19 + 1 + 1)),
-            ("SET b = :v1, l[0] = :v10", 3 + (19 + 1 + 1) + (19 + 6 + 10)),
-            (
-                "SET l[0] = :v10, c = if_not_exists(c, :v1)",
-                3 + (19 + 6 + 10) + (19 + 1 + 39 + 16 + 1),
-            ),
-            (
-                "SET b = :v1, c = if_not_exists(c, :v1), d = if_not_exists(d, :v1)",
-                3 + (19 + 1 + 1) + 2 * (19 + 1 + 39 + 16 + 1),
-            ),
-            // A value of a type that was not sent: only strings were, and a
-            // number as the value if_not_exists is given.
-            ("SET b = :one", 3 + 19 + 1 + 2),
-            ("SET b = :true", 3 + 19 + 1 + 1),
-            ("SET b = :map", 3 + 19 + 1 + 105),
-            ("SET l[0] = :lst", 3 + 19 + 6 + 14),
-            (
-                "SET c = if_not_exists(c, :b100)",
-                3 + 19 + 1 + 39 + 16 + 100,
-            ),
-            ("SET c = if_not_exists(c, :map)", 3 + 19 + 1 + 39 + 16 + 105),
-            (
-                "SET b = :v1, c = if_not_exists(c, :null)",
-                3 + (19 + 1 + 1) + (19 + 1 + 39 + 16 + 1),
-            ),
-        ];
-        for (expr, expected) in cases {
-            assert_eq!(held(expr), *expected, "{expr}");
-            assert_eq!(charge(expr), *expected, "{expr}");
-        }
-    }
-
-    /// Every form the UpdateExpression grammar allows, at the cost eu-west-2
-    /// charged for it on 9 October 2026. Each figure is the whole statement:
-    /// three for the statement itself plus its clauses. The statements measured
-    /// again on 21 November are no longer held to this figure; the tests above
-    /// say which.
-    #[test]
-    fn each_form_is_charged_at_its_captured_cost() {
-        let cases: &[(&str, usize)] = &[
-            // Clauses, with a value operand.
-            ("SET b = :v1", 3 + 19 + 1 + 1),
-            ("SET #b = :v1", 3 + 19 + 1 + 1),
-            ("SET b = :v1, c = :v1", 3 + 2 * (19 + 1 + 1)),
-            ("ADD n :one", 3 + 19 + 1 + 2),
-            ("ADD abcdefghij :one", 3 + 19 + 10 + 2),
-            ("ADD m.n :one", 3 + 19 + 6 + 2),
-            ("REMOVE r", 3 + 1 + 1),
-            ("REMOVE abcdefghij", 3 + 1 + 10),
-            ("DELETE ss :v10", 3 + 1 + 2),
-            ("DELETE abcdefghij :v10", 3 + 1 + 10),
-            ("DELETE m.ss :v10", 3 + 1 + 7),
-            // Targets: the first element, then 4 plus each later element.
-            ("SET l[0] = :v10", 3 + 19 + 6 + 10),
-            ("SET l[10] = :v10", 3 + 19 + 7 + 10),
-            ("SET m.a.x = :v10", 3 + 19 + 11 + 10),
-            ("SET mmmmm.xxxxx = :v10", 3 + 19 + 14 + 10),
-            ("SET l[0].x = :v10", 3 + 19 + 11 + 10),
-            ("REMOVE l[1]", 3 + 1 + 6),
-            ("REMOVE l[10]", 3 + 1 + 7),
-            ("REMOVE m.y", 3 + 1 + 6),
-            ("REMOVE m.a.y", 3 + 1 + 11),
-            ("REMOVE abcdefghij[1]", 3 + 1 + 15),
-            // A name counts its UTF-8 bytes.
-            ("SET #e = :v10", 3 + 19 + 6 + 10),
-            ("SET #a = :v10", 3 + 19 + 2 + 10),
-            ("SET #m = :v10", 3 + 19 + 4 + 10),
-            ("SET m.#e = :v10", 3 + 19 + 11 + 10),
-            // Path operands: 1, then 14 plus each element; the value read is free.
-            ("SET c = big", 3 + 19 + 1 + 18),
-            ("SET c = abcdefghij", 3 + 19 + 1 + 25),
-            ("SET c = #t", 3 + 19 + 1 + 25),
-            ("SET c = #e", 3 + 19 + 1 + 21),
-            ("SET c = m.z", 3 + 19 + 1 + 31),
-            ("SET c = m.a.z", 3 + 19 + 1 + 46),
-            ("SET c = l[0]", 3 + 19 + 1 + 31),
-            ("SET c = l[10]", 3 + 19 + 1 + 32),
-            // Arithmetic, and parentheses, which cost nothing.
-            ("SET n = n + :one", 3 + 19 + 1 + 34 + 16 + 2),
-            ("SET n = :one + n", 3 + 19 + 1 + 34 + 16 + 2),
-            ("SET n = (n + :one)", 3 + 19 + 1 + 34 + 16 + 2),
-            ("SET n = n + :big", 3 + 19 + 1 + 34 + 16 + 11),
-            ("SET n = n + n", 3 + 19 + 1 + 34 + 16 + 16),
-            ("SET n = :v1 + :v10", 3 + 19 + 1 + 34 + 1 + 10),
-            ("SET n = n - :one", 3 + 19 + 1 + 37 + 16 + 2),
-            ("SET n = :v1 - :v10", 3 + 19 + 1 + 37 + 1 + 10),
-            ("SET #t = #t + :one", 3 + 19 + 10 + 34 + 25 + 2),
-            // if_not_exists and list_append.
-            ("SET c = if_not_exists(c, :v1)", 3 + 19 + 1 + 39 + 16 + 1),
-            ("SET l = list_append(l, :lst)", 3 + 19 + 1 + 37 + 16 + 14),
-            ("SET l = list_append(:lst, l)", 3 + 19 + 1 + 37 + 14 + 16),
-            (
-                "SET l = list_append(:empty, :lst)",
-                3 + 19 + 1 + 37 + 3 + 14,
-            ),
-            (
-                "SET l = list_append(if_not_exists(l, :empty), :lst)",
-                3 + 19 + 1 + 37 + (39 + 16 + 3) + 14,
-            ),
-            // Every value type costs its size, at every use.
-            (
-                "SET c = if_not_exists(c, :s100)",
-                3 + 19 + 1 + 39 + 16 + 100,
-            ),
-            (
-                "SET c = if_not_exists(c, :b100)",
-                3 + 19 + 1 + 39 + 16 + 100,
-            ),
-            ("SET c = if_not_exists(c, :true)", 3 + 19 + 1 + 39 + 16 + 1),
-            ("SET c = if_not_exists(c, :null)", 3 + 19 + 1 + 39 + 16 + 1),
-            ("SET c = if_not_exists(c, :ns)", 3 + 19 + 1 + 39 + 16 + 7),
-            ("SET c = if_not_exists(c, :bs)", 3 + 19 + 1 + 39 + 16 + 150),
-            ("SET c = if_not_exists(c, :map)", 3 + 19 + 1 + 39 + 16 + 105),
-            (
-                "SET c = if_not_exists(c, :mixed)",
-                3 + 19 + 1 + 39 + 16 + 107,
-            ),
-            (
-                "SET c = if_not_exists(c, :s100), d = if_not_exists(d, :s100)",
-                3 + 2 * (19 + 1 + 39 + 16 + 100),
-            ),
-            // Clauses add up.
-            (
-                "SET c = :v10 ADD n :one REMOVE r DELETE ss :v1",
-                3 + (19 + 1 + 10) + (19 + 1 + 2) + (1 + 1) + (1 + 2),
+                "SET c = :v10 ADD n :one REMOVE r DELETE s :ss",
+                (1 + 10) + (1 + 2),
             ),
         ];
         let mut wrong = Vec::new();
         for (expr, expected) in cases {
-            let got = charge(expr);
+            let got = size(expr);
             if got != *expected {
-                wrong.push(format!(
-                    "{expr:?}: charged {got}, eu-west-2 charges {expected}"
-                ));
+                wrong.push(format!("{expr:?}: sized {got}, DynamoDB counts {expected}"));
             }
         }
         assert!(
             wrong.is_empty(),
-            "{} of {} forms charged wrongly:\n{}",
+            "{} of {} forms sized wrongly:\n{}",
             wrong.len(),
             cases.len(),
             wrong.join("\n")
@@ -2015,15 +1694,27 @@ mod charge_tests {
         assert!(
             parse("SET b = :v")
                 .unwrap()
-                .request_charge(&tracker)
+                .statement_size(&tracker)
                 .is_err()
         );
         assert!(
             parse("SET #b = b")
                 .unwrap()
-                .request_charge(&tracker)
+                .statement_size(&tracker)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn list_append_cannot_be_the_value_if_not_exists_falls_back_to() {
+        let refusal = "Invalid UpdateExpression: The function is not allowed to be used this \
+                       way in an expression; function: list_append";
+        assert_eq!(
+            parse("SET c = if_not_exists(c, list_append(:a, :b))").unwrap_err(),
+            refusal
+        );
+        assert!(parse("SET l = list_append(if_not_exists(l, :e), :b)").is_ok());
+        assert!(parse("SET c = if_not_exists(c, :v)").is_ok());
     }
 }
 

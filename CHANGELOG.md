@@ -1170,13 +1170,13 @@ The crate moves to `dynoxide-rs` 5.0.0: see Breaking (Rust API).
   ready. It is off by default.** DynamoDB answers CreateTable, DeleteTable and
   some UpdateTable requests before the work is done, and reports a transient
   state and refuses some requests until it is. Dynoxide does the work inside
-  the request. By default that is the end of it, as in 1.8.x: a table is
+  the request. By default that is the end of it, as in 1.8.1: a table is
   `ACTIVE` and usable as soon as CreateTable returns, an index added by
   UpdateTable is `ACTIVE` and readable as soon as UpdateTable returns, a
   deleted table is gone at once, and nothing is refused because something is
   still being built. Test code that creates a table and uses it straight away
   keeps working, and an SDK table waiter returns on its first poll. With the
-  setting off, every answer described in this entry is the one 1.8.x gave.
+  setting off, every answer described in this entry is the one 1.8.1 gave.
 
   With strict timing on, Dynoxide reports DynamoDB's transient states and
   gives its refusals, so code that uses a table or an index before it is
@@ -1212,7 +1212,7 @@ The crate moves to `dynoxide-rs` 5.0.0: see Breaking (Rust API).
   `Database` opened on the same file, in the same process or another, sees
   every table and index as finished. Tables made at startup by `--schema` or
   by `import` are ready when the server is. A vector index's lifecycle is
-  timed, as it was in 1.8.x, and is the same with the setting on or off.
+  timed, as it was in 1.8.1, and is the same with the setting on or off.
 
   What the setting covers:
 
@@ -1312,7 +1312,7 @@ The crate moves to `dynoxide-rs` 5.0.0: see Breaking (Rust API).
       other.
   - **A second throughput change is refused until the table is described.**
     UpdateTable with `ProvisionedThroughput` answers with the table
-    `UPDATING` in both modes, as it did in 1.8.x. With strict timing on, a
+    `UPDATING` in both modes, as it did in 1.8.1. With strict timing on, a
     second change gets `ResourceInUseException` with `Attempt to change a
     resource which is still in use: Table IOPS are currently being updated.
     Table: <table>`, as DynamoDB answered in eu-west-2 on 29 November 2026,

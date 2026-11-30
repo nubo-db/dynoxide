@@ -68,7 +68,7 @@ Conformance fixes ship as patch releases (minor releases up to 1.8.0), so behavi
   `DYNOXIDE_STRICT_TIMING=1` or `Database::with_strict_timing(true)`, tables
   and indexes pass through DynamoDB's `CREATING`, `UPDATING` and `DELETING`
   states and refuse what DynamoDB refuses meanwhile. With it off, a new table
-  or index is ready at once, as in 1.8.x, and none of those answers change.
+  or index is ready at once, as in 1.8.1, and none of those answers change.
   [Strict timing](#strict-timing) has the detail.
 - **Items with an index key of the wrong type are treated as DynamoDB treats
   them.** A new index's backfill leaves them out, where it used to index them.

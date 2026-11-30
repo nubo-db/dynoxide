@@ -972,7 +972,8 @@ async fn a_streams_tags_behave_as_a_tables_do_and_stay_with_the_stream(route: Ro
         json!([tag("a", "2"), tag("b", "1"), tag("c", "3")])
     );
 
-    // Fifty tags at most, and a refused request adds none.
+    // Fifty tags at most, refused as a table's request of 51 is, and a
+    // refused request adds none.
     let many: Vec<Value> = (0..51).map(|n| tag(&format!("k{n:02}"), "v")).collect();
     assert_eq!(
         route
@@ -980,7 +981,7 @@ async fn a_streams_tags_behave_as_a_tables_do_and_stay_with_the_stream(route: Ro
             .await,
         (
             "ValidationException".to_string(),
-            "One or more parameter values were invalid: Too many tags: tag limit is 50".to_string()
+            "Number of Tags exceed the current limit for the provided ResourceArn".to_string()
         )
     );
     assert_eq!(tags(&route, &second).await, json!([]));

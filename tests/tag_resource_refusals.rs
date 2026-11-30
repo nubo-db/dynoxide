@@ -6,6 +6,11 @@
 //! `aws:owner` and whose second was an ordinary one. Neither request applied
 //! any of its tags, the valid one included, and the ordinary key sent alone
 //! afterwards was taken. The tests that go further than that say so.
+//!
+//! Neither was observed in a request with a second fault. Where the second
+//! fault is one that was already reported before these two were checked, a
+//! key or value of the wrong length, a table that doesn't exist or a table
+//! that would hold more than 50 tags, that fault is still the one reported.
 
 use dynoxide::Database;
 use serde_json::{Value, json};
@@ -43,13 +48,31 @@ fn tagged() -> Database {
 }
 
 fn tag(db: &Database, tags: Value) -> Result<(), Refusal> {
-    db.tag_resource(serde_json::from_value(json!({"ResourceArn": arn(), "Tags": tags})).unwrap())
+    tag_at(db, &arn(), tags)
+}
+
+fn tag_at(db: &Database, arn: &str, tags: Value) -> Result<(), Refusal> {
+    db.tag_resource(serde_json::from_value(json!({"ResourceArn": arn, "Tags": tags})).unwrap())
         .map(|_| ())
         .map_err(|e| {
             let code = e.error_type().rsplit('#').next().unwrap().to_string();
             (code, e.to_string())
         })
 }
+
+/// The tags `numbered` gives, with `first` ahead of them.
+fn after(first: Value, count: usize) -> Value {
+    let mut tags = vec![first];
+    tags.extend(numbered(count).as_array().unwrap().iter().cloned());
+    Value::Array(tags)
+}
+
+const KEY_LENGTH: &str =
+    "One or more parameter values were invalid: Tag key must be between 1 and 128 characters";
+const VALUE_LENGTH: &str =
+    "One or more parameter values were invalid: Tag value must be between 0 and 256 characters";
+const TABLE_FULL: &str =
+    "One or more parameter values were invalid: Too many tags: tag limit is 50";
 
 /// The table's tags as a map of key to value.
 fn listed(db: &Database) -> Value {
@@ -141,6 +164,141 @@ fn a_key_that_only_contains_the_prefix_is_an_ordinary_key() {
         Ok(())
     );
     assert_eq!(listed(&db)["team:aws:owner"], "lab");
+}
+
+/// Not observed: the limit of one request is counted in distinct keys, by
+/// inference from the 51 different keys DynamoDB refused. A request of 51
+/// entries that repeats one key names 50, and is taken as it was before, with
+/// the later value for the repeated key.
+#[test]
+fn a_request_that_repeats_a_key_counts_it_once() {
+    let db = tagged();
+    db.untag_resource(
+        serde_json::from_value(json!({"ResourceArn": arn(), "TagKeys": ["team"]})).unwrap(),
+    )
+    .unwrap();
+
+    let mut tags = numbered(50);
+    tags.as_array_mut()
+        .unwrap()
+        .push(json!({"Key": "k0", "Value": "again"}));
+    assert_eq!(tags.as_array().unwrap().len(), 51);
+    assert_eq!(tag(&db, tags), Ok(()));
+    let listed = listed(&db);
+    assert_eq!(listed.as_object().unwrap().len(), 50);
+    assert_eq!(listed["k0"], "again");
+}
+
+/// Not observed: either refusal for a table that doesn't exist. DynamoDB's
+/// choice between the two faults wasn't captured, so the missing table is
+/// reported, as it was before.
+#[test]
+fn a_table_that_does_not_exist_is_reported_ahead_of_the_count_and_the_prefix() {
+    let db = tagged();
+    let missing = "arn:aws:dynamodb:dynoxide:000000000000:table/Nope";
+    let not_found = (
+        "ResourceNotFoundException".to_string(),
+        format!("Requested resource not found: ResourcArn: {missing} not found"),
+    );
+    assert_eq!(tag_at(&db, missing, numbered(51)), Err(not_found.clone()));
+    assert_eq!(
+        tag_at(&db, missing, json!([{"Key": "aws:owner", "Value": "lab"}])),
+        Err(not_found)
+    );
+}
+
+/// Not observed: either refusal beside a key or value of the wrong length.
+/// DynamoDB's choice between the two faults wasn't captured, so the length
+/// is reported, as it was before.
+#[test]
+fn a_key_or_value_of_the_wrong_length_is_reported_ahead_of_the_count_and_the_prefix() {
+    let db = tagged();
+    let long_key = "k".repeat(129);
+    let long_value = "v".repeat(257);
+    for (case, tags, message) in [
+        (
+            "51 tags, one with a key of 129",
+            after(json!({"Key": long_key, "Value": "1"}), 50),
+            KEY_LENGTH,
+        ),
+        (
+            "a reserved key of 129",
+            json!([{"Key": format!("aws:{}", "k".repeat(125)), "Value": "1"}]),
+            KEY_LENGTH,
+        ),
+        (
+            "a reserved key with a value of 257",
+            json!([{"Key": "aws:owner", "Value": long_value}]),
+            VALUE_LENGTH,
+        ),
+        (
+            "a reserved key, then a value of 257",
+            json!([{"Key": "aws:owner", "Value": "1"}, {"Key": "x", "Value": long_value}]),
+            VALUE_LENGTH,
+        ),
+    ] {
+        assert_eq!(tag(&db, tags), Err(validation(message)), "{case}");
+        assert_eq!(listed(&db), json!({"team": "blue"}), "{case}");
+    }
+}
+
+/// Not observed: a reserved key in a request that would take the table past
+/// the 50 tags it can hold. That limit was refused before the prefix was
+/// checked at all, and still is, with nothing applied.
+#[test]
+fn a_table_that_would_hold_too_many_tags_is_reported_ahead_of_the_prefix() {
+    let db = tagged();
+    assert_eq!(tag(&db, numbered(49)), Ok(()));
+    let full = listed(&db);
+    assert_eq!(full.as_object().unwrap().len(), 50);
+
+    for tags in [
+        json!([{"Key": "aws:owner", "Value": "lab"}]),
+        json!([{"Key": "aws:owner", "Value": "lab"}, {"Key": "stage", "Value": "test"}]),
+        json!([{"Key": "stage", "Value": "test"}]),
+    ] {
+        assert_eq!(tag(&db, tags), Err(validation(TABLE_FULL)));
+        assert_eq!(listed(&db), full);
+    }
+
+    // A request that only overwrites adds no tag, and is still taken.
+    assert_eq!(tag(&db, json!([{"Key": "team", "Value": "red"}])), Ok(()));
+    assert_eq!(listed(&db)["team"], "red");
+}
+
+/// Not observed: a request with both of the new faults, more than 50 keys
+/// and a reserved one. Which DynamoDB reports wasn't captured. The count is
+/// reported here.
+#[test]
+fn fifty_one_tags_with_a_reserved_key_among_them_report_the_count() {
+    let db = tagged();
+    assert_eq!(
+        tag(&db, after(json!({"Key": "aws:owner", "Value": "lab"}), 50)),
+        Err(validation(TOO_MANY))
+    );
+    assert_eq!(listed(&db), json!({"team": "blue"}));
+}
+
+/// Not observed: a request with two reserved keys. The first in the
+/// request's order is named. And a tag the request would have overwritten
+/// keeps its value.
+#[test]
+fn the_first_reserved_key_is_named_and_an_overwrite_beside_it_is_not_applied() {
+    let db = tagged();
+    assert_eq!(
+        tag(
+            &db,
+            json!([
+                {"Key": "team", "Value": "red"},
+                {"Key": "aws:b", "Value": "1"},
+                {"Key": "aws:a", "Value": "1"}
+            ])
+        ),
+        Err(validation(
+            "Tag Key cannot be prefixed with aws:, Key: aws:b"
+        ))
+    );
+    assert_eq!(listed(&db), json!({"team": "blue"}));
 }
 
 #[cfg(feature = "http-server")]

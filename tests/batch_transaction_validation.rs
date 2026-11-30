@@ -281,11 +281,17 @@ fn a_table_name_follows_the_enums_except_in_a_write_which_lists_them_together() 
 
 /// One request list over 25, as the request's only fault, is reported once
 /// for the map with the request echoed. Captured on 2026-11-29 for the first
-/// request below, 26 puts to one table: us-west-2 gave this text in full, and
-/// eu-west-2 the same form, of which the end was recorded, with each attribute
-/// value printed as an object identity where us-west-2 printed its fields.
-/// Every request with another fault beside the list keeps the answer
-/// eu-west-2 gave on 2026-11-13, which names the table and echoes nothing.
+/// request below under another table name, 26 puts to one table: us-west-2
+/// gave this text in full, and eu-west-2 the same form, of which the end was
+/// recorded, with each attribute value printed as an object identity where
+/// us-west-2 printed its fields.
+///
+/// A request with another fault that is reported with or ahead of a list's
+/// length (a second list at fault, an enum, a table name) keeps the answer
+/// eu-west-2 gave on 2026-11-13, which names the table and echoes nothing. A
+/// fault checked after the length, such as a duplicate key, was never
+/// reported for such a request and doesn't change the form. Not captured, and
+/// not pinned here.
 #[test]
 fn batch_write_echoes_the_request_for_one_list_over_25_and_nothing_else() {
     const MAP_VALUE: &str = "Map value must satisfy constraint: [Member must have length less \

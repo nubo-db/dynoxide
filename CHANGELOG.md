@@ -246,7 +246,12 @@ The crate moves to `dynoxide-rs` 5.0.0: see Breaking (Rust API).
   failed to satisfy constraint: Member must have length less than or equal to
   25`, which eu-west-2 gave on 13 November. An empty list, two or more lists
   at fault, and a list over 25 beside a bad enum or a malformed table name
-  were not captured again and keep the 1.7.0 answers.
+  were not captured again and keep the 1.7.0 answers. A fault that is checked
+  after the list's length, such as a duplicate key, a write request holding
+  both a put and a delete, or a table that doesn't exist, was never reported
+  for such a request and still isn't, so the request gets the new form. Of
+  those, only the missing table has been captured, in us-east-1 on 13
+  November.
 
 ### Changed
 

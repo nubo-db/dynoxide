@@ -165,6 +165,20 @@ The single-item tools, `query`, `scan` and `execute_partiql` return one object. 
 
 When `--max-items` caps a `query` or `scan`, the figure is for the capped read, because that is the read that ran. On `query`, `scan` and `search_vectors` the block counts towards `--max-size-bytes`, so a page that only just fitted can be refused once capacity is asked for.
 
+## Item collection metrics
+
+`batch_write_item` and `transact_write_items` take an optional `return_item_collection_metrics`, with the values `ReturnItemCollectionMetrics` takes on the wire: `SIZE` or `NONE`. With `SIZE` the reply gains an `ItemCollectionMetrics` key, with an entry for each item collection the call wrote to on a table that has a local secondary index:
+
+```json
+{
+  "ItemCollectionMetrics": {
+    "Orders": [{"ItemCollectionKey": {"pk": {"S": "user#1"}}, "SizeEstimateRangeGB": [0.0, 1.0]}]
+  }
+}
+```
+
+Leaving it out is the same as `NONE`, and any other value is refused with DynamoDB's validation error. The single-item write tools (`put_item`, `update_item` and `delete_item`) don't take it.
+
 ## Failed conditions
 
 `put_item`, `update_item`, `delete_item` and `execute_partiql` take an optional `return_values_on_condition_check_failure`, with the values `ReturnValuesOnConditionCheckFailure` takes on the wire: `ALL_OLD` or `NONE`. With `ALL_OLD`, a write whose condition fails comes back as a `ConditionalCheckFailedException` tool error that also carries the item the condition was evaluated against, under `item`:

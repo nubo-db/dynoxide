@@ -185,6 +185,17 @@ const RETURN_CONSUMED_CAPACITY: &str = "What consumed capacity to return: TOTAL 
 const RETURN_CONSUMED_CAPACITY_VALUES: [Option<&str>; 4] =
     [Some("INDEXES"), Some("TOTAL"), Some("NONE"), None];
 
+/// What `return_item_collection_metrics` asks for, on the two tools that
+/// write more than one item.
+const RETURN_ITEM_COLLECTION_METRICS: &str = "Whether to return item collection metrics: SIZE \
+    for the size estimate of each item collection the call wrote to, on tables with a local \
+    secondary index, or NONE (the default) for none.";
+
+/// The schema's `enum` for `return_item_collection_metrics`, with null for a
+/// field left out, as `RETURN_CONSUMED_CAPACITY_VALUES` lists it. The field
+/// stays a string, so any other value gets DynamoDB's validation error.
+const RETURN_ITEM_COLLECTION_METRICS_VALUES: [Option<&str>; 3] = [Some("SIZE"), Some("NONE"), None];
+
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct TableNameParam {
     #[schemars(description = "Name of the table")]
@@ -602,6 +613,13 @@ pub struct BatchWriteItemParams {
     )]
     #[serde(default)]
     pub return_consumed_capacity: Option<String>,
+
+    #[schemars(
+        description = RETURN_ITEM_COLLECTION_METRICS,
+        extend("enum" = RETURN_ITEM_COLLECTION_METRICS_VALUES)
+    )]
+    #[serde(default)]
+    pub return_item_collection_metrics: Option<String>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -755,6 +773,13 @@ pub struct TransactWriteItemsParams {
     )]
     #[serde(default)]
     pub return_consumed_capacity: Option<String>,
+
+    #[schemars(
+        description = RETURN_ITEM_COLLECTION_METRICS,
+        extend("enum" = RETURN_ITEM_COLLECTION_METRICS_VALUES)
+    )]
+    #[serde(default)]
+    pub return_item_collection_metrics: Option<String>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -1989,7 +2014,7 @@ impl McpServer {
     }
 
     #[tool(
-        description = "[WRITE] Write up to 25 put or delete operations across one or more tables in a single call. Accepts both PascalCase (PutRequest/DeleteRequest) and snake_case (put_request/delete_request) keys. Duplicate keys across operations are rejected. ReturnItemCollectionMetrics: SIZE returns partition collection size for tables with LSIs."
+        description = "[WRITE] Write up to 25 put or delete operations across one or more tables in a single call. Accepts both PascalCase (PutRequest/DeleteRequest) and snake_case (put_request/delete_request) keys. Duplicate keys across operations are rejected. return_item_collection_metrics: SIZE returns the item collection size estimate for tables with LSIs."
     )]
     fn batch_write_item(
         &self,
@@ -2015,6 +2040,10 @@ impl McpServer {
                     (
                         "ReturnConsumedCapacity",
                         string_member(params.return_consumed_capacity),
+                    ),
+                    (
+                        "ReturnItemCollectionMetrics",
+                        string_member(params.return_item_collection_metrics),
                     ),
                 ],
             ) {
@@ -2409,7 +2438,7 @@ impl McpServer {
     // -----------------------------------------------------------------------
 
     #[tool(
-        description = "[WRITE] Execute up to 100 write actions (Put, Update, Delete, ConditionCheck) atomically. All succeed or all fail. Response includes ItemCollectionMetrics for tables with LSIs."
+        description = "[WRITE] Execute up to 100 write actions (Put, Update, Delete, ConditionCheck) atomically. All succeed or all fail. return_item_collection_metrics: SIZE adds ItemCollectionMetrics to the response for tables with LSIs."
     )]
     fn transact_write_items(
         &self,
@@ -2427,6 +2456,9 @@ impl McpServer {
         }
         if let Some(mode) = params.return_consumed_capacity {
             wire["ReturnConsumedCapacity"] = mode.into();
+        }
+        if let Some(mode) = params.return_item_collection_metrics {
+            wire["ReturnItemCollectionMetrics"] = mode.into();
         }
         let request: crate::actions::transact_write_items::TransactWriteItemsRequest =
             match parse_json_param(wire, "transact_items") {

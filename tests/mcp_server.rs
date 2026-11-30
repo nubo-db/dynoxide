@@ -688,6 +688,142 @@ fn all_old_reaches_the_batch_and_transaction_tools_as_over_http() {
     let _ = child.wait();
 }
 
+/// `return_item_collection_metrics` on `transact_write_items` and
+/// `batch_write_item` is the operation's `ReturnItemCollectionMetrics`. With
+/// `SIZE` the reply carries each item collection the call wrote to on a table
+/// with a local secondary index, as the HTTP API's does for the same request
+/// on this build. Left out, or `NONE`, the reply has none, and any other value
+/// is refused with DynamoDB's validation error. Only these two tools take it.
+#[test]
+fn the_multi_item_write_tools_take_return_item_collection_metrics() {
+    let mut child = spawn_mcp();
+    init_mcp(&mut child);
+
+    let resp = send(
+        &mut child,
+        &json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}),
+    );
+    let tools = resp["result"]["tools"].as_array().unwrap();
+    let mut taking: Vec<&str> = tools
+        .iter()
+        .filter(|t| !t["inputSchema"]["properties"]["return_item_collection_metrics"].is_null())
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    taking.sort_unstable();
+    assert_eq!(
+        taking,
+        ["batch_write_item", "transact_write_items"],
+        "out of {} tools",
+        tools.len()
+    );
+    for name in taking {
+        let tool = tools.iter().find(|t| t["name"] == name).unwrap();
+        let property = &tool["inputSchema"]["properties"]["return_item_collection_metrics"];
+        assert_eq!(property["enum"], json!(["SIZE", "NONE", null]), "{name}");
+        assert_eq!(property["type"], json!(["string", "null"]), "{name}");
+    }
+
+    let resp = call_tool(
+        &mut child,
+        2,
+        "create_table",
+        json!({
+            "table_name": "Collections",
+            "billing_mode": "PAY_PER_REQUEST",
+            "key_schema": [
+                {"attribute_name": "pk", "key_type": "HASH"},
+                {"attribute_name": "sk", "key_type": "RANGE"}
+            ],
+            "attribute_definitions": [
+                {"attribute_name": "pk", "attribute_type": "S"},
+                {"attribute_name": "sk", "attribute_type": "S"},
+                {"attribute_name": "alt", "attribute_type": "S"}
+            ],
+            "local_secondary_indexes": [{
+                "index_name": "by-alt",
+                "key_schema": [
+                    {"attribute_name": "pk", "key_type": "HASH"},
+                    {"attribute_name": "alt", "key_type": "RANGE"}
+                ],
+                "projection": {"projection_type": "ALL"}
+            }]
+        }),
+    );
+    assert!(!is_tool_error(&resp), "{resp}");
+    let collection = |pk: &str| json!({"ItemCollectionKey": {"pk": {"S": pk}}, "SizeEstimateRangeGB": [0.0, 1.0]});
+    let item = |pk: &str| json!({"pk": {"S": pk}, "sk": {"S": "1"}, "alt": {"S": "x"}});
+
+    let mut id = 2;
+    let mut transact = |child: &mut std::process::Child, pk: &str, mode: Option<&str>| {
+        id += 1;
+        let mut args = json!({"transact_items": [
+            {"Put": {"TableName": "Collections", "Item": item(pk)}}
+        ]});
+        if let Some(mode) = mode {
+            args["return_item_collection_metrics"] = json!(mode);
+        }
+        call_tool(child, id, "transact_write_items", args)
+    };
+    let resp = transact(&mut child, "t-size", Some("SIZE"));
+    assert!(!is_tool_error(&resp), "{resp}");
+    assert_eq!(
+        tool_content(&resp),
+        json!({"ItemCollectionMetrics": {"Collections": [collection("t-size")]}})
+    );
+    for (pk, mode) in [("t-none", Some("NONE")), ("t-left-out", None)] {
+        let resp = transact(&mut child, pk, mode);
+        assert!(!is_tool_error(&resp), "{resp}");
+        assert_eq!(tool_content(&resp), json!({}), "{mode:?}");
+    }
+    assert_eq!(
+        tool_error(&transact(&mut child, "t-bogus", Some("BOGUS"))),
+        (
+            "ValidationException".to_string(),
+            "1 validation error detected: Value 'BOGUS' at 'returnItemCollectionMetrics' \
+             failed to satisfy constraint: Member must satisfy enum value set: [SIZE, NONE]"
+                .to_string()
+        )
+    );
+
+    let mut id = 20;
+    let mut batch = |child: &mut std::process::Child, pk: &str, mode: Option<&str>| {
+        id += 1;
+        let mut args = json!({"request_items": {
+            "Collections": [{"PutRequest": {"Item": item(pk)}}]
+        }});
+        if let Some(mode) = mode {
+            args["return_item_collection_metrics"] = json!(mode);
+        }
+        call_tool(child, id, "batch_write_item", args)
+    };
+    let resp = batch(&mut child, "b-size", Some("SIZE"));
+    assert!(!is_tool_error(&resp), "{resp}");
+    assert_eq!(
+        tool_content(&resp)["ItemCollectionMetrics"],
+        json!({"Collections": [collection("b-size")]})
+    );
+    for (pk, mode) in [("b-none", Some("NONE")), ("b-left-out", None)] {
+        let resp = batch(&mut child, pk, mode);
+        assert!(!is_tool_error(&resp), "{resp}");
+        assert!(
+            tool_content(&resp).get("ItemCollectionMetrics").is_none(),
+            "{mode:?}: {resp}"
+        );
+    }
+    assert_eq!(
+        tool_error(&batch(&mut child, "b-bogus", Some("BOGUS"))),
+        (
+            "ValidationException".to_string(),
+            "1 validation error detected: Value 'BOGUS' at 'returnItemCollectionMetrics' \
+             failed to satisfy constraint: Member must satisfy enum value set: [SIZE, NONE]"
+                .to_string()
+        )
+    );
+
+    drop(child.stdin.take());
+    let _ = child.wait();
+}
+
 #[test]
 fn the_instructions_say_capacity_can_be_requested() {
     let mut child = spawn_mcp();

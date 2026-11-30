@@ -258,6 +258,10 @@ The next crate release is `dynoxide-rs` 5.0.0.
   2026. Updates and Deletes are counted as BatchWriteItem counts its writes,
   a ConditionCheck is left out, and a same-token replay returns the first
   call's metrics; none of those three has been captured. (#344)
+- **The `transact_write_items` and `batch_write_item` MCP tools take
+  `return_item_collection_metrics`.** Neither tool had a way to ask for
+  `ReturnItemCollectionMetrics`, though both descriptions said the reply
+  carried the metrics. `SIZE` now returns them, as the HTTP operations do.
 - **A reused `ClientRequestToken` is refused in DynamoDB's words.** The
   `IdempotentParameterMismatchException` from TransactWriteItems and
   ExecuteTransaction now reads `Specified idempotent token was used with

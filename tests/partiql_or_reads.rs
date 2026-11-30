@@ -83,6 +83,27 @@ fn an_or_filter_reads_only_the_shared_partition() {
     assert_eq!(page.consumed_capacity.unwrap().capacity_units, 7.0);
 }
 
+/// ANDed pairs that each name the sort key positively are accepted however
+/// many there are, and here no row passes the first pair (captured eu-west-2
+/// and us-east-1, 3 to 5 November 2026, for two pairs and for nine).
+#[test]
+fn positive_or_pairs_naming_the_sort_key_run_however_many_there_are() {
+    let db = setup("ALL");
+    for count in [2, 9] {
+        let pairs = (0..count)
+            .map(|n| format!("(sk = 's{n}' OR x = {n})"))
+            .collect::<Vec<_>>()
+            .join(" AND ");
+        let page = db
+            .execute_statement(ExecuteStatementRequest {
+                statement: format!("SELECT * FROM \"OrReads\" WHERE pk = 'k' AND {pairs}"),
+                ..Default::default()
+            })
+            .unwrap_or_else(|e| panic!("{count} pairs: {e}"));
+        assert_eq!(page.items.unwrap(), Vec::new(), "{count} pairs");
+    }
+}
+
 #[test]
 fn an_or_on_unprojected_attributes_is_refused_when_the_partition_is_shared() {
     let db = setup("KEYS_ONLY");

@@ -4347,6 +4347,72 @@ pub(crate) fn to_dnf(tree: &ConditionTree) -> Result<Groups, String> {
     }
 }
 
+/// Look through the groups [`to_dnf`] would give for a tree, in its order,
+/// building one at a time, for the first `visit` answers.
+///
+/// For a clause too wide to flatten whose answer one of its early groups
+/// decides. `None` when no group visited answers: the tree ran out, or
+/// `MAX_OR_GROUPS` of them were visited, which is as many as a flattened
+/// clause may have.
+pub(crate) fn find_in_dnf<T>(
+    tree: &ConditionTree,
+    mut visit: impl FnMut(&[Arc<WhereCondition>]) -> Option<T>,
+) -> Option<T> {
+    /// An alternation reached on the way to a group: the arms not yet taken,
+    /// and what was in hand when it was reached.
+    struct Choice<'a> {
+        arms: &'a [ConditionTree],
+        next: usize,
+        todo: Vec<&'a ConditionTree>,
+        held: usize,
+    }
+    // The terms still to be joined to the group, the next one last.
+    let mut todo = vec![tree];
+    let mut group: Vec<Arc<WhereCondition>> = Vec::new();
+    let mut choices: Vec<Choice> = Vec::new();
+    let mut visited = 0usize;
+    loop {
+        let mut whole = true;
+        while let Some(term) = todo.pop() {
+            match term {
+                ConditionTree::Leaf(cond) => group.push(Arc::clone(cond)),
+                ConditionTree::And(terms) => todo.extend(terms.iter().rev()),
+                ConditionTree::Or(arms) => {
+                    choices.push(Choice {
+                        arms,
+                        next: 0,
+                        todo: std::mem::take(&mut todo),
+                        held: group.len(),
+                    });
+                    whole = false;
+                    break;
+                }
+            }
+        }
+        if whole {
+            if let Some(found) = visit(&group) {
+                return Some(found);
+            }
+            visited += 1;
+            if visited == MAX_OR_GROUPS {
+                return None;
+            }
+        }
+        // Take the next arm of the innermost alternation with one left.
+        loop {
+            let choice = choices.last_mut()?;
+            if let Some(arm) = choice.arms.get(choice.next) {
+                choice.next += 1;
+                group.truncate(choice.held);
+                todo = choice.todo.clone();
+                todo.push(arm);
+                break;
+            }
+            choices.pop();
+        }
+    }
+}
+
 /// Parse a single condition (comparison, function call, etc.).
 ///
 /// `depth` is the boolean nesting already spent getting here, and it carries on
@@ -6610,6 +6676,101 @@ mod tests {
         terms.push(wide);
         terms.push(pair());
         assert_eq!(to_dnf(&ConditionTree::And(terms)).unwrap_err(), TOO_COMPLEX);
+    }
+
+    /// The names of a group's leaves, for comparing groups.
+    fn names(group: &[Arc<WhereCondition>]) -> Vec<String> {
+        group
+            .iter()
+            .map(|cond| match &**cond {
+                WhereCondition::Exists(name) => name.clone(),
+                other => panic!("not a test leaf: {other:?}"),
+            })
+            .collect()
+    }
+
+    /// Every group `find_in_dnf` visits, in the order visited.
+    fn visited(tree: &ConditionTree) -> Vec<Vec<String>> {
+        let mut seen = Vec::new();
+        let found: Option<()> = find_in_dnf(tree, |group| {
+            seen.push(names(group));
+            None
+        });
+        assert!(found.is_none());
+        seen
+    }
+
+    /// Looking through a tree's groups one at a time visits the groups
+    /// flattening gives, in the same order, with the same conditions in each.
+    #[test]
+    fn the_groups_visited_one_at_a_time_are_the_flattened_ones_in_order() {
+        let or = |names: &[&str]| ConditionTree::Or(names.iter().map(|n| leaf(n)).collect());
+        let trees = [
+            leaf("a"),
+            ConditionTree::And(Vec::new()),
+            ConditionTree::Or(Vec::new()),
+            ConditionTree::And(vec![leaf("k"), or(&["a", "b"]), or(&["c", "d", "e"])]),
+            ConditionTree::Or(vec![
+                ConditionTree::And(vec![leaf("k"), or(&["a", "b"])]),
+                leaf("z"),
+                ConditionTree::And(vec![or(&["c", "d"]), leaf("k"), or(&["e", "f"])]),
+            ]),
+            ConditionTree::And(vec![
+                or(&["a", "b"]),
+                ConditionTree::Or(vec![
+                    ConditionTree::And(vec![leaf("c"), or(&["d", "e"])]),
+                    ConditionTree::And(Vec::new()),
+                ]),
+                leaf("k"),
+            ]),
+            // An alternation with no arms has no groups, and neither has
+            // anything it is joined to.
+            ConditionTree::And(vec![or(&["a", "b"]), ConditionTree::Or(Vec::new())]),
+        ];
+        for tree in &trees {
+            let flattened: Vec<Vec<String>> = to_dnf(tree)
+                .unwrap()
+                .iter()
+                .map(|group| names(group))
+                .collect();
+            assert_eq!(visited(tree), flattened);
+        }
+    }
+
+    /// A tree too wide to flatten is looked through as far as the cap on
+    /// groups, and an answer found on the way ends the search there.
+    #[test]
+    fn a_tree_too_wide_to_flatten_is_looked_through_up_to_the_group_cap() {
+        let pair =
+            |n: usize| ConditionTree::Or(vec![leaf(&format!("a{n}")), leaf(&format!("b{n}"))]);
+        let wide = ConditionTree::And((0..9).map(pair).collect());
+        assert_eq!(to_dnf(&wide).unwrap_err(), TOO_COMPLEX);
+
+        let seen = visited(&wide);
+        assert_eq!(seen.len(), MAX_OR_GROUPS);
+        assert_eq!(
+            seen[0],
+            ["a0", "a1", "a2", "a3", "a4", "a5", "a6", "a7", "a8"]
+        );
+        assert_eq!(
+            seen[1],
+            ["a0", "a1", "a2", "a3", "a4", "a5", "a6", "a7", "b8"]
+        );
+
+        let mut count = 0;
+        let third = find_in_dnf(&wide, |group| {
+            count += 1;
+            (count == 3).then(|| names(group))
+        });
+        assert_eq!(
+            third.unwrap(),
+            ["a0", "a1", "a2", "a3", "a4", "a5", "a6", "a7", "a8"]
+                .iter()
+                .enumerate()
+                .map(|(n, name)| if n == 7 { "b7" } else { *name })
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(count, 3);
     }
 
     /// An alternation's arms are each held to the per-product slot budget, and

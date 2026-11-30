@@ -919,9 +919,14 @@ fn reject_overlapping_key_conditions(
         Ok(keys)
     };
 
-    let groups = key_groups(wc, read_pk, read_sk)?;
-    let mut branches = Vec::with_capacity(groups.len());
-    for group in &groups {
+    /// What one OR branch gives the check.
+    enum Branch {
+        /// Something in the branch ends the check: nothing is refused.
+        Ends,
+        /// The partitions it names and the atoms of its sort key condition.
+        Ranges(Vec<String>, Vec<SortKeyAtom>),
+    }
+    let branch_of = |group: &[Arc<WhereCondition>]| -> Result<Branch> {
         let mut partitions: Option<Vec<String>> = None;
         let mut narrow = |keys: Vec<String>| {
             partitions = Some(match partitions.take() {
@@ -964,7 +969,7 @@ fn reject_overlapping_key_conditions(
                             CompOp::Gt => add(vec![SortKeyAtom::Above(v, false)]),
                             CompOp::Ge => add(vec![SortKeyAtom::Above(v, true)]),
                             // Like a negated sort key condition, below.
-                            CompOp::Ne => return Ok(()),
+                            CompOp::Ne => return Ok(Branch::Ends),
                         }
                     }
                 }
@@ -995,7 +1000,7 @@ fn reject_overlapping_key_conditions(
                 WhereCondition::NotBetween(path, _, _)
                     if read_sk.is_some_and(|sk| names_attribute(path, sk)) =>
                 {
-                    return Ok(());
+                    return Ok(Branch::Ends);
                 }
                 // Captured eu-west-2 and us-east-1, 2026-10-09: a negated or
                 // `<>` sort key condition in any branch stops the check, as
@@ -1005,12 +1010,12 @@ fn reject_overlapping_key_conditions(
                 WhereCondition::NotComparison(c)
                     if read_sk.is_some_and(|sk| names_attribute(&c.path, sk)) =>
                 {
-                    return Ok(());
+                    return Ok(Branch::Ends);
                 }
                 WhereCondition::NotBeginsWith(path, _)
                     if read_sk.is_some_and(|sk| names_attribute(path, sk)) =>
                 {
-                    return Ok(());
+                    return Ok(Branch::Ends);
                 }
                 // A path set against the sort key is a condition on it with no
                 // range of its own: `<>` stops the check as a literal `<>`
@@ -1025,21 +1030,50 @@ fn reject_overlapping_key_conditions(
                             if read_sk.is_some_and(|sk| names_attribute(path, sk)))
                     }) =>
                 {
-                    return Ok(());
+                    return Ok(Branch::Ends);
                 }
                 _ => {}
             }
         }
         if conditions.len() > 1 {
-            return Ok(());
+            return Ok(Branch::Ends);
         }
         let atoms = conditions.into_iter().next().unwrap_or_default();
         // A branch that doesn't pin the partition key is a scan, and so is the
         // read as a whole.
         let Some(partitions) = partitions else {
-            return Ok(());
+            return Ok(Branch::Ends);
         };
-        branches.push((partitions, atoms));
+        Ok(Branch::Ranges(partitions, atoms))
+    };
+
+    let groups = match key_groups(wc, read_pk, read_sk) {
+        Ok(groups) => groups,
+        // A clause whose key conditions are too many to flatten is still
+        // decided by an early branch when one ends the check or is refused:
+        // nine ANDed `(sk = 's0' OR x = 0)` pairs run, as two do, because
+        // their first branch puts more than one condition on the sort key
+        // (captured eu-west-2 and us-east-1, 3 to 5 November 2026). The
+        // branches are looked through in the order flattening gives them,
+        // and the clause is refused as before when none of them decides it.
+        Err(too_complex) => {
+            let decided =
+                crate::partiql::parser::find_in_dnf(&key_tree(wc, read_pk, read_sk), |group| {
+                    match branch_of(group) {
+                        Ok(Branch::Ranges(..)) => None,
+                        Ok(Branch::Ends) => Some(Ok(())),
+                        Err(refusal) => Some(Err(refusal)),
+                    }
+                });
+            return decided.unwrap_or(Err(too_complex));
+        }
+    };
+    let mut branches = Vec::with_capacity(groups.len());
+    for group in &groups {
+        match branch_of(group)? {
+            Branch::Ends => return Ok(()),
+            Branch::Ranges(partitions, atoms) => branches.push((partitions, atoms)),
+        }
     }
 
     for (i, (partitions, atoms)) in branches.iter().enumerate() {
@@ -1065,6 +1099,23 @@ fn key_groups(
     read_pk: &str,
     read_sk: Option<&str>,
 ) -> Result<Vec<Vec<Arc<WhereCondition>>>> {
+    // Reuse the parser's allocation bounds. Large non-key filters disappear
+    // before expansion; a key-only explosion is refused rather than silently
+    // skipping validation or allocating its exponential product.
+    crate::partiql::parser::to_dnf(&key_tree(wc, read_pk, read_sk)).map_err(|message| {
+        DynoxideError::ValidationException(
+            crate::partiql::parser::ParseError::Syntax(message).into_message(),
+        )
+    })
+}
+
+/// A clause's tree with only its conditions on a key attribute left in it,
+/// which [`key_groups`] flattens.
+fn key_tree(
+    wc: &WhereClause,
+    read_pk: &str,
+    read_sk: Option<&str>,
+) -> crate::partiql::parser::ConditionTree {
     use crate::partiql::parser::ConditionTree;
     // A test of whether a key is there, or of its type, narrows no range and
     // stays in the filter: `pk = 'a' AND (attribute_not_exists(sk) OR x = 1)`
@@ -1115,14 +1166,7 @@ fn key_groups(
             }
         }
     }
-    // Reuse the parser's allocation bounds. Large non-key filters disappear
-    // before expansion; a key-only explosion is refused rather than silently
-    // skipping validation or allocating its exponential product.
-    crate::partiql::parser::to_dnf(&project(&wc.tree, &is_key)).map_err(|message| {
-        DynoxideError::ValidationException(
-            crate::partiql::parser::ParseError::Syntax(message).into_message(),
-        )
-    })
+    project(&wc.tree, &is_key)
 }
 
 /// The atoms of one sort key condition as bytes, equal exactly when the atoms

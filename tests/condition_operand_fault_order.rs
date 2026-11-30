@@ -644,24 +644,37 @@ fn an_action_that_cannot_be_run_stops_a_transaction_ahead_of_an_operand_rule() {
         } else {
             "ConditionalCheckFailed"
         };
+        // A key that doesn't match its table's schema leaves every other action
+        // reported `None`, whatever its condition does (run on DynamoDB in
+        // eu-west-2, 2026-11-29, for a Delete key of the wrong type beside a
+        // failing ConditionCheck).
         let unrunnable = [
-            json!({"Delete": {"TableName": "Tbl", "Key": wrong_type}}),
-            json!({"Put": {"TableName": "Tbl", "Item": no_sort_key}}),
-            json!({"Update": {
-                "TableName": "Tbl", "Key": {"pk": {"S": "q"}, "sk": {"S": "9"}},
-                "UpdateExpression": "SET tag = tag + :x",
-                "ExpressionAttributeValues": {":x": {"N": "1"}}
-            }}),
+            (
+                json!({"Delete": {"TableName": "Tbl", "Key": wrong_type}}),
+                "None",
+            ),
+            (
+                json!({"Put": {"TableName": "Tbl", "Item": no_sort_key}}),
+                when_run,
+            ),
+            (
+                json!({"Update": {
+                    "TableName": "Tbl", "Key": {"pk": {"S": "q"}, "sk": {"S": "9"}},
+                    "UpdateExpression": "SET tag = tag + :x",
+                    "ExpressionAttributeValues": {":x": {"N": "1"}}
+                }}),
+                when_run,
+            ),
         ];
-        for other in unrunnable {
+        for (other, beside) in unrunnable {
             assert_eq!(
                 described(transaction(&db, json!([faulty.clone(), other.clone()]))),
-                cancelled(&format!("{when_run}, ValidationError")),
+                cancelled(&format!("{beside}, ValidationError")),
                 "{expr}: {other}"
             );
             assert_eq!(
                 described(transaction(&db, json!([other.clone(), faulty.clone()]))),
-                cancelled(&format!("ValidationError, {when_run}")),
+                cancelled(&format!("ValidationError, {beside}")),
                 "{expr}: {other}"
             );
             checked += 2;

@@ -215,16 +215,17 @@ pub async fn execute<S: StorageBackend>(
     // encryption is enabled without an explicit type/key, AWS reports SSEType=KMS
     // and a KMS key ARN (the AWS-managed `aws/dynamodb` key). Persisting the
     // synthesised key id keeps the reported ARN stable across DescribeTable calls.
+    // The id alone is kept, not an ARN: the ARN is built for each answer, in
+    // the region of the request it answers (see `streams::kms_key_arn`).
     let normalized_sse = request.sse_specification.as_ref().map(|spec| {
         if spec.enabled == Some(true) {
             crate::types::SseSpecification {
                 enabled: Some(true),
                 sse_type: spec.sse_type.clone().or_else(|| Some("KMS".to_string())),
-                kms_master_key_id: spec.kms_master_key_id.clone().or_else(|| {
-                    Some(crate::streams::kms_key_arn(
-                        &uuid::Uuid::new_v4().to_string(),
-                    ))
-                }),
+                kms_master_key_id: spec
+                    .kms_master_key_id
+                    .clone()
+                    .or_else(|| Some(uuid::Uuid::new_v4().to_string())),
             }
         } else {
             spec.clone()

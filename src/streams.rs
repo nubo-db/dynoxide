@@ -51,10 +51,22 @@ pub(crate) fn same_stream(arn: &str, other: &str) -> bool {
     }
 }
 
-/// KMS key ARN format for local emulator. A value that already looks like an
-/// ARN is returned unchanged; a bare key id is wrapped into a `key/<id>` ARN
-/// in the region the request in hand is answered for.
-pub fn kms_key_arn(key_id: &str) -> String {
+/// The KMS key ARN reported for a table's stored key.
+///
+/// A bare key id, which is what a table stores for the key generated when
+/// encryption is switched on without one, is wrapped into a `key/<id>` ARN in
+/// the region the request in hand is answered for, so the key's ARN names
+/// the same region as the table's on every answer. A key ARN the caller
+/// supplied in full is returned as supplied.
+///
+/// Releases up to 1.8.1 stored a generated key as a whole ARN in the fixed
+/// region, `arn:aws:kms:dynoxide:000000000000:key/<id>`. That form is read
+/// as its key id, so a table created by one of them is answered the same way.
+pub fn kms_key_arn(key: &str) -> String {
+    let stored_by_an_earlier_release = format!("arn:aws:kms:{LOCAL_REGION}:{LOCAL_ACCOUNT}:key/");
+    let key_id = key
+        .strip_prefix(&stored_by_an_earlier_release)
+        .unwrap_or(key);
     if key_id.starts_with("arn:") {
         key_id.to_string()
     } else {

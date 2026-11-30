@@ -1,11 +1,13 @@
 //! ARNs and stream records carry the region a request was signed for.
 //!
-//! DynamoDB puts the region of the request's SigV4 credential scope in every
-//! ARN it returns and in each stream record's `awsRegion` (a record read in
-//! eu-west-2 on 2026-11-29 carried the region its reader signed for). The
-//! HTTP server reads the scope; a request with no signature (the typed Rust
-//! API here) is answered for the region `dynoxide`, as every request was
-//! before.
+//! DynamoDB puts the region a request was signed for in the ARNs it builds
+//! and in each stream record's `awsRegion` (a record written and read in
+//! eu-west-2 on 2026-11-29 carried that region). A record stores no region
+//! here, so Dynoxide gives the region of the request that reads it; what
+//! DynamoDB gives when the writer and the reader differ is not captured. The
+//! HTTP server reads the request's SigV4 credential scope; a request with no
+//! signature (the typed Rust API here) is answered for the region `dynoxide`,
+//! as every request was before. A stream ARN passed in is echoed as sent.
 
 #![cfg(feature = "http-server")]
 
@@ -129,6 +131,12 @@ async fn every_arn_names_the_region_the_request_was_signed_for() {
         described["Table"]["LatestStreamArn"],
         format!("arn:aws:dynamodb:us-west-2:000000000000:table/Regional/stream/{label}")
     );
+    // The generated key is the same key, in the region of this request.
+    let key_id = key_arn.rsplit('/').next().unwrap();
+    assert_eq!(
+        described["Table"]["SSEDescription"]["KMSMasterKeyArn"],
+        format!("arn:aws:kms:us-west-2:000000000000:key/{key_id}")
+    );
     let listed = streams_call(&url, "ap-south-1", "ListStreams", json!({})).await;
     assert_eq!(
         listed["Streams"][0]["StreamArn"],
@@ -136,8 +144,89 @@ async fn every_arn_names_the_region_the_request_was_signed_for() {
     );
 }
 
+/// The `KMSMasterKeyArn` each of two regions is told for a table created with
+/// `key` as its `KMSMasterKeyId`, or with no key when `key` is `None`.
+async fn key_arns_seen_from_two_regions(url: &str, table: &str, key: Option<&str>) -> [String; 2] {
+    let mut sse = json!({"Enabled": true});
+    if let Some(key) = key {
+        sse["KMSMasterKeyId"] = json!(key);
+    }
+    call(
+        url,
+        "eu-west-2",
+        "CreateTable",
+        json!({
+            "TableName": table,
+            "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
+            "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}],
+            "BillingMode": "PAY_PER_REQUEST",
+            "SSESpecification": sse
+        }),
+    )
+    .await;
+    let mut seen = Vec::new();
+    for region in ["eu-west-2", "us-east-1"] {
+        let described = call(url, region, "DescribeTable", json!({"TableName": table})).await;
+        seen.push(
+            described["Table"]["SSEDescription"]["KMSMasterKeyArn"]
+                .as_str()
+                .unwrap()
+                .to_string(),
+        );
+    }
+    [seen[0].clone(), seen[1].clone()]
+}
+
+#[tokio::test]
+async fn a_tables_key_arn_follows_the_request_unless_the_caller_gave_a_whole_arn() {
+    let (url, _db) = start_server().await;
+
+    // No key given: one is generated, and its ARN names each request's region.
+    let [here, there] = key_arns_seen_from_two_regions(&url, "Generated", None).await;
+    let key_id = here
+        .strip_prefix("arn:aws:kms:eu-west-2:000000000000:key/")
+        .unwrap_or_else(|| panic!("{here}"));
+    assert_eq!(key_id.len(), 36, "{here}");
+    assert_eq!(
+        there,
+        format!("arn:aws:kms:us-east-1:000000000000:key/{key_id}")
+    );
+
+    // A bare key id is wrapped the same way.
+    let [here, there] = key_arns_seen_from_two_regions(&url, "BareId", Some("my-key")).await;
+    assert_eq!(here, "arn:aws:kms:eu-west-2:000000000000:key/my-key");
+    assert_eq!(there, "arn:aws:kms:us-east-1:000000000000:key/my-key");
+
+    // A whole ARN is the caller's, and comes back as it was given.
+    let supplied = "arn:aws:kms:ap-south-1:123456789012:key/their-key";
+    let [here, there] = key_arns_seen_from_two_regions(&url, "WholeArn", Some(supplied)).await;
+    assert_eq!(here, supplied);
+    assert_eq!(there, supplied);
+}
+
+#[tokio::test]
+async fn a_generated_key_stored_by_an_earlier_release_follows_the_request_too() {
+    // Releases up to 1.8.1 stored a generated key as a whole ARN in the fixed
+    // region `dynoxide`, in the same field a caller's key is stored in. A
+    // table holding that form is answered like one created today.
+    let (url, _db) = start_server().await;
+    let stored = "arn:aws:kms:dynoxide:000000000000:key/0f8fad5b-d9cb-469f-a165-70867728950e";
+    let [here, there] = key_arns_seen_from_two_regions(&url, "Earlier", Some(stored)).await;
+    assert_eq!(
+        here,
+        "arn:aws:kms:eu-west-2:000000000000:key/0f8fad5b-d9cb-469f-a165-70867728950e"
+    );
+    assert_eq!(
+        there,
+        "arn:aws:kms:us-east-1:000000000000:key/0f8fad5b-d9cb-469f-a165-70867728950e"
+    );
+}
+
 #[tokio::test]
 async fn a_stream_record_names_the_region_of_the_request_that_reads_it() {
+    // A record stores no region. DynamoDB's own records were captured with
+    // the writer and the reader in one region, so which of the two it names
+    // is not known: naming the reader's is Dynoxide's choice.
     let (url, _db) = start_server().await;
     let region = "us-west-2";
 
@@ -254,6 +343,9 @@ async fn a_stream_arn_resolves_whatever_region_it_carries() {
 
 #[tokio::test]
 async fn the_tag_operations_take_a_table_arn_carrying_any_region() {
+    // A guard, not a change: the tag operations matched an ARN on its table
+    // name alone before ARNs carried the request's region, and must go on
+    // doing so now that a client's ARNs name its own region.
     let (url, _db) = start_server().await;
     call(
         &url,
@@ -311,7 +403,26 @@ async fn a_credential_scope_that_names_no_usable_region_falls_back_to_dynoxide()
     )
     .await;
 
-    const SCOPES: [&str; 4] = [
+    // The same table through a scope that does name a region, so the
+    // fallback below is seen against a request that did not fall back.
+    let described = call(
+        &url,
+        "eu-west-2",
+        "DescribeTable",
+        json!({"TableName": "Fallback"}),
+    )
+    .await;
+    assert_eq!(
+        described["Table"]["TableArn"],
+        "arn:aws:dynamodb:eu-west-2:000000000000:table/Fallback"
+    );
+
+    let too_long = format!(
+        "AWS4-HMAC-SHA256 Credential=fakekey/20260101/{}/dynamodb/aws4_request, \
+         SignedHeaders=host, Signature=fakesig",
+        "a".repeat(65)
+    );
+    let scopes = [
         // Too few parts.
         "AWS4-HMAC-SHA256 Credential=fakekey/20260101, SignedHeaders=host, Signature=fakesig",
         // An empty region.
@@ -320,8 +431,13 @@ async fn a_credential_scope_that_names_no_usable_region_falls_back_to_dynoxide()
         "AWS4-HMAC-SHA256 Credential=fakekey/20260101/eu:west:2/dynamodb/aws4_request, SignedHeaders=host, Signature=fakesig",
         // The wrong terminator.
         "AWS4-HMAC-SHA256 Credential=fakekey/20260101/eu-west-2/dynamodb/nonsense, SignedHeaders=host, Signature=fakesig",
+        // A region outside lower-case letters, digits and hyphens.
+        "AWS4-HMAC-SHA256 Credential=fakekey/20260101/EU-WEST-2/dynamodb/aws4_request, SignedHeaders=host, Signature=fakesig",
+        "AWS4-HMAC-SHA256 Credential=fakekey/20260101/local_dev/dynamodb/aws4_request, SignedHeaders=host, Signature=fakesig",
+        // A region of more than 64 characters.
+        too_long.as_str(),
     ];
-    for scope in SCOPES {
+    for scope in scopes {
         // Accepted, as it was before: the scope is not a new reason to refuse.
         let (status, described) = call_with(
             &url,
@@ -336,18 +452,52 @@ async fn a_credential_scope_that_names_no_usable_region_falls_back_to_dynoxide()
             "{scope}"
         );
     }
+
+    // A client whose region is not usable is answered for `dynoxide`, so a
+    // table ARN it builds from its own region names another region to the
+    // server and is refused. The ARN the server gave it is taken.
+    let local_dev = signed_for("local_dev");
+    let get = |table: &str| json!({"TableName": table, "Key": {"pk": {"S": "a"}}});
+    let (status, refused) = call_with(
+        &url,
+        "DynamoDB_20120810.GetItem",
+        &local_dev,
+        get("arn:aws:dynamodb:local_dev:000000000000:table/Fallback"),
+    )
+    .await;
+    assert_eq!(status, 400, "{refused}");
+    assert_eq!(
+        refused["message"],
+        "1 validation error detected: Value \
+         'arn:aws:dynamodb:local_dev:000000000000:table/Fallback' at 'tableName' failed to \
+         satisfy constraint: Invalid AWS region"
+    );
+    let (status, found) = call_with(
+        &url,
+        "DynamoDB_20120810.GetItem",
+        &local_dev,
+        get("arn:aws:dynamodb:dynoxide:000000000000:table/Fallback"),
+    )
+    .await;
+    assert_eq!(status, 200, "{found}");
 }
 
 #[tokio::test]
 async fn a_request_signed_in_its_query_string_is_answered_for_dynoxide() {
     let (url, _db) = start_server().await;
-    call(
+    let created = call(
         &url,
         "eu-west-2",
         "CreateTable",
         table_with_index_and_stream("Presigned"),
     )
     .await;
+    // Signed in its header, the request that made the table was answered for
+    // its own region. The same scope in a query string is not read.
+    assert_eq!(
+        created["TableDescription"]["TableArn"],
+        "arn:aws:dynamodb:eu-west-2:000000000000:table/Presigned"
+    );
 
     let presigned = format!(
         "{url}/?X-Amz-Algorithm=AWS4-HMAC-SHA256\
@@ -428,7 +578,7 @@ async fn the_region_of_one_request_does_not_stay_on_the_thread_that_answered_it(
 #[tokio::test]
 async fn the_typed_api_is_answered_for_dynoxide_beside_a_signed_client() {
     let (url, db) = start_server().await;
-    call(
+    let created = call(
         &url,
         "eu-west-2",
         "CreateTable",
@@ -442,6 +592,18 @@ async fn the_typed_api_is_answered_for_dynoxide_beside_a_signed_client() {
         json!({"TableName": "Typed", "Item": {"pk": {"S": "a"}}}),
     )
     .await;
+    // The signed client is told its own region for the table and its stream.
+    assert_eq!(
+        created["TableDescription"]["TableArn"],
+        "arn:aws:dynamodb:eu-west-2:000000000000:table/Typed"
+    );
+    let listed = streams_call(&url, "eu-west-2", "ListStreams", json!({})).await;
+    let signed_stream_arn = listed["Streams"][0]["StreamArn"].as_str().unwrap();
+    assert!(
+        signed_stream_arn
+            .starts_with("arn:aws:dynamodb:eu-west-2:000000000000:table/Typed/stream/"),
+        "{signed_stream_arn}"
+    );
 
     // The same database through the Rust API, which signs nothing.
     let described = tokio::task::spawn_blocking(move || {

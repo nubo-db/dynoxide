@@ -1930,9 +1930,10 @@ fn vector_create_on_provisioned_table_rejected_with_captured_string() {
 
 #[test]
 fn billing_switch_to_provisioned_rejected_while_vector_indexes_exist() {
-    // The flip gate has its own string, distinct from the create-time
-    // gate's. Captured from real DynamoDB (eu-west-2 and us-east-1,
-    // 2026-08-12).
+    // The flip gate answers with the create-time gate's string (eu-west-2,
+    // 29 November 2026). The capture of 12 August 2026, in eu-west-2 and
+    // us-east-1, recorded a string of its own here: "Tables with vector
+    // indexes must be in PAY_PER_REQUEST mode".
     let db = make_db();
     db.create_table(parse(base_request("VecFlip", json!([vix_json("vix")]))))
         .unwrap();
@@ -1945,16 +1946,19 @@ fn billing_switch_to_provisioned_rejected_while_vector_indexes_exist() {
     let err = db.update_table(req).unwrap_err().to_string();
     assert_eq!(
         err,
-        "One or more parameter values were invalid: Tables with vector indexes must \
-         be in PAY_PER_REQUEST mode"
+        "One or more parameter values were invalid: Vector indexes are only supported \
+         for PAY_PER_REQUEST tables"
     );
 }
 
 #[test]
 fn billing_switch_combined_with_delete_of_last_vector_index_rejected() {
     // The gate reads the stored definitions, so deleting the last vector
-    // index and flipping in the same call is still rejected. Captured from
-    // real DynamoDB (eu-west-2 and us-east-1, 2026-08-12).
+    // index and flipping in the same call is still rejected. That the call
+    // is refused was captured from real DynamoDB (eu-west-2 and us-east-1,
+    // 2026-08-12); the string is the one the gate gave without the delete in
+    // eu-west-2 on 29 November 2026, and this request was not sent again
+    // then.
     let db = make_db();
     db.create_table(parse(base_request("VecFlipDel", json!([vix_json("vix")]))))
         .unwrap();
@@ -1968,8 +1972,8 @@ fn billing_switch_combined_with_delete_of_last_vector_index_rejected() {
     let err = db.update_table(req).unwrap_err().to_string();
     assert_eq!(
         err,
-        "One or more parameter values were invalid: Tables with vector indexes must \
-         be in PAY_PER_REQUEST mode"
+        "One or more parameter values were invalid: Vector indexes are only supported \
+         for PAY_PER_REQUEST tables"
     );
 }
 

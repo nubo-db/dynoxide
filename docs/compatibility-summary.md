@@ -50,6 +50,21 @@ Conformance fixes ship as patch releases (minor releases up to 1.8.0), so behavi
   - the `ShardId` forms from releases before 1.8.1 name no stream, and read
     the records of whichever of the table's streams the ARN names.
 
+- **Requests that used to be accepted are now rejected**, matching DynamoDB:
+  - UpdateTable with more than one index create or delete in a call
+    (`LimitExceededException`; it used to take six);
+  - UpdateTable adding an index to a provisioned table without
+    `ProvisionedThroughput` for the index, or to an on-demand table with it;
+  - UpdateTable adding an index with an `INCLUDE` projection and no
+    `NonKeyAttributes`, a 21st global secondary index, or an index that takes
+    the table past 100 projected attributes across its indexes;
+  - UpdateTable naming the same attribute twice in `AttributeDefinitions`;
+  - CreateTable with more than 100 projected attributes across its indexes.
+- **Error codes and messages change.** UpdateTable deleting or updating a
+  global secondary index the table doesn't have answers
+  `ResourceNotFoundException` naming the index and the table. The Update used
+  to answer `ValidationException`.
+
 ### 1.8.2
 
 A security fix

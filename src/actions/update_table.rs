@@ -166,6 +166,23 @@ pub struct CreateGsiAction {
 
     #[serde(rename = "Projection")]
     pub projection: Projection,
+
+    /// The new index's own throughput. Required when the table is
+    /// provisioned and refused when it is on demand.
+    #[serde(rename = "ProvisionedThroughput", default)]
+    pub provisioned_throughput: Option<crate::types::ProvisionedThroughput>,
+}
+
+impl CreateGsiAction {
+    /// The index definition this action stores.
+    fn definition(&self) -> GlobalSecondaryIndex {
+        GlobalSecondaryIndex {
+            index_name: self.index_name.clone(),
+            key_schema: self.key_schema.clone(),
+            projection: self.projection.clone(),
+            provisioned_throughput: self.provisioned_throughput.clone(),
+        }
+    }
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -286,6 +303,12 @@ pub struct UpdateTableResponse {
 const ONE_ONLINE_INDEX: &str = "Subscriber limit exceeded: Only 1 online index can be created or deleted \
      simultaneously per table";
 
+/// The largest read or write capacity DynamoDB reads as a value at all.
+const MAX_THROUGHPUT: i64 = 1_000_000_000_000;
+
+/// How many global secondary indexes one table can hold.
+const MAX_GSIS_PER_TABLE: usize = 20;
+
 pub async fn execute<S: StorageBackend>(
     storage: &S,
     mut request: UpdateTableRequest,
@@ -358,15 +381,16 @@ pub async fn execute<S: StorageBackend>(
         ));
     }
 
-    // A vector-indexed table cannot leave PAY_PER_REQUEST. The switch has
-    // its own string, distinct from the create-time gate's, and reads the
-    // stored definitions, so deleting the last index and flipping in the
-    // same call is still rejected. Captured from real DynamoDB (eu-west-2
-    // and us-east-1, 2026-08-12).
+    // A vector-indexed table cannot leave PAY_PER_REQUEST. The check reads
+    // the stored definitions, so deleting the last index and flipping in the
+    // same call is still rejected. The message is the create-time gate's, as
+    // eu-west-2 answered on 29 November 2026; the capture of 12 August 2026
+    // recorded a string of its own for the switch ("Tables with vector
+    // indexes must be in PAY_PER_REQUEST mode").
     if request.billing_mode.as_deref() == Some("PROVISIONED") && !current_vixs.is_empty() {
         return Err(DynoxideError::ValidationException(
-            "One or more parameter values were invalid: Tables with vector indexes must \
-             be in PAY_PER_REQUEST mode"
+            "One or more parameter values were invalid: Vector indexes are only \
+             supported for PAY_PER_REQUEST tables"
                 .to_string(),
         ));
     }
@@ -507,20 +531,47 @@ pub async fn execute<S: StorageBackend>(
     // and the AttributeDefinitions reconciliation both need them.
     let lsi_defs = crate::actions::lsi::parse_lsi_defs(&meta)?;
 
-    // GSI Update with high capacity on non-existent index
+    // One index can be created or deleted per call. The actions are counted
+    // before any index is looked up, so two Deletes of indexes the table never
+    // had are refused here rather than as not found (eu-west-2, 29 November
+    // 2026).
+    if let Some(ref updates) = request.global_secondary_index_updates {
+        let online_actions: usize = updates
+            .iter()
+            .map(|u| usize::from(u.create.is_some()) + usize::from(u.delete.is_some()))
+            .sum();
+        if online_actions > 1 {
+            return Err(DynoxideError::LimitExceededException(
+                ONE_ONLINE_INDEX.to_string(),
+            ));
+        }
+    }
+
+    // An Update of an index the table does not have is not found, on either
+    // billing mode (eu-west-2, 29 November 2026). With a capacity too large
+    // to be read as one, DynamoDB answers the blocked-action message instead.
     if let Some(ref updates) = request.global_secondary_index_updates {
         for update in updates {
             if let Some(ref upd) = update.update
                 && !current_gsis.iter().any(|g| g.index_name == upd.index_name)
             {
-                // DynamoDB returns this specific message for GSI updates on
-                // non-existent indexes (even with out-of-bounds capacity)
-                return Err(DynoxideError::ValidationException(
-                    "This operation cannot be performed with given input values. \
+                let out_of_bounds = upd.provisioned_throughput.as_ref().is_some_and(|pt| {
+                    [pt.read_capacity_units, pt.write_capacity_units]
+                        .iter()
+                        .any(|units| units.is_some_and(|u| u > MAX_THROUGHPUT))
+                });
+                if out_of_bounds {
+                    return Err(DynoxideError::ValidationException(
+                        "This operation cannot be performed with given input values. \
                          Please contact DynamoDB service team for more info: \
                          Action Blocked: IndexUpdate"
-                        .to_string(),
-                ));
+                            .to_string(),
+                    ));
+                }
+                return Err(DynoxideError::ResourceNotFoundException(format!(
+                    "Requested resource not found: Index {} for table {}",
+                    upd.index_name, request.table_name
+                )));
             }
         }
     }
@@ -545,6 +596,18 @@ pub async fn execute<S: StorageBackend>(
         .map_err(|e| DynoxideError::InternalServerError(format!("Bad attr defs JSON: {e}")))?;
 
     if let Some(ref provided) = request.attribute_definitions {
+        // A name given twice in the request's own list is refused, whatever
+        // the two types are (eu-west-2, 29 November 2026). A clash with a
+        // definition the table already stores is not a duplicate: see below.
+        let mut seen = std::collections::HashSet::new();
+        for def in provided {
+            if !seen.insert(def.attribute_name.as_str()) {
+                return Err(DynoxideError::ValidationException(format!(
+                    "Attribute Name is duplicated: {}",
+                    def.attribute_name
+                )));
+            }
+        }
         for def in provided {
             // An already-declared attribute keeps its existing type. Real
             // DynamoDB ignores a redeclaration (even one carrying a different
@@ -566,26 +629,17 @@ pub async fn execute<S: StorageBackend>(
     if let Some(ref updates) = request.global_secondary_index_updates {
         for update in updates {
             if let Some(ref create) = update.create {
-                // Compared exactly: DynamoDB accepts `BYG` beside `byG` as a
-                // second index (captured against eu-west-2 on 29 November
-                // 2026), and each index has an SQLite table of its own.
+                // A name a global secondary index or a vector index of the
+                // table already has. Captured from real DynamoDB: eu-west-2
+                // and us-east-1, 2026-08-12, for the vector index, and
+                // eu-west-2, 29 November 2026, for the global secondary
+                // index.
                 if current_gsis
                     .iter()
                     .any(|g| g.index_name == create.index_name)
-                {
-                    return Err(DynoxideError::ValidationException(format!(
-                        "One or more parameter values were invalid: \
-                         Index already exists: {}",
-                        create.index_name
-                    )));
-                }
-                // A GSI create colliding with a vector index name uses the
-                // vector create path's wording, not the GSI same-family
-                // string above. Captured from real DynamoDB (eu-west-2 and
-                // us-east-1, 2026-08-12).
-                if current_vixs
-                    .iter()
-                    .any(|v| v.index_name == create.index_name)
+                    || current_vixs
+                        .iter()
+                        .any(|v| v.index_name == create.index_name)
                 {
                     return Err(DynoxideError::ValidationException(
                         "Attempting to create an index which already exists".to_string(),
@@ -635,12 +689,7 @@ pub async fn execute<S: StorageBackend>(
                         dims = vix.dimensions,
                     )));
                 }
-                let gsi_def = GlobalSecondaryIndex {
-                    index_name: create.index_name.clone(),
-                    key_schema: create.key_schema.clone(),
-                    projection: create.projection.clone(),
-                    provisioned_throughput: None,
-                };
+                let gsi_def = create.definition();
                 // A new index's key attributes must all appear in the request's
                 // own AttributeDefinitions, not the merged stored set: DynamoDB
                 // requires the request to (re)declare them even when the table
@@ -649,15 +698,89 @@ pub async fn execute<S: StorageBackend>(
                     &gsi_def,
                     request.attribute_definitions.as_deref().unwrap_or(&[]),
                 )?;
+                // An INCLUDE projection has to name what it includes. Checked
+                // here rather than in `validate_projection`, which also
+                // serves CreateTable's indexes.
+                if create.projection.projection_type == Some(crate::types::ProjectionType::INCLUDE)
+                    && create.projection.non_key_attributes.is_none()
+                {
+                    return Err(DynoxideError::ValidationException(
+                        "One or more parameter values were invalid: ProjectionType is \
+                         INCLUDE, but NonKeyAttributes is not specified"
+                            .to_string(),
+                    ));
+                }
+                // A new index follows the billing mode the table ends up in:
+                // on demand it takes no throughput, provisioned it needs its
+                // own. A table created with neither a billing mode nor
+                // throughput has no capacity to match, so its indexes need
+                // none either.
+                let target_billing_mode = request
+                    .billing_mode
+                    .as_deref()
+                    .unwrap_or(current_billing_mode);
+                let table_has_throughput = meta.provisioned_throughput.is_some()
+                    || request.provisioned_throughput.is_some();
+                let both_units = create.provisioned_throughput.as_ref().is_some_and(|pt| {
+                    pt.read_capacity_units.is_some() && pt.write_capacity_units.is_some()
+                });
+                if target_billing_mode == "PAY_PER_REQUEST"
+                    && create.provisioned_throughput.is_some()
+                {
+                    return Err(DynoxideError::ValidationException(format!(
+                        "One or more parameter values were invalid: Neither ReadCapacityUnits \
+                         nor WriteCapacityUnits can be specified for index: {} when \
+                         BillingMode is PAY_PER_REQUEST",
+                        create.index_name
+                    )));
+                }
+                if target_billing_mode == "PROVISIONED" && table_has_throughput && !both_units {
+                    return Err(DynoxideError::ValidationException(format!(
+                        "One or more parameter values were invalid: Both ReadCapacityUnits \
+                         and WriteCapacityUnits must be specified for index: {}",
+                        create.index_name
+                    )));
+                }
+                // The table's limit of global secondary indexes. One create
+                // per call and no delete beside it, so the stored count is
+                // the one that matters.
+                if current_gsis.len() >= MAX_GSIS_PER_TABLE {
+                    return Err(DynoxideError::LimitExceededException(format!(
+                        "Subscriber limit exceeded: Number of global secondary indexes exceeds \
+                         per-table limit of {MAX_GSIS_PER_TABLE}"
+                    )));
+                }
+                // The budget of projected attributes every index of the table
+                // shares. DynamoDB's answer is captured for CreateTable; the
+                // same rule and message are applied to an index added later.
+                let projected = current_gsis
+                    .iter()
+                    .map(|g| &g.projection.non_key_attributes)
+                    .chain(lsi_defs.iter().map(|l| &l.non_key_attributes))
+                    .chain(std::iter::once(&create.projection.non_key_attributes))
+                    .map(|names| names.as_ref().map_or(0, Vec::len))
+                    .sum();
+                if let Some(message) = validation::projected_attribute_budget_error(projected) {
+                    return Err(DynoxideError::ValidationException(message));
+                }
             }
             if let Some(ref delete) = update.delete
                 && !current_gsis
                     .iter()
                     .any(|g| g.index_name == delete.index_name)
             {
+                // The name of a local secondary index is refused as one that
+                // cannot be deleted; any other name is an index the table
+                // does not have (eu-west-2, 29 November 2026).
+                if lsi_defs.iter().any(|l| l.index_name == delete.index_name) {
+                    return Err(DynoxideError::ValidationException(format!(
+                        "Cannot delete an index that is not a GlobalSecondaryIndex: {}",
+                        delete.index_name
+                    )));
+                }
                 return Err(DynoxideError::ResourceNotFoundException(format!(
-                    "Requested resource not found: Table: {} not found",
-                    delete.index_name
+                    "Requested resource not found: Index {} for table {}",
+                    delete.index_name, request.table_name
                 )));
             }
         }
@@ -903,12 +1026,7 @@ pub async fn execute<S: StorageBackend>(
         if let Some(ref updates) = request.global_secondary_index_updates {
             for update in updates {
                 if let Some(ref create) = update.create {
-                    let gsi_def = GlobalSecondaryIndex {
-                        index_name: create.index_name.clone(),
-                        key_schema: create.key_schema.clone(),
-                        projection: create.projection.clone(),
-                        provisioned_throughput: None,
-                    };
+                    let gsi_def = create.definition();
 
                     names.add(IndexKind::Gsi, &create.index_name)?;
                     let into = names.meta.index_table(IndexKind::Gsi, &create.index_name)?;
@@ -1301,6 +1419,26 @@ fn collect_gsi_update_errors(updates: &[GlobalSecondaryIndexUpdate], errors: &mu
                 errors.push(format!("Value null at 'globalSecondaryIndexUpdates.{}.member.update.provisionedThroughput' failed to satisfy constraint: Member must not be null", i + 1));
             }
         }
+        // A Create action's ProvisionedThroughput is the same shape as an
+        // Update action's, so a unit below 1 is listed the same way. A unit
+        // left out is not listed: the create answers it by naming the index.
+        if let Some(pt) = update
+            .create
+            .as_ref()
+            .and_then(|c| c.provisioned_throughput.as_ref())
+        {
+            let units = [
+                ("writeCapacityUnits", pt.write_capacity_units),
+                ("readCapacityUnits", pt.read_capacity_units),
+            ];
+            for (member, value) in units {
+                if let Some(value) = value
+                    && value < 1
+                {
+                    errors.push(format!("Value '{}' at 'globalSecondaryIndexUpdates.{}.member.create.provisionedThroughput.{member}' failed to satisfy constraint: Member must have value greater than or equal to 1", value, i + 1));
+                }
+            }
+        }
         // A Create or Delete action's index name: the length in characters,
         // then the pattern, ahead of the table lookup (captured eu-west-2 and
         // us-east-1, 12 November 2026).
@@ -1400,14 +1538,16 @@ fn validate_update_request(request: &UpdateTableRequest) -> Result<()> {
         )));
     }
 
-    // BillingMode PAY_PER_REQUEST with ProvisionedThroughput is not allowed
+    // BillingMode PAY_PER_REQUEST with ProvisionedThroughput is not allowed.
+    // The message names the member, not its two units: those are named when
+    // throughput is sent alone to a table that is already on demand
+    // (eu-west-2, 29 November 2026, on an on-demand table).
     if request.billing_mode.as_deref() == Some("PAY_PER_REQUEST")
         && request.provisioned_throughput.is_some()
     {
         return Err(DynoxideError::ValidationException(
             "One or more parameter values were invalid: \
-             Neither ReadCapacityUnits nor WriteCapacityUnits can be \
-             specified when BillingMode is PAY_PER_REQUEST"
+             ProvisionedThroughput cannot be specified when BillingMode is PAY_PER_REQUEST"
                 .to_string(),
         ));
     }
@@ -1424,7 +1564,6 @@ fn validate_update_request(request: &UpdateTableRequest) -> Result<()> {
             .get("WriteCapacityUnits")
             .and_then(|v| v.as_i64())
             .unwrap_or(0);
-        const MAX_THROUGHPUT: i64 = 1_000_000_000_000;
         if rcu > MAX_THROUGHPUT {
             return Err(DynoxideError::ValidationException(format!(
                 "Given value {} for ReadCapacityUnits is out of bounds",

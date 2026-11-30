@@ -393,7 +393,10 @@ fn test_update_table_create_duplicate_gsi_fails() {
     .unwrap();
 
     let err = db.update_table(req).unwrap_err();
-    assert!(err.to_string().contains("Index already exists"));
+    assert_eq!(
+        err.to_string(),
+        "Attempting to create an index which already exists"
+    );
 }
 
 #[test]
@@ -1328,7 +1331,7 @@ fn test_reject_pay_per_request_with_provisioned_throughput() {
     let err = db.update_table(req).unwrap_err();
     assert!(
         err.to_string().contains(
-            "Neither ReadCapacityUnits nor WriteCapacityUnits can be specified when BillingMode is PAY_PER_REQUEST"
+            "ProvisionedThroughput cannot be specified when BillingMode is PAY_PER_REQUEST"
         ),
         "Expected PAY_PER_REQUEST + PT validation, got: {}",
         err

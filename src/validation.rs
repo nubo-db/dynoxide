@@ -1297,6 +1297,25 @@ pub fn validate_projection(projection: &crate::types::Projection, _index_name: &
     Ok(())
 }
 
+/// How many non-key attributes the secondary indexes of one table can project
+/// between them.
+const MAX_PROJECTED_ATTRIBUTES: usize = 100;
+
+/// DynamoDB's refusal of a table whose secondary indexes project more than
+/// 100 non-key attributes between them, or `None` when `projected` is within
+/// the budget. `projected` is the sum of every index's `NonKeyAttributes`
+/// count, global and local, so a name projected into two indexes counts
+/// twice (CreateTable, eu-west-2, 29 November 2026).
+pub(crate) fn projected_attribute_budget_error(projected: usize) -> Option<String> {
+    (projected > MAX_PROJECTED_ATTRIBUTES).then(|| {
+        format!(
+            "One or more parameter values were invalid: Number of projected attributes in all \
+             indexes exceeds limit of {MAX_PROJECTED_ATTRIBUTES}, number of projected \
+             attributes:{projected}"
+        )
+    })
+}
+
 /// Extract the partition key name from a key schema.
 pub fn partition_key_name(key_schema: &[KeySchemaElement]) -> Option<&str> {
     key_schema

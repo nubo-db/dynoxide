@@ -614,6 +614,16 @@ fn validate_typed_request(request: &CreateTableRequest) -> Result<()> {
     )
     .map_err(ve)?;
 
+    // The budget of projected attributes the table's secondary indexes share.
+    let projected = (request.global_secondary_indexes.iter().flatten())
+        .map(|g| &g.projection)
+        .chain((request.local_secondary_indexes.iter().flatten()).map(|l| &l.projection))
+        .map(|p| p.non_key_attributes.as_ref().map_or(0, Vec::len))
+        .sum();
+    if let Some(message) = crate::validation::projected_attribute_budget_error(projected) {
+        return Err(ve(message));
+    }
+
     // StreamSpecification consistency: a disabled stream must not carry a view
     // type. Real DynamoDB rejects the combination, because a view type only has
     // meaning when the stream is enabled.

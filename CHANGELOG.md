@@ -1100,6 +1100,38 @@ The crate moves to `dynoxide-rs` 5.0.0: see Breaking (Rust API).
   30 November 2026 with `c` present. The Update of a transaction refuses it
   too because it shares the parser, which was not captured.
 
+- **UpdateTable refuses the index changes DynamoDB refuses.** These requests
+  used to be accepted and are now answered as DynamoDB answered them in
+  eu-west-2 on 29 November 2026:
+  - More than one index create or delete in a call, in any mix, gets
+    `LimitExceededException` with `Subscriber limit exceeded: Only 1 online
+    index can be created or deleted simultaneously per table`. The actions
+    are counted before the indexes are looked up, so two deletes of indexes
+    the table never had get this too. It used to take six actions.
+  - A new index on a provisioned table needs its own
+    `ProvisionedThroughput`: `Both ReadCapacityUnits and WriteCapacityUnits
+    must be specified for index: <name>`. The throughput was ignored before
+    and is now stored and described. On an on-demand table it is refused
+    with `Neither ReadCapacityUnits nor WriteCapacityUnits can be specified
+    for index: <name> when BillingMode is PAY_PER_REQUEST`. A table created
+    with neither a billing mode nor throughput, which Dynoxide still accepts,
+    takes an index without any.
+  - An `INCLUDE` projection with no `NonKeyAttributes`: `ProjectionType is
+    INCLUDE, but NonKeyAttributes is not specified`.
+  - The same name twice in the request's `AttributeDefinitions`: `Attribute
+    Name is duplicated: <name>`. A definition that clashes with one the table
+    already stores is still accepted, and the stored type still wins.
+  - A 21st global secondary index: `LimitExceededException` with `Subscriber
+    limit exceeded: Number of global secondary indexes exceeds per-table
+    limit of 20`.
+- **A table's indexes can project 100 attributes between them.** CreateTable
+  refuses more with `Number of projected attributes in all indexes exceeds
+  limit of 100, number of projected attributes:<count>`, as DynamoDB did in
+  eu-west-2 on 29 November 2026. Global and local secondary indexes share the
+  budget, and a name projected into two indexes counts twice. UpdateTable
+  applies the same rule to an index added later. DynamoDB's answer there
+  wasn't captured, so the message is CreateTable's.
+
 ### Changed
 
 #### Breaking (Rust API)
@@ -1156,7 +1188,6 @@ The next crate release is `dynoxide-rs` 5.0.0.
   gains `items_refused`, the items an import refused and left out under
   `--continue-on-error`. Code that builds either struct literally must set
   the new field.
-
 ### Fixed
 
 - **A deeply nested PartiQL statement is read on a small stack.** Brackets,
@@ -1466,6 +1497,25 @@ The next crate release is `dynoxide-rs` 5.0.0.
   condition of a transaction's Update are inferred. A Delete or
   ConditionCheck whose key nests 61 levels or more still gets the figure:
   see Behaviour changes.
+
+- **UpdateTable names the index when one isn't there.** Deleting a global
+  secondary index the table doesn't have answered `Requested resource not
+  found: Table: <index> not found`. It now answers `Requested resource not
+  found: Index <index> for table <table>`. An Update of such an index gets the
+  same `ResourceNotFoundException`, where it used to get a
+  `ValidationException` ending `Action Blocked: IndexUpdate`. That message is
+  kept for a capacity above 1,000,000,000,000. A Delete naming a local
+  secondary index gets `ValidationException` with `Cannot delete an index that
+  is not a GlobalSecondaryIndex: <index>`. Captured against eu-west-2 on 29
+  November 2026.
+- **UpdateTable's wording for three refusals matches DynamoDB's.** Creating an
+  index under a name a global secondary index already has answers `Attempting
+  to create an index which already exists`. `BillingMode: PAY_PER_REQUEST`
+  sent with `ProvisionedThroughput` answers `ProvisionedThroughput cannot be
+  specified when BillingMode is PAY_PER_REQUEST`. Switching a table that has a
+  vector index to `PROVISIONED` answers `Vector indexes are only supported for
+  PAY_PER_REQUEST tables`, which replaces the message captured for it on 12
+  August 2026. All three as eu-west-2 answered on 29 November 2026.
 - **An `EXISTS(SELECT ...)` statement works in ExecuteTransaction.** Every one
   was refused with `EXISTS can only be used in ExecuteTransaction write
   requests.` A statement such as `EXISTS(SELECT * FROM "t" WHERE pk = ? AND sk
@@ -1736,6 +1786,12 @@ The next crate release is `dynoxide-rs` 5.0.0.
 - **GetRecords words an unreadable iterator as DynamoDB does.** The
   `ValidationException` said `Invalid shard iterator`. It now says `Invalid
   ShardIterator` (eu-west-2, 2026-11-29).
+
+#### Breaking (Rust API)
+
+- `actions::update_table::CreateGsiAction` gains a public
+  `provisioned_throughput` field, so code that builds one with a struct
+  literal needs to set it or add `..Default::default()`.
 
 ## [1.8.2] - 2026-12-03
 

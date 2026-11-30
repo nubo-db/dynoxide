@@ -364,18 +364,24 @@ pub async fn execute<S: StorageBackend>(
     validate_update_request(&request)?;
 
     // Phase 2: Table existence check. With strict timing on, the request is
-    // counted first against anything pending on the table, so a client that
-    // sends it again after a refusal gets through in the end. A table that has
-    // been deleted and is still held as DELETING is let go here and not found
-    // by the lookup, as with strict timing off: what DynamoDB answers to an
-    // UpdateTable of such a table was not captured.
-    pending_changes::request_about(&request.table_name);
-    let meta = helpers::require_table(storage, &request.table_name).await?;
+    // counted against anything pending on the table, found or not, so a
+    // client that sends it again after a refusal gets through in the end. A
+    // table that has been deleted and is still held as DELETING is let go
+    // here and not found, as with strict timing off: what DynamoDB answers to
+    // an UpdateTable of such a table was not captured.
+    let found = storage.get_table_metadata(&request.table_name).await?;
+    pending_changes::request_about(&request.table_name, found.as_ref());
+    let meta = found.ok_or_else(|| {
+        DynoxideError::ResourceNotFoundException(format!(
+            "Requested resource not found: Table: {} not found",
+            request.table_name
+        ))
+    })?;
 
     // A table that is still being created takes no changes (eu-west-2, 29
     // November 2026). Only with strict timing on is a table ever in that
     // state.
-    if pending_changes::table_is_creating(&request.table_name) {
+    if pending_changes::table_is_creating(&meta) {
         return Err(DynoxideError::ResourceInUseException(
             crate::actions::delete_table::table_is_being_created(&request.table_name),
         ));
@@ -608,7 +614,7 @@ pub async fn execute<S: StorageBackend>(
     //
     // Only an index the table still defines counts, so an entry for one that
     // has gone cannot refuse every later update.
-    let pending = pending_changes::on_table(&request.table_name);
+    let pending = pending_changes::on_table(&meta);
     let being_created = current_gsis
         .iter()
         .map(|g| g.index_name.as_str())
@@ -1137,7 +1143,7 @@ pub async fn execute<S: StorageBackend>(
     //   accepted meanwhile.
     // - A request for the values the table already has is told they will not
     //   change, by the check further up, and never reaches this one.
-    if is_pt_update && pending_changes::on_table(&request.table_name).table() {
+    if is_pt_update && pending_changes::on_table(&meta).table() {
         return Err(DynoxideError::ResourceInUseException(format!(
             "Attempt to change a resource which is still in use: Table IOPS are currently being \
              updated. Table: {}",
@@ -1425,10 +1431,12 @@ pub async fn execute<S: StorageBackend>(
     // twice, or asked about eight times otherwise (arming does nothing with
     // it off): the answer below and the first describe announce it CREATING,
     // and reads of it are refused until it ends. This request does not count
-    // against what it arms.
+    // against what it arms. Each is armed for the table and the index as they
+    // now stand.
+    let updated_meta = helpers::require_table(storage, &request.table_name).await?;
     for update in request.global_secondary_index_updates.iter().flatten() {
         if let Some(ref create) = update.create {
-            pending_changes::arm_index_build(&request.table_name, &create.index_name);
+            pending_changes::arm_index_build(&updated_meta, &create.index_name);
         }
         if let Some(ref delete) = update.delete {
             pending_changes::forget_index(&request.table_name, &delete.index_name);
@@ -1436,18 +1444,17 @@ pub async fn execute<S: StorageBackend>(
     }
     // A throughput change holds the table UPDATING the same way.
     if is_pt_update {
-        pending_changes::arm_throughput_change(&request.table_name);
+        pending_changes::arm_throughput_change(&updated_meta);
     }
 
     // Build response from updated metadata
-    let updated_meta = helpers::require_table(storage, &request.table_name).await?;
     let vector_phases = lifecycle.phases_armed_on(storage, &request.table_name);
     let (item_count, table_size_bytes) =
         crate::actions::describe_table::item_count_and_size(storage, &updated_meta).await;
     // Read again rather than reused from the checks above: this request may
     // have armed or forgotten an index since. Not counted as a describe, or
     // as a request: this one was counted before it armed anything.
-    let pending = pending_changes::on_table(&request.table_name);
+    let pending = pending_changes::on_table(&updated_meta);
     let mut desc = build_table_description(
         &updated_meta,
         item_count,

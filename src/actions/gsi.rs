@@ -279,7 +279,7 @@ pub fn parse_gsi_defs(meta: &TableMetadata) -> Result<Vec<GsiDef>> {
     // key of any type, so the index's entries are checked on the way in
     // rather than trusted. With nothing pending, which is nearly always, this
     // costs one read of a counter.
-    let pending = super::pending_changes::on_table(&meta.table_name);
+    let pending = super::pending_changes::on_table(meta);
     if !pending.no_index() {
         let attr_defs: Vec<AttributeDefinition> = serde_json::from_str(&meta.attribute_definitions)
             .map_err(|e| {
@@ -316,7 +316,7 @@ pub(crate) fn find_readable_gsi(meta: &TableMetadata, index_name: &str) -> Resul
     Ok(parse_gsi_defs(meta)?
         .into_iter()
         .find(|g| g.index_name == index_name)
-        .filter(|g| !super::pending_changes::on_table(&meta.table_name).index(&g.index_name)))
+        .filter(|g| !super::pending_changes::on_table(meta).index(&g.index_name)))
 }
 
 /// The global secondary index of this name, for a Query or Scan of it.

@@ -77,13 +77,19 @@ pub async fn execute<S: StorageBackend>(
     // Validate table name format before checking existence (DynamoDB validates input first)
     crate::validation::validate_control_table_name(&request.table_name)?;
 
+    // The table as this process has it, for the strict timing checks below.
+    // The delete itself reads the row again under the write lock.
+    let found = storage.get_table_metadata(&request.table_name).await?;
+
     // With strict timing on, a table that has been deleted keeps its name,
     // as DELETING, until it has been described twice, and a second delete of
-    // it is refused (eu-west-2, 29 November 2026). Asked before the lookup:
-    // the table itself went with the first delete. The eighth delete after
-    // the first finds the name let go, so a client that sends the delete
-    // again until it is told the table is not there gets that answer.
-    if super::pending_changes::count_delete_of_deleted(&request.table_name) {
+    // it is refused (eu-west-2, 29 November 2026). Asked only when no table
+    // is found: the table itself went with the first delete, and a table of
+    // the name that is there, made since by another engine on the same file,
+    // is deleted as any other is. The eighth delete after the first finds the
+    // name let go, so a client that sends the delete again until it is told
+    // the table is not there gets that answer.
+    if found.is_none() && super::pending_changes::count_delete_of_deleted(&request.table_name) {
         return Err(DynoxideError::ResourceInUseException(format!(
             "Attempt to change a resource which is still in use: Table is being deleted: {}",
             request.table_name
@@ -91,8 +97,8 @@ pub async fn execute<S: StorageBackend>(
     }
     // Counted against anything else pending on the table, so a delete sent
     // again after a refusal for a table or an index being created gets
-    // through in the end.
-    let pending = super::pending_changes::request_about(&request.table_name);
+    // through in the end. A table found lets go of a deleted one's name.
+    let pending = super::pending_changes::request_about(&request.table_name, found.as_ref());
 
     // Every check and every drop runs in one write transaction, against the
     // row read from `_tables` under the write lock rather than from this

@@ -88,7 +88,14 @@ pub async fn execute<S: StorageBackend>(
     // the table for ending its creation, so a client that waits on the stream
     // also waits out the table. Against anything else pending on the table it
     // counts as one more request.
-    let pending = crate::actions::pending_changes::stream_described(table_name);
+    // The table is looked up only for that: the stream is read from its own
+    // record below, whether or not the table is there.
+    let found = if crate::actions::pending_changes::strict_timing() {
+        storage.get_table_metadata(table_name).await?
+    } else {
+        None
+    };
+    let pending = crate::actions::pending_changes::stream_described(table_name, found.as_ref());
 
     // The stream the ARN names, which need not be the table's latest: a
     // stream that was disabled is still described, as DISABLED, beside the

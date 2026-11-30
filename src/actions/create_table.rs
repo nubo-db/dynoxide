@@ -385,7 +385,7 @@ pub async fn execute<S: StorageBackend>(
     // name that was still held as DELETING is let go: what DynamoDB answers
     // to a CreateTable of a name that is being deleted was not captured, so
     // the create is accepted as it is with strict timing off.
-    crate::actions::pending_changes::arm_table_creation(&request.table_name);
+    crate::actions::pending_changes::arm_table_creation(&meta);
 
     // An index created with its table is never armed: measured in eu-west-2 on
     // 2026-08-21 it reaches ACTIVE in the same DescribeTable poll as the table,

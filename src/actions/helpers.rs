@@ -159,13 +159,12 @@ pub async fn require_table_for_item_op<S: StorageBackend>(
     crate::table_arn::refuse_another_account(table_name)?;
     let not_found =
         || DynoxideError::ResourceNotFoundException("Requested resource not found".to_string());
-    // Counted before the lookup, and once however many items name the table:
-    // this request brings anything pending on the table nearer to finished.
-    let pending = super::pending_changes::request_about(table_name);
-    let meta = storage
-        .get_table_metadata(table_name)
-        .await?
-        .ok_or_else(not_found)?;
+    // Counted once however many items name the table, whether or not it is
+    // found: this request brings anything pending on the table nearer to
+    // finished.
+    let found = storage.get_table_metadata(table_name).await?;
+    let pending = super::pending_changes::request_about(table_name, found.as_ref());
+    let meta = found.ok_or_else(not_found)?;
     if pending.creating() {
         return Err(not_found());
     }
@@ -506,7 +505,7 @@ fn run_index_key_validation(
     written: &HashSet<String>,
 ) -> Result<()> {
     let entries = index_key_entries(meta)?;
-    let pending = super::pending_changes::on_table(&meta.table_name);
+    let pending = super::pending_changes::on_table(meta);
     let mut violations: Vec<(String, String, IndexKeyViolation)> = Vec::new();
     let mut keeps_a_mistyped_key = false;
     for entry in &entries {

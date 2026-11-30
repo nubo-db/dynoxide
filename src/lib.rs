@@ -785,11 +785,13 @@ impl<S> Database<S> {
     /// as though the state were over ends it at once. An SDK table waiter
     /// does the describing.
     ///
-    /// The setting belongs to the engine, so every clone shares it. Set it
-    /// before the database is shared. Switching it off settles everything
-    /// that was in a transient state. The states are held in memory: another
-    /// `Database` opened on the same file, in this process or another, sees
-    /// every table and index as finished.
+    /// The setting belongs to the engine, so every clone shares it, and any
+    /// clone can switch it. Switching it off settles everything that was in a
+    /// transient state, including a change another clone makes at the same
+    /// moment. The states are held in memory: another `Database` opened on
+    /// the same file, in this process or another, sees every table and index
+    /// as finished, and a state never applies to a table or index that
+    /// another engine has made since under the same name.
     ///
     /// ```
     /// # fn main() -> dynoxide::errors::Result<()> {

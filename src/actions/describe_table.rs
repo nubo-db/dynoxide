@@ -172,7 +172,7 @@ pub async fn execute<S: StorageBackend>(
     // finished, and a change this describe is the last for is reported as
     // finished here. Only this handler counts: every other one that builds a
     // description reads what is pending and leaves it as it was.
-    let pending = pending_changes::count_describe(&request.table_name);
+    let pending = pending_changes::count_describe(&meta);
     let mut desc = build_table_description(
         &meta,
         item_count,

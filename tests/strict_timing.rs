@@ -536,6 +536,33 @@ fn the_setting_is_shared_by_clones_and_switching_it_off_settles_every_state() {
     );
 }
 
+// One clone switches strict timing off while another is creating tables.
+// Whichever creates land either side of the switch, none is held once it is
+// off, and none is held when it is switched back on.
+#[test]
+fn switching_strict_timing_off_on_one_clone_while_another_creates_tables_holds_nothing() {
+    let db = strict();
+    let creator = db.clone();
+    let creating = std::thread::spawn(move || {
+        for n in 0..200 {
+            create(&creator, &format!("Race{n}"));
+        }
+    });
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    let db = db.with_strict_timing(false);
+    creating.join().unwrap();
+
+    let db = db.with_strict_timing(true);
+    for n in 0..200 {
+        let table = format!("Race{n}");
+        assert_eq!(
+            describe(&db, &table).unwrap()["TableStatus"],
+            "ACTIVE",
+            "{table}"
+        );
+    }
+}
+
 // The states are held in memory by the engine that made the change. Another
 // engine on the same file knows nothing of them.
 #[test]
@@ -563,6 +590,155 @@ fn a_second_database_on_the_same_file_sees_every_table_finished() {
         Err(not_found("Requested resource not found"))
     );
     assert_eq!(describe(&first, "Gone").unwrap()["TableStatus"], "DELETING");
+}
+
+/// Two engines on one file: the first with strict timing on, the second with
+/// it off, as two servers given the same `--db-path` would be.
+fn two_engines() -> (tempfile::TempDir, Database, Database) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("shared.db");
+    let path = path.to_str().unwrap();
+    let strict = Database::new(path).unwrap().with_strict_timing(true);
+    let other = Database::new(path).unwrap();
+    (dir, strict, other)
+}
+
+// What one engine holds is for the table, or the index, it made the change
+// to. Another engine on the same file can delete that table and make a new
+// one of the same name, or drop the index and add another under its name.
+// Once the first engine reads the new one, nothing it held applies to it.
+#[test]
+fn a_deleted_name_held_by_one_engine_lets_go_of_a_table_another_engine_made() {
+    for first_request in ["DescribeTable", "DeleteTable"] {
+        let (_dir, first, second) = two_engines();
+        create(&first, "Again");
+        wait_until_active(&first, "Again");
+        delete_table(&first, "Again").unwrap();
+        create(&second, "Again");
+
+        if first_request == "DescribeTable" {
+            assert_eq!(describe(&first, "Again").unwrap()["TableStatus"], "ACTIVE");
+        }
+        assert_eq!(
+            delete_table(&first, "Again").unwrap()["TableStatus"],
+            "DELETING",
+            "{first_request} first"
+        );
+        // The name is now held for the table just deleted.
+        assert_eq!(
+            describe(&first, "Again").unwrap()["TableStatus"],
+            "DELETING"
+        );
+        assert_eq!(delete_table(&first, "Again"), Err(being_deleted("Again")));
+    }
+}
+
+/// Switch time to live on for `table`. An engine keeps its own copy of a
+/// table's definition from the first time it reads it until it changes the
+/// table itself, and this is such a change, so the engine sending it reads
+/// whatever another engine has done to the table since.
+fn read_afresh(db: &Database, table: &str) {
+    db.update_time_to_live(
+        serde_json::from_value(json!({
+            "TableName": table,
+            "TimeToLiveSpecification": {"Enabled": true, "AttributeName": "expires"}
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+}
+
+/// Add a global secondary index `by-key` on `attribute`, of `kind`.
+fn add_index(db: &Database, table: &str, attribute: &str, kind: &str) {
+    db.update_table(
+        serde_json::from_value(json!({
+            "TableName": table,
+            "AttributeDefinitions": [{"AttributeName": attribute, "AttributeType": kind}],
+            "GlobalSecondaryIndexUpdates": [{"Create": {
+                "IndexName": "by-key",
+                "KeySchema": [{"AttributeName": attribute, "KeyType": "HASH"}],
+                "Projection": {"ProjectionType": "ALL"}
+            }}]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+}
+
+#[test]
+fn an_index_one_engine_is_building_is_not_held_once_another_engine_replaces_it() {
+    let (_dir, first, second) = two_engines();
+    create(&first, "Built");
+    wait_until_active(&first, "Built");
+    add_index(&first, "Built", "s", "S");
+    second
+        .update_table(
+            serde_json::from_value(json!({
+                "TableName": "Built",
+                "GlobalSecondaryIndexUpdates": [{"Delete": {"IndexName": "by-key"}}]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    add_index(&second, "Built", "n", "N");
+    read_afresh(&first, "Built");
+
+    let described = describe(&first, "Built").unwrap();
+    let index = described["GlobalSecondaryIndexes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|g| g["IndexName"] == "by-key")
+        .unwrap();
+    assert_eq!(index["KeySchema"][0]["AttributeName"], "n");
+    assert_eq!(index["IndexStatus"], "ACTIVE");
+    assert_eq!(described["TableStatus"], "ACTIVE");
+    // The new index is active, so it refuses a key of the wrong type, which
+    // an index being built takes.
+    let wrong_type = first.put_item(
+        serde_json::from_value(json!({
+            "TableName": "Built",
+            "Item": {"pk": {"S": "a"}, "n": {"S": "not a number"}}
+        }))
+        .unwrap(),
+    );
+    assert_eq!(refusal(wrong_type.unwrap_err()).0, "ValidationException");
+}
+
+#[test]
+fn a_throughput_change_one_engine_is_applying_does_not_hold_a_table_another_engine_made() {
+    let (_dir, first, second) = two_engines();
+    let provisioned = |db: &Database| {
+        db.create_table(
+            serde_json::from_value(json!({
+                "TableName": "Paid",
+                "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}],
+                "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
+                "ProvisionedThroughput": {"ReadCapacityUnits": 1, "WriteCapacityUnits": 1}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    };
+    let throughput = |db: &Database, units: u32| {
+        db.update_table(
+            serde_json::from_value(json!({
+                "TableName": "Paid",
+                "ProvisionedThroughput": {"ReadCapacityUnits": units, "WriteCapacityUnits": units}
+            }))
+            .unwrap(),
+        )
+        .map(|_| ())
+        .map_err(refusal)
+    };
+    provisioned(&first);
+    wait_until_active(&first, "Paid");
+    throughput(&first, 3).unwrap();
+    delete_table(&second, "Paid").unwrap();
+    provisioned(&second);
+    read_afresh(&first, "Paid");
+
+    throughput(&first, 5).unwrap();
 }
 
 #[cfg(feature = "http-server")]

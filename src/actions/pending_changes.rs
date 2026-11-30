@@ -64,6 +64,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use super::TableDescription;
+use crate::storage::TableMetadata;
+use crate::types::GlobalSecondaryIndex;
 
 /// How many describes of its table an index added through `UpdateTable` stays
 /// pending for. Two, because DynamoDB shows the index `CREATING` to a describe
@@ -121,9 +123,60 @@ struct Left {
 #[derive(Default)]
 struct OnTable {
     subjects: HashMap<Subject, Left>,
+    /// The id of the table the changes were made to. Another engine on the
+    /// same file can delete the table and make a new one of the same name,
+    /// which has an id of its own, and nothing pending here applies to it.
+    table_id: Option<String>,
+    /// For each index being built, its key schema and projection as they
+    /// were when it was armed. Another engine can drop the index and add one
+    /// of the same name, and an index that differs from these is not the one
+    /// being built. An index given back exactly the same key schema and
+    /// projection can't be told apart.
+    index_shapes: HashMap<String, Option<String>>,
     /// The last request counted against the table, so a request that names
     /// it more than once counts once.
     last_request: u64,
+}
+
+/// The key schema and projection of one global secondary index, as stored,
+/// or `None` when the table doesn't define it.
+fn index_shape(gsis: &[GlobalSecondaryIndex], index_name: &str) -> Option<String> {
+    gsis.iter()
+        .find(|gsi| gsi.index_name == index_name)
+        .and_then(|gsi| serde_json::to_string(&(&gsi.key_schema, &gsi.projection)).ok())
+}
+
+fn defined_indexes(meta: &TableMetadata) -> Vec<GlobalSecondaryIndex> {
+    meta.gsi_definitions
+        .as_deref()
+        .and_then(|json| serde_json::from_str(json).ok())
+        .unwrap_or_default()
+}
+
+/// Bring what is held in step with a table that has just been looked up.
+///
+/// The table is there, so a deleted table of its name is no longer held.
+/// Entries armed for another table of the name, or for another index of an
+/// index's name, are made by this engine for something that has gone, and
+/// are dropped.
+fn settle_for(held: &mut Held, meta: &TableMetadata) {
+    held.deleted.remove(&meta.table_name);
+    let Some(table) = held.entries.get_mut(&meta.table_name) else {
+        return;
+    };
+    if table.table_id != meta.table_id {
+        held.entries.remove(&meta.table_name);
+        return;
+    }
+    if table.index_shapes.is_empty() {
+        return;
+    }
+    let gsis = defined_indexes(meta);
+    let shapes = &table.index_shapes;
+    table.subjects.retain(|subject, _| match subject {
+        Subject::Index(name) => shapes.get(name).cloned().flatten() == index_shape(&gsis, name),
+        _ => true,
+    });
 }
 
 /// Table name to what is pending on it.
@@ -209,7 +262,13 @@ impl PendingChanges {
     fn change_held<T>(&self, change: impl FnOnce(&mut Held) -> T) -> T {
         let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
         let result = change(&mut held);
-        held.entries.retain(|_, table| !table.subjects.is_empty());
+        held.entries.retain(|_, table| {
+            let subjects = &table.subjects;
+            table
+                .index_shapes
+                .retain(|name, _| subjects.contains_key(&Subject::Index(name.clone())));
+            !table.subjects.is_empty()
+        });
         self.armed.store(
             held.entries
                 .values()
@@ -226,8 +285,12 @@ impl PendingChanges {
         self.change_held(|held| change(&mut held.entries))
     }
 
+    /// Whether nothing held can affect an answer: nothing is armed, or strict
+    /// timing is off. A request that read the setting as on just before
+    /// another clone switched it off can still arm something after the switch
+    /// cleared everything, and with the setting off that is never read.
     fn nothing_armed(&self) -> bool {
-        self.armed.load(Ordering::Acquire) == 0
+        !self.strict_timing() || self.armed.load(Ordering::Acquire) == 0
     }
 
     fn forget_everything(&self) {
@@ -242,17 +305,26 @@ impl PendingChanges {
         self.requests.fetch_add(1, Ordering::Relaxed) + 1
     }
 
-    /// Hold a change to `subject` pending until `table_name` has been described
-    /// `describes` times, or has been asked about [`OTHER_REQUESTS`] times
-    /// by other requests. `request` is the one arming it, which does not
-    /// count against it. Arming a subject again restarts its counts. Does
-    /// nothing unless strict timing is on.
-    pub(crate) fn arm(&self, table_name: &str, subject: Subject, describes: u32, request: u64) {
-        if !self.strict_timing() {
-            return;
-        }
-        self.change(|entries| {
-            let table = entries.entry(table_name.to_string()).or_default();
+    /// Hold a change to `subject` pending until the table `meta` describes has
+    /// been described `describes` times, or has been asked about
+    /// [`OTHER_REQUESTS`] times by other requests. `request` is the one arming
+    /// it, which does not count against it. Arming a subject again restarts
+    /// its counts. A deleted table of the same name is let go. Does nothing
+    /// unless strict timing is on, which is asked under the lock, so nothing
+    /// is armed after a switch to off has cleared what was held.
+    pub(crate) fn arm(&self, meta: &TableMetadata, subject: Subject, describes: u32, request: u64) {
+        self.change_held(|held| {
+            if !self.strict_timing() {
+                return;
+            }
+            settle_for(held, meta);
+            let table = held.entries.entry(meta.table_name.clone()).or_default();
+            table.table_id = meta.table_id.clone();
+            if let Subject::Index(name) = &subject {
+                table
+                    .index_shapes
+                    .insert(name.clone(), index_shape(&defined_indexes(meta), name));
+            }
             if describes == 0 {
                 table.subjects.remove(&subject);
             } else {
@@ -301,12 +373,12 @@ impl PendingChanges {
     /// `DeleteTable` answered, until it has been described
     /// [`TABLE_DELETION_DESCRIBES`] times or deleted again
     /// [`OTHER_REQUESTS`] times, or until any other request about it. Does
-    /// nothing unless strict timing is on.
+    /// nothing unless strict timing is on, which is asked under the lock.
     pub(crate) fn hold_deleted(&self, table_name: &str, description: TableDescription) {
-        if !self.strict_timing() {
-            return;
-        }
         self.change_held(|held| {
+            if !self.strict_timing() {
+                return;
+            }
             held.deleted.insert(
                 table_name.to_string(),
                 Deleted {
@@ -315,16 +387,6 @@ impl PendingChanges {
                     deletes_left: OTHER_REQUESTS,
                 },
             );
-        });
-    }
-
-    /// Let a deleted table's name go, for a `CreateTable` that takes it again.
-    pub(crate) fn release_deleted(&self, table_name: &str) {
-        if self.nothing_armed() {
-            return;
-        }
-        self.change_held(|held| {
-            held.deleted.remove(table_name);
         });
     }
 
@@ -385,24 +447,32 @@ impl PendingChanges {
         })
     }
 
-    /// What is pending on a table, without counting anything against it.
-    pub(crate) fn on_table(&self, table_name: &str) -> PendingOn {
+    /// What is pending on the table `meta` describes, without counting
+    /// anything against it.
+    pub(crate) fn on_table(&self, meta: &TableMetadata) -> PendingOn {
         if self.nothing_armed() {
             return PendingOn::default();
         }
-        self.change(|entries| entries.get(table_name).map(|t| PendingOn::of(&t.subjects)))
-            .unwrap_or_default()
+        self.change_held(|held| {
+            settle_for(held, meta);
+            held.entries
+                .get(&meta.table_name)
+                .map(|t| PendingOn::of(&t.subjects))
+        })
+        .unwrap_or_default()
     }
 
-    /// Count one describe of a table against everything pending on it, and
-    /// return what is still pending afterwards. A change this describe was the
-    /// last for is not in the answer: the describe reports it finished.
-    pub(crate) fn count_describe(&self, table_name: &str) -> PendingOn {
+    /// Count one describe of the table `meta` describes against everything
+    /// pending on it, and return what is still pending afterwards. A change
+    /// this describe was the last for is not in the answer: the describe
+    /// reports it finished.
+    pub(crate) fn count_describe(&self, meta: &TableMetadata) -> PendingOn {
         if self.nothing_armed() {
             return PendingOn::default();
         }
-        self.change(|entries| {
-            let table = entries.get_mut(table_name)?;
+        self.change_held(|held| {
+            settle_for(held, meta);
+            let table = held.entries.get_mut(&meta.table_name)?;
             table.subjects.retain(|_, left| {
                 left.describes -= 1;
                 left.describes > 0
@@ -416,16 +486,26 @@ impl PendingChanges {
     /// `DescribeTable` and, for a deleted table, not a `DeleteTable`, and
     /// return what is still pending afterwards.
     ///
-    /// A deleted table's name is let go: the request finds no table, and
-    /// after that nothing reports one. A request already counted against
-    /// this table is not counted again, so one that names the table for each
-    /// of its items counts once. Request `0` stands for one outside any scope
-    /// and is always counted.
-    pub(crate) fn count_request(&self, table_name: &str, request: u64, kind: Request) -> PendingOn {
+    /// `found` is the table the request looked up, when it found one. A
+    /// deleted table's name is let go either way: the request finds another
+    /// table or none, and after that nothing reports the deleted one. A
+    /// request already counted against this table is not counted again, so
+    /// one that names the table for each of its items counts once. Request
+    /// `0` stands for one outside any scope and is always counted.
+    pub(crate) fn count_request(
+        &self,
+        table_name: &str,
+        found: Option<&TableMetadata>,
+        request: u64,
+        kind: Request,
+    ) -> PendingOn {
         if self.nothing_armed() {
             return PendingOn::default();
         }
         self.change_held(|held| {
+            if let Some(meta) = found {
+                settle_for(held, meta);
+            }
             held.deleted.remove(table_name);
             let table = held.entries.get_mut(table_name)?;
             let counted = request != 0 && table.last_request == request;
@@ -594,23 +674,18 @@ pub(crate) fn strict_timing() -> bool {
 }
 
 /// Hold the table `CreateTable` has just made as still being created until it
-/// has been described twice. Call it once the create has committed.
-pub(crate) fn arm_table_creation(table_name: &str) {
+/// has been described twice. Call it once the create has committed, with the
+/// table as it was then stored. A deleted table of the same name is let go.
+pub(crate) fn arm_table_creation(meta: &TableMetadata) {
     in_force_for_request(|registry, request| {
-        registry.release_deleted(table_name);
-        registry.arm(
-            table_name,
-            Subject::Creation,
-            TABLE_CREATION_DESCRIBES,
-            request,
-        );
+        registry.arm(meta, Subject::Creation, TABLE_CREATION_DESCRIBES, request);
     });
 }
 
 /// Whether the table is still being created: `CreateTable` has answered and
 /// the table has not yet been described as `ACTIVE`.
-pub(crate) fn table_is_creating(table_name: &str) -> bool {
-    on_table(table_name).creating()
+pub(crate) fn table_is_creating(meta: &TableMetadata) -> bool {
+    on_table(meta).creating()
 }
 
 /// Hold the name of the table `DeleteTable` has just dropped, with the answer
@@ -629,16 +704,16 @@ fn table_is_deleting(table_name: &str) -> bool {
     in_force(|registry| registry.is_deleting(table_name)).unwrap_or(false)
 }
 
-/// Count this `DeleteTable` against a table that has been deleted, and return
-/// whether its name is still held, so the delete is refused as one of a table
-/// being deleted.
+/// Count this `DeleteTable`, which found no table, against a table that has
+/// been deleted, and return whether its name is still held, so the delete is
+/// refused as one of a table being deleted.
 pub(crate) fn count_delete_of_deleted(table_name: &str) -> bool {
     in_force(|registry| registry.count_delete_of_deleted(table_name)).unwrap_or(false)
 }
 
-/// What a describe of a deleted table reports, counting this describe against
-/// it: the table as `DeleteTable` answered it, or nothing once the name has
-/// been let go.
+/// What a describe that found no table reports of a deleted one, counting
+/// this describe against it: the table as `DeleteTable` answered it, or
+/// nothing once the name has been let go.
 pub(crate) fn count_describe_of_deleted(table_name: &str) -> Option<TableDescription> {
     in_force(|registry| registry.count_describe_of_deleted(table_name)).flatten()
 }
@@ -650,12 +725,13 @@ pub(crate) fn tables_listed() {
 }
 
 /// Hold the index just built by `UpdateTable` as still being created until its
-/// table has been described twice or asked about eight times. Call it once the build has committed, so a failed
+/// table has been described twice or asked about eight times. Call it once
+/// the build has committed, with the table as it was then stored, so a failed
 /// update leaves nothing claiming to be creating.
-pub(crate) fn arm_index_build(table_name: &str, index_name: &str) {
+pub(crate) fn arm_index_build(meta: &TableMetadata, index_name: &str) {
     in_force_for_request(|registry, request| {
         registry.arm(
-            table_name,
+            meta,
             Subject::Index(index_name.to_string()),
             INDEX_BUILD_DESCRIBES,
             request,
@@ -666,14 +742,9 @@ pub(crate) fn arm_index_build(table_name: &str, index_name: &str) {
 /// Hold a table whose provisioned throughput `UpdateTable` just changed as
 /// still applying the change until it is next described, or asked about eight
 /// times.
-pub(crate) fn arm_throughput_change(table_name: &str) {
+pub(crate) fn arm_throughput_change(meta: &TableMetadata) {
     in_force_for_request(|registry, request| {
-        registry.arm(
-            table_name,
-            Subject::Table,
-            THROUGHPUT_CHANGE_DESCRIBES,
-            request,
-        );
+        registry.arm(meta, Subject::Table, THROUGHPUT_CHANGE_DESCRIBES, request);
     });
 }
 
@@ -689,42 +760,45 @@ pub(crate) fn forget_table(table_name: &str) {
     in_force(|registry| registry.forget_table(table_name));
 }
 
-/// What is pending on a table, for a request that reports or enforces it
-/// without being a describe. Count the request first, with
+/// What is pending on the table `meta` describes, for a request that reports
+/// or enforces it without being a describe. Count the request first, with
 /// [`request_about`].
-pub(crate) fn on_table(table_name: &str) -> PendingOn {
-    in_force(|registry| registry.on_table(table_name)).unwrap_or_default()
+pub(crate) fn on_table(meta: &TableMetadata) -> PendingOn {
+    in_force(|registry| registry.on_table(meta)).unwrap_or_default()
 }
 
-/// What is still pending on a table once this describe of it is counted.
-pub(crate) fn count_describe(table_name: &str) -> PendingOn {
-    in_force(|registry| registry.count_describe(table_name)).unwrap_or_default()
+/// What is still pending on the table `meta` describes once this describe of
+/// it is counted.
+pub(crate) fn count_describe(meta: &TableMetadata) -> PendingOn {
+    in_force(|registry| registry.count_describe(meta)).unwrap_or_default()
 }
 
 /// Count this request against what is pending on a table it names, and
 /// return what is still pending afterwards. Every route that looks a table up
-/// for an item operation, `UpdateTable` or `DeleteTable` calls it before the
-/// lookup, so a deleted table's name is let go before the request finds no
-/// table.
-pub(crate) fn request_about(table_name: &str) -> PendingOn {
-    counted(table_name, Request::Other)
+/// for an item operation, `UpdateTable` or `DeleteTable` calls it once the
+/// lookup is done, with what the lookup found. A deleted table's name is let
+/// go whether or not a table was found.
+pub(crate) fn request_about(table_name: &str, found: Option<&TableMetadata>) -> PendingOn {
+    counted(table_name, found, Request::Other)
 }
 
 /// Count a `DescribeStream` of a table's stream, and return what is still
 /// pending on the table afterwards.
-pub(crate) fn stream_described(table_name: &str) -> PendingOn {
-    counted(table_name, Request::StreamDescribe)
+pub(crate) fn stream_described(table_name: &str, found: Option<&TableMetadata>) -> PendingOn {
+    counted(table_name, found, Request::StreamDescribe)
 }
 
 /// Count a request that is served as it would be on an active table, which
 /// ends the table's creation if it is still being created.
 pub(crate) fn served(table_name: &str) {
-    counted(table_name, Request::Served);
+    counted(table_name, None, Request::Served);
 }
 
-fn counted(table_name: &str, kind: Request) -> PendingOn {
-    in_force_for_request(|registry, request| registry.count_request(table_name, request, kind))
-        .unwrap_or_default()
+fn counted(table_name: &str, found: Option<&TableMetadata>, kind: Request) -> PendingOn {
+    in_force_for_request(|registry, request| {
+        registry.count_request(table_name, found, request, kind)
+    })
+    .unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -733,6 +807,35 @@ mod tests {
 
     fn index(name: &str) -> Subject {
         Subject::Index(name.to_string())
+    }
+
+    /// A table of this name as stored, with an id made from the name and no
+    /// indexes.
+    fn meta(name: &str) -> TableMetadata {
+        TableMetadata {
+            table_name: name.to_string(),
+            key_schema: "[]".to_string(),
+            attribute_definitions: "[]".to_string(),
+            gsi_definitions: None,
+            lsi_definitions: None,
+            stream_enabled: false,
+            stream_view_type: None,
+            stream_label: None,
+            ttl_attribute: None,
+            ttl_enabled: false,
+            created_at: 0,
+            table_status: "ACTIVE".to_string(),
+            billing_mode: None,
+            provisioned_throughput: None,
+            sse_specification: None,
+            table_class: None,
+            deletion_protection_enabled: false,
+            on_demand_throughput: None,
+            table_id: Some(format!("{name}-id")),
+            vector_index_definitions: None,
+            physical_name: None,
+            index_tables: None,
+        }
     }
 
     /// A registry with strict timing on, which is what arms anything.
@@ -745,102 +848,102 @@ mod tests {
     #[test]
     fn an_entry_armed_for_one_describe_is_settled_by_the_first() {
         let registry = strict();
-        registry.arm("t", index("g"), 1, 0);
-        assert!(registry.on_table("t").index("g"));
+        registry.arm(&meta("t"), index("g"), 1, 0);
+        assert!(registry.on_table(&meta("t")).index("g"));
         // Reading it is not a describe, however often it is read.
-        assert!(registry.on_table("t").index("g"));
+        assert!(registry.on_table(&meta("t")).index("g"));
 
-        let described = registry.count_describe("t");
+        let described = registry.count_describe(&meta("t"));
         assert!(!described.index("g"), "the describe reports it finished");
         assert!(described.no_index());
-        assert!(!registry.on_table("t").index("g"));
+        assert!(!registry.on_table(&meta("t")).index("g"));
         assert!(registry.nothing_armed());
     }
 
     #[test]
     fn an_entry_armed_for_two_describes_outlasts_the_first() {
         let registry = strict();
-        registry.arm("t", Subject::Table, 2, 0);
+        registry.arm(&meta("t"), Subject::Table, 2, 0);
 
-        assert!(registry.count_describe("t").table());
-        assert!(registry.on_table("t").table());
-        assert!(!registry.count_describe("t").table());
-        assert!(!registry.on_table("t").table());
+        assert!(registry.count_describe(&meta("t")).table());
+        assert!(registry.on_table(&meta("t")).table());
+        assert!(!registry.count_describe(&meta("t")).table());
+        assert!(!registry.on_table(&meta("t")).table());
         assert!(registry.nothing_armed());
     }
 
     #[test]
     fn a_describe_counts_only_against_its_own_table() {
         let registry = strict();
-        registry.arm("t", index("g"), 1, 0);
-        registry.arm("other", index("g"), 1, 0);
+        registry.arm(&meta("t"), index("g"), 1, 0);
+        registry.arm(&meta("other"), index("g"), 1, 0);
 
-        registry.count_describe("other");
-        assert!(registry.on_table("t").index("g"));
-        assert!(!registry.on_table("other").index("g"));
+        registry.count_describe(&meta("other"));
+        assert!(registry.on_table(&meta("t")).index("g"));
+        assert!(!registry.on_table(&meta("other")).index("g"));
     }
 
     #[test]
     fn each_entry_on_a_table_keeps_its_own_count() {
         let registry = strict();
-        registry.arm("t", index("one"), 1, 0);
-        registry.arm("t", Subject::Table, 2, 0);
+        registry.arm(&meta("t"), index("one"), 1, 0);
+        registry.arm(&meta("t"), Subject::Table, 2, 0);
 
-        let described = registry.count_describe("t");
+        let described = registry.count_describe(&meta("t"));
         assert!(!described.index("one"));
         assert!(described.table());
-        assert!(!registry.count_describe("t").table());
+        assert!(!registry.count_describe(&meta("t")).table());
     }
 
     #[test]
     fn arming_again_restarts_the_count() {
         let registry = strict();
-        registry.arm("t", index("g"), 2, 0);
-        registry.count_describe("t");
-        registry.arm("t", index("g"), 2, 0);
-        assert!(registry.count_describe("t").index("g"));
+        registry.arm(&meta("t"), index("g"), 2, 0);
+        registry.count_describe(&meta("t"));
+        registry.arm(&meta("t"), index("g"), 2, 0);
+        assert!(registry.count_describe(&meta("t")).index("g"));
     }
 
     #[test]
     fn forgetting_removes_what_was_pending() {
         let registry = strict();
-        registry.arm("t", index("one"), 1, 0);
-        registry.arm("t", index("two"), 1, 0);
-        registry.arm("other", index("one"), 1, 0);
+        registry.arm(&meta("t"), index("one"), 1, 0);
+        registry.arm(&meta("t"), index("two"), 1, 0);
+        registry.arm(&meta("other"), index("one"), 1, 0);
 
         registry.forget("t", &index("one"));
-        let pending = registry.on_table("t");
+        let pending = registry.on_table(&meta("t"));
         assert!(!pending.index("one"));
         assert!(pending.index("two"));
 
         registry.forget_table("t");
-        assert!(registry.on_table("t").no_index());
-        assert!(registry.on_table("other").index("one"));
+        assert!(registry.on_table(&meta("t")).no_index());
+        assert!(registry.on_table(&meta("other")).index("one"));
 
         registry.forget_all();
         assert!(registry.nothing_armed());
-        assert!(registry.on_table("other").no_index());
+        assert!(registry.on_table(&meta("other")).no_index());
     }
 
     #[test]
     fn nothing_is_armed_or_held_with_strict_timing_off() {
         let registry = Arc::new(PendingChanges::new());
         assert!(!registry.strict_timing());
-        registry.arm("t", index("g"), 2, 0);
-        registry.arm("t", Subject::Creation, 2, 0);
+        registry.arm(&meta("t"), index("g"), 2, 0);
+        registry.arm(&meta("t"), Subject::Creation, 2, 0);
         registry.hold_deleted("gone", TableDescription::default());
         assert!(registry.nothing_armed());
-        assert!(registry.on_table("t").no_index());
-        assert!(!registry.on_table("t").creating());
+        assert!(registry.on_table(&meta("t")).no_index());
+        assert!(!registry.on_table(&meta("t")).creating());
         assert!(!registry.is_deleting("gone"));
         scope(&registry, || {
             assert!(!strict_timing());
-            arm_table_creation("t");
-            arm_index_build("t", "g");
-            arm_throughput_change("t");
-            assert!(!table_is_creating("t"));
-            assert!(!on_table("t").index("g"));
-            assert!(!on_table("t").table());
+            arm_table_creation(&meta("t"));
+            arm_index_build(&meta("t"), "g");
+            arm_throughput_change(&meta("t"));
+            assert!(!table_is_creating(&meta("t")));
+            assert!(!on_table(&meta("t")).index("g"));
+            assert!(!on_table(&meta("t")).table());
         });
         assert!(registry.nothing_armed());
     }
@@ -848,16 +951,16 @@ mod tests {
     #[test]
     fn switching_strict_timing_off_settles_what_was_pending() {
         let registry = strict();
-        registry.arm("t", index("g"), 2, 0);
-        registry.arm("t", Subject::Creation, 2, 0);
+        registry.arm(&meta("t"), index("g"), 2, 0);
+        registry.arm(&meta("t"), Subject::Creation, 2, 0);
         registry.hold_deleted("gone", TableDescription::default());
-        assert!(registry.on_table("t").creating());
+        assert!(registry.on_table(&meta("t")).creating());
         assert!(registry.is_deleting("gone"));
 
         registry.set_strict_timing(false);
         assert!(registry.nothing_armed());
-        assert!(!registry.on_table("t").creating());
-        assert!(!registry.on_table("t").index("g"));
+        assert!(!registry.on_table(&meta("t")).creating());
+        assert!(!registry.on_table(&meta("t")).index("g"));
         assert!(!registry.is_deleting("gone"));
         assert!(registry.count_describe_of_deleted("gone").is_none());
     }
@@ -867,12 +970,15 @@ mod tests {
         let registry = Arc::new(strict());
         scope(&registry, || {
             assert!(strict_timing());
-            arm_table_creation("t");
-            assert!(table_is_creating("t"));
-            assert!(count_describe("t").creating(), "the first describe");
-            assert!(table_is_creating("t"));
-            assert!(!count_describe("t").creating(), "the second describe");
-            assert!(!table_is_creating("t"));
+            arm_table_creation(&meta("t"));
+            assert!(table_is_creating(&meta("t")));
+            assert!(count_describe(&meta("t")).creating(), "the first describe");
+            assert!(table_is_creating(&meta("t")));
+            assert!(
+                !count_describe(&meta("t")).creating(),
+                "the second describe"
+            );
+            assert!(!table_is_creating(&meta("t")));
         });
         assert!(registry.nothing_armed());
     }
@@ -880,30 +986,36 @@ mod tests {
     #[test]
     fn a_change_ends_at_its_last_other_request() {
         let registry = strict();
-        registry.arm("t", index("g"), 2, 0);
+        registry.arm(&meta("t"), index("g"), 2, 0);
         for n in 1..OTHER_REQUESTS {
             assert!(
-                registry.count_request("t", 0, Request::Other).index("g"),
+                registry
+                    .count_request("t", None, 0, Request::Other)
+                    .index("g"),
                 "request {n}"
             );
         }
-        assert!(!registry.count_request("t", 0, Request::Other).index("g"));
+        assert!(
+            !registry
+                .count_request("t", None, 0, Request::Other)
+                .index("g")
+        );
         assert!(registry.nothing_armed());
     }
 
     #[test]
     fn a_request_counts_once_against_a_table_and_not_against_what_it_armed() {
         let registry = Arc::new(strict());
-        registry.arm("t", Subject::Table, 1, 0);
-        registry.arm("other", Subject::Table, 1, 0);
+        registry.arm(&meta("t"), Subject::Table, 1, 0);
+        registry.arm(&meta("other"), Subject::Table, 1, 0);
         scope(&registry, || {
             for _ in 0..OTHER_REQUESTS {
-                request_about("t");
+                request_about("t", None);
             }
             // Counted once against each table it names.
-            request_about("other");
-            arm_index_build("t", "g");
-            request_about("t");
+            request_about("other", None);
+            arm_index_build(&meta("t"), "g");
+            request_about("t", None);
         });
         let left = |table: &str, subject: &Subject| {
             registry.change(|entries| entries[table].subjects[subject].requests)
@@ -913,7 +1025,7 @@ mod tests {
         assert_eq!(left("t", &index("g")), OTHER_REQUESTS);
 
         // The next request counts against both.
-        scope(&registry, || request_about("t"));
+        scope(&registry, || request_about("t", None));
         assert_eq!(left("t", &Subject::Table), OTHER_REQUESTS - 2);
         assert_eq!(left("t", &index("g")), OTHER_REQUESTS - 1);
     }
@@ -921,12 +1033,12 @@ mod tests {
     #[test]
     fn describing_the_stream_is_a_describe_only_for_a_new_table() {
         let registry = strict();
-        registry.arm("t", Subject::Creation, 2, 0);
-        registry.arm("t", index("g"), 2, 0);
-        let pending = registry.count_request("t", 0, Request::StreamDescribe);
+        registry.arm(&meta("t"), Subject::Creation, 2, 0);
+        registry.arm(&meta("t"), index("g"), 2, 0);
+        let pending = registry.count_request("t", None, 0, Request::StreamDescribe);
         assert!(pending.creating());
         assert!(pending.index("g"));
-        let pending = registry.count_request("t", 0, Request::StreamDescribe);
+        let pending = registry.count_request("t", None, 0, Request::StreamDescribe);
         assert!(!pending.creating(), "the second describe");
         assert!(pending.index("g"));
         registry.change(|entries| {
@@ -940,9 +1052,9 @@ mod tests {
     #[test]
     fn a_served_request_ends_a_creation_and_counts_against_the_rest() {
         let registry = strict();
-        registry.arm("t", Subject::Creation, 2, 0);
-        registry.arm("t", Subject::Table, 1, 0);
-        let pending = registry.count_request("t", 0, Request::Served);
+        registry.arm(&meta("t"), Subject::Creation, 2, 0);
+        registry.arm(&meta("t"), Subject::Table, 1, 0);
+        let pending = registry.count_request("t", None, 0, Request::Served);
         assert!(!pending.creating());
         assert!(pending.table());
     }
@@ -952,7 +1064,7 @@ mod tests {
         let registry = strict();
         for kind in [Request::Other, Request::StreamDescribe, Request::Served] {
             registry.hold_deleted("gone", TableDescription::default());
-            registry.count_request("gone", 0, kind);
+            registry.count_request("gone", None, 0, kind);
             assert!(!registry.is_deleting("gone"), "{kind:?}");
         }
 
@@ -1003,19 +1115,145 @@ mod tests {
         let registry = Arc::new(strict());
         scope(&registry, || {
             hold_deleted_table("t", &TableDescription::default());
-            arm_table_creation("t");
+            arm_table_creation(&meta("t"));
             assert!(!table_is_deleting("t"));
-            assert!(table_is_creating("t"));
+            assert!(table_is_creating(&meta("t")));
         });
         registry.forget_all();
         assert!(registry.nothing_armed());
     }
 
+    /// `meta("t")` with another id, as another engine on the same file would
+    /// make it after deleting the first.
+    fn remade(name: &str) -> TableMetadata {
+        TableMetadata {
+            table_id: Some(format!("{name}-remade")),
+            ..meta(name)
+        }
+    }
+
+    /// `meta(name)` defining one index, `g`, keyed on `attribute`.
+    fn with_index(name: &str, attribute: &str) -> TableMetadata {
+        TableMetadata {
+            gsi_definitions: Some(
+                serde_json::json!([{
+                    "IndexName": "g",
+                    "KeySchema": [{"AttributeName": attribute, "KeyType": "HASH"}],
+                    "Projection": {"ProjectionType": "ALL"}
+                }])
+                .to_string(),
+            ),
+            ..meta(name)
+        }
+    }
+
+    #[test]
+    fn nothing_armed_for_one_table_applies_to_another_of_the_same_name() {
+        for read in [
+            |r: &PendingChanges, m: &TableMetadata| r.on_table(m),
+            |r: &PendingChanges, m: &TableMetadata| r.count_describe(m),
+            |r: &PendingChanges, m: &TableMetadata| {
+                r.count_request(&m.table_name, Some(m), 0, Request::Other)
+            },
+        ] {
+            let registry = strict();
+            registry.arm(&meta("t"), Subject::Creation, 2, 0);
+            registry.arm(&meta("t"), Subject::Table, 1, 0);
+            registry.arm(&meta("t"), index("g"), 2, 0);
+            let pending = read(&registry, &remade("t"));
+            assert!(!pending.creating());
+            assert!(!pending.table());
+            assert!(pending.no_index());
+            assert!(registry.nothing_armed(), "the entries are dropped");
+        }
+    }
+
+    #[test]
+    fn an_index_build_does_not_apply_to_another_index_of_the_same_name() {
+        let registry = strict();
+        registry.arm(&with_index("t", "gk"), index("g"), 2, 0);
+        assert!(registry.on_table(&with_index("t", "gk")).index("g"));
+        assert!(!registry.on_table(&with_index("t", "other")).index("g"));
+        assert!(registry.nothing_armed());
+    }
+
+    #[test]
+    fn a_table_found_under_a_deleted_name_lets_the_name_go() {
+        let registry = strict();
+        for read in [
+            |r: &PendingChanges, m: &TableMetadata| {
+                r.on_table(m);
+            },
+            |r: &PendingChanges, m: &TableMetadata| {
+                r.count_describe(m);
+            },
+            |r: &PendingChanges, m: &TableMetadata| {
+                r.arm(m, Subject::Table, 1, 0);
+                r.forget_table(&m.table_name);
+            },
+        ] {
+            registry.hold_deleted("t", TableDescription::default());
+            read(&registry, &remade("t"));
+            assert!(!registry.is_deleting("t"));
+        }
+    }
+
+    #[test]
+    fn with_strict_timing_off_nothing_held_is_read() {
+        let registry = strict();
+        registry.arm(&meta("t"), Subject::Creation, 2, 0);
+        registry.arm(&meta("t"), index("g"), 2, 0);
+        registry.hold_deleted("gone", TableDescription::default());
+        // Switched off without the clear that follows the switch, as a reader
+        // on another clone can find it.
+        registry.strict.store(false, Ordering::Release);
+
+        let pending = registry.on_table(&meta("t"));
+        assert!(!pending.creating() && pending.no_index());
+        assert!(registry.count_describe(&meta("t")).no_index());
+        assert!(
+            !registry
+                .count_request("t", None, 0, Request::Other)
+                .creating()
+        );
+        assert!(!registry.count_delete_of_deleted("gone"));
+        assert!(registry.count_describe_of_deleted("gone").is_none());
+    }
+
+    // A request on one clone reads the setting as on, and before it can arm,
+    // another clone switches it off and clears what was held. The arm must
+    // not land after the clear.
+    #[test]
+    fn an_arm_that_waits_out_a_switch_to_off_arms_nothing() {
+        let registry = Arc::new(strict());
+        let held = registry.held.lock().unwrap();
+        let arming = {
+            let registry = Arc::clone(&registry);
+            std::thread::spawn(move || registry.arm(&meta("t"), Subject::Creation, 2, 0))
+        };
+        let holding = {
+            let registry = Arc::clone(&registry);
+            std::thread::spawn(move || registry.hold_deleted("gone", TableDescription::default()))
+        };
+        // Long enough for both to be waiting on the lock.
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        registry.strict.store(false, Ordering::Release);
+        drop(held);
+        arming.join().unwrap();
+        holding.join().unwrap();
+
+        // Switched back on, anything that landed would be read again.
+        registry.strict.store(true, Ordering::Release);
+        assert!(!registry.on_table(&meta("t")).creating());
+        assert!(!registry.is_deleting("gone"));
+        assert!(registry.nothing_armed());
+    }
+
     #[test]
     fn nothing_is_pending_or_armed_outside_a_scope() {
-        arm_index_build("t", "g");
-        assert!(!on_table("t").index("g"));
-        assert!(!count_describe("t").index("g"));
+        arm_index_build(&meta("t"), "g");
+        assert!(!on_table(&meta("t")).index("g"));
+        assert!(!count_describe(&meta("t")).index("g"));
     }
 
     #[test]
@@ -1023,20 +1261,26 @@ mod tests {
         let outer = Arc::new(strict());
         let inner = Arc::new(strict());
         scope(&outer, || {
-            arm_index_build("t", "g");
+            arm_index_build(&meta("t"), "g");
             scope(&inner, || {
-                assert!(!on_table("t").index("g"), "another engine's registry");
-                arm_index_build("t", "h");
+                assert!(
+                    !on_table(&meta("t")).index("g"),
+                    "another engine's registry"
+                );
+                arm_index_build(&meta("t"), "h");
             });
-            let pending = on_table("t");
+            let pending = on_table(&meta("t"));
             assert!(pending.index("g"));
             assert!(!pending.index("h"));
 
             forget_index("t", "g");
-            assert!(!on_table("t").index("g"));
+            assert!(!on_table(&meta("t")).index("g"));
         });
-        assert!(!on_table("t").index("h"), "nothing in force afterwards");
-        assert!(inner.on_table("t").index("h"));
+        assert!(
+            !on_table(&meta("t")).index("h"),
+            "nothing in force afterwards"
+        );
+        assert!(inner.on_table(&meta("t")).index("h"));
 
         scope(&inner, || forget_table("t"));
         assert!(inner.nothing_armed());
@@ -1045,12 +1289,12 @@ mod tests {
     #[test]
     fn a_scope_ends_when_its_request_panics() {
         let registry = Arc::new(strict());
-        registry.arm("t", index("g"), 1, 0);
+        registry.arm(&meta("t"), index("g"), 1, 0);
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             scope(&registry, || panic!("a request that panics"))
         }));
         assert!(result.is_err());
-        assert!(!on_table("t").index("g"));
+        assert!(!on_table(&meta("t")).index("g"));
     }
 
     #[test]
@@ -1074,23 +1318,23 @@ mod tests {
         }
 
         let registry = Arc::new(strict());
-        registry.arm("t", index("g"), 1, 0);
+        registry.arm(&meta("t"), index("g"), 1, 0);
         let mut scoped = pin!(scope_async(Some(Arc::clone(&registry)), async {
-            let before = on_table("t").index("g");
+            let before = on_table(&meta("t")).index("g");
             YieldOnce(false).await;
-            before && on_table("t").index("g")
+            before && on_table(&meta("t")).index("g")
         }));
         let mut unscoped = pin!(scope_async(None, async {
             YieldOnce(false).await;
-            on_table("t").index("g")
+            on_table(&meta("t")).index("g")
         }));
 
         let mut cx = Context::from_waker(Waker::noop());
         assert!(scoped.as_mut().poll(&mut cx).is_pending());
         assert!(unscoped.as_mut().poll(&mut cx).is_pending());
-        assert!(!on_table("t").index("g"), "nothing between polls");
+        assert!(!on_table(&meta("t")).index("g"), "nothing between polls");
         assert_eq!(unscoped.as_mut().poll(&mut cx), Poll::Ready(false));
         assert_eq!(scoped.as_mut().poll(&mut cx), Poll::Ready(true));
-        assert!(!on_table("t").index("g"));
+        assert!(!on_table(&meta("t")).index("g"));
     }
 }

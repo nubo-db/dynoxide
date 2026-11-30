@@ -81,6 +81,66 @@ The crate moves to `dynoxide-rs` 5.0.0: see Breaking (Rust API).
   for a Scan page cut by size. A Query of a local secondary index with
   `Select: ALL_ATTRIBUTES` also stops charging for the row behind the page.
   (#347)
+- **A condition or filter is checked for operands DynamoDB refuses before any
+  item is read.** Dynoxide used to run these requests. They are now a
+  `ValidationException`, in a `ConditionExpression` on PutItem, UpdateItem,
+  DeleteItem and each TransactWriteItems action, and in a `FilterExpression`
+  on Query and Scan:
+  - `<`, `<=`, `>`, `>=` or `BETWEEN` with a value that has no order (a
+    boolean, null, list, map or set): `Incorrect operand type for operator or
+    function; operator or function: <, operand type: BOOL`;
+  - a comparison, `begins_with`, `contains` or `attribute_type` whose operands
+    are the same attribute, such as `a = a`: `The first operand must be
+    distinct from the remaining operands for this operator or function;
+    operator: =, first operand: [a]`;
+  - `attribute_type` with a type name DynamoDB doesn't have, such as
+    `STRING`: `Invalid attribute type name found; type: STRING, valid types:
+    {S,SS,N,NS,B,BS,BOOL,NULL,L,M}`;
+  - on Query and Scan, `BETWEEN` bounds of two different types or with the
+    lower above the upper, which the write operations already refused.
+
+  Captured on DynamoDB in eu-west-2 on 2026-11-29, as is everything below
+  unless it says otherwise.
+- **Function names in a condition are matched as written.** `Size(a)` or
+  `BEGINS_WITH(a, :v)` used to be read as `size` and `begins_with`. They are
+  now refused with `Invalid function name; function: Size`, in a
+  `KeyConditionExpression` too. `UpdateExpression` still reads `LIST_APPEND`
+  in any case, where DynamoDB refuses it.
+- **An expression is held to 300 operators and an `IN` to 100 operands.** A
+  condition or filter with more used to run. It is now refused with `The
+  expression contains too many operators; operator count: 301` or `The IN
+  operator is provided with too many operands; number of operands: 101`. An
+  `IN` counts as one operator however many operands it has. PartiQL's limits
+  are unchanged. A SearchVectors `SearchConditionExpression` and an import
+  rule's `match` are read by the same parser, so both limits and the function
+  names above apply to them too, and an import rule's `match` gets the operand
+  checks. Nothing was captured for SearchVectors.
+- **A legacy `ScanFilter` or `QueryFilter` with `BETWEEN` bounds the wrong way
+  round is refused.** It used to match nothing. The message is `One or more
+  parameter values were invalid: The BETWEEN condition was provided a range
+  where the lower bound is greater than the upper bound`.
+- **A Query with an empty `AttributesToGet` is refused.** It used to return
+  each item with no attributes. The message is `1 validation error detected:
+  Value at 'AttributesToGet' failed to satisfy constraint: Member must have
+  length greater than or equal to 1`.
+- **A Query whose key condition gives a table key an empty string is
+  refused.** `pk = :v` with `:v` an empty string used to return no items. It
+  is now `One or more parameter values are not valid. The AttributeValue for a
+  key attribute cannot contain an empty string value. Key: pk`, for the sort
+  key too. A Query of an index is left as it was.
+- **A key of `ExpressionAttributeNames` or `ExpressionAttributeValues` must
+  be its `#` or `:` followed by letters, digits or underscores, in at most 255
+  bytes.** A 256-byte key used to be accepted, and `#` alone or `#a-b`
+  surfaced as an error about the expression. The map is now checked first,
+  whatever the expression says: `ExpressionAttributeNames contains
+  invalid key: Syntax error; key: "#a-b"`, or `... The expression attribute
+  map contains a key that is too long; size of key: 256`.
+- **A parallel Scan refuses an `ExclusiveStartKey` from another segment.**
+  Dynoxide used to return the rest of the named segment from the key's place.
+  It now answers `The provided starting key is invalid: Invalid
+  ExclusiveStartKey. Please use ExclusiveStartKey with correct Segment.
+  TotalSegments: 2 Segment: 1`. This holds for the keys Dynoxide hands out on
+  a table Scan. An index Scan is left as it was.
 
 - **An Update in TransactWriteItems can no longer write to a key attribute.**
   `SET pk = :v` in a transacted Update was accepted, and the item stayed under
@@ -579,6 +639,40 @@ The next crate release is `dynoxide-rs` 5.0.0.
   and listed no streams. Any other name outside the table-name rules, such as
   `ab`, gets the same answer, which follows the rules AWS's API reference
   gives for this member and wasn't captured.
+
+- **A `ScanFilter`, `QueryFilter` or `Expected` condition of any size runs.**
+  Dynoxide writes an expression for a legacy condition, and measured it
+  against the 4,096 bytes a caller's expression may have, so a long `IN`
+  list was refused with `Expression size has exceeded the maximum allowed
+  size`. DynamoDB runs a `ScanFilter` `IN` with 27,500 values, and so does
+  Dynoxide now. A filter naming thousands of attributes runs too.
+- **Legacy `NOT_CONTAINS` no longer matches an item that lacks the
+  attribute.** A `ScanFilter` or `QueryFilter` with `NOT_CONTAINS` returned
+  items without the attribute. It now returns only items that have it and
+  don't contain the value. `Expected` is unchanged.
+- **A refused key condition is worded as DynamoDB words it.** `sk <> :v`, an
+  `OR`, `contains` or `attribute_type` in a `KeyConditionExpression` is
+  `Invalid KeyConditionExpression: Invalid operator used in
+  KeyConditionExpression`, and `size(pk) = :n` is `Invalid
+  KeyConditionExpression: KeyConditionExpressions cannot contain nested
+  operations`. A reserved word gets the `Invalid KeyConditionExpression: `
+  prefix it lacked. A range comparison on a partition key with a value of the
+  wrong type is `Condition parameter type does not match schema type` ahead of
+  `Query key condition not supported`. A legacy `KeyConditions` entry with
+  `NE`, `CONTAINS` or `NULL` is `One or more parameter values were invalid:
+  Attempted conditional constraint is not an indexable operation`. Dynoxide
+  used to give each of these a wording of its own.
+- **An operand in parentheses is read as an operand.** `(size(a)) = :n` was a
+  syntax error and now runs. `attribute_exists((` reports `Syntax error;
+  token: "<EOF>", near: "("`.
+- **A placeholder key without its `#` or `:` is reported inside the
+  `1 validation error detected: ` envelope on PutItem, UpdateItem and
+  DeleteItem.** It was sent bare, as GetItem still sends it.
+- **The size message for a Scan `FilterExpression` and a transaction's
+  `ConditionExpression` ends at `size;`.** Both used to end `expression size:
+  4097`, which us-east-1 sent on 2026-10-09. eu-west-2 left the figure out
+  then and again on 2026-11-29, as every other expression does, and Dynoxide
+  now follows it.
 - **An `EXISTS(SELECT ...)` statement works in ExecuteTransaction.** Every one
   was refused with `EXISTS can only be used in ExecuteTransaction write
   requests.` A statement such as `EXISTS(SELECT * FROM "t" WHERE pk = ? AND sk

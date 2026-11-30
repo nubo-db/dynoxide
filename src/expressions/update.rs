@@ -214,30 +214,47 @@ fn set_value_charge(
 ) -> Result<usize, String> {
     const PLUS: usize = 34;
     const MINUS: usize = 37;
-    Ok(match value {
-        SetValue::Operand(operand) => operand_charge(operand, tracker)?,
-        SetValue::Plus(a, b) => PLUS + operand_charge(a, tracker)? + operand_charge(b, tracker)?,
-        SetValue::Minus(a, b) => MINUS + operand_charge(a, tracker)? + operand_charge(b, tracker)?,
-    })
-}
-
-fn operand_charge(
-    operand: &SetOperand,
-    tracker: &TrackedExpressionAttributes,
-) -> Result<usize, String> {
     const IF_NOT_EXISTS: usize = 39;
     const LIST_APPEND: usize = 37;
-    Ok(match operand {
-        SetOperand::Path(path) => path_operand_charge(path, tracker)?,
-        SetOperand::ValueRef(name) => tracker.resolve_value(name)?.size(),
-        SetOperand::IfNotExists(path, fallback) => {
-            IF_NOT_EXISTS + path_operand_charge(path, tracker)? + operand_charge(fallback, tracker)?
+
+    // The value is read left to right through a list of what is still to
+    // come, so its charge costs the same stack however deeply it nests.
+    enum Part<'a> {
+        Value(&'a SetValue),
+        Operand(&'a SetOperand),
+    }
+    let mut charge = 0;
+    let mut pending = vec![Part::Value(value)];
+    while let Some(part) = pending.pop() {
+        match part {
+            Part::Value(SetValue::Operand(operand)) => pending.push(Part::Operand(operand)),
+            Part::Value(SetValue::Plus(a, b)) => {
+                charge += PLUS;
+                pending.push(Part::Operand(b));
+                pending.push(Part::Operand(a));
+            }
+            Part::Value(SetValue::Minus(a, b)) => {
+                charge += MINUS;
+                pending.push(Part::Operand(b));
+                pending.push(Part::Operand(a));
+            }
+            Part::Operand(SetOperand::Path(path)) => charge += path_operand_charge(path, tracker)?,
+            Part::Operand(SetOperand::ValueRef(name)) => {
+                charge += tracker.resolve_value(name)?.size()
+            }
+            Part::Operand(SetOperand::IfNotExists(path, fallback)) => {
+                charge += IF_NOT_EXISTS + path_operand_charge(path, tracker)?;
+                pending.push(Part::Operand(fallback));
+            }
+            Part::Operand(SetOperand::ListAppend(a, b)) => {
+                charge += LIST_APPEND;
+                pending.push(Part::Operand(b));
+                pending.push(Part::Operand(a));
+            }
+            Part::Operand(SetOperand::Group(inner)) => pending.push(Part::Value(inner)),
         }
-        SetOperand::ListAppend(a, b) => {
-            LIST_APPEND + operand_charge(a, tracker)? + operand_charge(b, tracker)?
-        }
-        SetOperand::Group(inner) => set_value_charge(inner, tracker)?,
-    })
+    }
+    Ok(charge)
 }
 
 /// Parse an UpdateExpression string.
@@ -316,6 +333,7 @@ fn parse_clauses(stream: &mut TokenStream) -> Result<UpdateExpr, Fault> {
     let mut add_actions = Vec::new();
     let mut delete_actions = Vec::new();
     let mut clauses: Vec<Clause> = Vec::new();
+    let mut too_deep = false;
 
     while let Some(token) = stream.peek() {
         let (clause, keyword) = match token {
@@ -335,12 +353,21 @@ fn parse_clauses(stream: &mut TokenStream) -> Result<UpdateExpr, Fault> {
         clauses.push(clause);
         stream.next();
         match clause {
-            Clause::Set => parse_set_clause(stream, &mut set_actions),
+            Clause::Set => parse_set_clause(stream, &mut set_actions, &mut too_deep),
             Clause::Remove => parse_remove_clause(stream, &mut remove_actions),
             Clause::Add => parse_add_clause(stream, &mut add_actions),
             Clause::Delete => parse_delete_clause(stream, &mut delete_actions),
         }
         .map_err(clause_fault)?;
+    }
+
+    // Reported once the whole expression has been read, so a syntax error
+    // anywhere in it comes first.
+    if too_deep {
+        return Err(Fault::Message(format!(
+            "Invalid UpdateExpression: The expression is nested too deeply; \
+             maximum depth: {MAX_SET_NESTING}"
+        )));
     }
 
     Ok(UpdateExpr {
@@ -974,69 +1001,99 @@ fn evaluate_set_value(
     item: &HashMap<String, AttributeValue>,
     tracker: &TrackedExpressionAttributes,
 ) -> Result<AttributeValue, String> {
-    match value {
-        SetValue::Operand(op) => evaluate_set_operand(op, item, tracker),
-        SetValue::Plus(left, right) => {
-            let lv = evaluate_set_operand(left, item, tracker)?;
-            let rv = evaluate_set_operand(right, item, tracker)?;
-            match (&lv, &rv) {
-                (AttributeValue::N(a), AttributeValue::N(b)) => {
-                    use bigdecimal::BigDecimal;
-                    use std::str::FromStr;
-                    let da = BigDecimal::from_str(a).map_err(|_| format!("Invalid number: {a}"))?;
-                    let db = BigDecimal::from_str(b).map_err(|_| format!("Invalid number: {b}"))?;
-                    sum_as_number(&(&da + &db)).ok_or_else(|| NUMBER_OVERFLOW.to_string())
-                }
-                _ => Err(OPERAND_TYPE.to_string()),
+    // The value is worked through as a list of steps and a list of results,
+    // in the order one call per level would take them: an operand before the
+    // one to its right, and both before the operator or function that joins
+    // them. Evaluating it costs the same stack however deeply it nests.
+    enum Step<'a> {
+        Value(&'a SetValue),
+        Operand(&'a SetOperand),
+        Add,
+        Subtract,
+        Append,
+    }
+    fn taken(results: &mut Vec<AttributeValue>) -> AttributeValue {
+        results
+            .pop()
+            .expect("every operand leaves its value before the step that joins it")
+    }
+
+    let mut steps = vec![Step::Value(value)];
+    let mut results: Vec<AttributeValue> = Vec::new();
+    while let Some(step) = steps.pop() {
+        match step {
+            Step::Value(SetValue::Operand(operand)) => steps.push(Step::Operand(operand)),
+            Step::Value(SetValue::Plus(left, right)) => {
+                steps.push(Step::Add);
+                steps.push(Step::Operand(right));
+                steps.push(Step::Operand(left));
             }
-        }
-        SetValue::Minus(left, right) => {
-            let lv = evaluate_set_operand(left, item, tracker)?;
-            let rv = evaluate_set_operand(right, item, tracker)?;
-            match (&lv, &rv) {
-                (AttributeValue::N(a), AttributeValue::N(b)) => {
-                    use bigdecimal::BigDecimal;
-                    use std::str::FromStr;
-                    let da = BigDecimal::from_str(a).map_err(|_| format!("Invalid number: {a}"))?;
-                    let db = BigDecimal::from_str(b).map_err(|_| format!("Invalid number: {b}"))?;
-                    sum_as_number(&(&da - &db)).ok_or_else(|| NUMBER_OVERFLOW.to_string())
+            Step::Value(SetValue::Minus(left, right)) => {
+                steps.push(Step::Subtract);
+                steps.push(Step::Operand(right));
+                steps.push(Step::Operand(left));
+            }
+            Step::Operand(SetOperand::Path(path)) => {
+                let resolved = resolve_path_elements(path, tracker)?;
+                results.push(
+                    resolve_path(item, &resolved).ok_or_else(|| MISSING_ATTRIBUTE.to_string())?,
+                );
+            }
+            Step::Operand(SetOperand::ValueRef(name)) => {
+                results.push(tracker.resolve_value(name)?.clone())
+            }
+            Step::Operand(SetOperand::IfNotExists(path, default)) => {
+                let resolved = resolve_path_elements(path, tracker)?;
+                match resolve_path(item, &resolved) {
+                    Some(existing) => results.push(existing),
+                    None => steps.push(Step::Operand(default)),
                 }
-                _ => Err(OPERAND_TYPE.to_string()),
+            }
+            Step::Operand(SetOperand::ListAppend(list1, list2)) => {
+                steps.push(Step::Append);
+                steps.push(Step::Operand(list2));
+                steps.push(Step::Operand(list1));
+            }
+            Step::Operand(SetOperand::Group(inner)) => steps.push(Step::Value(inner)),
+            Step::Add | Step::Subtract => {
+                let rv = taken(&mut results);
+                let lv = taken(&mut results);
+                results.push(set_arithmetic(&lv, &rv, matches!(step, Step::Add))?);
+            }
+            Step::Append => {
+                let v2 = taken(&mut results);
+                let v1 = taken(&mut results);
+                match (v1, v2) {
+                    (AttributeValue::L(mut a), AttributeValue::L(b)) => {
+                        a.extend(b);
+                        results.push(AttributeValue::L(a));
+                    }
+                    _ => return Err(OPERAND_TYPE.to_string()),
+                }
             }
         }
     }
+    Ok(taken(&mut results))
 }
 
-fn evaluate_set_operand(
-    operand: &SetOperand,
-    item: &HashMap<String, AttributeValue>,
-    tracker: &TrackedExpressionAttributes,
+/// `left + right`, or `left - right` when `add` is false: two numbers, or the
+/// operand type refusal, or the overflow refusal for a result DynamoDB can't
+/// hold.
+fn set_arithmetic(
+    left: &AttributeValue,
+    right: &AttributeValue,
+    add: bool,
 ) -> Result<AttributeValue, String> {
-    match operand {
-        SetOperand::Path(path) => {
-            let resolved = resolve_path_elements(path, tracker)?;
-            resolve_path(item, &resolved).ok_or_else(|| MISSING_ATTRIBUTE.to_string())
+    match (left, right) {
+        (AttributeValue::N(a), AttributeValue::N(b)) => {
+            use bigdecimal::BigDecimal;
+            use std::str::FromStr;
+            let da = BigDecimal::from_str(a).map_err(|_| format!("Invalid number: {a}"))?;
+            let db = BigDecimal::from_str(b).map_err(|_| format!("Invalid number: {b}"))?;
+            let result = if add { &da + &db } else { &da - &db };
+            sum_as_number(&result).ok_or_else(|| NUMBER_OVERFLOW.to_string())
         }
-        SetOperand::ValueRef(name) => Ok(tracker.resolve_value(name)?.clone()),
-        SetOperand::IfNotExists(path, default) => {
-            let resolved = resolve_path_elements(path, tracker)?;
-            match resolve_path(item, &resolved) {
-                Some(existing) => Ok(existing),
-                None => evaluate_set_operand(default, item, tracker),
-            }
-        }
-        SetOperand::ListAppend(list1, list2) => {
-            let v1 = evaluate_set_operand(list1, item, tracker)?;
-            let v2 = evaluate_set_operand(list2, item, tracker)?;
-            match (v1, v2) {
-                (AttributeValue::L(mut a), AttributeValue::L(b)) => {
-                    a.extend(b);
-                    Ok(AttributeValue::L(a))
-                }
-                _ => Err(OPERAND_TYPE.to_string()),
-            }
-        }
-        SetOperand::Group(inner) => evaluate_set_value(inner, item, tracker),
+        _ => Err(OPERAND_TYPE.to_string()),
     }
 }
 
@@ -1202,51 +1259,185 @@ fn apply_delete(
 // Parser
 // ---------------------------------------------------------------------------
 
-fn parse_set_clause(stream: &mut TokenStream, actions: &mut Vec<SetAction>) -> Result<(), String> {
-    actions.push(parse_set_action(stream)?);
+fn parse_set_clause(
+    stream: &mut TokenStream,
+    actions: &mut Vec<SetAction>,
+    too_deep: &mut bool,
+) -> Result<(), String> {
+    actions.push(parse_set_action(stream, too_deep)?);
     while matches!(stream.peek(), Some(Token::Comma)) {
         stream.next();
-        actions.push(parse_set_action(stream)?);
+        actions.push(parse_set_action(stream, too_deep)?);
     }
     Ok(())
 }
 
-fn parse_set_action(stream: &mut TokenStream) -> Result<SetAction, String> {
+fn parse_set_action(stream: &mut TokenStream, too_deep: &mut bool) -> Result<SetAction, String> {
     let path = parse_raw_path(stream)?;
     stream.expect(&Token::Eq)?;
-    let value = parse_set_value(stream)?;
+    let value = parse_set_value(stream, too_deep)?;
     Ok(SetAction { path, value })
 }
 
-fn parse_set_value(stream: &mut TokenStream) -> Result<SetValue, String> {
-    let left = parse_set_operand(stream)?;
+/// How deeply the right-hand side of a SET action may nest. Each `(`, and
+/// each `if_not_exists` or `list_append` written inside another, is one
+/// level.
+///
+/// The value is read without one call per level, but what is built from it is
+/// a tree that later steps walk and drop by calling themselves, so its depth
+/// has to be bounded by something other than the length of the text.
+///
+/// This limit is Dynoxide's own; it and its message were not captured from
+/// DynamoDB. DynamoDB documents a limit of 300 operators and functions in an
+/// expression, which this parser doesn't apply to an UpdateExpression, and
+/// 4,096 bytes hold about 240 nested calls, so nothing within DynamoDB's
+/// documented limits nests deeper than this unless it is parentheses holding
+/// nothing but more parentheses. A value past the limit used to run.
+const MAX_SET_NESTING: usize = 300;
 
-    // A sum in parentheses is a whole value: nothing more can be added to it
-    // or taken from it. `(a + :x) - :y` stops at the `-`, which the caller
-    // reports as the syntax error DynamoDB gives (captured eu-west-2,
-    // 2026-11-29).
-    if let SetOperand::Group(inner) = &left
-        && matches!(**inner, SetValue::Plus(..) | SetValue::Minus(..))
-    {
-        return Ok(SetValue::Operand(left));
-    }
+/// What the reader has open while it reads the next operand of a SET value.
+enum OpenSet {
+    /// A `(`, waiting for the value inside it and its `)`.
+    Group,
+    /// `if_not_exists(path,`, waiting for the operand it falls back to.
+    IfNotExists(Vec<PathElement>),
+    /// `list_append(`, waiting for its first operand.
+    ListAppendFirst,
+    /// `list_append(first,`, waiting for its second operand.
+    ListAppendSecond(SetOperand),
+    /// `left +`, waiting for the operand on its right.
+    Plus(SetOperand),
+    /// `left -`, waiting for the operand on its right.
+    Minus(SetOperand),
+}
 
-    match stream.peek() {
-        Some(Token::Plus) => {
-            stream.next();
-            let right = parse_set_operand(stream)?;
-            Ok(SetValue::Plus(left, right))
+/// What an operand starts with: something that nests another operand, or an
+/// operand complete in itself.
+enum SetOperandStart {
+    Nests(OpenSet),
+    Complete(SetOperand),
+}
+
+/// Read the right-hand side of a SET action: an operand, or two joined by `+`
+/// or `-`, where an operand may be a parenthesised value or a function call
+/// holding more operands.
+///
+/// What is open is kept in a list rather than in one call per level, so the
+/// stack this uses doesn't grow with how deeply the text nests. Tokens are
+/// taken in the order a recursive descent takes them, so a failure leaves the
+/// stream on the same token. Text nested past [`MAX_SET_NESTING`] is still
+/// read to its end, so that a syntax error anywhere in the expression is the
+/// error reported, but nothing is built from it and `too_deep` is set.
+fn parse_set_value(stream: &mut TokenStream, too_deep: &mut bool) -> Result<SetValue, String> {
+    let mut open: Vec<OpenSet> = Vec::new();
+    let mut nesting = 0usize;
+    // Past the limit every operand stands in for what was written, so the
+    // tree stays as shallow as the limit says.
+    let built = |operand: SetOperand, too_deep: &bool| {
+        if *too_deep {
+            SetOperand::Path(Vec::new())
+        } else {
+            operand
         }
-        Some(Token::Minus) => {
-            stream.next();
-            let right = parse_set_operand(stream)?;
-            Ok(SetValue::Minus(left, right))
+    };
+    loop {
+        let mut operand = loop {
+            match start_set_operand(stream)? {
+                SetOperandStart::Complete(operand) => break operand,
+                SetOperandStart::Nests(opened) => {
+                    nesting += 1;
+                    if nesting > MAX_SET_NESTING {
+                        *too_deep = true;
+                    }
+                    open.push(opened);
+                }
+            }
+        };
+        // Whether the operand is a sum in parentheses, which nothing more can
+        // be added to or taken from.
+        let mut grouped_sum = false;
+
+        // Close everything the operand completes, innermost first, until
+        // something asks for another operand.
+        loop {
+            // A complete value, when there is one: at the top it is the
+            // result, and inside a `(` it becomes an operand again.
+            let value = match open.pop() {
+                Some(OpenSet::IfNotExists(path)) => {
+                    stream.expect(&Token::RParen)?;
+                    nesting -= 1;
+                    operand = built(SetOperand::IfNotExists(path, Box::new(operand)), too_deep);
+                    grouped_sum = false;
+                    continue;
+                }
+                Some(OpenSet::ListAppendFirst) => {
+                    // Check for correct number of operands
+                    if !matches!(stream.peek(), Some(Token::Comma)) {
+                        return Err(
+                            "Invalid UpdateExpression: Incorrect number of operands for operator or function; \
+                             operator or function: list_append, number of operands: 1".to_string()
+                        );
+                    }
+                    stream.expect(&Token::Comma)?;
+                    open.push(OpenSet::ListAppendSecond(operand));
+                    break;
+                }
+                Some(OpenSet::ListAppendSecond(first)) => {
+                    stream.expect(&Token::RParen)?;
+                    nesting -= 1;
+                    operand = built(
+                        SetOperand::ListAppend(Box::new(first), Box::new(operand)),
+                        too_deep,
+                    );
+                    grouped_sum = false;
+                    continue;
+                }
+                Some(OpenSet::Plus(left)) => SetValue::Plus(left, operand),
+                Some(OpenSet::Minus(left)) => SetValue::Minus(left, operand),
+                enclosing @ (Some(OpenSet::Group) | None) => {
+                    // The operand is the left-hand side of a value.
+                    if enclosing.is_some() {
+                        open.push(OpenSet::Group);
+                    }
+                    match stream.peek() {
+                        // A sum in parentheses is a whole value: nothing more
+                        // can be added to it or taken from it. `(a + :x) - :y`
+                        // stops at the `-`, which the caller reports as the
+                        // syntax error DynamoDB gives (captured eu-west-2,
+                        // 2026-11-29).
+                        _ if grouped_sum => SetValue::Operand(operand),
+                        Some(Token::Plus) => {
+                            stream.next();
+                            open.push(OpenSet::Plus(operand));
+                            break;
+                        }
+                        Some(Token::Minus) => {
+                            stream.next();
+                            open.push(OpenSet::Minus(operand));
+                            break;
+                        }
+                        _ => SetValue::Operand(operand),
+                    }
+                }
+            };
+            match open.pop() {
+                None => return Ok(value),
+                Some(OpenSet::Group) => {
+                    stream.expect(&Token::RParen)?;
+                    nesting -= 1;
+                    grouped_sum = matches!(value, SetValue::Plus(..) | SetValue::Minus(..));
+                    operand = built(SetOperand::Group(Box::new(value)), too_deep);
+                }
+                // A sum is only ever opened at the top or directly inside a `(`.
+                Some(_) => unreachable!("a SET value is closed by its `(` or by nothing"),
+            }
         }
-        _ => Ok(SetValue::Operand(left)),
     }
 }
 
-fn parse_set_operand(stream: &mut TokenStream) -> Result<SetOperand, String> {
+/// Read the start of an operand, up to the point where it either is complete
+/// or needs another operand read first.
+fn start_set_operand(stream: &mut TokenStream) -> Result<SetOperandStart, String> {
     // Check for functions: if_not_exists, list_append
     if let Some(Token::Identifier(name)) = stream.peek() {
         let func_name = name.to_lowercase();
@@ -1286,9 +1477,7 @@ fn parse_set_operand(stream: &mut TokenStream) -> Result<SetOperand, String> {
                     );
                 }
                 stream.expect(&Token::Comma)?;
-                let default = parse_set_operand(stream)?;
-                stream.expect(&Token::RParen)?;
-                return Ok(SetOperand::IfNotExists(path, Box::new(default)));
+                return Ok(SetOperandStart::Nests(OpenSet::IfNotExists(path)));
             }
             // Only as written: `LIST_APPEND`, or any other case, is an unknown
             // function name (UpdateItem in eu-west-2). `if_not_exists` in
@@ -1296,19 +1485,7 @@ fn parse_set_operand(stream: &mut TokenStream) -> Result<SetOperand, String> {
             "list_append" if orig_name == "list_append" => {
                 stream.next();
                 stream.expect(&Token::LParen)?;
-                let list1 = parse_set_operand(stream)?;
-
-                // Check for correct number of operands
-                if !matches!(stream.peek(), Some(Token::Comma)) {
-                    return Err(
-                        "Invalid UpdateExpression: Incorrect number of operands for operator or function; \
-                         operator or function: list_append, number of operands: 1".to_string()
-                    );
-                }
-                stream.expect(&Token::Comma)?;
-                let list2 = parse_set_operand(stream)?;
-                stream.expect(&Token::RParen)?;
-                return Ok(SetOperand::ListAppend(Box::new(list1), Box::new(list2)));
+                return Ok(SetOperandStart::Nests(OpenSet::ListAppendFirst));
             }
             _ => {
                 // Check if this looks like a function call (identifier followed by '(')
@@ -1332,20 +1509,18 @@ fn parse_set_operand(stream: &mut TokenStream) -> Result<SetOperand, String> {
         // SET value (operand or arithmetic), evaluated on the same BigDecimal path.
         Some(Token::LParen) => {
             stream.next();
-            let inner = parse_set_value(stream)?;
-            stream.expect(&Token::RParen)?;
-            Ok(SetOperand::Group(Box::new(inner)))
+            Ok(SetOperandStart::Nests(OpenSet::Group))
         }
         Some(Token::ValueRef(_)) => {
             if let Some(Token::ValueRef(name)) = stream.next().cloned() {
-                Ok(SetOperand::ValueRef(name))
+                Ok(SetOperandStart::Complete(SetOperand::ValueRef(name)))
             } else {
                 unreachable!()
             }
         }
         Some(Token::Identifier(_)) | Some(Token::NameRef(_)) => {
             let path = parse_raw_path(stream)?;
-            Ok(SetOperand::Path(path))
+            Ok(SetOperandStart::Complete(SetOperand::Path(path)))
         }
         Some(t) => Err(format!("Expected operand in SET, got {t}")),
         None => Err("Expected operand in SET, got end of expression".to_string()),

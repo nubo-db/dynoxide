@@ -98,8 +98,33 @@ pub fn parse(expr: &str) -> Result<ConditionExpr, String> {
     let tokens = tokenize(expr).map_err(|e| tokenizer_syntax_error(expr, &e))?;
     check_redundant_parens(&tokens)?;
     let parsed = parse_tokens(expr, tokens)?;
-    check_limits(&parsed)?;
+    if let Err(over) = check_limits(&parsed) {
+        // Until this check has passed, nothing bounds how deep the tree is.
+        dismantle(parsed);
+        return Err(over);
+    }
     Ok(parsed)
+}
+
+/// Run `visit` on every comparison and function of a condition in the order
+/// they were written, stopping at the first error. The ANDs, ORs and NOTs
+/// between them are walked through a list, not by one call per level.
+fn try_each_term<'a>(
+    expr: &'a ConditionExpr,
+    mut visit: impl FnMut(&'a ConditionExpr) -> Result<(), String>,
+) -> Result<(), String> {
+    let mut pending = vec![expr];
+    while let Some(node) = pending.pop() {
+        match node {
+            ConditionExpr::And(left, right) | ConditionExpr::Or(left, right) => {
+                pending.push(right);
+                pending.push(left);
+            }
+            ConditionExpr::Not(inner) => pending.push(inner),
+            term => visit(term)?,
+        }
+    }
+    Ok(())
 }
 
 /// How many operators and functions one expression may hold. DynamoDB
@@ -136,7 +161,7 @@ fn check_limits(expr: &ConditionExpr) -> Result<(), String> {
             Operand::Path(_) | Operand::ValueRef(_) => Ok(()),
         }
     }
-    fn walk(expr: &ConditionExpr, operators: &mut usize) -> Result<(), String> {
+    fn term(expr: &ConditionExpr, operators: &mut usize) -> Result<(), String> {
         match expr {
             ConditionExpr::Comparison { left, right, .. } => {
                 operand(left, operators)?;
@@ -172,18 +197,36 @@ fn check_limits(expr: &ConditionExpr) -> Result<(), String> {
                 operand(a, operators)?;
                 operand(b, operators)
             }
-            ConditionExpr::And(left, right) | ConditionExpr::Or(left, right) => {
-                walk(left, operators)?;
-                count(operators)?;
-                walk(right, operators)
-            }
-            ConditionExpr::Not(inner) => {
-                count(operators)?;
-                walk(inner, operators)
-            }
+            // Counted by the caller, which walks them.
+            ConditionExpr::And(..) | ConditionExpr::Or(..) | ConditionExpr::Not(_) => Ok(()),
         }
     }
-    walk(expr, &mut 0)
+
+    // The expression is read left to right through a list of what is still
+    // to come, so an expression too deep to walk by recursion is refused like
+    // any other with too many operators.
+    enum Next<'a> {
+        Read(&'a ConditionExpr),
+        CountOperator,
+    }
+    let mut operators = 0;
+    let mut pending = vec![Next::Read(expr)];
+    while let Some(next) = pending.pop() {
+        match next {
+            Next::CountOperator => count(&mut operators)?,
+            Next::Read(ConditionExpr::And(left, right) | ConditionExpr::Or(left, right)) => {
+                pending.push(Next::Read(right));
+                pending.push(Next::CountOperator);
+                pending.push(Next::Read(left));
+            }
+            Next::Read(ConditionExpr::Not(inner)) => {
+                count(&mut operators)?;
+                pending.push(Next::Read(inner));
+            }
+            Next::Read(other) => term(other, &mut operators)?,
+        }
+    }
+    Ok(())
 }
 
 /// Parse a condition that is either the caller's own expression
@@ -222,8 +265,8 @@ pub(crate) fn parse_text(expr: &str, generated: bool) -> Result<ConditionExpr, S
 /// `contains` were captured on DynamoDB in eu-west-2, 2026-11-29; NOT, IN and
 /// the two existence functions are inferred from those.
 pub(crate) fn key_condition_fault(expr: &str) -> Option<String> {
-    fn operands(expr: &ConditionExpr) -> Vec<&Operand> {
-        match expr {
+    fn operands(term: &ConditionExpr) -> Vec<&Operand> {
+        match term {
             ConditionExpr::Comparison { left, right, .. } => vec![left, right],
             ConditionExpr::Between { operand, lo, hi } => vec![operand, lo, hi],
             ConditionExpr::In { operand, values } => {
@@ -231,20 +274,19 @@ pub(crate) fn key_condition_fault(expr: &str) -> Option<String> {
             }
             ConditionExpr::AttributeType(_, operand) => vec![operand],
             ConditionExpr::BeginsWith(a, b) | ConditionExpr::Contains(a, b) => vec![a, b],
-            ConditionExpr::AttributeExists(_) | ConditionExpr::AttributeNotExists(_) => vec![],
-            ConditionExpr::And(a, b) | ConditionExpr::Or(a, b) => {
-                let mut all = operands(a);
-                all.extend(operands(b));
-                all
-            }
-            ConditionExpr::Not(inner) => operands(inner),
+            ConditionExpr::AttributeExists(_)
+            | ConditionExpr::AttributeNotExists(_)
+            | ConditionExpr::And(..)
+            | ConditionExpr::Or(..)
+            | ConditionExpr::Not(_) => vec![],
         }
     }
-    fn has_other_operator(expr: &ConditionExpr) -> bool {
-        match expr {
+    fn is_other_operator(node: &ConditionExpr) -> bool {
+        match node {
             ConditionExpr::Comparison { op, .. } => *op == CompOp::Ne,
-            ConditionExpr::Between { .. } | ConditionExpr::BeginsWith(..) => false,
-            ConditionExpr::And(a, b) => has_other_operator(a) || has_other_operator(b),
+            ConditionExpr::Between { .. }
+            | ConditionExpr::BeginsWith(..)
+            | ConditionExpr::And(..) => false,
             ConditionExpr::Or(..)
             | ConditionExpr::Not(_)
             | ConditionExpr::In { .. }
@@ -266,12 +308,29 @@ pub(crate) fn key_condition_fault(expr: &str) -> Option<String> {
                 || e.starts_with("Attribute name is a reserved keyword;")
         }),
         Ok(parsed) => {
-            if operands(&parsed)
-                .iter()
-                .any(|operand| matches!(operand, Operand::Size(_)))
-            {
+            // No limit has been applied to this text, so the tree is walked
+            // through a list and taken apart the same way.
+            let mut nested_operation = false;
+            let mut other_operator = false;
+            let mut pending = vec![&parsed];
+            while let Some(node) = pending.pop() {
+                nested_operation |= operands(node)
+                    .iter()
+                    .any(|operand| matches!(operand, Operand::Size(_)));
+                other_operator |= is_other_operator(node);
+                match node {
+                    ConditionExpr::And(a, b) | ConditionExpr::Or(a, b) => {
+                        pending.push(a);
+                        pending.push(b);
+                    }
+                    ConditionExpr::Not(inner) => pending.push(inner),
+                    _ => {}
+                }
+            }
+            dismantle(parsed);
+            if nested_operation {
                 Some("KeyConditionExpressions cannot contain nested operations".to_string())
-            } else if has_other_operator(&parsed) {
+            } else if other_operator {
                 Some("Invalid operator used in KeyConditionExpression".to_string())
             } else {
                 None
@@ -289,7 +348,7 @@ fn parse_tokens(
     // and says "Expected ..."; that becomes DynamoDB's token and near window.
     // Other failures (reserved words, unknown functions) pass through as they
     // are.
-    let result = parse_or(&mut stream).map_err(|e| {
+    let result = parse_condition(&mut stream).map_err(|e| {
         if e.starts_with("Expected ") {
             stream.syntax_error(expr)
         } else {
@@ -297,6 +356,7 @@ fn parse_tokens(
         }
     })?;
     if !stream.at_end() {
+        dismantle(result);
         return Err(stream.syntax_error(expr));
     }
     Ok(result)
@@ -305,6 +365,36 @@ fn parse_tokens(
 /// Evaluate a condition expression against an item, using a `TrackedExpressionAttributes`
 /// to resolve and track which names/values are referenced.
 pub fn evaluate(
+    expr: &ConditionExpr,
+    item: &HashMap<String, AttributeValue>,
+    tracker: &TrackedExpressionAttributes,
+) -> Result<bool, String> {
+    // This function calls itself once per level of AND, OR and NOT, and an
+    // expression of 300 operators can be 300 levels deep, so it holds nothing
+    // but the level: the comparisons and functions are evaluated in
+    // `evaluate_term`, which is kept out of line so that its working space
+    // isn't paid for at every level.
+    match expr {
+        ConditionExpr::And(left, right) => {
+            if !evaluate(left, item, tracker)? {
+                return Ok(false); // short-circuit
+            }
+            evaluate(right, item, tracker)
+        }
+        ConditionExpr::Or(left, right) => {
+            if evaluate(left, item, tracker)? {
+                return Ok(true); // short-circuit
+            }
+            evaluate(right, item, tracker)
+        }
+        ConditionExpr::Not(inner) => Ok(!evaluate(inner, item, tracker)?),
+        term => evaluate_term(term, item, tracker),
+    }
+}
+
+/// Evaluate one comparison or function against an item.
+#[inline(never)]
+fn evaluate_term(
     expr: &ConditionExpr,
     item: &HashMap<String, AttributeValue>,
     tracker: &TrackedExpressionAttributes,
@@ -415,89 +505,156 @@ pub fn evaluate(
             }
         }
 
-        ConditionExpr::And(left, right) => {
-            if !evaluate(left, item, tracker)? {
-                return Ok(false); // short-circuit
-            }
-            evaluate(right, item, tracker)
-        }
-
-        ConditionExpr::Or(left, right) => {
-            if evaluate(left, item, tracker)? {
-                return Ok(true); // short-circuit
-            }
-            evaluate(right, item, tracker)
-        }
-
-        ConditionExpr::Not(inner) => {
-            let v = evaluate(inner, item, tracker)?;
-            Ok(!v)
+        ConditionExpr::And(..) | ConditionExpr::Or(..) | ConditionExpr::Not(_) => {
+            evaluate(expr, item, tracker)
         }
     }
 }
 
 // ---------------------------------------------------------------------------
-// Parser (recursive descent with precedence: OR < AND < NOT < comparison)
+// Parser (precedence: OR < AND < NOT < comparison)
 // ---------------------------------------------------------------------------
 
-fn parse_or(stream: &mut TokenStream) -> Result<ConditionExpr, String> {
-    let mut left = parse_and(stream)?;
-    while matches!(stream.peek(), Some(Token::Or)) {
-        stream.next();
-        let right = parse_and(stream)?;
-        left = ConditionExpr::Or(Box::new(left), Box::new(right));
-    }
-    Ok(left)
+/// What the reader has open while it reads the next term of a condition.
+enum Open {
+    /// A `(`, waiting for its `)`.
+    Paren,
+    /// A `NOT`, waiting for the term it negates.
+    Not,
+    /// `left AND`, waiting for its right-hand side.
+    And(ConditionExpr),
+    /// `left OR`, waiting for its right-hand side.
+    Or(ConditionExpr),
 }
 
-fn parse_and(stream: &mut TokenStream) -> Result<ConditionExpr, String> {
-    let mut left = parse_not(stream)?;
-    while matches!(stream.peek(), Some(Token::And)) {
-        stream.next();
-        let right = parse_not(stream)?;
-        left = ConditionExpr::And(Box::new(left), Box::new(right));
-    }
-    Ok(left)
-}
-
-fn parse_not(stream: &mut TokenStream) -> Result<ConditionExpr, String> {
-    if matches!(stream.peek(), Some(Token::Not)) {
-        stream.next();
-        let inner = parse_not(stream)?;
-        return Ok(ConditionExpr::Not(Box::new(inner)));
-    }
-    parse_primary(stream)
-}
-
-fn parse_primary(stream: &mut TokenStream) -> Result<ConditionExpr, String> {
-    // A parenthesis opens either a condition, `(a = :v)`, or an operand,
-    // `(size(a)) = :v`. It is an operand when one closes it and a comparison
-    // follows; anything else is read as a condition, errors included.
-    if matches!(stream.peek(), Some(Token::LParen)) {
-        let saved = stream.pos();
-        let starts_comparison = parse_operand(stream).is_ok()
-            && matches!(
-                stream.peek(),
-                Some(
-                    Token::Eq
-                        | Token::Ne
-                        | Token::Lt
-                        | Token::Le
-                        | Token::Gt
-                        | Token::Ge
-                        | Token::Between
-                        | Token::In
-                )
-            );
-        stream.set_pos(saved);
-        if !starts_comparison {
-            stream.next();
-            let expr = parse_or(stream)?;
-            stream.expect(&Token::RParen)?;
-            return Ok(expr);
+/// Read a whole condition: terms joined by AND and OR, each of them a
+/// comparison or a function, negated or parenthesised any number of times.
+///
+/// What is open is kept in a list rather than in one call per level, so the
+/// stack this uses doesn't grow with how deeply the text nests. Tokens are
+/// taken in the order a recursive descent takes them, so a failure leaves the
+/// stream on the same token.
+fn parse_condition(stream: &mut TokenStream) -> Result<ConditionExpr, String> {
+    let mut open: Vec<Open> = Vec::new();
+    let parsed = parse_condition_with(stream, &mut open);
+    // What was read before a failure can itself be deep; take it apart here.
+    for unfinished in open {
+        if let Open::And(left) | Open::Or(left) = unfinished {
+            dismantle(left);
         }
     }
+    parsed
+}
 
+fn parse_condition_with(
+    stream: &mut TokenStream,
+    open: &mut Vec<Open>,
+) -> Result<ConditionExpr, String> {
+    loop {
+        // A term starts with any number of NOTs and opening parentheses.
+        loop {
+            if matches!(stream.peek(), Some(Token::Not)) {
+                stream.next();
+                open.push(Open::Not);
+            } else if matches!(stream.peek(), Some(Token::LParen))
+                && !parenthesised_operand_starts_comparison(stream)
+            {
+                stream.next();
+                open.push(Open::Paren);
+            } else {
+                break;
+            }
+        }
+        let mut expr = parse_comparison_or_function(stream)?;
+
+        // Close everything the term completes, innermost first, until an AND
+        // or an OR asks for another term.
+        loop {
+            while matches!(open.last(), Some(Open::Not)) {
+                open.pop();
+                expr = ConditionExpr::Not(Box::new(expr));
+            }
+            if matches!(open.last(), Some(Open::And(_)))
+                && let Some(Open::And(left)) = open.pop()
+            {
+                expr = ConditionExpr::And(Box::new(left), Box::new(expr));
+            }
+            if matches!(stream.peek(), Some(Token::And)) {
+                stream.next();
+                open.push(Open::And(expr));
+                break;
+            }
+            if matches!(open.last(), Some(Open::Or(_)))
+                && let Some(Open::Or(left)) = open.pop()
+            {
+                expr = ConditionExpr::Or(Box::new(left), Box::new(expr));
+            }
+            if matches!(stream.peek(), Some(Token::Or)) {
+                stream.next();
+                open.push(Open::Or(expr));
+                break;
+            }
+            match open.last() {
+                None => return Ok(expr),
+                Some(Open::Paren) => {
+                    if let Err(e) = stream.expect(&Token::RParen) {
+                        dismantle(expr);
+                        return Err(e);
+                    }
+                    open.pop();
+                }
+                // A NOT, an AND or an OR on top was closed above.
+                Some(Open::Not | Open::And(_) | Open::Or(_)) => {
+                    unreachable!("an operator is closed before what encloses it")
+                }
+            }
+        }
+    }
+}
+
+/// Drop a condition without one call per level. Until the operator limit has
+/// been applied to it, a condition is as deep as its text made it, and the
+/// drop the compiler writes for a boxed tree calls itself once per level.
+pub(crate) fn dismantle(expr: ConditionExpr) {
+    let mut pending = vec![expr];
+    while let Some(node) = pending.pop() {
+        match node {
+            ConditionExpr::And(left, right) | ConditionExpr::Or(left, right) => {
+                pending.push(*left);
+                pending.push(*right);
+            }
+            ConditionExpr::Not(inner) => pending.push(*inner),
+            _ => {}
+        }
+    }
+}
+
+/// Whether the parenthesis the stream is on opens an operand, as in
+/// `(size(a)) = :v`, rather than a condition, as in `(a = :v)`. It is an
+/// operand when one closes it and a comparison follows; anything else is read
+/// as a condition, errors included. The stream is left where it was.
+fn parenthesised_operand_starts_comparison(stream: &mut TokenStream) -> bool {
+    let saved = stream.pos();
+    let starts_comparison = parse_operand(stream).is_ok()
+        && matches!(
+            stream.peek(),
+            Some(
+                Token::Eq
+                    | Token::Ne
+                    | Token::Lt
+                    | Token::Le
+                    | Token::Gt
+                    | Token::Ge
+                    | Token::Between
+                    | Token::In
+            )
+        );
+    stream.set_pos(saved);
+    starts_comparison
+}
+
+/// Read one comparison, BETWEEN, IN or function call.
+fn parse_comparison_or_function(stream: &mut TokenStream) -> Result<ConditionExpr, String> {
     // Check for function calls. A function's name is matched as written:
     // DynamoDB refuses `Size` and `ATTRIBUTE_EXISTS` as unknown functions
     // (captured on DynamoDB in eu-west-2, 2026-11-29).
@@ -678,25 +835,42 @@ fn expect_function_close(stream: &mut TokenStream) -> Result<(), String> {
 /// inside the second parenthesis: `token: "<EOF>", near: "("` (captured on
 /// DynamoDB in eu-west-2, 2026-11-29).
 fn parse_path_argument(stream: &mut TokenStream) -> Result<Vec<PathElement>, String> {
-    if matches!(stream.peek(), Some(Token::LParen)) {
+    let parens = skip_open_parens(stream);
+    let path = parse_raw_path(stream)?;
+    expect_close_parens(stream, parens)?;
+    Ok(path)
+}
+
+/// Step over a run of `(` and say how many there were. An operand's
+/// parentheses are counted here and closed by [`expect_close_parens`], so a
+/// long run of them costs no stack.
+fn skip_open_parens(stream: &mut TokenStream) -> usize {
+    let mut parens = 0;
+    while matches!(stream.peek(), Some(Token::LParen)) {
         stream.next();
-        let path = parse_path_argument(stream)?;
-        stream.expect(&Token::RParen)?;
-        return Ok(path);
+        parens += 1;
     }
-    parse_raw_path(stream)
+    parens
+}
+
+fn expect_close_parens(stream: &mut TokenStream, parens: usize) -> Result<(), String> {
+    for _ in 0..parens {
+        stream.expect(&Token::RParen)?;
+    }
+    Ok(())
 }
 
 /// Parse an operand: a path, a value ref, the size function, or any of them
 /// in parentheses, as in `(size(a)) = :n`.
 fn parse_operand(stream: &mut TokenStream) -> Result<Operand, String> {
-    if matches!(stream.peek(), Some(Token::LParen)) {
-        stream.next();
-        let operand = parse_operand(stream)?;
-        stream.expect(&Token::RParen)?;
-        return Ok(operand);
-    }
+    let parens = skip_open_parens(stream);
+    let operand = parse_bare_operand(stream)?;
+    expect_close_parens(stream, parens)?;
+    Ok(operand)
+}
 
+/// An operand with no parentheses around it.
+fn parse_bare_operand(stream: &mut TokenStream) -> Result<Operand, String> {
     // size() is the one function that stands as an operand. Its name is
     // matched as written, like every function's: `Size(a)` is not it.
     if let Some(Token::Identifier(name)) = stream.peek()
@@ -999,7 +1173,7 @@ pub fn track_references(
     expr: &ConditionExpr,
     tracker: &TrackedExpressionAttributes,
 ) -> Result<(), String> {
-    match expr {
+    try_each_term(expr, |term| match term {
         ConditionExpr::Comparison { left, op: _, right } => {
             track_operand_refs(left, tracker)?;
             track_operand_refs(right, tracker)
@@ -1027,12 +1201,8 @@ pub fn track_references(
             track_operand_refs(a, tracker)?;
             track_operand_refs(b, tracker)
         }
-        ConditionExpr::And(left, right) | ConditionExpr::Or(left, right) => {
-            track_references(left, tracker)?;
-            track_references(right, tracker)
-        }
-        ConditionExpr::Not(inner) => track_references(inner, tracker),
-    }
+        ConditionExpr::And(..) | ConditionExpr::Or(..) | ConditionExpr::Not(_) => Ok(()),
+    })
 }
 
 fn track_operand_refs(
@@ -1092,7 +1262,7 @@ pub fn validate_operand_semantics(
         Operand::ValueRef(name) => values.as_ref().and_then(|m| m.get(name.as_str())),
         Operand::Path(_) | Operand::Size(_) => None,
     };
-    match expr {
+    try_each_term(expr, |term| match term {
         ConditionExpr::Comparison { left, op, right } => {
             if same_path(left, right, names) {
                 return Err(not_distinct(op.symbol(), left, names));
@@ -1140,16 +1310,14 @@ pub fn validate_operand_semantics(
             }
             Ok(())
         }
-        ConditionExpr::And(a, b) | ConditionExpr::Or(a, b) => {
-            validate_operand_semantics(a, names, values)?;
-            validate_operand_semantics(b, names, values)
-        }
-        ConditionExpr::Not(inner) => validate_operand_semantics(inner, names, values),
         ConditionExpr::Between { .. }
         | ConditionExpr::In { .. }
         | ConditionExpr::AttributeExists(_)
-        | ConditionExpr::AttributeNotExists(_) => Ok(()),
-    }
+        | ConditionExpr::AttributeNotExists(_)
+        | ConditionExpr::And(..)
+        | ConditionExpr::Or(..)
+        | ConditionExpr::Not(_) => Ok(()),
+    })
 }
 
 /// Whether `<`, `<=`, `>`, `>=` and BETWEEN can take a value of this type.
@@ -1244,7 +1412,7 @@ pub fn validate_static(
     expr: &ConditionExpr,
     values: &Option<HashMap<String, AttributeValue>>,
 ) -> Result<(), String> {
-    match expr {
+    try_each_term(expr, |term| match term {
         ConditionExpr::Between { operand, lo, hi } => {
             let Some(vals) = values else {
                 return Ok(());
@@ -1281,13 +1449,8 @@ pub fn validate_static(
             }
             Ok(())
         }
-        ConditionExpr::And(left, right) | ConditionExpr::Or(left, right) => {
-            validate_static(left, values)?;
-            validate_static(right, values)
-        }
-        ConditionExpr::Not(inner) => validate_static(inner, values),
         _ => Ok(()),
-    }
+    })
 }
 
 /// Format an AttributeValue for error messages (e.g., "S:hello", "N:42").

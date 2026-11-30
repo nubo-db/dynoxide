@@ -141,6 +141,10 @@ The crate moves to `dynoxide-rs` 5.0.0: see Breaking (Rust API).
   ExclusiveStartKey. Please use ExclusiveStartKey with correct Segment.
   TotalSegments: 2 Segment: 1`. This holds for the keys Dynoxide hands out on
   a table Scan. An index Scan is left as it was.
+- **A SET value in an `UpdateExpression` may nest 300 levels deep.** Deeper
+  is refused with `Invalid UpdateExpression: The expression is nested too
+  deeply; maximum depth: 300`. The limit and its message are Dynoxide's own
+  and were not captured from DynamoDB.
 
 - **An Update in TransactWriteItems can no longer write to a key attribute.**
   `SET pk = :v` in a transacted Update was accepted, and the item stayed under

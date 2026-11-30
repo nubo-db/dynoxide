@@ -37,8 +37,9 @@ The crate moves to `dynoxide-rs` 5.0.0: see Breaking (Rust API).
   details from before another process deleted, recreated or changed it can
   get `ResourceNotFoundException`. That request changes nothing, and the next
   one sees the table as it now is. DeleteTable and UpdateTable read the
-  table's details again before they change anything, so they never act on an
-  out-of-date view of it.
+  table's details again under the write lock, and go ahead only if its id,
+  keys, attribute definitions, indexes and stored names are unchanged.
+  DeleteTable also checks deletion protection again there.
 
 - **Database files move to schema version 13 on their first writable open.**
   1.3.0 to 1.8.x refuse a file once this release has opened it, and leave it

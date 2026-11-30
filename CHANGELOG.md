@@ -547,6 +547,39 @@ The crate moves to `dynoxide-rs` 5.0.0: see Breaking (Rust API).
     passed with another region comes back with that region. ListStreams
     matches `ExclusiveStartStreamArn` on its table and stream label.
 
+- **A Query or Scan of a global secondary index refuses a projection naming
+  an attribute the index doesn't hold.** A `ProjectionExpression` or
+  `AttributesToGet` naming one used to return each item without it. It is now
+  refused with `One or more parameter values were invalid: Global secondary
+  index gsi1 does not project [dropped]`. The index keys and the table keys
+  are always held. Three things follow without a capture of their own:
+  `AttributesToGet` on a Scan, a path such as `dropped.a`, which counts as
+  `dropped`, and the order of the list when it names more than one attribute,
+  which is the order they were asked for.
+- **A Query of an index refuses a filter on an attribute the index doesn't
+  hold.** `FilterExpression: dropped = :d` used to match nothing. On a global
+  or a local secondary index it is now `One or more parameter values were
+  invalid: Secondary index gsi1 does not project one or more filter
+  attributes: [dropped]`. A Scan of the index still accepts the filter and
+  matches nothing, as DynamoDB's does. Two requests were not captured and are
+  answered as before: a legacy `QueryFilter` naming such an attribute, and a
+  filter on a Query that fetches its items from the table (next entry), which
+  reads the fetched item.
+- **A Query of a local secondary index reads an attribute the index doesn't
+  hold from the table.** A `ProjectionExpression` naming one used to return
+  each item without it and charge the index alone. Each item is now read from
+  the table, as `Select: ALL_ATTRIBUTES` already did, and the reads are
+  charged to the `Table` arm of `ConsumedCapacity`. Naming only what the index
+  holds still reads the index alone. `AttributesToGet` does the same without a
+  capture of its own. A Scan of a local secondary index is left as it was.
+- **Each item a local secondary index Query reads from the table is charged
+  rounded up to 4 KB on its own.** The items' bytes used to be added up and
+  rounded once. Items of 1,024, 5,120 and 9,216 bytes now cost the table
+  1 + 2 + 3 = 6 read units under `Select: ALL_ATTRIBUTES`, where they cost 4,
+  and 3 on a read that isn't strongly consistent. The index arm is unchanged:
+  its entries are still added up and rounded once. Captured in eu-west-2 and
+  us-west-2 on 2026-11-29.
+
 ### Changed
 
 #### Breaking (Rust API)

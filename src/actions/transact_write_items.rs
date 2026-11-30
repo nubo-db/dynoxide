@@ -419,17 +419,34 @@ pub(crate) fn check_request(request: &TransactWriteItemsRequest) -> Result<()> {
 
 mod wire;
 
-/// Every check DynamoDB makes of the actions from the request alone, one
-/// action at a time in request order: the first problem met is the one
-/// reported, so a later action's never beats an earlier action's, whatever
-/// kind either is (captured in eu-west-2 and us-east-1, 2026-10-09, and in
-/// eight more regions).
+/// The checks made of each action from the request alone, one action at a
+/// time in request order, the first problem met being the one reported.
+///
+/// What DynamoDB was seen to do is narrower than that. In 14 requests, a value
+/// nested too deep stood in one action and one of five other faults in
+/// another, or in the same one: an empty attribute name, a condition's syntax
+/// error, an unused expression value, a condition that is too long and an
+/// UpdateExpression that is too long. Across two actions the earlier action's
+/// fault was the one reported (captured in eu-west-2 and us-east-1,
+/// 2026-10-09, and in eight more regions). That any two of the faults checked
+/// here are reported in action order is taken from those rows and is not
+/// captured.
+///
+/// Three kinds of fault are outside this order. [`check_request`] has looked
+/// for them in every action already, so one in a later action is reported
+/// ahead of anything here in an earlier one: a value refused as the request is
+/// read (a malformed number, say), a table name outside its pattern, and a
+/// `ReturnValuesOnConditionCheckFailure` outside its values. And what needs
+/// the tables comes after every action has passed here: a later action's
+/// syntax error or unused value is reported ahead of an earlier action's
+/// missing table, and ahead of a duplicate target (captured in us-east-1 and
+/// eu-west-2, 2026-10-09).
 ///
 /// Within an action an empty attribute name comes first, then the checks of
 /// [`validate_action_request`], and a Delete, ConditionCheck or Update key
 /// nested too deep last: a condition's syntax error, its size and an unused
-/// value all beat the same action's key (same capture). Each is a top-level
-/// rejection, never a cancellation reason.
+/// value all beat the same action's key (among the 14 requests). Each is a
+/// top-level rejection, never a cancellation reason.
 ///
 /// A request whose values nest deeper than the JSON parser follows is checked
 /// here too, with a shallower stand-in for each of them (see
@@ -476,11 +493,17 @@ pub(crate) async fn execute_cached<S: StorageBackend>(
         }
     }
 
-    // Validate: aggregate item size must not exceed 4MB
+    // The actions may come to 4 MB between them and no more. AWS's API
+    // reference gives the limit ("The aggregate size of the items in the
+    // transaction cannot exceed 4 MB", read 30 November 2026); that it is
+    // 4,194,304 bytes exactly is inferred, not captured.
     let total_size: usize = items.iter().map(|i| get_action_table_and_size(i).1).sum();
     if total_size > 4 * 1024 * 1024 {
         // Run on DynamoDB in eu-west-2, 2026-11-29: eleven Puts of 399,372
-        // bytes give `Payload Size: 4393092`.
+        // bytes give `Payload Size: 4393092`, the sum of their items' sizes.
+        // What an Update, a Delete or a ConditionCheck adds to the figure
+        // (see `get_action_table_and_size`) extends that capture, which held
+        // Puts only.
         return Err(DynoxideError::ValidationException(format!(
             "Transaction payload size cannot exceed 4MB. Payload Size: {total_size}"
         )));

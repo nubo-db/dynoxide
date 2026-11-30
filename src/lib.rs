@@ -1110,8 +1110,11 @@ impl Database<RusqliteBackend> {
     ) -> Result<actions::transact_write_items::TransactWriteItemsResponse> {
         // Ahead of the cache, not only inside the work: a replayed token skips
         // the work entirely, so a request the cache would answer still has its
-        // members checked, and a refused member is reported ahead of a
-        // mismatch.
+        // members checked. Under a token already used, that puts a fault
+        // these request-level checks find ahead of a mismatch. A fault only
+        // the work finds, in an action's expression or key, comes after the
+        // cache, so there the mismatch is what is reported. Neither order is
+        // captured.
         actions::transact_write_items::check_request(&request)?;
         // Built only for a request that carries a token: nothing else is
         // matched against the cache, and building it copies every item.

@@ -141,24 +141,32 @@ The crate moves to `dynoxide-rs` 5.0.0: see Breaking (Rust API).
 - **A TransactGetItems projection returns only the attributes it names.** The
   key attributes were added to every projected item, so `ProjectionExpression:
   "a.b, x"` returned `pk` as well. It now returns `a.b` and `x` and nothing
-  else, as DynamoDB did in eu-west-2 on 29 November 2026. Name the key in the
-  projection to get it back. GetItem and BatchGetItem never added it and are
-  unchanged.
+  else, as DynamoDB did in eu-west-2 on 29 November 2026 for a table keyed on
+  a partition key alone. A table with a sort key is treated the same way,
+  which was not part of that run. Name the key in the projection to get it
+  back. GetItem and BatchGetItem never added it and are unchanged.
 - **TransactGetItems refuses a response of more than 4 MB.** Eleven items of
   about 390 KB each were all returned. The request is now refused with
   `Payload in response is too large.`, as DynamoDB refused it in eu-west-2 on
-  29 November 2026. The size is measured on the items as returned, after any
-  projection. Whether DynamoDB lets through a projection that brings a larger
-  read under the limit has not been captured.
+  29 November 2026, where ten of the same items (3,993,720 bytes) came back
+  and eleven (4,393,092) did not. AWS's API reference says the items in the
+  transaction cannot exceed 4 MB between them. That the limit is 4,194,304
+  bytes exactly, counted on item sizes and not on the bytes of the response,
+  is inferred from that and has not been captured. The size is measured on the
+  items as returned, after any projection. Whether DynamoDB lets through a
+  projection that brings a larger read under the limit has not been captured.
 - **A TransactWriteItems `ClientRequestToken` is matched on the return options
   too.** A replay that changed `ReturnConsumedCapacity`, or added
   `ReturnItemCollectionMetrics`, was answered from the first call's result. It
   is now an `IdempotentParameterMismatchException`, as DynamoDB answered in
   eu-west-2 on 29 November 2026 for `TOTAL` then `NONE` and for `SIZE` added.
-  Any other change of either option is treated the same way, and an option
-  left out is taken to be `NONE`; neither of those has been captured.
-  ExecuteTransaction still leaves `ReturnConsumedCapacity` out of the match:
-  what DynamoDB does there has not been captured.
+  Any other change of either option is treated the same way, and either
+  option left out is taken to be `NONE`; neither of those has been captured.
+  Two things are left as they were, also without a capture. An action's
+  `ReturnValuesOnConditionCheckFailure` left out and then sent as `NONE` is a
+  mismatch, so "left out is `NONE`" goes for the two request-level options
+  only. And ExecuteTransaction still leaves `ReturnConsumedCapacity` out of
+  the match.
 
 ### Changed
 
@@ -243,13 +251,42 @@ The next crate release is `dynoxide-rs` 5.0.0.
 - **An `EXISTS(SELECT ...)` statement works in ExecuteTransaction.** Every one
   was refused with `EXISTS can only be used in ExecuteTransaction write
   requests.` A statement such as `EXISTS(SELECT * FROM "t" WHERE pk = ? AND sk
-  = ? AND flag = ?)` is now a condition check beside the transaction's writes:
-  the transaction commits when the item meets the condition, and is cancelled
-  with `ConditionalCheckFailed` for that statement and `None` for the others
-  when it doesn't, as on DynamoDB in eu-west-2 on 29 November 2026. One that
-  names the key and no further condition is refused with `EXISTS() must
-  contain a single item read with additional condition`. ExecuteStatement and
-  BatchExecuteStatement refuse the statement as before. (#226)
+  = ? AND flag = ?)` is now a condition check beside the transaction's writes.
+  ExecuteStatement and BatchExecuteStatement refuse the statement as before.
+  (#226)
+
+  Three things about it were captured on DynamoDB:
+  - the transaction commits when the item meets the condition (eu-west-2, 29
+    November 2026);
+  - when it doesn't, the transaction is cancelled with
+    `ConditionalCheckFailed` for that statement and `None` for the others,
+    and the reason carries no `Item` even when the statement asks for
+    `ReturnValuesOnConditionCheckFailure: ALL_OLD` (eu-west-2 and us-east-1,
+    10 October 2026);
+  - a statement naming the key and no further condition is refused with
+    `EXISTS() must contain a single item read with additional condition`
+    (eu-west-2, us-east-1, eu-west-1 and us-west-2, 9 October 2026).
+
+  The rest is decided without a capture:
+  - an item that isn't there fails the check;
+  - a statement with no WHERE clause, with part of the key, with its key
+    under a top-level `OR` or given by `IN`, or naming a key attribute twice
+    and nothing else, gets the refusal a statement naming only the key gets;
+  - a read of an index is refused as a SELECT of one is in a transaction;
+  - a key of the wrong type cancels the transaction with `ValidationError`,
+    and a table that isn't there with `ResourceNotFound`;
+  - the statement counts as an operation on its item, so a write to the same
+    item beside it is refused, and beside a SELECT it gets the refusal for
+    mixing reads and writes;
+  - a transaction holding nothing but an EXISTS is accepted;
+  - the check is charged as a TransactWriteItems ConditionCheck is, 2 write
+    units for an item up to 1 KB;
+  - a list of attributes in place of `*` is accepted and changes nothing;
+  - a replay under a `ClientRequestToken` answers as the first call did,
+    though the item checked has changed since;
+  - a comment ahead of the statement is read as whitespace, as it is ahead
+    of any other;
+  - one with an `ORDER BY` is still refused.
 - **TransactWriteItems returns `ItemCollectionMetrics`.** With
   `ReturnItemCollectionMetrics: SIZE`, a committed transaction now reports
   each item collection its Puts, Updates and Deletes wrote to, for tables with
@@ -257,7 +294,9 @@ The next crate release is `dynoxide-rs` 5.0.0.
   out. DynamoDB's answer was captured for one Put, in eu-west-2 on 29 November
   2026. Updates and Deletes are counted as BatchWriteItem counts its writes,
   a ConditionCheck is left out, and a same-token replay returns the first
-  call's metrics; none of those three has been captured. (#344)
+  call's metrics; none of those three has been captured. A cancelled
+  transaction carries no metrics, as on DynamoDB in the same region on the
+  same day. (#344)
 - **The `transact_write_items` and `batch_write_item` MCP tools take
   `return_item_collection_metrics`.** Neither tool had a way to ask for
   `ReturnItemCollectionMetrics`, though both descriptions said the reply
@@ -282,18 +321,54 @@ The next crate release is `dynoxide-rs` 5.0.0.
 - **A transacted key that doesn't fit its table's schema is the only reason
   reported.** When one action's key had the wrong type and another action's
   condition failed, the cancellation listed both. It now gives `None` for
-  every action but the one with the bad key, as DynamoDB did in eu-west-2 on
-  29 November 2026.
-- **TransactWriteItems checks its actions one at a time, in request order.**
-  It ran each kind of check across every action in turn, so an empty attribute
-  name in the second action was reported ahead of a condition syntax error in
-  the first, and a request nested too deep for the JSON parser followed a
-  different order again. The first action with a problem is now the one
-  reported on both paths.
+  every action but the one with the bad key. DynamoDB did that in eu-west-2 on
+  29 November 2026 for a Delete whose key had the wrong type, on a table keyed
+  on a partition key alone, beside a ConditionCheck that failed and beside an
+  Update refused for an `ADD` to a string.
+
+  The rest follows from that run and has not been captured. Any key refused
+  with `The provided key element does not match the schema` has the same
+  effect: one of the wrong type, one missing an attribute or carrying one too
+  many, on a Delete, an Update or a ConditionCheck, on a table with a sort key
+  as well. Every other reason is reported `None`, so a failed condition that
+  asked for `ALL_OLD` loses its `Item` too. A Put whose key attribute has the
+  wrong type is refused in other words, `Type mismatch for key`, and is
+  treated as any other reason is: it keeps its own reason, leaves the others
+  as they are, and is itself reported `None` beside another action's schema
+  mismatch.
+- **TransactWriteItems runs each action's own checks in request order.** It
+  ran each kind of check across every action in turn, so a condition syntax
+  error in the second action was reported ahead of a Delete key nested too
+  deep in the first, and a request nested too deep for the JSON parser
+  followed a different order again. On both paths the actions are now taken
+  one at a time, and within each an empty attribute name comes first, then
+  the checks of its expressions, then a key nested too deep.
+
+  DynamoDB's order was captured in 14 requests, each setting a value nested
+  too deep against one of five other faults: an empty attribute name, a
+  condition's syntax error, an unused value, a condition that is too long and
+  an UpdateExpression that is too long (eu-west-2 and us-east-1 on 9 October
+  2026, and eight more regions). That any two of those faults are reported in
+  action order is taken from those requests and has not been captured.
+
+  Three kinds of fault are still looked for in every action first, as they
+  were, so one in a later action is reported ahead of any of the above in an
+  earlier one: a value refused as the request is read (a malformed number,
+  say), a table name outside its pattern, and a
+  `ReturnValuesOnConditionCheckFailure` outside its values. A missing table
+  and two actions on one item are still reported after every action's own
+  checks, as on DynamoDB, where a later action's syntax error came ahead of an
+  earlier action's missing table (us-east-1 and eu-west-2 on 9 October 2026).
 - **A TransactWriteItems request over 4 MB says how large it was.** The
   refusal now reads `Transaction payload size cannot exceed 4MB. Payload Size:
   4393092`, with the request's own total, where it read `Collection size of
-  items exceeded, ...`.
+  items exceeded, ...`. DynamoDB gave that message and that figure for eleven
+  Puts of 399,372 bytes each, in eu-west-2 on 29 November 2026: the figure is
+  the sum of the items' sizes. What an Update, a Delete or a ConditionCheck
+  adds to it (its key, and an Update's expression values) has not been
+  captured. The limit has not moved. That it is 4,194,304 bytes exactly is
+  taken from the 4 MB in AWS's API reference and has not been captured
+  either.
 - **TransactGetItems refuses a key's malformed number or repeated set member
   as GetItem does.** A key such as `{"N": "abc"}` is refused up front with
   `The parameter cannot be converted to a numeric value: abc`, and a repeated

@@ -449,7 +449,9 @@ pub(crate) async fn execute_cached<S: StorageBackend>(
     // AWS rejects both up front, before any statement runs. An EXISTS is a
     // check among writes, as DynamoDB's own refusal of one elsewhere says
     // (`EXISTS can only be used in ExecuteTransaction write requests.`), so it
-    // counts as a write here and as an operation on its item below.
+    // counts as a write here and as an operation on its item below. Neither
+    // is captured: an EXISTS beside a SELECT, and an EXISTS beside a write to
+    // the item it checks, were not sent to DynamoDB.
     let reads = parsed
         .iter()
         .filter(|(stmt, _)| matches!(stmt, partiql::parser::Statement::Select { .. }))

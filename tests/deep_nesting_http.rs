@@ -1927,10 +1927,17 @@ fn check_with_deep_key(depth: usize) -> String {
 }
 
 /// TransactWriteItems checks its actions one at a time, in request order, and
-/// reports the first problem it meets: a later action's error never beats an
-/// earlier action's, whatever kind either is, and whether the deep value is
-/// one the parser follows (40 levels) or not (100). Captured in eu-west-2 and
-/// us-east-1, 2026-10-09, and in eight more regions.
+/// reports the first problem it meets. Every row below was captured in
+/// eu-west-2 and us-east-1, 2026-10-09, and in eight more regions. Each sets a
+/// value nested too deep against one of five other faults: an empty attribute
+/// name, a condition's syntax error, an unused value, a condition that is too
+/// long and an UpdateExpression that is too long. The answer is the same
+/// whether the deep value is one the parser follows (40 levels) or not (100).
+///
+/// The rows don't show that any two kinds of fault are reported in action
+/// order. A malformed number, a table name outside its pattern or an unknown
+/// `ReturnValuesOnConditionCheckFailure` in a later action is still reported
+/// ahead of any of these in an earlier one.
 #[tokio::test]
 async fn a_transaction_checks_its_actions_one_at_a_time_in_request_order() {
     let url = start().await;

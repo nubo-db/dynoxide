@@ -7,6 +7,13 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 
 /// The most the items a TransactGetItems returns may come to between them.
+///
+/// AWS's API reference gives the limit: "The aggregate size of the items in
+/// the transaction cannot exceed 4 MB" (read 30 November 2026). A run on
+/// DynamoDB bounds it only loosely: ten items of 3,993,720 bytes in all came
+/// back and eleven of 4,393,092 were refused (eu-west-2, 2026-11-29). That
+/// the limit is 4,194,304 bytes exactly, and that it is counted on item sizes
+/// and not on the bytes of the response, are both inferred.
 const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Debug, Default)]
@@ -463,11 +470,10 @@ pub async fn execute<S: StorageBackend>(
         responses.push(TransactGetResponse { item });
     }
 
-    // The items returned may come to 4 MB between them and no more. Eleven
-    // items of 399,372 bytes are refused where ten are returned (run on
-    // DynamoDB in eu-west-2, 2026-11-29). Measured on what is returned, as
-    // the message says; whether a projection that brings a large read under
-    // the limit is let through is not captured.
+    // The items returned may come to 4 MB between them and no more; see
+    // `MAX_RESPONSE_BYTES` for what of that is captured. Measured on what is
+    // returned, as the message says; whether a projection that brings a
+    // large read under the limit is let through is not captured.
     let returned_bytes: usize = responses
         .iter()
         .filter_map(|response| response.item.as_ref())

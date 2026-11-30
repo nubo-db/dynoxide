@@ -1052,12 +1052,7 @@ fn validate_expression_params_wording(
             }
         }
         for key in &value_keys {
-            validate_expression_attribute_value(
-                key,
-                &values[key.as_str()],
-                ctx.layer,
-                empty_set,
-            )?;
+            validate_expression_attribute_value(key, &values[key.as_str()], ctx.layer, empty_set)?;
         }
     }
 

@@ -1421,6 +1421,44 @@ fn every_iterator_this_build_hands_out_names_its_stream() {
     }
 }
 
+/// A TRIM_HORIZON iterator on a table's later stream starts at that
+/// stream's StartingSequenceNumber, not at the table's first record.
+#[test]
+fn a_trim_horizon_iterator_starts_at_its_streams_start() {
+    use base64::Engine as _;
+
+    let db = Database::memory().unwrap();
+    create_stream_table(&db, "Evt", "NEW_IMAGE");
+    put_item(&db, "Evt", "a", "1");
+    put_item(&db, "Evt", "b", "2");
+    set_stream(&db, "Evt", false);
+    set_stream(&db, "Evt", true);
+
+    let req = json!({"StreamArn": get_stream_arn(&db, "Evt")});
+    let described = db
+        .describe_stream(serde_json::from_value(req).unwrap())
+        .unwrap()
+        .stream_description;
+    let start: i128 = described.shards[0]
+        .sequence_number_range
+        .starting_sequence_number
+        .as_deref()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(start > 100_000_000_000_000_000_000, "{start}");
+
+    let iterator = iterator_for(&db, "Evt", &described.shards[0].shard_id, "TRIM_HORIZON");
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(&iterator)
+        .unwrap();
+    let token: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(
+        i128::from(token["position"].as_i64().unwrap()),
+        start - 100_000_000_000_000_000_000
+    );
+}
+
 #[test]
 fn a_stream_with_no_stored_label_still_gets_a_valid_shard_id() {
     let dir = tempfile::tempdir().unwrap();

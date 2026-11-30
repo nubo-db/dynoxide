@@ -789,7 +789,7 @@ fn parse_single_condition(
 
     // Check for begins_with function
     if let Some(Token::Identifier(name)) = stream.peek()
-        && name.to_lowercase() == "begins_with"
+        && name == "begins_with"
     {
         stream.next();
         stream.expect(&Token::LParen)?;

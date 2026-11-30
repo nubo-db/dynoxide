@@ -793,8 +793,20 @@ async fn execute_by_name<S: StorageBackend>(
         },
         &tracker,
     )
-    .map_err(DynoxideError::ValidationException)?;
+    .map_err(|e| {
+        partition_key_type_mismatch(
+            &key_cond,
+            &key_hash,
+            &request.expression_attribute_values,
+            &meta,
+        )
+        .filter(|_| e == "Query key condition not supported")
+        .unwrap_or(DynoxideError::ValidationException(e))
+    })?;
     check_key_condition_types(&bound, &meta)?;
+    if request.index_name.is_none() {
+        check_key_condition_values_not_empty(&bound)?;
+    }
 
     // Get pk string
     let pk_str = bound.partition_key_string().ok_or_else(|| {
@@ -1377,12 +1389,6 @@ fn reject_vector_index(
     Ok(())
 }
 
-/// A KeyConditionExpression parse failure as DynamoDB reports it. DynamoDB
-/// reads the expression with the general expression grammar before applying
-/// the key condition's own rules, so when the text breaks that grammar the
-/// error is its `Syntax error; token: ..., near: ...` (or an unknown function
-/// name). Size and redundant-parenthesis errors come first and keep their
-/// wording, as does every failure of the key condition's own rules.
 /// The refusal for a Query with no key condition.
 fn missing_key_condition() -> DynoxideError {
     DynoxideError::ValidationException(
@@ -1392,14 +1398,80 @@ fn missing_key_condition() -> DynoxideError {
     )
 }
 
+/// A KeyConditionExpression parse failure as DynamoDB reports it. DynamoDB
+/// reads the expression with the general expression grammar before applying
+/// the key condition's own rules, so when the text breaks that grammar the
+/// error is its `Syntax error; token: ..., near: ...` (or an unknown function
+/// name, or a reserved word), and when the grammar reads something a key
+/// condition may not hold the error names that: a nested operation for
+/// `size()`, an invalid operator for OR, `<>` and the other functions. Size
+/// and redundant-parenthesis errors come first and keep their wording, as does
+/// every other failure of the key condition's own rules.
 fn key_condition_error(expr: &str, err: String) -> String {
     if err.contains("Expression size has exceeded") || err.contains("redundant parentheses") {
         return err;
     }
-    match expressions::condition::syntax_error(expr) {
-        Some(syntax) => format!("Invalid KeyConditionExpression: {syntax}"),
+    match expressions::condition::key_condition_fault(expr) {
+        Some(fault) => format!("Invalid KeyConditionExpression: {fault}"),
         None => err,
     }
+}
+
+/// A partition key takes an equality and nothing else, but a range comparison
+/// whose value is not the key's type is reported for the type first: `pk <= :v`
+/// with a number against a string key is a schema type mismatch, and with a
+/// string it is a key condition DynamoDB doesn't support (captured on a table
+/// with no sort key on DynamoDB in eu-west-2, 2026-11-29).
+fn partition_key_type_mismatch(
+    condition: &expressions::key_condition::KeyCondition,
+    partition_keys: &[String],
+    values: &Option<HashMap<String, AttributeValue>>,
+    meta: &crate::storage::TableMetadata,
+) -> Option<DynoxideError> {
+    use expressions::key_condition::SortKeyCondition as Clause;
+    let defs: Vec<crate::types::AttributeDefinition> =
+        serde_json::from_str(&meta.attribute_definitions).ok()?;
+    let values = values.as_ref()?;
+    condition
+        .clauses
+        .iter()
+        .filter_map(|clause| match clause {
+            Clause::Lt(name, value)
+            | Clause::Le(name, value)
+            | Clause::Gt(name, value)
+            | Clause::Ge(name, value) => Some((name, value)),
+            _ => None,
+        })
+        .filter(|(name, _)| partition_keys.contains(name))
+        .find_map(|(name, value)| {
+            let def = defs.iter().find(|d| &d.attribute_name == name)?;
+            let value = values.get(value)?;
+            (!helpers::attr_value_matches_scalar_type(value, &def.attribute_type)).then(|| {
+                DynoxideError::ValidationException(
+                    "One or more parameter values were invalid: Condition parameter type does \
+                     not match schema type"
+                        .to_string(),
+                )
+            })
+        })
+}
+
+/// An equality on a table's own key with an empty string for its value is
+/// refused, naming the key. Dynoxide ran the Query and found nothing, since
+/// no item can have that key (captured for the partition key and the sort key
+/// on DynamoDB in eu-west-2, 2026-11-29).
+fn check_key_condition_values_not_empty(
+    bound: &expressions::key_condition::BoundKeyCondition,
+) -> Result<()> {
+    for (name, value) in bound.hash.iter().chain(&bound.range_eq) {
+        if matches!(value, AttributeValue::S(s) if s.is_empty()) {
+            return Err(DynoxideError::KeyEmptyValueValidation(format!(
+                "One or more parameter values are not valid. The AttributeValue for a key \
+                 attribute cannot contain an empty string value. Key: {name}"
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// A Query answers a starting key that doesn't fit the key schema with this

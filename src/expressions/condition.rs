@@ -202,22 +202,82 @@ pub(crate) fn parse_text(expr: &str, generated: bool) -> Result<ConditionExpr, S
     parse_tokens(expr, tokens)
 }
 
-/// The grammar error DynamoDB would report for `expr`, if it has one: a
-/// `Syntax error; token: ..., near: ...` or an unknown function name. Size,
-/// redundant parentheses, reserved words and everything that needs the
-/// expression's values are left to the caller.
+/// What DynamoDB says of a KeyConditionExpression that the general expression
+/// grammar either cannot read or reads as something a key condition may not
+/// hold. The caller adds the `Invalid KeyConditionExpression: ` prefix. Size,
+/// redundant parentheses and everything that needs the expression's values or
+/// the key schema are left to the caller.
 ///
 /// KeyConditionExpression is read with the same grammar before its own rules
-/// apply, so its parser asks here when it fails, to report a syntax error the
-/// way DynamoDB does.
-pub(crate) fn syntax_error(expr: &str) -> Option<String> {
-    let result = match tokenize(expr) {
-        Ok(tokens) => parse_tokens(expr, tokens).map(|_| ()),
+/// apply, so its parser asks here when it fails:
+///
+/// - text that breaks the grammar is its `Syntax error; token: ..., near:
+///   ...`, an unknown function name, or a reserved word used as a name, which
+///   comes ahead of the rule on nested attributes (`data.foo = :v`);
+/// - `size()` anywhere is a nested operation;
+/// - OR, NOT, `<>`, IN and every function but `begins_with` are operators a
+///   key condition cannot use.
+///
+/// The reserved word, `size(pk) = :n`, `sk <> :s`, OR, `attribute_type` and
+/// `contains` were captured on DynamoDB in eu-west-2, 2026-11-29; NOT, IN and
+/// the two existence functions are inferred from those.
+pub(crate) fn key_condition_fault(expr: &str) -> Option<String> {
+    fn operands(expr: &ConditionExpr) -> Vec<&Operand> {
+        match expr {
+            ConditionExpr::Comparison { left, right, .. } => vec![left, right],
+            ConditionExpr::Between { operand, lo, hi } => vec![operand, lo, hi],
+            ConditionExpr::In { operand, values } => {
+                std::iter::once(operand).chain(values).collect()
+            }
+            ConditionExpr::AttributeType(_, operand) => vec![operand],
+            ConditionExpr::BeginsWith(a, b) | ConditionExpr::Contains(a, b) => vec![a, b],
+            ConditionExpr::AttributeExists(_) | ConditionExpr::AttributeNotExists(_) => vec![],
+            ConditionExpr::And(a, b) | ConditionExpr::Or(a, b) => {
+                let mut all = operands(a);
+                all.extend(operands(b));
+                all
+            }
+            ConditionExpr::Not(inner) => operands(inner),
+        }
+    }
+    fn has_other_operator(expr: &ConditionExpr) -> bool {
+        match expr {
+            ConditionExpr::Comparison { op, .. } => *op == CompOp::Ne,
+            ConditionExpr::Between { .. } | ConditionExpr::BeginsWith(..) => false,
+            ConditionExpr::And(a, b) => has_other_operator(a) || has_other_operator(b),
+            ConditionExpr::Or(..)
+            | ConditionExpr::Not(_)
+            | ConditionExpr::In { .. }
+            | ConditionExpr::AttributeExists(_)
+            | ConditionExpr::AttributeNotExists(_)
+            | ConditionExpr::AttributeType(..)
+            | ConditionExpr::Contains(..) => true,
+        }
+    }
+
+    let parsed = match tokenize(expr) {
+        Ok(tokens) => parse_tokens(expr, tokens),
         Err(e) => Err(tokenizer_syntax_error(expr, &e)),
     };
-    result
-        .err()
-        .filter(|e| e.starts_with("Syntax error; ") || e.starts_with("Invalid function name;"))
+    match parsed {
+        Err(e) => Some(e).filter(|e| {
+            e.starts_with("Syntax error; ")
+                || e.starts_with("Invalid function name;")
+                || e.starts_with("Attribute name is a reserved keyword;")
+        }),
+        Ok(parsed) => {
+            if operands(&parsed)
+                .iter()
+                .any(|operand| matches!(operand, Operand::Size(_)))
+            {
+                Some("KeyConditionExpressions cannot contain nested operations".to_string())
+            } else if has_other_operator(&parsed) {
+                Some("Invalid operator used in KeyConditionExpression".to_string())
+            } else {
+                None
+            }
+        }
+    }
 }
 
 fn parse_tokens(

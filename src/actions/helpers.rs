@@ -2035,10 +2035,14 @@ pub fn convert_key_conditions(
         let count = match op {
             "EQ" | "LE" | "LT" | "GE" | "GT" | "BEGINS_WITH" => 1,
             "BETWEEN" => 2,
+            // Captured for NE, CONTAINS and NULL on a sort key on DynamoDB in
+            // eu-west-2, 2026-11-29; the other three are refused the same way.
             "NE" | "IN" | "NULL" | "NOT_NULL" | "CONTAINS" | "NOT_CONTAINS" => {
-                return Err(DynoxideError::ValidationException(format!(
-                    "Unsupported KeyConditions ComparisonOperator: {op}"
-                )));
+                return Err(DynoxideError::ValidationException(
+                    "One or more parameter values were invalid: Attempted conditional \
+                     constraint is not an indexable operation"
+                        .to_string(),
+                ));
             }
             _ => {
                 return Err(DynoxideError::ValidationException(

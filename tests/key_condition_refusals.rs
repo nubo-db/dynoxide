@@ -1,0 +1,346 @@
+//! What a Query refuses about its key condition, and in what words.
+//!
+//! Captured on DynamoDB in eu-west-2, 2026-11-29, except where a case says it
+//! is inferred from its neighbours. Dynoxide answered most of these with a
+//! wording of its own (`Unexpected operator in KeyConditionExpression: <>`),
+//! or without the `Invalid KeyConditionExpression: ` prefix, and ran the two
+//! empty key values.
+
+use dynoxide::Database;
+use serde_json::{Value, json};
+
+fn request<T: serde::de::DeserializeOwned>(value: Value) -> T {
+    serde_json::from_value(value).unwrap()
+}
+
+/// `Tbl` keyed on string `pk` and `sk` with one item, and `Solo` keyed on
+/// string `pk` alone with three.
+fn db() -> Database {
+    let db = Database::memory().unwrap();
+    db.create_table(request(json!({
+        "TableName": "Tbl",
+        "KeySchema": [
+            {"AttributeName": "pk", "KeyType": "HASH"},
+            {"AttributeName": "sk", "KeyType": "RANGE"}
+        ],
+        "AttributeDefinitions": [
+            {"AttributeName": "pk", "AttributeType": "S"},
+            {"AttributeName": "sk", "AttributeType": "S"}
+        ],
+        "BillingMode": "PAY_PER_REQUEST"
+    })))
+    .unwrap();
+    db.put_item(request(json!({
+        "TableName": "Tbl", "Item": {"pk": {"S": "p"}, "sk": {"S": "s"}}
+    })))
+    .unwrap();
+    db.create_table(request(json!({
+        "TableName": "Solo",
+        "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
+        "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}],
+        "BillingMode": "PAY_PER_REQUEST"
+    })))
+    .unwrap();
+    for pk in ["a", "b", "c"] {
+        db.put_item(request(
+            json!({"TableName": "Solo", "Item": {"pk": {"S": pk}}}),
+        ))
+        .unwrap();
+    }
+    db
+}
+
+/// The message a Query of `table` with this key condition is refused with.
+fn refusal(db: &Database, table: &str, expr: &str, values: Value, names: Value) -> String {
+    let mut query = json!({
+        "TableName": table, "KeyConditionExpression": expr,
+        "ExpressionAttributeValues": values
+    });
+    if !names.is_null() {
+        query["ExpressionAttributeNames"] = names;
+    }
+    match db.query(request(query)) {
+        Ok(response) => panic!("{expr:?} was accepted: {response:?}"),
+        Err(err) => {
+            assert_eq!(
+                err.error_type(),
+                "com.amazon.coral.validate#ValidationException",
+                "{expr:?}: {err:?}"
+            );
+            err.to_string()
+        }
+    }
+}
+
+fn p_and_s() -> Value {
+    json!({":p": {"S": "p"}, ":s": {"S": "s"}})
+}
+
+#[test]
+fn size_in_a_key_condition_is_a_nested_operation() {
+    let db = db();
+    let nested = "Invalid KeyConditionExpression: KeyConditionExpressions cannot contain nested \
+                  operations";
+    assert_eq!(
+        refusal(
+            &db,
+            "Tbl",
+            "size(pk) = :n",
+            json!({":n": {"N": "1"}}),
+            json!(null)
+        ),
+        nested
+    );
+    // Inferred: on the sort key, and on the right of the comparison.
+    for expr in ["pk = :p AND size(sk) > :s", "pk = :p AND :s < size(sk)"] {
+        assert_eq!(
+            refusal(&db, "Tbl", expr, p_and_s(), json!(null)),
+            nested,
+            "{expr}"
+        );
+    }
+}
+
+#[test]
+fn an_operator_a_key_condition_cannot_use_is_named_as_one() {
+    let db = db();
+    let invalid = "Invalid KeyConditionExpression: Invalid operator used in KeyConditionExpression";
+    let captured = [
+        ("pk = :p AND sk <> :s", p_and_s()),
+        ("pk = :p OR sk = :s", p_and_s()),
+        ("attribute_type(pk, :t)", json!({":t": {"S": "S"}})),
+        ("contains(pk, :v)", json!({":v": {"S": "p"}})),
+    ];
+    // Inferred from those: the rest of what the expression grammar reads and
+    // a key condition has no use for.
+    let inferred = [
+        ("pk = :p AND :s <> sk", p_and_s()),
+        ("pk = :p AND NOT sk = :s", p_and_s()),
+        ("pk = :p AND sk IN (:s)", p_and_s()),
+        (
+            "pk = :p AND attribute_exists(sk)",
+            json!({":p": {"S": "p"}}),
+        ),
+        (
+            "pk = :p AND attribute_not_exists(sk)",
+            json!({":p": {"S": "p"}}),
+        ),
+    ];
+    for (expr, values) in captured.into_iter().chain(inferred) {
+        assert_eq!(
+            refusal(&db, "Tbl", expr, values, json!(null)),
+            invalid,
+            "{expr}"
+        );
+    }
+}
+
+#[test]
+fn begins_with_is_matched_as_written() {
+    // Inferred from the FilterExpression's `Size`: a function's name in
+    // another case is not that function.
+    let db = db();
+    assert_eq!(
+        refusal(
+            &db,
+            "Tbl",
+            "pk = :p AND BEGINS_WITH(sk, :s)",
+            p_and_s(),
+            json!(null)
+        ),
+        "Invalid KeyConditionExpression: Invalid function name; function: BEGINS_WITH"
+    );
+    let query = db
+        .query(request(json!({
+            "TableName": "Tbl",
+            "KeyConditionExpression": "pk = :p AND begins_with(sk, :s)",
+            "ExpressionAttributeValues": p_and_s()
+        })))
+        .unwrap();
+    assert_eq!(query.count, 1);
+}
+
+#[test]
+fn a_reserved_word_is_reported_with_the_prefix_and_ahead_of_a_nested_path() {
+    let db = db();
+    let reserved = "Invalid KeyConditionExpression: Attribute name is a reserved keyword; \
+                    reserved keyword: data";
+    for expr in ["data.foo = :v", "data = :v", "pk = :v AND data[0] = :v"] {
+        assert_eq!(
+            refusal(&db, "Tbl", expr, json!({":v": {"S": "u"}}), json!(null)),
+            reserved,
+            "{expr}"
+        );
+    }
+}
+
+#[test]
+fn a_condition_on_a_nested_attribute_is_refused() {
+    let db = db();
+    let nested = "Invalid KeyConditionExpression: KeyConditionExpressions cannot have conditions \
+                  on nested attributes";
+    let one = || json!({":v": {"S": "u"}});
+    let two = || json!({":p": {"S": "u"}, ":v": {"S": "m"}});
+    let cases = [
+        ("pk.foo = :v", one(), json!(null)),
+        ("pk[0] = :v", one(), json!(null)),
+        ("pk = :p AND sk.foo = :v", two(), json!(null)),
+        ("pk = :p AND sk[0] = :v", two(), json!(null)),
+        ("pk = :p AND begins_with(sk.foo, :v)", two(), json!(null)),
+        (
+            "pk = :p AND sk.foo BETWEEN :v AND :w",
+            json!({":p": {"S": "u"}, ":v": {"S": "a"}, ":w": {"S": "z"}}),
+            json!(null),
+        ),
+        ("pk = :p AND :v < sk.foo", two(), json!(null)),
+        ("pk.foo > :v", one(), json!(null)),
+        ("foo.bar = :v", one(), json!(null)),
+        ("#d.foo = :v", one(), json!({"#d": "pk"})),
+    ];
+    for (expr, values, names) in cases {
+        assert_eq!(refusal(&db, "Tbl", expr, values, names), nested, "{expr}");
+    }
+}
+
+#[test]
+fn a_key_condition_that_breaks_the_grammar_is_a_syntax_error() {
+    let db = db();
+    for (expr, detail) in [
+        (
+            "pk = :p AND",
+            r#"Syntax error; token: "<EOF>", near: "AND""#,
+        ),
+        ("pk = = :p", r#"Syntax error; token: "=", near: "= = :p""#),
+    ] {
+        assert_eq!(
+            refusal(&db, "Tbl", expr, json!({":p": {"S": "p"}}), json!(null)),
+            format!("Invalid KeyConditionExpression: {detail}"),
+            "{expr}"
+        );
+    }
+}
+
+#[test]
+fn an_empty_string_for_a_table_key_value_is_refused() {
+    let db = db();
+    let empty = |key: &str| {
+        format!(
+            "One or more parameter values are not valid. The AttributeValue for a key attribute \
+             cannot contain an empty string value. Key: {key}"
+        )
+    };
+    assert_eq!(
+        refusal(&db, "Tbl", "pk = :v", json!({":v": {"S": ""}}), json!(null)),
+        empty("pk")
+    );
+    assert_eq!(
+        refusal(
+            &db,
+            "Tbl",
+            "pk = :p AND sk = :v",
+            json!({":p": {"S": "p"}, ":v": {"S": ""}}),
+            json!(null)
+        ),
+        empty("sk")
+    );
+    // Inferred: the same value through the legacy member is the same equality.
+    let legacy = db
+        .query(request(json!({
+            "TableName": "Tbl",
+            "KeyConditions": {
+                "pk": {"ComparisonOperator": "EQ", "AttributeValueList": [{"S": ""}]}
+            }
+        })))
+        .unwrap_err();
+    assert_eq!(legacy.to_string(), empty("pk"));
+}
+
+#[test]
+fn a_range_comparison_on_a_partition_key_reports_a_value_of_the_wrong_type_first() {
+    let db = db();
+    let mismatch = "One or more parameter values were invalid: Condition parameter type does not \
+                    match schema type";
+    // (value first, its operator as written, key first, its operator).
+    let pairs = [
+        (":v >= pk", ">=", "pk <= :v", "<="),
+        (":v <= pk", "<=", "pk >= :v", ">="),
+        (":v > pk", ">", "pk < :v", "<"),
+        (":v < pk", "<", "pk > :v", ">"),
+    ];
+    for (value_first, value_first_op, key_first, key_first_op) in pairs {
+        for (expr, operator) in [(value_first, value_first_op), (key_first, key_first_op)] {
+            // A string is the key's own type: the comparison is what's wrong.
+            assert_eq!(
+                refusal(&db, "Solo", expr, json!({":v": {"S": "x"}}), json!(null)),
+                "Query key condition not supported",
+                "{expr} S"
+            );
+            // A number is a type the operator takes and the key doesn't have.
+            assert_eq!(
+                refusal(&db, "Solo", expr, json!({":v": {"N": "1"}}), json!(null)),
+                mismatch,
+                "{expr} N"
+            );
+            // A boolean is a type the operator never takes.
+            assert_eq!(
+                refusal(
+                    &db,
+                    "Solo",
+                    expr,
+                    json!({":v": {"BOOL": true}}),
+                    json!(null)
+                ),
+                format!(
+                    "Invalid KeyConditionExpression: Incorrect operand type for operator or \
+                     function; operator or function: {operator}, operand type: BOOL"
+                ),
+                "{expr} BOOL"
+            );
+        }
+    }
+    let query = db
+        .query(request(json!({
+            "TableName": "Solo", "KeyConditionExpression": "pk = :p",
+            "ExpressionAttributeValues": {":p": {"S": "b"}}
+        })))
+        .unwrap();
+    assert_eq!(query.count, 1);
+}
+
+#[test]
+fn a_legacy_key_condition_operator_no_key_can_take_is_not_indexable() {
+    // Captured for NE, CONTAINS and NULL on the sort key; IN, NOT_NULL and
+    // NOT_CONTAINS are inferred from them.
+    let db = db();
+    let on_pk = json!({"ComparisonOperator": "EQ", "AttributeValueList": [{"S": "p"}]});
+    for (operator, values) in [
+        ("NE", json!([{"S": "beta"}])),
+        ("CONTAINS", json!([{"S": "e"}])),
+        ("NULL", json!([])),
+        ("IN", json!([{"S": "beta"}])),
+        ("NOT_NULL", json!([])),
+        ("NOT_CONTAINS", json!([{"S": "e"}])),
+    ] {
+        let err = db
+            .query(request(json!({
+                "TableName": "Tbl",
+                "KeyConditions": {
+                    "pk": on_pk,
+                    "sk": {"ComparisonOperator": operator, "AttributeValueList": values}
+                }
+            })))
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "One or more parameter values were invalid: Attempted conditional constraint is not \
+             an indexable operation",
+            "{operator}"
+        );
+    }
+    let query = db
+        .query(request(
+            json!({"TableName": "Tbl", "KeyConditions": {"pk": on_pk}}),
+        ))
+        .unwrap();
+    assert_eq!(query.count, 1);
+}

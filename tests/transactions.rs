@@ -253,8 +253,10 @@ fn test_transact_get_with_projection() {
 
 #[test]
 fn test_transact_get_projection_returns_a_nested_path_without_the_key() {
-    // Run on DynamoDB in eu-west-2, 2026-11-29: `a.b, x` returns the nested
-    // member and `x`, and neither key attribute of a composite table.
+    // Run on DynamoDB in eu-west-2, 2026-11-29, on a table keyed on a
+    // partition key alone: `a.b, x` returns the nested member and `x`, and
+    // not the key. This table has a sort key too, which that run did not:
+    // neither key attribute coming back follows from it and is not captured.
     let db = Database::memory().unwrap();
     create_pk_sk_table(&db, "Table1");
     let req: serde_json::Value = json!({
@@ -333,6 +335,104 @@ fn test_transact_get_under_4mb_in_total_returns_every_item() {
         let item = response.item.as_ref().expect("every item is returned");
         assert_eq!(dynoxide::types::item_size(item), 399_372);
     }
+}
+
+/// An item of exactly `size` bytes as DynamoDB counts an item, which is the
+/// lengths of its attribute names and values added up: `pk`, the key's text,
+/// `d` and a filler string.
+fn sized_item(pk: &str, size: usize) -> serde_json::Value {
+    let fixed = "pk".len() + pk.len() + "d".len();
+    let item = json!({"pk": {"S": pk}, "d": {"S": "x".repeat(size - fixed)}});
+    let typed: std::collections::HashMap<String, AttributeValue> =
+        serde_json::from_value(item.clone()).unwrap();
+    assert_eq!(dynoxide::types::item_size(&typed), size);
+    item
+}
+
+/// Eleven items that come to `total` bytes: ten of 400,000 and one more.
+fn items_totalling(total: usize) -> Vec<serde_json::Value> {
+    let mut items: Vec<serde_json::Value> = (0..10)
+        .map(|i| sized_item(&format!("edge-{i:02}"), 400_000))
+        .collect();
+    items.push(sized_item("edge-10", total - 4_000_000));
+    items
+}
+
+/// The boundary is inferred, not captured. AWS's API reference says "The
+/// aggregate size of the items in the transaction cannot exceed 4 MB" (read
+/// 30 November 2026), and the run on DynamoDB bounds it only loosely: ten
+/// items of 3,993,720 bytes came back and eleven of 4,393,092 were refused
+/// (eu-west-2, 2026-11-29). That 4 MB is 4,194,304 bytes, and that it is
+/// counted on item sizes and not on the bytes of the response, are both
+/// taken from that. Items of exactly 4,194,304 bytes come back and one byte
+/// more is refused.
+#[test]
+fn test_transact_get_is_refused_one_byte_past_4_194_304() {
+    let db = Database::memory().unwrap();
+    create_test_table(&db, "Table1");
+    let items = items_totalling(4 * 1024 * 1024);
+    let mut gets = Vec::new();
+    for item in &items {
+        let req = json!({"TableName": "Table1", "Item": item});
+        db.put_item(serde_json::from_value(req).unwrap()).unwrap();
+        gets.push(json!({"Get": {"TableName": "Table1", "Key": {"pk": item["pk"]}}}));
+    }
+    let request = json!({"TransactItems": gets});
+    let resp = db
+        .transact_get_items(serde_json::from_value(request.clone()).unwrap())
+        .unwrap();
+    let returned: usize = resp
+        .responses
+        .iter()
+        .map(|r| dynoxide::types::item_size(r.item.as_ref().unwrap()))
+        .sum();
+    assert_eq!(returned, 4_194_304);
+
+    // The last item one byte longer.
+    let req = json!({"TableName": "Table1", "Item": sized_item("edge-10", 194_305)});
+    db.put_item(serde_json::from_value(req).unwrap()).unwrap();
+    match db.transact_get_items(serde_json::from_value(request).unwrap()) {
+        Err(DynoxideError::ValidationException(message)) => {
+            assert_eq!(message, "Payload in response is too large.")
+        }
+        other => panic!("expected a ValidationException, got {other:?}"),
+    }
+}
+
+/// The boundary is inferred, not captured. AWS's API reference says "The
+/// aggregate size of the items in the transaction cannot exceed 4 MB" (read
+/// 30 November 2026), and the run on DynamoDB gave one point: eleven Puts of
+/// 4,393,092 bytes refused, with that figure in the message (eu-west-2,
+/// 2026-11-29). Puts of exactly 4,194,304 bytes are written, and one byte
+/// more is refused with its own figure.
+#[test]
+fn test_transact_write_is_refused_one_byte_past_4_194_304() {
+    let db = Database::memory().unwrap();
+    create_test_table(&db, "Table1");
+    let puts = |total: usize| {
+        let actions: Vec<serde_json::Value> = items_totalling(total)
+            .into_iter()
+            .map(|item| json!({"Put": {"TableName": "Table1", "Item": item}}))
+            .collect();
+        db.transact_write_items(serde_json::from_value(json!({"TransactItems": actions})).unwrap())
+    };
+    match puts(4_194_305) {
+        Err(DynoxideError::ValidationException(message)) => assert_eq!(
+            message,
+            "Transaction payload size cannot exceed 4MB. Payload Size: 4194305"
+        ),
+        other => panic!("expected a ValidationException, got {other:?}"),
+    }
+    let get: serde_json::Value = json!({"TableName": "Table1", "Key": {"pk": {"S": "edge-00"}}});
+    let stored = |db: &Database| {
+        db.get_item(serde_json::from_value(get.clone()).unwrap())
+            .unwrap()
+            .item
+            .is_some()
+    };
+    assert!(!stored(&db), "a refused transaction wrote an item");
+    puts(4_194_304).unwrap();
+    assert!(stored(&db));
 }
 
 #[test]
@@ -2978,6 +3078,43 @@ fn test_transact_key_schema_mismatch_blanks_the_other_reasons() {
         let resp = db.get_item(serde_json::from_value(get).unwrap()).unwrap();
         assert!(resp.item.is_none(), "{pk} was written");
     }
+}
+
+/// Not captured, and as it was before: a Put whose key attribute has the
+/// wrong type is not a schema mismatch in this sense. It is cancelled with
+/// its own reason, which leaves the reasons beside it as they are, and beside
+/// another action's schema mismatch it is reported `None` like any other.
+#[test]
+fn test_transact_put_with_a_wrong_typed_key_keeps_its_own_reason() {
+    let db = Database::memory().unwrap();
+    create_test_table(&db, "Table1");
+    let failing_check = json!({"ConditionCheck": {
+        "TableName": "Table1",
+        "Key": {"pk": {"S": "absent-target"}},
+        "ConditionExpression": "attribute_exists(pk)"
+    }});
+    let wrong_key_put = json!({"Put": {"TableName": "Table1", "Item": {"pk": {"N": "1"}}}});
+    let wrong_key_delete = json!({"Delete": {"TableName": "Table1", "Key": {"pk": {"N": "2"}}}});
+    let cancelled = |actions: Vec<&serde_json::Value>| {
+        let req = json!({"TransactItems": actions});
+        cancellation_reasons(
+            db.transact_write_items(serde_json::from_value(req).unwrap())
+                .unwrap_err(),
+        )
+    };
+    let condition_failed = reason("ConditionalCheckFailed", "The conditional request failed");
+    let type_mismatch = reason(
+        "ValidationError",
+        "One or more parameter values were invalid: Type mismatch for key pk expected: S actual: N",
+    );
+    assert_eq!(
+        cancelled(vec![&failing_check, &wrong_key_put]),
+        [condition_failed, type_mismatch]
+    );
+    assert_eq!(
+        cancelled(vec![&wrong_key_put, &wrong_key_delete]),
+        [no_reason(), reason("ValidationError", KEY_SCHEMA_MISMATCH)]
+    );
 }
 
 // ---------------------------------------------------------------------------

@@ -347,3 +347,307 @@ async fn an_actions_return_mode_left_out_then_none_is_a_mismatch_under_one_token
     .await;
     assert_eq!((status, out), (200, json!({})));
 }
+
+// --- TransactGetItems: what comes back -------------------------------------
+
+/// Run on DynamoDB in eu-west-2, 2026-11-29, on a table keyed on a partition
+/// key alone: a projection returns what it names and nothing else, the key
+/// included. The second request, which names the key and gets it back as it
+/// would any other attribute, was not part of that run.
+#[tokio::test]
+async fn a_transact_get_projection_returns_only_what_it_names() {
+    let url = start().await;
+    create_table(&url, "Proj", "S").await;
+    ok(
+        &url,
+        "PutItem",
+        json!({"TableName": "Proj", "Item": {
+            "pk": {"S": "p"},
+            "a": {"M": {"b": {"S": "vb"}, "c": {"S": "vc"}}},
+            "x": {"S": "vx"}, "y": {"S": "vy"}
+        }}),
+    )
+    .await;
+    let get = |projection: &str| {
+        json!({"TransactItems": [{"Get": {
+            "TableName": "Proj", "Key": {"pk": {"S": "p"}},
+            "ProjectionExpression": projection
+        }}]})
+    };
+    assert_eq!(
+        ok(&url, "TransactGetItems", get("a.b, x")).await,
+        json!({"Responses": [{"Item": {"a": {"M": {"b": {"S": "vb"}}}, "x": {"S": "vx"}}}]})
+    );
+    assert_eq!(
+        ok(&url, "TransactGetItems", get("x, pk")).await,
+        json!({"Responses": [{"Item": {"pk": {"S": "p"}, "x": {"S": "vx"}}}]})
+    );
+}
+
+/// Write `count` items of one short key and one 390 KB string into `Big`, and
+/// return a TransactGetItems request for all of them. Each item is 399,372
+/// bytes as DynamoDB counts an item.
+async fn big_gets(url: &str, count: usize) -> Value {
+    let filler = "x".repeat(390 * 1024);
+    let mut gets = Vec::new();
+    for i in 0..count {
+        let pk = format!("big-{i:02}");
+        ok(
+            url,
+            "PutItem",
+            json!({"TableName": "Big", "Item": {"pk": {"S": pk}, "data": {"S": filler}}}),
+        )
+        .await;
+        gets.push(json!({"Get": {"TableName": "Big", "Key": {"pk": {"S": pk}}}}));
+    }
+    json!({"TransactItems": gets})
+}
+
+/// Run on DynamoDB in eu-west-2, 2026-11-29: ten items of 399,372 bytes
+/// (3,993,720 in all) come back whole, and eleven (4,393,092) are refused
+/// with a `ValidationException` and no cancellation reasons.
+#[tokio::test]
+async fn a_transact_get_of_more_than_4mb_is_refused() {
+    let url = start().await;
+    create_table(&url, "Big", "S").await;
+    let request = big_gets(&url, 11).await;
+
+    let ten = json!({"TransactItems": request["TransactItems"].as_array().unwrap()[..10]});
+    let out = ok(&url, "TransactGetItems", ten).await;
+    let responses = out["Responses"].as_array().unwrap();
+    assert_eq!(responses.len(), 10);
+    for response in responses {
+        assert_eq!(
+            response["Item"]["data"]["S"].as_str().map(str::len),
+            Some(390 * 1024)
+        );
+    }
+
+    let (status, out) = send(&url, "TransactGetItems", request.to_string()).await;
+    assert_eq!(status, 400, "{out}");
+    assert_eq!(
+        out,
+        json!({
+            "__type": "com.amazon.coral.validate#ValidationException",
+            "message": "Payload in response is too large."
+        })
+    );
+}
+
+// --- TransactWriteItems: the reasons and the metrics -----------------------
+
+/// A cancelled TransactWriteItems: its body, and its reasons as
+/// `(Code, Message)`.
+async fn cancelled(url: &str, body: Value) -> (Value, Vec<(String, Option<String>)>) {
+    let (status, out) = send(url, "TransactWriteItems", body.to_string()).await;
+    assert_eq!(status, 400, "expected a cancellation, got {out}");
+    assert!(
+        out["__type"]
+            .as_str()
+            .is_some_and(|t| t.ends_with("#TransactionCanceledException")),
+        "{out}"
+    );
+    let reasons = out["CancellationReasons"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no reasons: {out}"))
+        .iter()
+        .map(|r| {
+            assert!(r.get("Item").is_none(), "{r}");
+            (
+                r["Code"].as_str().unwrap().to_string(),
+                r.get("Message").and_then(Value::as_str).map(str::to_string),
+            )
+        })
+        .collect();
+    (out, reasons)
+}
+
+/// Run on DynamoDB in eu-west-2, 2026-11-29, against a table keyed on a string
+/// `pk`: a Delete whose key is a number cancels the transaction with the
+/// schema-mismatch reason, and the action beside it is reported `None`, though
+/// its own condition fails or its own update is refused.
+#[tokio::test]
+async fn a_key_schema_mismatch_is_the_only_reason_reported() {
+    let url = start().await;
+    create_table(&url, "Keyed", "S").await;
+    ok(
+        &url,
+        "PutItem",
+        json!({"TableName": "Keyed", "Item": {"pk": {"S": "typed"}, "val": {"S": "not-a-number"}}}),
+    )
+    .await;
+    let failing_check = json!({"ConditionCheck": {
+        "TableName": "Keyed",
+        "Key": {"pk": {"S": "absent-target"}},
+        "ConditionExpression": "attribute_exists(pk)"
+    }});
+    let refused_update = json!({"Update": {
+        "TableName": "Keyed",
+        "Key": {"pk": {"S": "typed"}},
+        "UpdateExpression": "ADD val :inc",
+        "ExpressionAttributeValues": {":inc": {"N": "1"}}
+    }});
+    let wrong_key_delete = json!({"Delete": {"TableName": "Keyed", "Key": {"pk": {"N": "1"}}}});
+    let mismatch = (
+        "ValidationError".to_string(),
+        Some("The provided key element does not match the schema".to_string()),
+    );
+    let none = ("None".to_string(), None);
+
+    for (actions, expected, summary) in [
+        (
+            json!([failing_check, wrong_key_delete]),
+            vec![none.clone(), mismatch.clone()],
+            "[None, ValidationError]",
+        ),
+        (
+            json!([wrong_key_delete, failing_check]),
+            vec![mismatch.clone(), none.clone()],
+            "[ValidationError, None]",
+        ),
+        (
+            json!([refused_update, wrong_key_delete]),
+            vec![none.clone(), mismatch.clone()],
+            "[None, ValidationError]",
+        ),
+    ] {
+        let (out, reasons) = cancelled(&url, json!({"TransactItems": actions})).await;
+        assert_eq!(reasons, expected, "{out}");
+        assert_eq!(
+            out["Message"],
+            format!(
+                "Transaction cancelled, please refer cancellation reasons for specific reasons {summary}"
+            )
+        );
+    }
+    assert_eq!(
+        get(&url, "Keyed", json!({"pk": {"S": "typed"}})).await,
+        Some(json!({"pk": {"S": "typed"}, "val": {"S": "not-a-number"}}))
+    );
+}
+
+/// A table keyed on `pk` and `sk` with one local secondary index on `alt`.
+async fn create_lsi_table(url: &str, name: &str) {
+    ok(
+        url,
+        "CreateTable",
+        json!({
+            "TableName": name,
+            "KeySchema": [
+                {"AttributeName": "pk", "KeyType": "HASH"},
+                {"AttributeName": "sk", "KeyType": "RANGE"}
+            ],
+            "AttributeDefinitions": [
+                {"AttributeName": "pk", "AttributeType": "S"},
+                {"AttributeName": "sk", "AttributeType": "S"},
+                {"AttributeName": "alt", "AttributeType": "S"}
+            ],
+            "LocalSecondaryIndexes": [{
+                "IndexName": "alt-index",
+                "KeySchema": [
+                    {"AttributeName": "pk", "KeyType": "HASH"},
+                    {"AttributeName": "alt", "KeyType": "RANGE"}
+                ],
+                "Projection": {"ProjectionType": "ALL"}
+            }],
+            "BillingMode": "PAY_PER_REQUEST"
+        }),
+    )
+    .await;
+}
+
+fn lsi_put(pk: &str) -> Value {
+    json!({"Put": {
+        "TableName": "Lsi",
+        "Item": {"pk": {"S": pk}, "sk": {"S": "1"}, "alt": {"S": "a"}}
+    }})
+}
+
+/// Run on DynamoDB in eu-west-2, 2026-11-29: a committed Put into a table
+/// with a local secondary index, asked for `SIZE`, reports the collection it
+/// wrote to under the table's name. Left out, or `NONE`, there is nothing.
+#[tokio::test]
+async fn a_committed_transaction_returns_item_collection_metrics_for_size() {
+    let url = start().await;
+    create_lsi_table(&url, "Lsi").await;
+    assert_eq!(
+        ok(
+            &url,
+            "TransactWriteItems",
+            json!({"ReturnItemCollectionMetrics": "SIZE", "TransactItems": [lsi_put("free")]}),
+        )
+        .await,
+        json!({"ItemCollectionMetrics": {"Lsi": [{
+            "ItemCollectionKey": {"pk": {"S": "free"}},
+            "SizeEstimateRangeGB": [0.0, 1.0]
+        }]}})
+    );
+    assert_eq!(
+        ok(
+            &url,
+            "TransactWriteItems",
+            json!({"ReturnItemCollectionMetrics": "NONE", "TransactItems": [lsi_put("none")]}),
+        )
+        .await,
+        json!({})
+    );
+    assert_eq!(
+        ok(
+            &url,
+            "TransactWriteItems",
+            json!({"TransactItems": [lsi_put("left-out")]}),
+        )
+        .await,
+        json!({})
+    );
+}
+
+/// Run on DynamoDB in eu-west-2, 2026-11-29: a cancelled transaction that
+/// asked for `SIZE` and for capacity carries neither, only its reasons.
+#[tokio::test]
+async fn a_cancelled_transaction_carries_no_metrics_and_no_capacity() {
+    let url = start().await;
+    create_lsi_table(&url, "Lsi").await;
+    let (out, reasons) = cancelled(
+        &url,
+        json!({
+            "ReturnItemCollectionMetrics": "SIZE",
+            "ReturnConsumedCapacity": "TOTAL",
+            "TransactItems": [
+                lsi_put("would-write"),
+                {"ConditionCheck": {
+                    "TableName": "Lsi",
+                    "Key": {"pk": {"S": "absent"}, "sk": {"S": "1"}},
+                    "ConditionExpression": "attribute_exists(pk)"
+                }}
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(
+        reasons,
+        [
+            ("None".to_string(), None),
+            (
+                "ConditionalCheckFailed".to_string(),
+                Some("The conditional request failed".to_string())
+            )
+        ]
+    );
+    let mut members: Vec<&String> = out.as_object().unwrap().keys().collect();
+    members.sort();
+    assert_eq!(
+        members,
+        ["CancellationReasons", "Message", "__type"],
+        "{out}"
+    );
+    assert_eq!(
+        get(
+            &url,
+            "Lsi",
+            json!({"pk": {"S": "would-write"}, "sk": {"S": "1"}})
+        )
+        .await,
+        None
+    );
+}

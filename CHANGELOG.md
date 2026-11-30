@@ -561,10 +561,11 @@ The crate moves to `dynoxide-rs` 5.0.0: see Breaking (Rust API).
   or a local secondary index it is now `One or more parameter values were
   invalid: Secondary index gsi1 does not project one or more filter
   attributes: [dropped]`. A Scan of the index still accepts the filter and
-  matches nothing, as DynamoDB's does. Two requests were not captured and are
-  answered as before: a legacy `QueryFilter` naming such an attribute, and a
-  filter on a Query that fetches its items from the table (next entry), which
-  reads the fetched item.
+  matches nothing, as DynamoDB's does. Two requests were not captured. A
+  legacy `QueryFilter` naming such an attribute is answered as before. A
+  filter on a Query that fetches its items from the table (next entry) reads
+  the fetched item, as it did under `Select: ALL_ATTRIBUTES`; where the fetch
+  is for a named attribute, that filter used to match nothing.
 - **A Query of a local secondary index reads an attribute the index doesn't
   hold from the table.** A `ProjectionExpression` naming one used to return
   each item without it and charge the index alone. Each item is now read from

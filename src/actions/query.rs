@@ -979,9 +979,11 @@ async fn execute_by_name<S: StorageBackend>(
     //   - A FilterExpression naming one is refused on either kind. A Scan
     //     accepts the same filter and matches nothing.
     //
-    // Two requests were not captured and are answered as they were: a legacy
-    // QueryFilter naming such an attribute, and a filter on a local index
-    // whose items are fetched from the table, which reads the fetched item.
+    // Two requests were not captured. A legacy QueryFilter naming such an
+    // attribute is answered as it was. A filter naming one on a local index
+    // whose items are fetched from the table reads the fetched item, as it
+    // already did under Select ALL_ATTRIBUTES. Where the fetch is for a named
+    // attribute, that filter used to read the entry and match nothing.
     if let Some(ref index) = index_def {
         let table_pk = table_key_schema.partition_key.as_str();
         let table_sk = table_key_schema.sort_key.as_deref();

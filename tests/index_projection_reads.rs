@@ -675,15 +675,14 @@ fn a_local_index_query_refuses_a_filter_on_an_attribute_it_does_not_hold() {
 // Not captured
 // ---------------------------------------------------------------------------
 
-/// Three requests beside the captured ones were not sent to DynamoDB. Each is
-/// answered as it was before the captured ones changed, so that a capture of
-/// it has one line here to move.
+/// Requests beside the captured ones that were not sent to DynamoDB, and how
+/// each is answered until one is.
 #[test]
-fn requests_nothing_was_captured_for_are_answered_as_before() {
+fn requests_nothing_was_captured_for() {
     let including = including();
 
-    // A legacy QueryFilter on an attribute a global index does not hold: no
-    // entry has the attribute, so none matches.
+    // A legacy QueryFilter on an attribute a global index does not hold is
+    // answered as it always was: no entry has the attribute, so none matches.
     let legacy_filter = query(
         &including,
         of_index_legacy(json!({
@@ -698,7 +697,10 @@ fn requests_nothing_was_captured_for_are_answered_as_before() {
     );
 
     // A filter on an attribute a local index does not hold, on a Query that
-    // fetches each item from the table: the filter reads the fetched item.
+    // fetches each item from the table, reads the fetched item. Under Select
+    // ALL_ATTRIBUTES it always did. Where the fetch is for a named attribute
+    // it is new with the fetch: the filter used to read the entry and match
+    // nothing.
     let sized = sized();
     let filter = json!({
         "FilterExpression": "dropped = :d",
@@ -718,8 +720,8 @@ fn requests_nothing_was_captured_for_are_answered_as_before() {
         json!([{"dropped": {"S": "dropped-value"}}])
     );
 
-    // A Scan of a local index naming an attribute it does not hold: answered
-    // from the entries, with nothing fetched.
+    // A Scan of a local index naming an attribute it does not hold is
+    // answered as it always was, from the entries, with nothing fetched.
     let scanned = scan(
         &sized,
         json!({

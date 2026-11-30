@@ -1101,6 +1101,43 @@ fn test_update_table_billing_mode_round_trip() {
 }
 
 #[test]
+fn with_strict_timing_put_item_sent_again_gets_through_at_the_eighth_call() {
+    let mut child = spawn_mcp_with_args(&["--strict-timing"]);
+    init_mcp(&mut child);
+
+    call_tool(
+        &mut child,
+        1,
+        "create_table",
+        json!({
+            "table_name": "Polled",
+            "key_schema": [{"attribute_name": "pk", "key_type": "HASH"}],
+            "attribute_definitions": [{"attribute_name": "pk", "attribute_type": "S"}],
+            "billing_mode": "PAY_PER_REQUEST"
+        }),
+    );
+    // No describe_table: the first seven calls are refused and the eighth is
+    // taken, as for a wire client.
+    let item = json!({"table_name": "Polled", "item": {"pk": {"S": "a"}}});
+    for id in 10..17 {
+        let resp = call_tool(&mut child, id, "put_item", item.clone());
+        assert!(is_tool_error(&resp), "call {id}: {resp}");
+    }
+    let resp = call_tool(&mut child, 17, "put_item", item);
+    assert!(!is_tool_error(&resp), "{resp}");
+    let resp = call_tool(
+        &mut child,
+        18,
+        "describe_table",
+        json!({"table_name": "Polled"}),
+    );
+    assert_eq!(tool_content(&resp)["status"], "ACTIVE");
+
+    drop(child.stdin.take());
+    let _ = child.wait();
+}
+
+#[test]
 fn with_strict_timing_a_table_and_a_gsi_are_ready_after_two_describe_tables() {
     let mut child = spawn_mcp_with_args(&["--strict-timing"]);
     init_mcp(&mut child);

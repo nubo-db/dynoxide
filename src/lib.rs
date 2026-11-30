@@ -777,12 +777,13 @@ impl<S> Database<S> {
     /// table is `CREATING`, a deleted one lingers as `DELETING`, an index
     /// added by `UpdateTable` is `CREATING`, and a changed provisioned
     /// throughput holds the table `UPDATING`, each with the refusals DynamoDB
-    /// gives meanwhile. A state moves on when the table is described, not on
-    /// a clock: twice for a new table, a deleted table and a new index, once
-    /// for a throughput change. Nothing else ends it but dropping the
-    /// database, so a caller that retries a refused request without
-    /// describing the table is refused every time. An SDK table waiter does
-    /// the describing.
+    /// gives meanwhile. A state moves on with requests about its table, not
+    /// on a clock. It ends when the table has been described twice for a new
+    /// table, a deleted table and a new index, once for a throughput change,
+    /// or at the eighth other request about the table, so a caller that
+    /// retries a refused request gets through in the end. A request answered
+    /// as though the state were over ends it at once. An SDK table waiter
+    /// does the describing.
     ///
     /// The setting belongs to the engine, so every clone shares it. Set it
     /// before the database is shared. Switching it off settles everything

@@ -11,7 +11,8 @@
 //! when `DeleteTable` returns. With strict timing on, a new table is held as
 //! `CREATING` and a deleted one as `DELETING` until the table has been
 //! described twice. Each test here walks one of those states and then makes
-//! the same calls with the setting off.
+//! the same calls with the setting off. The other ways each state ends, for a
+//! client that never describes the table, are in `strict_timing_polling.rs`.
 
 use dynoxide::Database;
 use serde_json::{Value, json};
@@ -129,10 +130,21 @@ fn listed(db: &Database) -> Vec<String> {
         .table_names
 }
 
+/// One request to one route, sent each time it is called.
+type Route<'a> = Box<dyn Fn() -> Result<Value, Refusal> + 'a>;
+
 /// What every route that reads or writes items answers for `table`, as the
 /// JSON it returned or the refusal it gave, with the table's name taken out
 /// so the answers for two tables can be compared.
-fn item_routes(db: &Database, table: &str) -> Vec<(&'static str, Result<Value, Refusal>)> {
+fn item_answers(db: &Database, table: &str) -> Vec<(&'static str, Result<Value, Refusal>)> {
+    item_routes(db, table)
+        .into_iter()
+        .map(|(route, send)| (route, send()))
+        .collect()
+}
+
+/// A request to every route that reads or writes items, for `table`.
+fn item_routes<'a>(db: &'a Database, table: &'a str) -> Vec<(&'static str, Route<'a>)> {
     fn answer<T: serde::Serialize>(
         table: &str,
         result: dynoxide::Result<T>,
@@ -146,15 +158,16 @@ fn item_routes(db: &Database, table: &str) -> Vec<(&'static str, Result<Value, R
             })
     }
     macro_rules! route {
-        ($method:ident, $request:tt) => {
-            (
-                stringify!($method),
+        ($method:ident, $request:tt) => {{
+            let request = json!($request);
+            let send: Route<'a> = Box::new(move || {
                 answer(
                     table,
-                    db.$method(serde_json::from_value(json!($request)).unwrap()),
-                ),
-            )
-        };
+                    db.$method(serde_json::from_value(request.clone()).unwrap()),
+                )
+            });
+            (stringify!($method), send)
+        }};
     }
     let key = json!({"pk": {"S": "a"}});
     let select = format!("SELECT * FROM \"{table}\" WHERE pk = 'a'");
@@ -315,31 +328,36 @@ fn a_protected_table_being_created_answers_a_delete_with_its_protection() {
 // might not be specified correctly, or its status might not be ACTIVE." No
 // request was sent to a table being created, so the message is this engine's
 // own for a table that is not there, and every route gives exactly the answer
-// it gives for one.
+// it gives for one. Each route is asked about a table of its own: the eighth
+// request about a table being created finds it active.
 #[test]
 fn every_item_route_answers_a_table_being_created_as_one_that_is_not_there() {
-    let db = strict();
-    create(&db, "Made");
-    let creating = item_routes(&db, "Made");
-    let missing = item_routes(&db, "Never");
-    assert_eq!(creating.len(), 19);
-    for ((route, creating), (_, missing)) in creating.iter().zip(&missing) {
+    let missing = item_answers(&strict(), "Never");
+    assert_eq!(missing.len(), 19);
+    for (n, (route, missing)) in missing.iter().enumerate() {
         assert!(says_not_found(missing), "{route} of no table: {missing:?}");
-        assert_eq!(creating, missing, "{route}");
+        let db = strict();
+        create(&db, "Made");
+        let (_, send) = item_routes(&db, "Made").swap_remove(n);
+        assert_eq!(&send(), missing, "{route}");
+
+        // Nothing was written by the routes that write.
+        wait_until_active(&db, "Made");
+        let scan = db
+            .scan(serde_json::from_value(json!({"TableName": "Made"})).unwrap())
+            .unwrap();
+        assert_eq!(scan.count, 0, "{route}");
     }
-    // Nothing was written by the routes that write.
-    wait_until_active(&db, "Made");
-    let scan = db
-        .scan(serde_json::from_value(json!({"TableName": "Made"})).unwrap())
-        .unwrap();
-    assert_eq!(scan.count, 0);
 
     // Once the table is active, and by default from the start, none of them
     // answers that way.
+    let db = strict();
+    create(&db, "Made");
+    wait_until_active(&db, "Made");
     let default = default();
     create(&default, "Made");
     for (db, when) in [(&db, "once active"), (&default, "by default")] {
-        for (route, answer) in item_routes(db, "Made") {
+        for (route, answer) in item_answers(db, "Made") {
             assert!(!says_not_found(&answer), "{route} {when}: {answer:?}");
         }
     }
@@ -347,7 +365,8 @@ fn every_item_route_answers_a_table_being_created_as_one_that_is_not_there() {
 
 // Not captured, and left answering as with the setting off: nothing recorded
 // or documented says what DynamoDB does with these while a table is being
-// created.
+// created. A table served this way is not reported CREATING afterwards, which
+// `strict_timing_polling.rs` walks.
 #[test]
 fn calls_with_no_recorded_answer_treat_a_table_being_created_as_they_do_by_default() {
     for db in [strict(), default()] {
@@ -450,8 +469,8 @@ fn a_table_being_deleted_has_no_data_and_takes_no_requests() {
         put(&db, "Gone", "a").unwrap();
         delete_table(&db, "Gone").unwrap();
 
-        let deleting = item_routes(&db, "Gone");
-        let missing = item_routes(&db, "Never");
+        let deleting = item_answers(&db, "Gone");
+        let missing = item_answers(&db, "Never");
         for ((route, deleting), (_, missing)) in deleting.iter().zip(&missing) {
             assert_eq!(deleting, missing, "{route}");
         }
@@ -460,6 +479,11 @@ fn a_table_being_deleted_has_no_data_and_takes_no_requests() {
             "ResourceNotFoundException"
         );
         assert_eq!(listed(&db), Vec::<String>::new());
+        // Having been told the table is not there, a describe is told so too.
+        assert_eq!(
+            describe(&db, "Gone").unwrap_err().0,
+            "ResourceNotFoundException"
+        );
     }
 }
 

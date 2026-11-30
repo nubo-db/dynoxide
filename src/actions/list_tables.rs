@@ -92,6 +92,11 @@ pub async fn execute<S: StorageBackend>(
     let limit = request.limit.unwrap_or(100).clamp(1, 100) as usize;
 
     let all_tables = storage.list_table_names().await?;
+    // With strict timing on, a table that has been deleted is left out of the
+    // list while its name is still held as DELETING. Having been told it is
+    // not there, the client is not shown it again: every such name is let go.
+    // Whether DynamoDB lists a table that is being deleted was not captured.
+    crate::actions::pending_changes::tables_listed();
 
     // Filter by ExclusiveStartTableName
     let filtered: Vec<String> = if let Some(ref start) = request.exclusive_start_table_name {

@@ -2320,7 +2320,7 @@ impl McpServer {
     // -----------------------------------------------------------------------
 
     #[tool(
-        description = "[WRITE] Update a table: add/remove GSIs, change stream settings, switch BillingMode, ProvisionedThroughput or OnDemandThroughput, change TableClass, or toggle DeletionProtectionEnabled. A GSI added here is ready at once unless the server runs with --strict-timing. With it, the GSI is reported CREATING and can't be queried or scanned until describe_table has been called for the table twice: the first call reports it CREATING and the second ACTIVE. Nothing else ends that wait, so retrying a refused call without describe_table never succeeds. Until then no other GSI can be created or deleted and delete_table is refused, and a second ProvisionedThroughput change is refused until describe_table has been called once."
+        description = "[WRITE] Update a table: add/remove GSIs, change stream settings, switch BillingMode, ProvisionedThroughput or OnDemandThroughput, change TableClass, or toggle DeletionProtectionEnabled. A GSI added here is ready at once unless the server runs with --strict-timing. With it, the GSI is reported CREATING and can't be queried or scanned until describe_table has been called for the table twice: the first call reports it CREATING and the second ACTIVE. Without describe_table the wait ends only at the eighth other call about the table. Until then no other GSI can be created or deleted and delete_table is refused, and a second ProvisionedThroughput change is refused until describe_table has been called once."
     )]
     fn update_table(
         &self,
@@ -2972,8 +2972,8 @@ impl ServerHandler for McpServer {
             `--strict-timing`. With it, a table from `create_table` and a GSI from `update_table` \
             are reported `CREATING` until `describe_table` has been called twice for the table, \
             and a deleted table is reported `DELETING` until then. If a call is refused because \
-            a table or index is being created, call `describe_table` twice and send it again: \
-            retrying without it never succeeds.\n\
+            a table or index is being created, call `describe_table` twice and send it again. \
+            Retrying without it gets through only at the eighth call about the table.\n\
             - Batch tools accept both PascalCase and snake_case keys (e.g. `PutRequest` or `put_request`).\n\
             - The item, query, scan, search_vectors, batch_get_item, batch_write_item, \
             transaction and PartiQL tools take `return_consumed_capacity`: TOTAL or INDEXES adds \

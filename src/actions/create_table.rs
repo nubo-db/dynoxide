@@ -380,7 +380,7 @@ pub async fn execute<S: StorageBackend>(
         })?;
 
     // With strict timing on, the table stays CREATING until it has been
-    // described twice. Armed here, once the create has committed, so a refused
+    // described twice or asked about eight times. Armed here, once the create has committed, so a refused
     // create leaves nothing claiming to be creating. A deleted table of this
     // name that was still held as DELETING is let go: what DynamoDB answers
     // to a CreateTable of a name that is being deleted was not captured, so

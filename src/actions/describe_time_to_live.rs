@@ -60,6 +60,9 @@ pub async fn execute<S: StorageBackend>(
     // The checks the body was read with, for a request built in code.
     crate::validation::validate_control_table_name(&request.table_name)?;
 
+    // With strict timing on, the request is served as on an active table, so a
+    // table still being created is not reported CREATING again.
+    crate::actions::pending_changes::served(&request.table_name);
     let meta = storage
         .get_table_metadata(&request.table_name)
         .await?

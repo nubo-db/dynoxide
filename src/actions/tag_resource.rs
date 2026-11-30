@@ -37,6 +37,10 @@ pub async fn execute<S: StorageBackend>(
         validate_tag(tag)?;
     }
 
+    // With strict timing on, the request is served as on an active table,
+    // so a table still being created is not reported CREATING again.
+    crate::actions::pending_changes::served(table_name);
+
     // Verify table exists
     if !storage.table_exists(table_name).await? {
         return Err(DynoxideError::ResourceNotFoundException(format!(

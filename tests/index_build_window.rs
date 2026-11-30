@@ -16,7 +16,8 @@
 //! Dynoxide builds the index inside the request. With strict timing on it
 //! then holds the index as still being created until the table has been
 //! described twice: the first describe shows it CREATING and the second
-//! ACTIVE. Nothing else ends the window. These tests walk it and what the
+//! ACTIVE. The window also ends at the eighth other request about the table,
+//! which `strict_timing_polling.rs` covers. These tests walk it and what the
 //! index holds after it. With strict timing off, which is the default, there
 //! is no window, and the last test here pins that.
 
@@ -308,7 +309,8 @@ fn reads_of_the_index_are_refused_until_the_table_is_described_twice() {
     let db = seeded();
     create_index(&db).unwrap();
 
-    // Asked twice: a refused read does not bring the index any nearer.
+    // Asked twice: a refused read is not a describe, so the next describe
+    // still sees the index being created.
     for _ in 0..2 {
         assert_eq!(
             query_index(&db, "backfill"),
@@ -793,7 +795,8 @@ fn deleting_the_table_is_refused_until_the_index_is_active() {
          indexes are being created, updated, or deleted."
             .to_string(),
     ));
-    // Asked twice: a refused delete does not bring the index any nearer.
+    // Asked twice: a refused delete is not a describe, so the next describe
+    // still sees the index being created.
     assert_eq!(delete_table(&db), indexes_are_changing);
     assert_eq!(delete_table(&db), indexes_are_changing);
 

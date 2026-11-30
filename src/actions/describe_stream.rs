@@ -84,6 +84,12 @@ pub async fn execute<S: StorageBackend>(
     let (table_name, label) =
         streams::parse_stream_arn(&request.stream_arn).ok_or_else(not_found)?;
 
+    // With strict timing on, describing a table's stream counts as describing
+    // the table for ending its creation, so a client that waits on the stream
+    // also waits out the table. Against anything else pending on the table it
+    // counts as one more request.
+    let pending = crate::actions::pending_changes::stream_described(table_name);
+
     // The stream the ARN names, which need not be the table's latest: a
     // stream that was disabled is still described, as DISABLED, beside the
     // one enabled after it (eu-west-2, 29 November 2026). So is the stream of
@@ -103,10 +109,16 @@ pub async fn execute<S: StorageBackend>(
         stream_description: StreamDescription {
             stream_arn: request.stream_arn.clone(),
             stream_label: stream.label.clone(),
-            stream_status: if stream.is_enabled() {
-                "ENABLED"
-            } else {
+            // A stream asked for in CreateTable is enabled with its table.
+            // DynamoDB's API reference names ENABLING as the state of a
+            // stream being enabled; what it reports for a table still being
+            // created was not captured.
+            stream_status: if !stream.is_enabled() {
                 "DISABLED"
+            } else if pending.creating() {
+                "ENABLING"
+            } else {
+                "ENABLED"
             }
             .to_string(),
             // A disabled stream keeps the view type it had.

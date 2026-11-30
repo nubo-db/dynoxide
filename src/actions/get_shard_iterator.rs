@@ -114,6 +114,12 @@ pub async fn execute<S: StorageBackend>(
     let (table_name, label) =
         crate::streams::parse_stream_arn(&request.stream_arn).ok_or_else(not_found)?;
 
+    // With strict timing on, a stream that hands out an iterator has been
+    // served as enabled, and its table as ready: a table still being created
+    // is not reported CREATING again. Whether DynamoDB gives an iterator for
+    // a stream that is still ENABLING was not captured.
+    crate::actions::pending_changes::served(table_name);
+
     // The stream the ARN names. One that was disabled still hands out
     // iterators, over the records it holds (eu-west-2, 29 November 2026), and
     // so does one whose table has been deleted.

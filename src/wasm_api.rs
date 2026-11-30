@@ -102,7 +102,8 @@ impl<'a> DispatchContext<'a> {
     /// Borrow the engine's pending changes too. If strict timing is on for
     /// them, a new table, a deleted table and an index added through
     /// `UpdateTable` are held in their transient state until the table has
-    /// been described twice, as on the native build. A context without them,
+    /// been described twice or asked about eight times, as on the native
+    /// build. A context without them,
     /// or with strict timing off, finishes every change inside the request
     /// that makes it.
     pub fn with_pending_changes(

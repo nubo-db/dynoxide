@@ -89,6 +89,9 @@ pub async fn execute<S: StorageBackend>(
         // iterator cut short (eu-west-2, 29 November 2026).
         .ok_or_else(|| DynoxideError::ValidationException("Invalid ShardIterator".to_string()))?;
 
+    // A stream being read has been served as enabled, and its table as ready.
+    crate::actions::pending_changes::served(&table_name);
+
     // The stream the iterator reads, which outlives its table. One that names
     // a stream the table name has never had is answered as GetShardIterator
     // answers for such a stream; DynamoDB's answer here was not captured.

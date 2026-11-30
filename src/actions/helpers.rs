@@ -159,11 +159,14 @@ pub async fn require_table_for_item_op<S: StorageBackend>(
     crate::table_arn::refuse_another_account(table_name)?;
     let not_found =
         || DynoxideError::ResourceNotFoundException("Requested resource not found".to_string());
+    // Counted before the lookup, and once however many items name the table:
+    // this request brings anything pending on the table nearer to finished.
+    let pending = super::pending_changes::request_about(table_name);
     let meta = storage
         .get_table_metadata(table_name)
         .await?
         .ok_or_else(not_found)?;
-    if super::pending_changes::table_is_creating(table_name) {
+    if pending.creating() {
         return Err(not_found());
     }
     Ok(meta)

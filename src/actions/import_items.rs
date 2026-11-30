@@ -161,7 +161,10 @@ async fn execute_inner<S: StorageBackend>(
             skip_gsi_deletes: true
         }
     );
-    // 1. Require table exists
+    // 1. Require table exists. With strict timing on, an import is served
+    // whatever is pending on the table, so a table still being created has
+    // been served as ready and is not reported CREATING again.
+    super::pending_changes::served(table_name);
     let meta = helpers::require_table(storage, table_name).await?;
     let key_schema = helpers::parse_key_schema(&meta)?;
 

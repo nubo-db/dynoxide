@@ -363,14 +363,18 @@ pub async fn execute<S: StorageBackend>(
     // not ResourceNotFoundException)
     validate_update_request(&request)?;
 
-    // Phase 2: Table existence check
+    // Phase 2: Table existence check. With strict timing on, the request is
+    // counted first against anything pending on the table, so a client that
+    // sends it again after a refusal gets through in the end. A table that has
+    // been deleted and is still held as DELETING is let go here and not found
+    // by the lookup, as with strict timing off: what DynamoDB answers to an
+    // UpdateTable of such a table was not captured.
+    pending_changes::request_about(&request.table_name);
     let meta = helpers::require_table(storage, &request.table_name).await?;
 
     // A table that is still being created takes no changes (eu-west-2, 29
     // November 2026). Only with strict timing on is a table ever in that
-    // state. A table that has been deleted and is still held as DELETING is
-    // not found by the lookup above, as with strict timing off: what DynamoDB
-    // answers to an UpdateTable of such a table was not captured.
+    // state.
     if pending_changes::table_is_creating(&request.table_name) {
         return Err(DynoxideError::ResourceInUseException(
             crate::actions::delete_table::table_is_being_created(&request.table_name),
@@ -583,8 +587,8 @@ pub async fn execute<S: StorageBackend>(
 
     // The limit is per table as well as per call. While an index added by an
     // earlier UpdateTable is still being created, which here is until the
-    // second DescribeTable of the table after it, no index of the table can
-    // be created or deleted. What DynamoDB was seen to answer, and what is
+    // second DescribeTable of the table after it or the eighth other request
+    // about it, no index of the table can be created or deleted. What DynamoDB was seen to answer, and what is
     // carried over from the vector family, whose answers during a create were
     // captured in eu-west-2 on 23 August 2026:
     //
@@ -1119,7 +1123,8 @@ pub async fn execute<S: StorageBackend>(
     });
 
     // A throughput change is still being applied, which here is until the
-    // table is next described, and DynamoDB takes no second one meanwhile
+    // table is next described or the eighth other request about it, and
+    // DynamoDB takes no second one meanwhile
     // (eu-west-2, 29 November 2026). Checked last, so a request that is wrong
     // in itself is still told so.
     //
@@ -1417,9 +1422,10 @@ pub async fn execute<S: StorageBackend>(
     // A global secondary index is armed and forgotten on the same terms. The
     // index is built and its rows are in place. With strict timing on it is
     // then held as still being created until the table has been described
-    // twice (arming does nothing with it off): the answer below and
-    // the first describe announce it CREATING, and reads of it are refused
-    // until the second.
+    // twice, or asked about eight times otherwise (arming does nothing with
+    // it off): the answer below and the first describe announce it CREATING,
+    // and reads of it are refused until it ends. This request does not count
+    // against what it arms.
     for update in request.global_secondary_index_updates.iter().flatten() {
         if let Some(ref create) = update.create {
             pending_changes::arm_index_build(&request.table_name, &create.index_name);
@@ -1439,7 +1445,8 @@ pub async fn execute<S: StorageBackend>(
     let (item_count, table_size_bytes) =
         crate::actions::describe_table::item_count_and_size(storage, &updated_meta).await;
     // Read again rather than reused from the checks above: this request may
-    // have armed or forgotten an index since. Not counted as a describe.
+    // have armed or forgotten an index since. Not counted as a describe, or
+    // as a request: this one was counted before it armed anything.
     let pending = pending_changes::on_table(&request.table_name);
     let mut desc = build_table_description(
         &updated_meta,

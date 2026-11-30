@@ -80,13 +80,19 @@ pub async fn execute<S: StorageBackend>(
     // With strict timing on, a table that has been deleted keeps its name,
     // as DELETING, until it has been described twice, and a second delete of
     // it is refused (eu-west-2, 29 November 2026). Asked before the lookup:
-    // the table itself went with the first delete.
-    if super::pending_changes::table_is_deleting(&request.table_name) {
+    // the table itself went with the first delete. The eighth delete after
+    // the first finds the name let go, so a client that sends the delete
+    // again until it is told the table is not there gets that answer.
+    if super::pending_changes::count_delete_of_deleted(&request.table_name) {
         return Err(DynoxideError::ResourceInUseException(format!(
             "Attempt to change a resource which is still in use: Table is being deleted: {}",
             request.table_name
         )));
     }
+    // Counted against anything else pending on the table, so a delete sent
+    // again after a refusal for a table or an index being created gets
+    // through in the end.
+    let pending = super::pending_changes::request_about(&request.table_name);
 
     // Every check and every drop runs in one write transaction, against the
     // row read from `_tables` under the write lock rather than from this
@@ -100,11 +106,9 @@ pub async fn execute<S: StorageBackend>(
         refuse_if_protected(&current)?;
 
         // A table cannot be dropped underneath an index that is still being
-        // created, and it refuses for as long as the index is creating rather
-        // than for a fixed number of calls: the documented readiness pattern
-        // polls DescribeTable an unbounded number of times. Sits after the
-        // deletion protection check so a protected table still answers its
-        // own message first. Only indexes the table still defines are
+        // created, and it refuses for as long as the index is creating. Sits
+        // after the deletion protection check so a protected table still
+        // answers its own message first. Only indexes the table still defines are
         // considered, so a stale entry for one that has gone cannot refuse a
         // delete.
         //
@@ -118,7 +122,7 @@ pub async fn execute<S: StorageBackend>(
         // words DynamoDB gave (eu-west-2, 29 November 2026). Only with strict
         // timing on is a table ever in that state. Where this refusal sits
         // beside the deletion protection one was not captured.
-        if super::pending_changes::table_is_creating(&request.table_name) {
+        if pending.creating() {
             return Err(DynoxideError::ResourceInUseException(
                 table_is_being_created(&request.table_name),
             ));
@@ -135,12 +139,11 @@ pub async fn execute<S: StorageBackend>(
         );
         // A global secondary index being created holds the table the same
         // way, with the same words (us-west-2, 29 November 2026). Its window
-        // ends at the second DescribeTable of the table and at nothing else,
-        // so a caller that sends the delete again without describing is
-        // refused every time, where on DynamoDB the build ends by itself. The
-        // same care is taken over definitions that have gone or will not
-        // parse.
-        let pending = super::pending_changes::on_table(&request.table_name);
+        // ends at the second DescribeTable of the table or the eighth other
+        // request about it, so a caller that sends the delete again without
+        // describing gets through in the end, as it would once DynamoDB's
+        // build finished. The same care is taken over definitions that have
+        // gone or will not parse.
         let a_gsi_is_being_created = current
             .gsi_definitions
             .as_ref()
@@ -221,8 +224,9 @@ pub async fn execute<S: StorageBackend>(
     desc.table_status = "DELETING".to_string();
 
     // With strict timing on, the name stays held as DELETING, with this
-    // answer as its description, until it has been described twice. The data
-    // is already gone.
+    // answer as its description, until it has been described twice, deleted
+    // eight more times, or answered by any other request as a table that is
+    // not there. The data is already gone.
     super::pending_changes::hold_deleted_table(&request.table_name, &desc);
 
     Ok(DeleteTableResponse {

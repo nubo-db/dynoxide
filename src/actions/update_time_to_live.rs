@@ -42,7 +42,10 @@ pub async fn execute<S: StorageBackend>(
         ));
     }
 
-    // Verify table exists
+    // Verify table exists. With strict timing on, the request is served as on
+    // an active table, so a table still being created is not reported
+    // CREATING again.
+    crate::actions::pending_changes::served(&request.table_name);
     let meta = storage
         .get_table_metadata(&request.table_name)
         .await?

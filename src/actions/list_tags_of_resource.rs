@@ -28,6 +28,10 @@ pub async fn execute<S: StorageBackend>(
     }
     let table_name = helpers::parse_table_name_from_arn(arn)?;
 
+    // With strict timing on, the request is served as on an active table,
+    // so a table still being created is not reported CREATING again.
+    crate::actions::pending_changes::served(table_name);
+
     // Verify table exists: real DynamoDB returns AccessDeniedException for non-existent ARNs
     if !storage.table_exists(table_name).await? {
         return Err(DynoxideError::AccessDeniedException(format!(

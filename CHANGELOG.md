@@ -1388,25 +1388,24 @@ The crate moves to `dynoxide-rs` 5.0.0: see Breaking (Rust API).
     counted or refused, and one that asks for a refused class change and
     something else applies none of it. DynamoDB wasn't sent either.
   - **Time to live can be turned on or off once an hour.** With strict timing
-    on, for an hour after a call that turns time to live on or off, every
-    UpdateTimeToLive call for the table gets `ValidationException` with `Time
+    on, for an hour after a call that turns time to live on or off, a call
+    that would turn it on or off again gets `ValidationException` with `Time
     to live has been modified multiple times within a fixed interval` and
-    leaves time to live as it was. That includes a call that would change
-    nothing: a repeat of the enable, and after a disable a second disable or
-    an enable. With it off every change is taken at once, as in 1.8.1.
-    - Captured: DynamoDB refused a disable that way in eu-west-2 on 29
-      November 2026, after DescribeTimeToLive had reported the enable as
+    leaves time to live as it was. With it off every change is taken at once,
+    as in 1.8.1. A call that would change nothing, or that names another
+    attribute while time to live is on, gets its own refusal first, inside
+    the hour or not, and starts no wait.
+    - Captured: DynamoDB refused a disable that way straight after the enable
+      in eu-west-2 and us-west-2 on 30 November 2026, and in eu-west-2 on 29
+      November 2026 after DescribeTimeToLive had reported the enable as
       `ENABLED`, so describing the table doesn't end the wait.
-    - From the documentation, not captured: the hour, and the refusal of
-      every other call inside it. DynamoDB's API reference for
+    - From the documentation, not captured: the hour, and the refusal of an
+      enable inside the hour after a disable. DynamoDB's API reference for
       UpdateTimeToLive says a change can take up to one hour to process and
       that any additional UpdateTimeToLive call for the table during that
       hour results in a `ValidationException`. "Up to one hour" makes
       Dynoxide's fixed hour an upper bound: DynamoDB may take a call sooner
       than Dynoxide does.
-    - A call that changes nothing when no change was accepted in the last
-      hour is accepted and starts no wait. That is a disable where time to
-      live has been off, or a repeat of an enable made over an hour ago.
 
     Unlike the states above, these two limits run on the database's clock,
     and the time of every change is stored in the database whether or not
@@ -1453,13 +1452,34 @@ The crate moves to `dynoxide-rs` 5.0.0: see Breaking (Rust API).
   `1 validation error detected: Value '<name>' at
   'timeToLiveSpecification.attributeName' failed to satisfy constraint: Member
   must have length less than or equal to 255` and leaves time to live as it
-  was, as eu-west-2 answered on 29 November 2026. A name of 255 is accepted.
-  The capture was of 256 ASCII characters sent with `Enabled: true`. By
-  extension, the length is counted in UTF-16 units, as a table name's is, and
-  a disable naming such an attribute is refused too. Where the request has
-  another fault that was already reported, a table that doesn't exist or time
-  to live enabled on a different attribute, that fault is still the one
-  reported: DynamoDB's choice between it and the length wasn't captured.
+  was. A name of 255 is accepted. DynamoDB answered that way in eu-west-2 on 29
+  November 2026, and in eu-west-2 and us-west-2 on 30 November 2026 with
+  `Enabled` true and false, on a table whose time to live was off, on one
+  where it was on another attribute and on a table that doesn't exist. So the
+  length is checked first: a missing table or time to live on another
+  attribute is no longer the fault reported. By extension, the length is
+  counted in UTF-16 units, as a table name's is: only ASCII was sent.
+- **UpdateTimeToLive refuses a call that would change nothing.** An enable of
+  the attribute time to live is already on gets `ValidationException` with
+  `TimeToLive is already enabled`, and a disable while it is off gets
+  `TimeToLive is already disabled`, whatever attribute it names. Both used to
+  be accepted. Neither changes anything or starts the wait between changes
+  that strict timing applies, and both are given inside that wait, ahead of
+  its own refusal. A disable naming another attribute than the one time to
+  live is on gets `TimeToLive is active on a different AttributeName: current
+  AttributeName is <attribute>`, as an enable of another attribute does. It
+  used to turn time to live off. All as eu-west-2 and us-west-2 answered on 30
+  November 2026.
+- **UpdateTimeToLive names a member left out.** A request without
+  `TimeToLiveSpecification`, or whose specification has no `AttributeName` or
+  no `Enabled`, used to get a `ValidationException` worded by the JSON reader.
+  It now gets `1 validation error detected: Value null at
+  'timeToLiveSpecification.enabled' failed to satisfy constraint: Member must
+  not be null`, with `timeToLiveSpecification` or
+  `timeToLiveSpecification.attributeName` where those are the member left
+  out, and `2 validation errors detected` with `attributeName` then `enabled`
+  when both are, as eu-west-2 and us-west-2 answered on 30 November 2026. The
+  members are checked before the table is looked up.
 - **CreateTable refuses a key attribute name longer than 255 characters.** It
   used to create the table. A 256-character name is now listed once for the
   key schema and once for its definition: `2 validation errors detected: Value

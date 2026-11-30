@@ -2599,7 +2599,7 @@ impl McpServer {
     // -----------------------------------------------------------------------
 
     #[tool(
-        description = "[WRITE] Enable or disable Time to Live (TTL) on a table. Specify the attribute that holds the expiration timestamp. With --strict-timing, a table's TTL can be turned on or off once an hour: every call inside the hour after a change is refused, one that would change nothing included, and no other call shortens the wait."
+        description = "[WRITE] Enable or disable Time to Live (TTL) on a table. Specify the attribute that holds the expiration timestamp. A call that would change nothing is refused (TTL already enabled or disabled), and a disable has to name the attribute TTL is on. With --strict-timing, a table's TTL can be turned on or off once an hour: a second change inside the hour after one is refused, and no other call shortens the wait."
     )]
     fn update_time_to_live(
         &self,

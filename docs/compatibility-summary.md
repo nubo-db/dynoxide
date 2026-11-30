@@ -62,7 +62,10 @@ Conformance fixes ship as patch releases (minor releases up to 1.8.0), so behavi
   - CreateTable with more than 100 projected attributes across its indexes,
     or with a key attribute name longer than 255 characters;
   - TagResource with a key that starts `aws:`;
-  - UpdateTimeToLive with an attribute name longer than 255 characters.
+  - UpdateTimeToLive with an attribute name longer than 255 characters;
+  - UpdateTimeToLive that would change nothing (`TimeToLive is already
+    enabled` or `TimeToLive is already disabled`), or that disables time to
+    live naming another attribute than the one it is on.
 - **Error codes and messages change.** UpdateTable deleting or updating a
   global secondary index the table doesn't have answers
   `ResourceNotFoundException` naming the index and the table. The Update used
@@ -71,7 +74,9 @@ Conformance fixes ship as patch releases (minor releases up to 1.8.0), so behavi
   for a request with no billing mode, no throughput and a fault checked after
   the throughput, such as a key the definitions don't have, which now reports
   the missing throughput, UpdateTimeToLive's for a second attribute, and
-  TagResource's for a request naming more than 50 keys.
+  TagResource's for a request naming more than 50 keys. UpdateTimeToLive
+  names a member left out of `TimeToLiveSpecification`, and reports an
+  over-long attribute name ahead of a missing table or a second attribute.
 - **Answers change shape.** DeleteTable's `TableDescription` has no
   `AttributeDefinitions`, `KeySchema`, `CreationDateTime`,
   `GlobalSecondaryIndexes`, `LocalSecondaryIndexes` or `VectorIndexes` member.
@@ -783,7 +788,7 @@ neither refuses anything.
 | Request | Answer | Source |
 |---|---|---|
 | `UpdateTable` changing a table's class for the third time in 30 days | `LimitExceededException`, `Subscriber limit exceeded: Updates to TableClass are limited to 2 times in 30 day(s).` | eu-west-2, 29 November 2026. The 30 days counted from each change are Dynoxide's reading of the message |
-| `UpdateTimeToLive` within an hour of the last change to the table's time to live, a repeat of the enable included | `ValidationException`, `Time to live has been modified multiple times within a fixed interval` | eu-west-2, 29 November 2026, for a disable after the enable had been described. The hour is from AWS's API reference |
+| `UpdateTimeToLive` turning time to live on or off within an hour of the last change to it | `ValidationException`, `Time to live has been modified multiple times within a fixed interval` | eu-west-2 and us-west-2, 30 November 2026, for a disable straight after the enable, and eu-west-2, 29 November 2026, for one after the enable had been described. The hour is from AWS's API reference |
 
 ### What strict timing doesn't do
 

@@ -1,12 +1,14 @@
 //! UpdateTimeToLive requests DynamoDB refuses: an attribute name longer than
-//! 255 characters, and a second attribute while time to live is enabled on
-//! another.
+//! 255 characters, a specification or a member of it left out, another
+//! attribute while time to live is enabled on one, and a call that would
+//! change nothing.
 //!
-//! Each was observed in eu-west-2 on 29 November 2026 on an on-demand table
-//! keyed on `pk`, and each left the table's time to live as it was. The
-//! over-long name was 256 ASCII characters, sent with `Enabled: true` to a
-//! table whose time to live was off. A request with two faults wasn't
-//! observed: the tests of those say which fault is reported and why.
+//! Each was observed in eu-west-2 and us-west-2 on 30 November 2026 on an
+//! on-demand table keyed on `pk`, and each left the table's time to live as
+//! it was. The over-long name was 256 ASCII characters, and was refused for
+//! its length on a table whose time to live was off, on one where it was on
+//! another attribute and on a table that doesn't exist, with `Enabled` true
+//! and false.
 
 use dynoxide::Database;
 use serde_json::{Value, json};
@@ -82,8 +84,7 @@ fn an_attribute_name_of_256_characters_is_refused_and_one_of_255_is_taken() {
     );
 }
 
-/// Not observed: a disable naming an over-long attribute. The limit is on
-/// the member, whatever `Enabled` says, so it is refused the same way.
+/// A disable naming an over-long attribute is refused the same way.
 #[test]
 fn a_disable_with_an_attribute_name_of_256_characters_is_refused_too() {
     let db = Database::memory().unwrap();
@@ -106,39 +107,27 @@ fn the_length_is_counted_in_utf16_units() {
     assert!(update(&db, true, &at_limit).is_ok());
 }
 
-/// Not observed: an over-long name for a table that doesn't exist. DynamoDB's
-/// choice between the two faults wasn't captured, so the missing table is
-/// reported, as it was before the length was checked.
+/// The length is checked before the table is looked up, so an over-long
+/// name for a table that doesn't exist is refused for its length.
 #[test]
-fn a_missing_table_is_reported_ahead_of_the_length() {
+fn the_length_is_reported_ahead_of_a_missing_table() {
     let db = Database::memory().unwrap();
     let over = "a".repeat(256);
-    assert_eq!(
-        update(&db, true, &over),
-        Err((
-            "ResourceNotFoundException".to_string(),
-            "Requested resource not found: Table: Expiring not found".to_string()
-        ))
-    );
+    assert_eq!(update(&db, true, &over), Err(validation(&too_long(&over))));
+    assert_eq!(update(&db, false, &over), Err(validation(&too_long(&over))));
 }
 
-/// Not observed: an over-long name while time to live is enabled on another
-/// attribute. DynamoDB's choice between the two faults wasn't captured, so
-/// the attribute in use is reported, as it was before the length was checked.
+/// And before what the table's time to live is set to, so an over-long name
+/// while time to live is on another attribute is refused for its length too.
 #[test]
-fn a_second_attribute_is_reported_ahead_of_its_length() {
+fn the_length_is_reported_ahead_of_a_second_attribute() {
     let db = Database::memory().unwrap();
     create_table(&db);
     update(&db, true, "expires_at").unwrap();
 
     let over = "b".repeat(256);
-    assert_eq!(
-        update(&db, true, &over),
-        Err(validation(
-            "TimeToLive is active on a different AttributeName: current AttributeName is \
-             expires_at"
-        ))
-    );
+    assert_eq!(update(&db, true, &over), Err(validation(&too_long(&over))));
+    assert_eq!(update(&db, false, &over), Err(validation(&too_long(&over))));
     assert_eq!(
         described(&db),
         json!({"TimeToLiveStatus": "ENABLED", "AttributeName": "expires_at"})
@@ -162,6 +151,122 @@ fn a_second_attribute_is_refused_with_the_first_named() {
         described(&db),
         json!({"TimeToLiveStatus": "ENABLED", "AttributeName": "expires_at"})
     );
+}
+
+/// A disable has to name the attribute time to live is on: naming another
+/// gets the refusal an enable of another attribute gets.
+#[test]
+fn a_disable_naming_another_attribute_is_refused_with_the_first_named() {
+    let db = Database::memory().unwrap();
+    create_table(&db);
+    update(&db, true, "expires_at").unwrap();
+
+    assert_eq!(
+        update(&db, false, "purge_after"),
+        Err(validation(
+            "TimeToLive is active on a different AttributeName: current AttributeName is \
+             expires_at"
+        ))
+    );
+    assert_eq!(
+        described(&db),
+        json!({"TimeToLiveStatus": "ENABLED", "AttributeName": "expires_at"})
+    );
+}
+
+/// An enable of the attribute time to live is on would change nothing, and
+/// is refused.
+#[test]
+fn an_enable_of_the_attribute_already_enabled_is_refused() {
+    let db = Database::memory().unwrap();
+    create_table(&db);
+    update(&db, true, "expires_at").unwrap();
+
+    assert_eq!(
+        update(&db, true, "expires_at"),
+        Err(validation("TimeToLive is already enabled"))
+    );
+    assert_eq!(
+        described(&db),
+        json!({"TimeToLiveStatus": "ENABLED", "AttributeName": "expires_at"})
+    );
+}
+
+/// So is a disable while time to live is off, whatever attribute it names,
+/// and the refused call starts no wait: an enable straight after is taken.
+#[test]
+fn a_disable_while_time_to_live_is_off_is_refused() {
+    let db = Database::memory().unwrap().with_strict_timing(true);
+    create_table(&db);
+
+    for attribute in ["expires_at", "purge_after"] {
+        assert_eq!(
+            update(&db, false, attribute),
+            Err(validation("TimeToLive is already disabled"))
+        );
+    }
+    assert_eq!(described(&db), json!({"TimeToLiveStatus": "DISABLED"}));
+    assert!(update(&db, true, "expires_at").is_ok());
+}
+
+/// The typed request can't leave a member out, so a request without one is
+/// read from a body as a client sends it.
+#[test]
+fn a_request_with_a_member_left_out_is_refused_as_it_is_read() {
+    let missing = |member: &str| {
+        format!("Value null at '{member}' failed to satisfy constraint: Member must not be null")
+    };
+    let cases = [
+        (
+            json!({"TableName": TABLE}),
+            format!(
+                "1 validation error detected: {}",
+                missing("timeToLiveSpecification")
+            ),
+        ),
+        (
+            json!({"TableName": TABLE, "TimeToLiveSpecification": null}),
+            format!(
+                "1 validation error detected: {}",
+                missing("timeToLiveSpecification")
+            ),
+        ),
+        (
+            json!({"TableName": TABLE, "TimeToLiveSpecification": {"AttributeName": "ttl"}}),
+            format!(
+                "1 validation error detected: {}",
+                missing("timeToLiveSpecification.enabled")
+            ),
+        ),
+        (
+            json!({"TableName": TABLE, "TimeToLiveSpecification": {"Enabled": true}}),
+            format!(
+                "1 validation error detected: {}",
+                missing("timeToLiveSpecification.attributeName")
+            ),
+        ),
+        (
+            json!({"TableName": TABLE, "TimeToLiveSpecification": {
+                "Enabled": null, "AttributeName": null
+            }}),
+            format!(
+                "2 validation errors detected: {}; {}",
+                missing("timeToLiveSpecification.attributeName"),
+                missing("timeToLiveSpecification.enabled")
+            ),
+        ),
+    ];
+    for (body, message) in cases {
+        let error = serde_json::from_value::<
+            dynoxide::actions::update_time_to_live::UpdateTimeToLiveRequest,
+        >(body.clone())
+        .expect_err(&body.to_string())
+        .to_string();
+        assert!(
+            error.starts_with(&format!("VALIDATION:{message}")),
+            "{body}: {error}"
+        );
+    }
 }
 
 #[cfg(feature = "http-server")]
@@ -251,5 +356,57 @@ mod over_http {
             answer["TimeToLiveDescription"],
             json!({"TimeToLiveStatus": "ENABLED", "AttributeName": "expires_at"})
         );
+    }
+
+    /// A member left out is named in a bare `ValidationException`, ahead of
+    /// the table lookup, and both are named when both are left out.
+    #[tokio::test]
+    async fn a_member_left_out_reaches_a_client_by_name() {
+        let url = start_server().await;
+        let missing = |member: &str| {
+            format!(
+                "Value null at '{member}' failed to satisfy constraint: Member must not be null"
+            )
+        };
+        let cases = [
+            (
+                json!({"TableName": TABLE}),
+                format!(
+                    "1 validation error detected: {}",
+                    missing("timeToLiveSpecification")
+                ),
+            ),
+            (
+                json!({"TableName": TABLE, "TimeToLiveSpecification": {"AttributeName": "ttl"}}),
+                format!(
+                    "1 validation error detected: {}",
+                    missing("timeToLiveSpecification.enabled")
+                ),
+            ),
+            (
+                json!({"TableName": TABLE, "TimeToLiveSpecification": {"Enabled": false}}),
+                format!(
+                    "1 validation error detected: {}",
+                    missing("timeToLiveSpecification.attributeName")
+                ),
+            ),
+            (
+                json!({"TableName": TABLE, "TimeToLiveSpecification": {}}),
+                format!(
+                    "2 validation errors detected: {}; {}",
+                    missing("timeToLiveSpecification.attributeName"),
+                    missing("timeToLiveSpecification.enabled")
+                ),
+            ),
+        ];
+        for (body, message) in cases {
+            let (status, answer) = send(&url, "UpdateTimeToLive", body.clone()).await;
+            assert_eq!(status, 400, "{body}: {answer}");
+            assert_eq!(
+                answer["__type"], "com.amazon.coral.validate#ValidationException",
+                "{body}"
+            );
+            assert_eq!(answer["message"], message, "{body}");
+        }
     }
 }

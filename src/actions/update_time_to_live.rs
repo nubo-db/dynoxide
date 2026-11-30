@@ -4,12 +4,71 @@ use crate::errors::{DynoxideError, Result};
 use crate::storage_backend::StorageBackend;
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Default)]
 pub struct UpdateTimeToLiveRequest {
-    #[serde(rename = "TableName")]
     pub table_name: String,
-    #[serde(rename = "TimeToLiveSpecification")]
     pub time_to_live_specification: TimeToLiveSpecification,
+}
+
+/// The request as it is read from a body, with the specification and its
+/// members optional so that one left out can be named in the refusal.
+#[derive(Deserialize)]
+struct UpdateTimeToLiveRequestRaw {
+    #[serde(rename = "TableName")]
+    table_name: String,
+    #[serde(rename = "TimeToLiveSpecification", default)]
+    time_to_live_specification: Option<TimeToLiveSpecificationRaw>,
+}
+
+#[derive(Deserialize)]
+struct TimeToLiveSpecificationRaw {
+    #[serde(rename = "AttributeName", default)]
+    attribute_name: Option<String>,
+    #[serde(rename = "Enabled", default)]
+    enabled: Option<bool>,
+}
+
+impl<'de> Deserialize<'de> for UpdateTimeToLiveRequest {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        let raw = UpdateTimeToLiveRequestRaw::deserialize(deserializer)?;
+        // A specification left out, or a member of it left out or null, is
+        // refused ahead of the table lookup, each member named in one
+        // message, `attributeName` first (eu-west-2 and us-west-2, 30 November
+        // 2026).
+        let missing = |member: &str| {
+            format!(
+                "Value null at '{member}' failed to satisfy constraint: Member must not be null"
+            )
+        };
+        let faults = match &raw.time_to_live_specification {
+            None => vec![missing("timeToLiveSpecification")],
+            Some(spec) => [
+                (spec.attribute_name.is_none())
+                    .then(|| missing("timeToLiveSpecification.attributeName")),
+                (spec.enabled.is_none()).then(|| missing("timeToLiveSpecification.enabled")),
+            ]
+            .into_iter()
+            .flatten()
+            .collect(),
+        };
+        let (Some(spec), true) = (raw.time_to_live_specification, faults.is_empty()) else {
+            return Err(serde::de::Error::custom(format!(
+                "VALIDATION:{} validation error{} detected: {}",
+                faults.len(),
+                if faults.len() == 1 { "" } else { "s" },
+                faults.join("; ")
+            )));
+        };
+        Ok(UpdateTimeToLiveRequest {
+            table_name: raw.table_name,
+            time_to_live_specification: TimeToLiveSpecification {
+                attribute_name: spec.attribute_name.unwrap_or_default(),
+                enabled: spec.enabled.unwrap_or_default(),
+            },
+        })
+    }
 }
 
 #[derive(Debug, Default, Deserialize, Serialize, Clone)]
@@ -47,6 +106,22 @@ pub async fn execute<S: StorageBackend>(
         ));
     }
 
+    // Nor can it be longer than 255, counted in UTF-16 units as a table
+    // name's length is, and the refusal echoes it. The length is checked
+    // before the table is looked up and before what the table's time to live
+    // is set to: DynamoDB refused a name of 256 ASCII characters in the same
+    // words for a table that doesn't exist, one whose time to live is off and
+    // one whose time to live is on another attribute, with `Enabled` true and
+    // false (eu-west-2 and us-west-2, 30 November 2026).
+    let attribute_name = &request.time_to_live_specification.attribute_name;
+    if crate::validation::length_in_utf16_units(attribute_name) > MAX_ATTRIBUTE_NAME_LENGTH {
+        return Err(DynoxideError::ValidationException(format!(
+            "1 validation error detected: Value '{attribute_name}' at \
+             'timeToLiveSpecification.attributeName' failed to satisfy constraint: Member must \
+             have length less than or equal to {MAX_ATTRIBUTE_NAME_LENGTH}"
+        )));
+    }
+
     // Verify table exists. With strict timing on, the request is served as on
     // an active table, so a table still being created is not reported
     // CREATING again.
@@ -61,61 +136,57 @@ pub async fn execute<S: StorageBackend>(
             ))
         })?;
 
-    // Time to live can't be enabled on a second attribute while it is enabled
-    // on another, and the refusal names the one it is on (eu-west-2,
-    // 29 November 2026).
-    if request.time_to_live_specification.enabled
-        && meta.ttl_enabled
-        && let Some(ref existing_attr) = meta.ttl_attribute
-        && existing_attr != &request.time_to_live_specification.attribute_name
-    {
-        return Err(DynoxideError::ValidationException(format!(
-            "TimeToLive is active on a different AttributeName: current AttributeName is \
-             {existing_attr}"
-        )));
-    }
-
-    // Nor can the name be longer than 255, counted in UTF-16 units as a table
-    // name's length is, and the refusal echoes it. DynamoDB refused a name of
-    // 256 ASCII characters on a table whose time to live was off (eu-west-2,
-    // 29 November 2026). Where a request has this fault and one of the two
-    // checked above, a missing table or another attribute already in use,
-    // DynamoDB's choice between them wasn't captured, and the earlier fault
-    // is the one reported, as it was before the length was checked at all.
-    let attribute_name = &request.time_to_live_specification.attribute_name;
-    if crate::validation::length_in_utf16_units(attribute_name) > MAX_ATTRIBUTE_NAME_LENGTH {
-        return Err(DynoxideError::ValidationException(format!(
-            "1 validation error detected: Value '{attribute_name}' at \
-             'timeToLiveSpecification.attributeName' failed to satisfy constraint: Member must \
-             have length less than or equal to {MAX_ATTRIBUTE_NAME_LENGTH}"
-        )));
-    }
-
+    // A call has to change the setting. These refusals were answered in the
+    // same words straight after the enable and once DescribeTimeToLive had
+    // reported it ENABLED (eu-west-2 and us-west-2, 30 November 2026), so
+    // they come ahead of the wait between changes, and a refused call starts
+    // no wait:
+    // - while time to live is on, any call naming another attribute, an
+    //   enable or a disable, is refused with the attribute it is on named;
+    // - an enable of the attribute it is on is refused as already enabled;
+    // - a disable while it is off is refused as already disabled, whatever
+    //   attribute it names.
     let enabled = request.time_to_live_specification.enabled;
-    let attr_name = enabled.then_some(request.time_to_live_specification.attribute_name.as_str());
+    let enabled_on = meta
+        .ttl_enabled
+        .then(|| meta.ttl_attribute.as_deref().unwrap_or(attribute_name));
+    match enabled_on {
+        Some(current) if current != attribute_name => {
+            return Err(DynoxideError::ValidationException(format!(
+                "TimeToLive is active on a different AttributeName: current AttributeName is \
+                 {current}"
+            )));
+        }
+        Some(_) if enabled => {
+            return Err(DynoxideError::ValidationException(
+                "TimeToLive is already enabled".to_string(),
+            ));
+        }
+        None if !enabled => {
+            return Err(DynoxideError::ValidationException(
+                "TimeToLive is already disabled".to_string(),
+            ));
+        }
+        _ => {}
+    }
 
-    // A call that turns time to live on or off is a change, and starts the
-    // wait. One that leaves it as it is, such as a disable where it is
-    // already off, starts none.
-    let changes_setting = meta.ttl_enabled != enabled;
+    // What is left turns time to live on or off, so every accepted call is a
+    // change, and starts the wait.
+    let attr_name = enabled.then_some(attribute_name.as_str());
     helpers::with_write_transaction(storage, async {
-        // After a change is accepted, every call for the table is refused
-        // until the wait is over, whether or not it would change anything.
-        //
-        // Captured: a disable sent after the enable had been described as
-        // ENABLED was refused with this message (eu-west-2, 29 November
-        // 2026), so describing the table doesn't end the wait.
+        // After a change is accepted, a call that would turn time to live on
+        // or off again is refused until the wait is over. A disable sent
+        // straight after the enable was refused with this message
+        // (eu-west-2 and us-west-2, 30 November 2026), and so was one sent
+        // after the enable had been described as ENABLED (eu-west-2,
+        // 29 November 2026), so describing the table doesn't end the wait.
         //
         // From DynamoDB's API reference for UpdateTimeToLive, not captured:
         // the wait is an hour, and "any additional UpdateTimeToLive calls for
-        // the same table" inside it are refused, which is why a repeat of
-        // the enable, a second disable and an enable after a disable are
-        // refused too. The reference says a change takes "up to one hour", so
-        // the fixed hour kept here is an upper bound.
-        //
-        // A call that changes nothing when no change was accepted in the last
-        // hour is accepted, as it always was. Whether this refusal or the one
-        // for the name's length comes first wasn't captured.
+        // the same table" inside it are refused, which is why an enable after
+        // a disable is refused too. The reference says a change takes "up to
+        // one hour", so the fixed hour kept here is an upper bound. What a
+        // change after the wait answers wasn't captured.
         //
         // The wait is one of the transient states strict timing stands for,
         // so it applies only with strict timing on. With it off every change
@@ -136,10 +207,8 @@ pub async fn execute<S: StorageBackend>(
         storage
             .update_ttl_config(&request.table_name, attr_name, enabled)
             .await?;
-        if changes_setting {
-            changes.record_time_to_live_change(now);
-            changes.store(storage, &request.table_name).await?;
-        }
+        changes.record_time_to_live_change(now);
+        changes.store(storage, &request.table_name).await?;
         Ok(())
     })
     .await?;

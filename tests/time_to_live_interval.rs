@@ -1,21 +1,21 @@
-//! UpdateTimeToLive refusing every call for a table for an hour after a
-//! change to its time to live.
+//! UpdateTimeToLive refusing a second change to a table's time to live for an
+//! hour after the first.
 //!
-//! Observed in eu-west-2 on 29 November 2026 on an on-demand table keyed on
-//! `pk`: time to live was enabled on `expires_at`, DescribeTimeToLive
-//! reported it ENABLED, and a disable sent then was refused and left it
-//! ENABLED. That one refusal is all that was observed.
+//! Observed on an on-demand table keyed on `pk`: time to live was enabled,
+//! and a disable sent straight after was refused and left it enabled
+//! (eu-west-2 and us-west-2, 30 November 2026), as was a disable sent once
+//! DescribeTimeToLive had reported the enable ENABLED (eu-west-2, 29 November
+//! 2026).
 //!
 //! The rest is from DynamoDB's API reference for UpdateTimeToLive, which
 //! says: "It can take up to one hour for the change to fully process. Any
 //! additional UpdateTimeToLive calls for the same table during this one hour
-//! duration result in a ValidationException." So here every call inside the
-//! hour after an accepted change is refused, whether or not it would change
-//! anything, and "up to one hour" makes the fixed hour an upper bound on
-//! DynamoDB's own wait. The tests that rest on the reference say so.
-//!
-//! A call that changes nothing when no change was accepted in the last hour
-//! is accepted, as it was before the wait existed, and starts no wait.
+//! duration result in a ValidationException." So here a call inside the hour
+//! after an accepted change that would turn time to live on or off again is
+//! refused, and "up to one hour" makes the fixed hour an upper bound on
+//! DynamoDB's own wait. The tests that rest on the reference say so. A call
+//! that would change nothing is refused for that first, as already enabled
+//! or already disabled, and starts no wait.
 //!
 //! The wait is one of the transient states strict timing stands for, so it
 //! applies only with strict timing on. The tests of the wait switch it on;
@@ -39,6 +39,14 @@ type Refusal = (String, String);
 
 fn too_soon() -> Refusal {
     ("ValidationException".to_string(), TOO_SOON.to_string())
+}
+
+/// `TimeToLive is already enabled` or `already disabled`.
+fn already(state: &str) -> Refusal {
+    (
+        "ValidationException".to_string(),
+        format!("TimeToLive is already {state}"),
+    )
 }
 
 /// `db` with strict timing on, which the wait applies under.
@@ -151,22 +159,23 @@ fn the_next_change_is_taken_an_hour_after_the_last() {
     assert_eq!(described(&db), enabled());
 }
 
-/// From the API reference, not observed: an enable that repeats the one just
-/// taken is refused like a disable, though it would change nothing.
+/// An enable that repeats the one just taken is refused as already enabled,
+/// not for the wait, though it is inside the hour (eu-west-2 and us-west-2,
+/// 30 November 2026).
 #[test]
-fn a_repeat_of_the_enable_is_refused_inside_the_hour() {
+fn a_repeat_of_the_enable_inside_the_hour_is_refused_as_already_enabled() {
     let db = strict(Database::memory().unwrap());
     create_table(&db);
     update(&db, true).unwrap();
-    assert_eq!(update(&db, true), Err(too_soon()));
+    assert_eq!(update(&db, true), Err(already("enabled")));
     assert_eq!(described(&db), enabled());
 }
 
 /// From the API reference, not observed: a disable is a change like an
-/// enable, and for the hour after it a second disable and an enable are both
-/// refused.
+/// enable, and for the hour after it an enable is refused. A second disable
+/// is refused as already disabled.
 #[test]
-fn every_call_is_refused_for_the_hour_after_a_disable() {
+fn an_enable_is_refused_for_the_hour_after_a_disable() {
     let clock = ManualClock::new(1_800_000_000);
     let db = strict(Database::memory_with_clock(clock.arc()).unwrap());
     create_table(&db);
@@ -175,7 +184,7 @@ fn every_call_is_refused_for_the_hour_after_a_disable() {
     update(&db, false).unwrap();
 
     clock.tick(MINUTE);
-    assert_eq!(update(&db, false), Err(too_soon()));
+    assert_eq!(update(&db, false), Err(already("disabled")));
     assert_eq!(update(&db, true), Err(too_soon()));
     assert_eq!(described(&db), disabled());
 
@@ -184,34 +193,30 @@ fn every_call_is_refused_for_the_hour_after_a_disable() {
     assert_eq!(described(&db), enabled());
 }
 
-/// Not observed: a disable on a table whose time to live has never been on
-/// changes nothing. It is accepted, as it was before, and starts no wait, so
-/// an enable straight after is taken.
+/// A disable on a table whose time to live is off is refused as already
+/// disabled, and starts no wait: an enable straight after is taken (eu-west-2
+/// and us-west-2, 30 November 2026).
 #[test]
-fn a_disable_where_time_to_live_is_off_is_accepted_and_starts_no_wait() {
+fn a_disable_where_time_to_live_is_off_is_refused_and_starts_no_wait() {
     let db = strict(Database::memory().unwrap());
     create_table(&db);
-    assert!(update(&db, false).is_ok());
-    assert!(update(&db, false).is_ok());
+    assert_eq!(update(&db, false), Err(already("disabled")));
+    assert_eq!(update(&db, false), Err(already("disabled")));
     assert!(update(&db, true).is_ok());
     assert_eq!(described(&db), enabled());
 }
 
-/// Not observed: once the hour after the enable is over, an enable of the
-/// same attribute changes nothing. It is accepted, as it was before, and
-/// starts no wait, so a disable straight after is taken.
+/// Once the hour after the enable is over, a repeat of the enable is still
+/// refused as already enabled, and a disable is taken.
 #[test]
-fn a_repeat_of_the_enable_after_the_hour_is_accepted_and_starts_no_wait() {
+fn after_the_hour_a_repeat_of_the_enable_is_still_refused_and_a_disable_is_taken() {
     let clock = ManualClock::new(1_800_000_000);
     let db = strict(Database::memory_with_clock(clock.arc()).unwrap());
     create_table(&db);
     update(&db, true).unwrap();
 
     clock.tick(60 * MINUTE);
-    assert_eq!(
-        update(&db, true),
-        Ok(json!({"Enabled": true, "AttributeName": ATTRIBUTE}))
-    );
+    assert_eq!(update(&db, true), Err(already("enabled")));
     assert_eq!(described(&db), enabled());
     assert!(update(&db, false).is_ok());
     assert_eq!(described(&db), disabled());
@@ -236,7 +241,9 @@ fn the_wait_holds_when_the_database_is_opened_again() {
 }
 
 /// The time of the change is read from the file on every call, so a second
-/// handle on the same file is held off by a change the first one made.
+/// handle on the same file is held off by a change the first one made. The
+/// second handle first reads the table after that change: a handle that read
+/// it before still sees time to live as it was then.
 #[test]
 fn a_second_handle_on_the_file_is_held_off_by_the_first_ones_change() {
     let dir = tempfile::tempdir().unwrap();
@@ -244,11 +251,10 @@ fn a_second_handle_on_the_file_is_held_off_by_the_first_ones_change() {
     let first = strict(Database::new(path.to_str().unwrap()).unwrap());
     create_table(&first);
     let second = strict(Database::new(path.to_str().unwrap()).unwrap());
-    assert_eq!(described(&second), disabled());
 
     update(&first, true).unwrap();
     assert_eq!(update(&second, false), Err(too_soon()));
-    assert_eq!(update(&second, true), Err(too_soon()));
+    assert_eq!(described(&second), enabled());
     assert_eq!(described(&first), enabled());
 }
 

@@ -360,6 +360,24 @@ pub trait StorageBackend: private::Sealed {
         table_class: &str,
     ) -> Result<(), BackendError>;
 
+    /// The stored record of when a table's settings were last changed, or
+    /// `None` when the table has none. The payload is JSON the actions own
+    /// (`actions::setting_changes`), stored opaquely beside the schema
+    /// version rather than in the table's metadata row, so a database written
+    /// before the record existed needs nothing added to it.
+    async fn get_table_setting_changes(
+        &self,
+        table_name: &str,
+    ) -> Result<Option<String>, BackendError>;
+
+    /// Store a table's record of setting changes, replacing any it has.
+    /// `None` removes it.
+    async fn set_table_setting_changes(
+        &self,
+        table_name: &str,
+        changes: Option<&str>,
+    ) -> Result<(), BackendError>;
+
     /// Store the serialised on-demand throughput ceilings. Implementations
     /// must store the payload opaquely: the `clear_on_demand_throughput`
     /// default passes a JSON `null` through this method, which every reader

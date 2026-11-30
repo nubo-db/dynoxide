@@ -726,6 +726,31 @@ impl StorageBackend for WasmBridgeBackend {
         self.exec(&sql, params).await
     }
 
+    async fn get_table_setting_changes(
+        &self,
+        table_name: &str,
+    ) -> Result<Option<String>, BackendError> {
+        let (sql, params) = sql_builders::get_table_setting_changes(table_name);
+        let rows = self.query(&sql, params).await?;
+        if rows.length() == 0 {
+            return Ok(None);
+        }
+        let row: js_sys::Array = rows.get(0).unchecked_into();
+        Ok(col_text(&row, 0))
+    }
+
+    async fn set_table_setting_changes(
+        &self,
+        table_name: &str,
+        changes: Option<&str>,
+    ) -> Result<(), BackendError> {
+        let (sql, params) = match changes {
+            Some(changes) => sql_builders::set_table_setting_changes(table_name, changes),
+            None => sql_builders::delete_table_setting_changes(table_name),
+        };
+        self.exec(&sql, params).await
+    }
+
     async fn update_on_demand_throughput(
         &self,
         table_name: &str,

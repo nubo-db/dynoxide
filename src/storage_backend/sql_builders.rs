@@ -241,6 +241,51 @@ pub fn set_schema_version(version: u32) -> (String, Vec<SqlParam<'static>>) {
 /// The recorded schema version, if any.
 pub const GET_SCHEMA_VERSION: &str = "SELECT value FROM _config WHERE key = 'schema_version'";
 
+// --- Setting changes (`_config`) -----------------------------------------
+//
+// When a table's settings were last changed is kept as one JSON value per
+// table in `_config`, under a key made from the table's name. Every database
+// has had that table since its first schema version, so the record needs no
+// column and no migration: a file written before the record existed simply
+// has no row, and a read-only one opens untouched.
+
+/// The `_config` key a table's setting changes are kept under. A table name
+/// holds no colon, so the key can't collide with another table's or with
+/// `schema_version`.
+fn setting_changes_key(table_name: &str) -> String {
+    format!("setting_changes:{table_name}")
+}
+
+/// The stored record of a table's setting changes, if it has one.
+pub fn get_table_setting_changes(table_name: &str) -> (String, Vec<SqlParam<'static>>) {
+    (
+        "SELECT value FROM _config WHERE key = ?1".to_string(),
+        vec![SqlParam::text(setting_changes_key(table_name))],
+    )
+}
+
+/// Store a table's record of setting changes, replacing any it has.
+pub fn set_table_setting_changes<'a>(
+    table_name: &str,
+    changes: &'a str,
+) -> (String, Vec<SqlParam<'a>>) {
+    (
+        "INSERT OR REPLACE INTO _config (key, value) VALUES (?1, ?2)".to_string(),
+        vec![
+            SqlParam::text(setting_changes_key(table_name)),
+            SqlParam::text(changes),
+        ],
+    )
+}
+
+/// Remove a table's record of setting changes.
+pub fn delete_table_setting_changes(table_name: &str) -> (String, Vec<SqlParam<'static>>) {
+    (
+        "DELETE FROM _config WHERE key = ?1".to_string(),
+        vec![SqlParam::text(setting_changes_key(table_name))],
+    )
+}
+
 /// Whether the database holds a table named `?1`, as `0` or `1`. An open asks
 /// before it creates anything: whether there is a `_config` to read a version
 /// from, and whether the database is new.
@@ -2626,6 +2671,34 @@ mod tests {
                 "INSERT OR REPLACE INTO _config (key, value) VALUES ('schema_version', ?1)"
                     .to_string(),
                 vec![SqlParam::text("10")],
+            )
+        );
+    }
+
+    #[test]
+    fn setting_changes_are_kept_in_config_under_the_table_name() {
+        assert_eq!(
+            get_table_setting_changes("T"),
+            (
+                "SELECT value FROM _config WHERE key = ?1".to_string(),
+                vec![SqlParam::text("setting_changes:T")],
+            )
+        );
+        assert_eq!(
+            set_table_setting_changes("T", "{json}"),
+            (
+                "INSERT OR REPLACE INTO _config (key, value) VALUES (?1, ?2)".to_string(),
+                vec![
+                    SqlParam::text("setting_changes:T"),
+                    SqlParam::text("{json}")
+                ],
+            )
+        );
+        assert_eq!(
+            delete_table_setting_changes("T"),
+            (
+                "DELETE FROM _config WHERE key = ?1".to_string(),
+                vec![SqlParam::text("setting_changes:T")],
             )
         );
     }

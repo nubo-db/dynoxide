@@ -111,6 +111,21 @@ impl StorageBackend for TestBackend {
         unimplemented!()
     }
 
+    async fn get_table_setting_changes(
+        &self,
+        _table_name: &str,
+    ) -> Result<Option<String>, BackendError> {
+        unimplemented!()
+    }
+
+    async fn set_table_setting_changes(
+        &self,
+        _table_name: &str,
+        _changes: Option<&str>,
+    ) -> Result<(), BackendError> {
+        unimplemented!()
+    }
+
     async fn update_on_demand_throughput(
         &self,
         _table_name: &str,

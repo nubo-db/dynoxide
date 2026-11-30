@@ -1233,6 +1233,30 @@ impl Storage {
         Ok(())
     }
 
+    /// The stored record of when a table's settings were last changed, as
+    /// JSON. `None` when nothing has been recorded for the table.
+    pub fn get_table_setting_changes(&self, table_name: &str) -> Result<Option<String>> {
+        use rusqlite::OptionalExtension;
+        let (sql, params) = sql_builders::get_table_setting_changes(table_name);
+        Ok(self
+            .conn
+            .query_row(&sql, rusqlite::params_from_iter(params.iter()), |row| {
+                row.get(0)
+            })
+            .optional()?)
+    }
+
+    /// Store a table's record of setting changes, or remove it with `None`.
+    pub fn set_table_setting_changes(&self, table_name: &str, changes: Option<&str>) -> Result<()> {
+        let (sql, params) = match changes {
+            Some(changes) => sql_builders::set_table_setting_changes(table_name, changes),
+            None => sql_builders::delete_table_setting_changes(table_name),
+        };
+        self.conn
+            .execute(&sql, rusqlite::params_from_iter(params.iter()))?;
+        Ok(())
+    }
+
     /// Update the on-demand throughput (stored as JSON) for a table.
     pub fn update_on_demand_throughput(
         &self,

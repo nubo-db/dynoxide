@@ -85,6 +85,13 @@ struct Cli {
     #[arg(long)]
     exit_with_parent: bool,
 
+    /// Make tables and indexes pass through DynamoDB's transient states
+    /// (CREATING, UPDATING, DELETING) and refuse what DynamoDB refuses
+    /// meanwhile. A state ends when the table is described, as an SDK waiter
+    /// does. Off by default: a new table or index is ready at once
+    #[arg(long, env = "DYNOXIDE_STRICT_TIMING", value_parser = clap::builder::FalseyValueParser::new())]
+    strict_timing: bool,
+
     /// Schema file (JSON with DescribeTable responses): scaffolds empty tables on startup
     #[cfg(feature = "import")]
     #[arg(long, value_name = "PATH")]
@@ -166,6 +173,13 @@ struct ServeArgs {
     /// process that started it. Don't pass it with stdin closed or at /dev/null
     #[arg(long)]
     exit_with_parent: bool,
+
+    /// Make tables and indexes pass through DynamoDB's transient states
+    /// (CREATING, UPDATING, DELETING) and refuse what DynamoDB refuses
+    /// meanwhile. A state ends when the table is described, as an SDK waiter
+    /// does. Off by default: a new table or index is ready at once
+    #[arg(long, env = "DYNOXIDE_STRICT_TIMING", value_parser = clap::builder::FalseyValueParser::new())]
+    strict_timing: bool,
 
     /// Also start MCP server over Streamable HTTP (for Claude Code integration)
     #[cfg(feature = "mcp-server")]
@@ -288,6 +302,13 @@ struct McpArgs {
     #[arg(long)]
     read_only: bool,
 
+    /// Make tables and indexes pass through DynamoDB's transient states
+    /// (CREATING, UPDATING, DELETING) and refuse what DynamoDB refuses
+    /// meanwhile. A state ends when the table is described, as an SDK waiter
+    /// does. Off by default: a new table or index is ready at once
+    #[arg(long, env = "DYNOXIDE_STRICT_TIMING", value_parser = clap::builder::FalseyValueParser::new())]
+    strict_timing: bool,
+
     /// Maximum items returned by query/scan (caps the limit parameter; at least 1)
     #[arg(
         long,
@@ -378,6 +399,14 @@ struct ImportArgs {
     #[cfg(any(feature = "http-server", feature = "mcp-server"))]
     #[arg(long, value_enum, value_name = "MODE", conflicts_with = "output")]
     log: Option<LogMode>,
+
+    /// For the servers started by --serve or --mcp: make tables and indexes
+    /// pass through DynamoDB's transient states (CREATING, UPDATING, DELETING)
+    /// and refuse what DynamoDB refuses meanwhile. The imported tables are
+    /// ready at once either way. Off by default
+    #[cfg(any(feature = "http-server", feature = "mcp-server"))]
+    #[arg(long, env = "DYNOXIDE_STRICT_TIMING", value_parser = clap::builder::FalseyValueParser::new())]
+    strict_timing: bool,
 
     /// After import, start an HTTP server with the imported data (in-memory)
     #[cfg(feature = "http-server")]
@@ -589,6 +618,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 log: cli.log,
                 ready_json: cli.ready_json,
                 exit_with_parent: cli.exit_with_parent,
+                strict_timing: cli.strict_timing,
                 #[cfg(feature = "mcp-server")]
                 mcp: false,
                 #[cfg(feature = "mcp-server")]
@@ -709,6 +739,9 @@ async fn run_serve(args: ServeArgs) -> Result<(), Box<dyn std::error::Error>> {
             dynoxide::stderr_line(format_args!("Scaffolded {} table(s) from schema", n));
         }
     }
+    // After the scaffolding, so the tables a schema file makes at startup are
+    // ready when the server is.
+    let db = db.with_strict_timing(args.strict_timing);
 
     let mut server_options = dynamodb_server_options(args.log, &args.cors_allow_origin)?;
     if args.ready_json {
@@ -1258,6 +1291,8 @@ async fn run_mcp(args: McpArgs) -> Result<(), Box<dyn std::error::Error>> {
         }
     })?;
 
+    let db = db.with_strict_timing(args.strict_timing);
+
     let data_model = load_data_model(args.data_model.as_ref(), is_quiet(args.log))?;
 
     let mcp_config = dynoxide::mcp::McpConfig {
@@ -1456,6 +1491,9 @@ async fn run_import(args: ImportArgs) -> Result<(), Box<dyn std::error::Error>> 
         // outcome worse than writing a file, because the real values are
         // handed out on request rather than sitting in a file nobody opened.
         finish_import(&summary, args.accept_exposure);
+        // After the import, so the imported tables are ready when the server
+        // is.
+        let db = db.with_strict_timing(args.strict_timing);
         // The import report always prints; this only separates it from the
         // server output that follows, which quiet mode suppresses.
         if !quiet {
@@ -2056,8 +2094,11 @@ mod tests {
         /// Environment variables whose value is safe to show in `--help`.
         /// Every other env-backed flag must hide its value, because clap
         /// prints the current value next to the flag by default.
-        const ENV_VALUES_SHOWN_IN_HELP: &[&str] =
-            &["DYNOXIDE_HEALTHCHECK_HOST", "DYNOXIDE_HEALTHCHECK_PORT"];
+        const ENV_VALUES_SHOWN_IN_HELP: &[&str] = &[
+            "DYNOXIDE_HEALTHCHECK_HOST",
+            "DYNOXIDE_HEALTHCHECK_PORT",
+            "DYNOXIDE_STRICT_TIMING",
+        ];
 
         fn env_backed_args(cmd: &clap::Command, path: &str, out: &mut Vec<(String, String, bool)>) {
             for arg in cmd.get_arguments() {

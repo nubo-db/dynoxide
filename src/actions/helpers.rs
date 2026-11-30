@@ -144,17 +144,29 @@ pub fn same_table_and_indexes(a: &TableMetadata, b: &TableMetadata) -> bool {
 /// A table ARN for another account, which those operations leave in place
 /// until here, is refused with `AccessDeniedException` instead of being looked
 /// up (see `table_arn::refuse_another_account`).
+///
+/// With strict timing on, a table that is still being created is answered as
+/// one that isn't there. DynamoDB's API reference says reads and writes can be
+/// performed "only on an `ACTIVE` table" (CreateTable) and gives
+/// `ResourceNotFoundException` for a table whose "status might not be
+/// `ACTIVE`" (the Errors list of each item operation). The type is from that
+/// documentation. The message was not captured, and is the one a missing table
+/// gets.
 pub async fn require_table_for_item_op<S: StorageBackend>(
     storage: &S,
     table_name: &str,
 ) -> Result<TableMetadata> {
     crate::table_arn::refuse_another_account(table_name)?;
-    storage
+    let not_found =
+        || DynoxideError::ResourceNotFoundException("Requested resource not found".to_string());
+    let meta = storage
         .get_table_metadata(table_name)
         .await?
-        .ok_or_else(|| {
-            DynoxideError::ResourceNotFoundException("Requested resource not found".to_string())
-        })
+        .ok_or_else(not_found)?;
+    if super::pending_changes::table_is_creating(table_name) {
+        return Err(not_found());
+    }
+    Ok(meta)
 }
 
 /// Parse key schema and attribute definitions from table metadata.

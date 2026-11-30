@@ -328,10 +328,11 @@ fn update_remove_index_key_allowed() {
 fn update_unrelated_set_is_refused_for_a_legacy_mistyped_index_key() {
     // A row with a pre-existing index key of the wrong type (here a numeric gk
     // under an S-typed GSI added afterwards) is left out of the index, and an
-    // update that doesn't touch gk is refused once the index is active: the
-    // item it would store still carries the number (eu-west-2, 29 November
-    // 2026). This test used to pin the opposite, as an inference from the
-    // touched-only rule the empty values follow.
+    // update that doesn't touch gk is refused: the item it would store still
+    // carries the number (eu-west-2, 29 November 2026). This test used to pin
+    // the opposite, as an inference from the touched-only rule the empty
+    // values follow. With strict timing on the update is let through while
+    // the index is being created, which `tests/index_build_window.rs` covers.
     let db = Database::memory().unwrap();
     db.create_table(serde_json::from_value(json!({
         "TableName": "IdxT",
@@ -366,21 +367,6 @@ fn update_unrelated_set_is_refused_for_a_legacy_mistyped_index_key() {
         .unwrap(),
     )
     .unwrap();
-    // While the index is still being created, which is until the table has
-    // been described twice, its key type isn't enforced and the update goes
-    // through.
-    update(
-        &db,
-        json!({"pk": {"S": "p"}, "sk": {"S": "s"}}),
-        "SET custom_field = :v",
-        json!({":v": {"S": "x"}}),
-    )
-    .unwrap();
-    for _ in 0..2 {
-        db.describe_table(serde_json::from_value(json!({"TableName": "IdxT"})).unwrap())
-            .unwrap();
-    }
-
     // Unrelated SET -- gk untouched, and still a number.
     let err = update(
         &db,

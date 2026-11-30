@@ -1101,8 +1101,8 @@ fn test_update_table_billing_mode_round_trip() {
 }
 
 #[test]
-fn a_gsi_added_through_update_table_is_readable_after_two_describe_tables() {
-    let mut child = spawn_mcp();
+fn with_strict_timing_a_table_and_a_gsi_are_ready_after_two_describe_tables() {
+    let mut child = spawn_mcp_with_args(&["--strict-timing"]);
     init_mcp(&mut child);
 
     call_tool(
@@ -1116,12 +1116,21 @@ fn a_gsi_added_through_update_table_is_readable_after_two_describe_tables() {
             "billing_mode": "PAY_PER_REQUEST"
         }),
     );
-    let resp = call_tool(
-        &mut child,
-        2,
-        "put_item",
-        json!({"table_name": "Late", "item": {"pk": {"S": "a"}, "g": {"S": "x"}}}),
-    );
+    // The new table takes no items until it has been described twice.
+    let item = json!({"table_name": "Late", "item": {"pk": {"S": "a"}, "g": {"S": "x"}}});
+    let resp = call_tool(&mut child, 20, "put_item", item.clone());
+    assert!(is_tool_error(&resp), "{resp}");
+    for (id, status) in [(21, "CREATING"), (22, "ACTIVE")] {
+        let resp = call_tool(
+            &mut child,
+            id,
+            "describe_table",
+            json!({"table_name": "Late"}),
+        );
+        assert!(!is_tool_error(&resp), "{resp}");
+        assert_eq!(tool_content(&resp)["status"], status);
+    }
+    let resp = call_tool(&mut child, 2, "put_item", item);
     assert!(!is_tool_error(&resp), "{resp}");
 
     let resp = call_tool(
@@ -1183,6 +1192,72 @@ fn a_gsi_added_through_update_table_is_readable_after_two_describe_tables() {
     assert_eq!(tool_content(&resp)["gsis"][0]["index_status"], "ACTIVE");
 
     let resp = call_tool(&mut child, 9, "query", query);
+    assert!(!is_tool_error(&resp), "{resp}");
+    assert_eq!(tool_content(&resp)["Count"], 1);
+
+    drop(child.stdin.take());
+    let _ = child.wait();
+}
+
+// The same calls without the flag: the table and the index are ready as soon
+// as the calls that made them return.
+#[test]
+fn by_default_a_table_and_a_gsi_are_ready_at_once() {
+    let mut child = spawn_mcp();
+    init_mcp(&mut child);
+
+    call_tool(
+        &mut child,
+        1,
+        "create_table",
+        json!({
+            "table_name": "Late",
+            "key_schema": [{"attribute_name": "pk", "key_type": "HASH"}],
+            "attribute_definitions": [{"attribute_name": "pk", "attribute_type": "S"}],
+            "billing_mode": "PAY_PER_REQUEST"
+        }),
+    );
+    let resp = call_tool(
+        &mut child,
+        2,
+        "put_item",
+        json!({"table_name": "Late", "item": {"pk": {"S": "a"}, "g": {"S": "x"}}}),
+    );
+    assert!(!is_tool_error(&resp), "{resp}");
+
+    let resp = call_tool(
+        &mut child,
+        3,
+        "update_table",
+        json!({
+            "table_name": "Late",
+            "attribute_definitions": [{"AttributeName": "g", "AttributeType": "S"}],
+            "global_secondary_index_updates": [{"Create": {
+                "IndexName": "byG",
+                "KeySchema": [{"AttributeName": "g", "KeyType": "HASH"}],
+                "Projection": {"ProjectionType": "ALL"}
+            }}]
+        }),
+    );
+    assert!(!is_tool_error(&resp), "{resp}");
+    let announced = tool_content(&resp);
+    assert_eq!(announced["TableDescription"]["TableStatus"], "ACTIVE");
+    assert_eq!(
+        announced["TableDescription"]["GlobalSecondaryIndexes"][0]["IndexStatus"],
+        "ACTIVE"
+    );
+
+    let resp = call_tool(
+        &mut child,
+        4,
+        "query",
+        json!({
+            "table_name": "Late",
+            "index_name": "byG",
+            "key_condition_expression": "g = :g",
+            "expression_attribute_values": {":g": {"S": "x"}}
+        }),
+    );
     assert!(!is_tool_error(&resp), "{resp}");
     assert_eq!(tool_content(&resp)["Count"], 1);
 

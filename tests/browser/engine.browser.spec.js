@@ -577,7 +577,7 @@ test("UpdateTable adds a GSI to a populated table and backfills the existing row
       });
     }
     // The rows exist before the index does: adding the GSI must backfill them.
-    const updated = await client.execute("UpdateTable", {
+    await client.execute("UpdateTable", {
       TableName: table.TableName,
       AttributeDefinitions: [
         { AttributeName: "artist", AttributeType: "S" },
@@ -594,47 +594,32 @@ test("UpdateTable adds a GSI to a populated table and backfills the existing row
         },
       ],
     });
-    const find = (t) => (t.GlobalSecondaryIndexes || []).find((g) => g.IndexName === "GenreIndex");
-    const queryGenre = () =>
-      client.execute("Query", {
-        TableName: table.TableName,
-        IndexName: "GenreIndex",
-        KeyConditionExpression: "genre = :g",
-        ExpressionAttributeValues: { ":g": { S: "rock" } },
-      });
-    // The index is built inside the request, but it is announced as CREATING
-    // and can't be read until the table has been described twice.
-    let earlyErr = null;
-    try {
-      await queryGenre();
-    } catch (e) {
-      earlyErr = e.message;
-    }
-    const firstDesc = await client.execute("DescribeTable", { TableName: table.TableName });
+    const q = await client.execute("Query", {
+      TableName: table.TableName,
+      IndexName: "GenreIndex",
+      KeyConditionExpression: "genre = :g",
+      ExpressionAttributeValues: { ":g": { S: "rock" } },
+    });
+    // The new index reports its status: dynoxide creates a GSI synchronously, so
+    // it is immediately ACTIVE rather than transitioning through CREATING.
     const desc = await client.execute("DescribeTable", { TableName: table.TableName });
-    const q = await queryGenre();
+    const gsi = (desc.Table.GlobalSecondaryIndexes || []).find((g) => g.IndexName === "GenreIndex");
     const out = {
       mode: client.persistenceMode,
-      announcedStatus: find(updated.TableDescription) && find(updated.TableDescription).IndexStatus,
-      earlyErr,
       count: q.Count,
       songs: q.Items.map((i) => i.song.S).sort(),
-      firstIndexStatus: find(firstDesc.Table) && find(firstDesc.Table).IndexStatus,
-      indexStatus: find(desc.Table) && find(desc.Table).IndexStatus,
+      indexStatus: gsi && gsi.IndexStatus,
     };
     client.terminate();
     return out;
   }, MUSIC);
 
   expect(result.mode).toBe("opfs");
-  expect(result.announcedStatus).toBe("CREATING");
-  expect(result.earlyErr).toContain("The table does not have the specified index: GenreIndex");
-  // The first DescribeTable sees the index CREATING. The second settles it:
-  // the index is ACTIVE in that answer and after.
-  expect(result.firstIndexStatus).toBe("CREATING");
-  expect(result.indexStatus).toBe("ACTIVE");
   expect(result.count).toBe(2); // s1 and s3 were backfilled into the new index
   expect(result.songs).toEqual(["s1", "s3"]);
+  // A freshly added GSI is synchronously ACTIVE, a deliberate preview divergence
+  // from AWS, where the index is CREATING with a background backfill first.
+  expect(result.indexStatus).toBe("ACTIVE");
 });
 
 test("UpdateTable deletes a GSI; the index stops answering and the base table survives", async ({ page }) => {

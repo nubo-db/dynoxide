@@ -151,15 +151,19 @@ pub async fn execute<S: StorageBackend>(
     // Validate table name format before checking existence (DynamoDB validates input first)
     crate::validation::validate_control_table_name(&request.table_name)?;
 
-    let meta = storage
-        .get_table_metadata(&request.table_name)
-        .await?
-        .ok_or_else(|| {
-            DynoxideError::ResourceNotFoundException(format!(
-                "Requested resource not found: Table: {} not found",
-                request.table_name
-            ))
-        })?;
+    let Some(meta) = storage.get_table_metadata(&request.table_name).await? else {
+        // With strict timing on, a table that has just been deleted is still
+        // described, as DELETING, until its name is let go (eu-west-2, 29
+        // November 2026). The answer is the one DeleteTable gave: the table
+        // itself is gone.
+        if let Some(table) = pending_changes::count_describe_of_deleted(&request.table_name) {
+            return Ok(DescribeTableResponse { table });
+        }
+        return Err(DynoxideError::ResourceNotFoundException(format!(
+            "Requested resource not found: Table: {} not found",
+            request.table_name
+        )));
+    };
 
     let (item_count, table_size_bytes) = item_count_and_size(storage, &meta).await;
 

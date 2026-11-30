@@ -13,10 +13,12 @@
 //! November 2026), and a describe sent straight after the request shows the
 //! index CREATING (eu-west-2, 29 November 2026).
 //!
-//! Dynoxide builds the index inside the request and holds it as still being
-//! created until the table has been described twice: the first describe
-//! shows it CREATING and the second ACTIVE. Nothing else ends the window.
-//! These tests walk it and what the index holds after it.
+//! Dynoxide builds the index inside the request. With strict timing on it
+//! then holds the index as still being created until the table has been
+//! described twice: the first describe shows it CREATING and the second
+//! ACTIVE. Nothing else ends the window. These tests walk it and what the
+//! index holds after it. With strict timing off, which is the default, there
+//! is no window, and the last test here pins that.
 
 use dynoxide::Database;
 use serde_json::{Value, json};
@@ -43,17 +45,38 @@ fn validation(message: &str) -> Refusal {
 /// take: three whole items, one with only its keys, one whose index key is a
 /// number, and one with no index key.
 fn seeded() -> Database {
-    let db = Database::memory().unwrap();
-    db.create_table(
-        serde_json::from_value(json!({
+    seeded_in(strict())
+}
+
+/// A database with strict timing on. Every window in this file needs it: by
+/// default an index is finished inside the request that asks for it.
+fn strict() -> Database {
+    Database::memory().unwrap().with_strict_timing(true)
+}
+
+/// Create a table and describe it the two times it takes to become active
+/// with strict timing on, as a table waiter would. With the setting off the
+/// describes change nothing.
+fn create_table(db: &Database, request: Value) {
+    let name = request["TableName"].clone();
+    db.create_table(serde_json::from_value(request).unwrap())
+        .unwrap();
+    for _ in 0..2 {
+        db.describe_table(serde_json::from_value(json!({"TableName": name})).unwrap())
+            .unwrap();
+    }
+}
+
+fn seeded_in(db: Database) -> Database {
+    create_table(
+        &db,
+        json!({
             "TableName": TABLE,
             "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}],
             "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
             "BillingMode": "PAY_PER_REQUEST"
-        }))
-        .unwrap(),
-    )
-    .unwrap();
+        }),
+    );
     for n in 1..=3 {
         put(
             &db,
@@ -262,16 +285,15 @@ fn the_first_describe_reports_the_index_creating_and_every_one_after_it_active()
 #[test]
 fn describing_another_table_leaves_the_index_being_created() {
     let db = seeded();
-    db.create_table(
-        serde_json::from_value(json!({
+    create_table(
+        &db,
+        json!({
             "TableName": "Other",
             "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}],
             "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
             "BillingMode": "PAY_PER_REQUEST"
-        }))
-        .unwrap(),
-    )
-    .unwrap();
+        }),
+    );
     create_index(&db).unwrap();
 
     db.describe_table(serde_json::from_value(json!({"TableName": "Other"})).unwrap())
@@ -789,9 +811,10 @@ fn deleting_the_table_is_refused_until_the_index_is_active() {
     delete_table(&db).unwrap();
 
     // A table made again under the name, with the index made with it, has
-    // nothing being created.
-    db.create_table(
-        serde_json::from_value(json!({
+    // no index being created once the table itself is active.
+    create_table(
+        &db,
+        json!({
             "TableName": TABLE,
             "AttributeDefinitions": [
                 {"AttributeName": "pk", "AttributeType": "S"},
@@ -804,10 +827,8 @@ fn deleting_the_table_is_refused_until_the_index_is_active() {
                 "Projection": {"ProjectionType": "ALL"}
             }],
             "BillingMode": "PAY_PER_REQUEST"
-        }))
-        .unwrap(),
-    )
-    .unwrap();
+        }),
+    );
     assert_eq!(scan_index(&db).unwrap(), Vec::<String>::new());
     assert_eq!(
         put(&db, json!({"pk": {"S": "after"}, "gk": {"N": "7"}})),
@@ -816,10 +837,11 @@ fn deleting_the_table_is_refused_until_the_index_is_active() {
 }
 
 #[test]
-fn an_index_made_with_its_table_has_no_window() {
-    let db = Database::memory().unwrap();
-    db.create_table(
-        serde_json::from_value(json!({
+fn an_index_made_with_its_table_has_no_window_of_its_own() {
+    let db = strict();
+    create_table(
+        &db,
+        json!({
             "TableName": TABLE,
             "AttributeDefinitions": [
                 {"AttributeName": "pk", "AttributeType": "S"},
@@ -832,12 +854,11 @@ fn an_index_made_with_its_table_has_no_window() {
                 "Projection": {"ProjectionType": "ALL"}
             }],
             "BillingMode": "PAY_PER_REQUEST"
-        }))
-        .unwrap(),
-    )
-    .unwrap();
+        }),
+    );
 
-    // Read and written straight away, with no describe in between.
+    // Read and written as soon as the table is active, with no describe
+    // beyond the two the table took.
     put(&db, json!({"pk": {"S": "a"}, "gk": {"S": "g"}})).unwrap();
     assert_eq!(query_index(&db, "g").unwrap(), ["a"]);
     assert_eq!(
@@ -1024,4 +1045,40 @@ mod over_http {
         assert_eq!(status, 200, "{scanned}");
         assert_eq!(scanned["Count"], 4);
     }
+}
+
+// The same table and the same request with strict timing off, which is how a
+// database starts: the index is finished inside the request, and nothing is
+// refused, reported as in progress or left out of the index for timing.
+#[test]
+fn by_default_a_new_index_is_ready_when_the_request_returns() {
+    let db = seeded_in(Database::memory().unwrap());
+    assert!(!db.strict_timing());
+
+    let announced = create_index(&db).unwrap();
+    assert_eq!(announced["TableStatus"], "ACTIVE");
+    assert_eq!(index_of(&announced, INDEX)["IndexStatus"], "ACTIVE");
+
+    // Read at once, and held to its key type at once.
+    assert_eq!(query_index(&db, "backfill").unwrap().len(), 4);
+    assert_eq!(scan_index(&db).unwrap().len(), 4);
+    let [statement, _, _] = partiql_reads(&db, INDEX);
+    assert_eq!(statement.unwrap()["Items"].as_array().unwrap().len(), 4);
+    assert_eq!(
+        put(&db, json!({"pk": {"S": "after"}, "gk": {"N": "7"}})),
+        Err(validation(MISTYPED_KEY))
+    );
+
+    // The first describe already reports it active.
+    let table = describe(&db);
+    assert_eq!(table["TableStatus"], "ACTIVE");
+    assert_eq!(index_of(&table, INDEX)["IndexStatus"], "ACTIVE");
+
+    // Another index can be asked for and dropped straight away, and so can
+    // the table.
+    create_index_named(&db, "second", "g2").unwrap();
+    delete_index(&db, "second").unwrap();
+    delete_index(&db, INDEX).unwrap();
+    create_index(&db).unwrap();
+    delete_table(&db).unwrap();
 }

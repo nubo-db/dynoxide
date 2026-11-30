@@ -284,9 +284,6 @@ fn a_table_created_without_throughput_stores_an_index_throughput_only_when_it_is
             }),
         )
         .unwrap();
-        // Twice, so the index is active before the next is asked for.
-        describe(&db, "NoThroughput");
-        describe(&db, "NoThroughput");
     }
     let table = describe(&db, "NoThroughput");
     for (index, _, (read, write)) in cases {

@@ -9,6 +9,12 @@ fn make_db() -> Database {
     Database::memory().unwrap()
 }
 
+/// A database with strict timing on, for the tests of what a table refuses
+/// while a change to it is still being applied.
+fn make_strict_db() -> Database {
+    Database::memory().unwrap().with_strict_timing(true)
+}
+
 fn create_simple_table(db: &Database, name: &str) {
     let req = CreateTableRequest {
         table_name: name.to_string(),
@@ -95,20 +101,7 @@ fn test_update_table_create_gsi() {
     let gsis = resp.table_description.global_secondary_indexes.unwrap();
     assert_eq!(gsis.len(), 1);
     assert_eq!(gsis[0].index_name, "GSI1");
-    // The request announces the index as being created and so does the first
-    // describe, as DynamoDB answered in eu-west-2 on 29 November 2026. The
-    // second describe reports it active.
-    assert_eq!(gsis[0].index_status, "CREATING");
-    let described = describe(&db, "TestTable");
-    assert_eq!(
-        described.global_secondary_indexes.unwrap()[0].index_status,
-        "CREATING"
-    );
-    let described = describe(&db, "TestTable");
-    assert_eq!(
-        described.global_secondary_indexes.unwrap()[0].index_status,
-        "ACTIVE"
-    );
+    assert_eq!(gsis[0].index_status, "ACTIVE");
 }
 
 #[test]
@@ -239,7 +232,6 @@ fn test_update_table_create_gsi_backfills_existing_items() {
     }))
     .unwrap();
     db.update_table(req).unwrap();
-    finish_index_build(&db, "TestTable");
 
     // Query the GSI: should find backfilled items
     let query_req = serde_json::from_value(json!({
@@ -303,7 +295,6 @@ fn test_update_table_create_gsi_backfill_skips_item_without_sort_key() {
     }))
     .unwrap();
     db.update_table(req).unwrap();
-    finish_index_build(&db, "TestTable");
 
     let scan_req = serde_json::from_value(json!({
         "TableName": "TestTable",
@@ -486,8 +477,6 @@ fn test_update_table_create_multiple_gsis_sequentially() {
     }))
     .unwrap();
     db.update_table(req).unwrap();
-    // One index is created at a time, so GSI1 has to be active first.
-    finish_index_build(&db, "TestTable");
 
     // Add GSI2 in a separate call
     let req: UpdateTableRequest = serde_json::from_value(json!({
@@ -547,8 +536,6 @@ fn test_update_table_create_gsi_merges_delta_attribute_definitions() {
     }))
     .unwrap();
     db.update_table(req).unwrap();
-    // One index is created at a time, so GSI1 has to be active first.
-    finish_index_build(&db, "TestTable");
 
     // Add GSI2, again passing ONLY the new index's key attributes.
     let req: UpdateTableRequest = serde_json::from_value(json!({
@@ -959,9 +946,7 @@ fn test_update_table_response_includes_table_description() {
     let desc = &resp.table_description;
 
     assert_eq!(desc.table_name, "TestTable");
-    // A table with an index being created is UPDATING (eu-west-2, 29
-    // November 2026).
-    assert_eq!(desc.table_status, "UPDATING");
+    assert_eq!(desc.table_status, "ACTIVE");
     assert!(!desc.table_arn.is_empty());
     assert!(desc.key_schema.len() == 2);
     assert!(desc.creation_date_time.is_some());
@@ -1018,7 +1003,6 @@ fn test_update_table_gsi_projection_types() {
     }))
     .unwrap();
     db.update_table(req).unwrap();
-    finish_index_build(&db, "TestTable");
 
     // Query GSI: should only return key attributes
     let query_req = serde_json::from_value(json!({
@@ -1234,12 +1218,16 @@ fn set_throughput(db: &Database, name: &str, rcu: i64, wcu: i64) -> Result<(), S
 }
 
 // DynamoDB applies a throughput change in the background and takes no second
-// one until it is done (eu-west-2, 29 November 2026). Here the change is made
-// inside the request and held as still applying until the table is described.
+// one until it is done (eu-west-2, 29 November 2026). With strict timing on,
+// the change is made inside the request and held as still applying until the
+// table is described.
 #[test]
 fn a_second_throughput_change_is_refused_until_the_table_is_described() {
-    let db = make_db();
+    let db = make_strict_db();
     create_provisioned_table(&db, "TestTable", 1, 1);
+    // Twice, which is what a new table takes to become active.
+    describe(&db, "TestTable");
+    describe(&db, "TestTable");
     set_throughput(&db, "TestTable", 3, 3).unwrap();
 
     assert_eq!(
@@ -1260,11 +1248,30 @@ fn a_second_throughput_change_is_refused_until_the_table_is_described() {
     set_throughput(&db, "TestTable", 5, 5).unwrap();
 }
 
+// By default nothing waits: the request still answers UPDATING, as it always
+// has, and the next change is taken straight away.
 #[test]
-fn a_throughput_change_being_applied_holds_off_only_another_throughput_change() {
+fn a_second_throughput_change_is_accepted_at_once_by_default() {
     let db = make_db();
     create_provisioned_table(&db, "TestTable", 1, 1);
+    set_throughput(&db, "TestTable", 3, 3).unwrap();
+    set_throughput(&db, "TestTable", 5, 5).unwrap();
+
+    let desc = describe(&db, "TestTable");
+    assert_eq!(desc.table_status, "ACTIVE");
+    let pt = desc.provisioned_throughput.unwrap();
+    assert_eq!((pt.read_capacity_units, pt.write_capacity_units), (5, 5));
+}
+
+#[test]
+fn a_throughput_change_being_applied_holds_off_only_another_throughput_change() {
+    let db = make_strict_db();
+    create_provisioned_table(&db, "TestTable", 1, 1);
     create_provisioned_table(&db, "Other", 1, 1);
+    // Twice each, which is what a new table takes to become active.
+    for name in ["TestTable", "Other", "TestTable", "Other"] {
+        describe(&db, name);
+    }
     set_throughput(&db, "TestTable", 3, 3).unwrap();
 
     // Another table is not held.
@@ -1496,14 +1503,6 @@ fn describe(db: &Database, name: &str) -> dynoxide::actions::TableDescription {
     })
     .unwrap()
     .table
-}
-
-/// Describe a table twice. An index added through UpdateTable is held as
-/// still being created until then, so a test that adds one and then reads
-/// it, or adds another, does this in between.
-fn finish_index_build(db: &Database, name: &str) -> dynoxide::actions::TableDescription {
-    describe(db, name);
-    describe(db, name)
 }
 
 #[test]
@@ -1911,7 +1910,12 @@ fn test_update_table_backfilled_gsi_reports_its_item_count_and_size() {
     .unwrap();
     db.update_table(req).unwrap();
 
-    let gsis = finish_index_build(&db, "Backfilled")
+    let gsis = db
+        .describe_table(DescribeTableRequest {
+            table_name: "Backfilled".to_string(),
+        })
+        .unwrap()
+        .table
         .global_secondary_indexes
         .unwrap();
     assert_eq!(gsis[0].index_name, "GSI1");

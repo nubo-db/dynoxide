@@ -817,11 +817,6 @@ fn update_table_can_add_a_multi_attribute_index_and_backfills_it() {
         }}]
     })))
     .unwrap();
-    // The index can't be read until the table has been described twice.
-    for _ in 0..2 {
-        db.describe_table(json(serde_json::json!({"TableName": "Orders"})))
-            .unwrap();
-    }
     let response = db
         .query(json(serde_json::json!({
             "TableName": "Orders",

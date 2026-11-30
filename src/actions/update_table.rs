@@ -366,6 +366,17 @@ pub async fn execute<S: StorageBackend>(
     // Phase 2: Table existence check
     let meta = helpers::require_table(storage, &request.table_name).await?;
 
+    // A table that is still being created takes no changes (eu-west-2, 29
+    // November 2026). Only with strict timing on is a table ever in that
+    // state. A table that has been deleted and is still held as DELETING is
+    // not found by the lookup above, as with strict timing off: what DynamoDB
+    // answers to an UpdateTable of such a table was not captured.
+    if pending_changes::table_is_creating(&request.table_name) {
+        return Err(DynoxideError::ResourceInUseException(
+            crate::actions::delete_table::table_is_being_created(&request.table_name),
+        ));
+    }
+
     let current_billing_mode = meta.billing_mode.as_deref().unwrap_or("PROVISIONED");
 
     // Parse existing vector index definitions early: the billing-mode gate

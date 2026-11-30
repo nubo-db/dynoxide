@@ -45,6 +45,14 @@ pub struct DeleteTableResponse {
     pub table_description: TableDescription,
 }
 
+/// What DynamoDB says to a change asked of a table that is still being
+/// created (eu-west-2, 29 November 2026), for `DeleteTable` and `UpdateTable`.
+pub(crate) fn table_is_being_created(table_name: &str) -> String {
+    format!(
+        "Attempt to change a resource which is still in use: Table is being created: {table_name}"
+    )
+}
+
 /// Refuse to delete a table with deletion protection on.
 fn refuse_if_protected(meta: &crate::storage::TableMetadata) -> Result<()> {
     if meta.deletion_protection_enabled {
@@ -68,6 +76,17 @@ pub async fn execute<S: StorageBackend>(
     crate::table_arn::resolve(&mut request.table_name, crate::table_arn::Plane::Control)?;
     // Validate table name format before checking existence (DynamoDB validates input first)
     crate::validation::validate_control_table_name(&request.table_name)?;
+
+    // With strict timing on, a table that has been deleted keeps its name,
+    // as DELETING, until it has been described twice, and a second delete of
+    // it is refused (eu-west-2, 29 November 2026). Asked before the lookup:
+    // the table itself went with the first delete.
+    if super::pending_changes::table_is_deleting(&request.table_name) {
+        return Err(DynoxideError::ResourceInUseException(format!(
+            "Attempt to change a resource which is still in use: Table is being deleted: {}",
+            request.table_name
+        )));
+    }
 
     // Every check and every drop runs in one write transaction, against the
     // row read from `_tables` under the write lock rather than from this
@@ -94,6 +113,16 @@ pub async fn execute<S: StorageBackend>(
         // reports none, and the drop loop below has always skipped them. A
         // table whose metadata has become unreadable should stay deletable
         // rather than be pinned by a guard nothing can now satisfy.
+        //
+        // A table that is itself still being created is refused first, in the
+        // words DynamoDB gave (eu-west-2, 29 November 2026). Only with strict
+        // timing on is a table ever in that state. Where this refusal sits
+        // beside the deletion protection one was not captured.
+        if super::pending_changes::table_is_creating(&request.table_name) {
+            return Err(DynoxideError::ResourceInUseException(
+                table_is_being_created(&request.table_name),
+            ));
+        }
         let vector_indexes: Vec<crate::types::VectorIndex> = current
             .vector_index_definitions
             .as_ref()
@@ -190,6 +219,11 @@ pub async fn execute<S: StorageBackend>(
         &super::pending_changes::PendingOn::default(),
     );
     desc.table_status = "DELETING".to_string();
+
+    // With strict timing on, the name stays held as DELETING, with this
+    // answer as its description, until it has been described twice. The data
+    // is already gone.
+    super::pending_changes::hold_deleted_table(&request.table_name, &desc);
 
     Ok(DeleteTableResponse {
         table_description: desc,

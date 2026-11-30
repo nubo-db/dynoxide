@@ -1346,9 +1346,47 @@ mod tests {
                 }}
             ]
         }"#;
-        // One engine across the calls, as a browser session has: the index is
-        // held as still being created until the table has been described twice.
+        let resp = run(&backend, "UpdateTable", update).unwrap();
+        assert!(
+            resp.contains("GenreIndex"),
+            "the response should describe the new GSI"
+        );
+
+        // The pre-existing rows were backfilled: a query on the new index returns
+        // the two rock rows.
+        let q = r#"{"TableName":"Music","IndexName":"GenreIndex","KeyConditionExpression":"genre = :g","ExpressionAttributeValues":{":g":{"S":"rock"}}}"#;
+        let qv: serde_json::Value =
+            serde_json::from_str(&run(&backend, "Query", q).unwrap()).unwrap();
+        assert_eq!(qv["Count"], 2);
+
+        assert!(SUPPORTED_OPS.contains(&"UpdateTable"));
+    }
+
+    #[test]
+    fn an_engine_with_strict_timing_holds_a_new_gsi_as_creating_until_two_describes() {
+        let backend = Storage::memory().unwrap();
+        seed_music(&backend);
+
+        let update = r#"{
+            "TableName": "Music",
+            "AttributeDefinitions": [
+                {"AttributeName": "artist", "AttributeType": "S"},
+                {"AttributeName": "song", "AttributeType": "S"},
+                {"AttributeName": "genre", "AttributeType": "S"}
+            ],
+            "GlobalSecondaryIndexUpdates": [
+                {"Create": {
+                    "IndexName": "GenreIndex",
+                    "KeySchema": [{"AttributeName": "genre", "KeyType": "HASH"}],
+                    "Projection": {"ProjectionType": "ALL"}
+                }}
+            ]
+        }"#;
+        // One engine across the calls, as a browser session has. With strict
+        // timing on, the index is held as still being created until the table
+        // has been described twice.
         let engine = EngineState::default();
+        engine.pending_changes.set_strict_timing(true);
         let resp: serde_json::Value =
             serde_json::from_str(&run_with(&backend, &engine, "UpdateTable", update).unwrap())
                 .unwrap();
@@ -1403,8 +1441,6 @@ mod tests {
         let qv: serde_json::Value =
             serde_json::from_str(&run_with(&backend, &engine, "Query", q).unwrap()).unwrap();
         assert_eq!(qv["Count"], 2);
-
-        assert!(SUPPORTED_OPS.contains(&"UpdateTable"));
     }
 
     #[test]

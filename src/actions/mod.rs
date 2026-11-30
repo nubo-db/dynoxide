@@ -360,7 +360,14 @@ pub(crate) fn build_table_description(
                     index_arn: idx_arn,
                     key_schema: gsi.key_schema,
                     projection: gsi.projection,
-                    index_status: if creating { "CREATING" } else { "ACTIVE" }.to_string(),
+                    // An index made with its table is CREATING for as long as
+                    // the table is, as CreateTable answered it.
+                    index_status: if creating || pending.creating() {
+                        "CREATING"
+                    } else {
+                        "ACTIVE"
+                    }
+                    .to_string(),
                     backfilling: creating.then_some(false),
                     provisioned_throughput: Some(if let Some(pt) = gsi.provisioned_throughput {
                         TableProvisionedThroughputDescription {
@@ -429,7 +436,11 @@ pub(crate) fn build_table_description(
                     vector_attribute: vix.vector_attribute,
                     dimensions: vix.dimensions,
                     distance_function: vix.distance_function,
-                    index_status: phase.index_status().to_string(),
+                    index_status: if pending.creating() {
+                        "CREATING".to_string()
+                    } else {
+                        phase.index_status().to_string()
+                    },
                     backfilling: phase.backfilling(),
                     index_size_bytes: Some(0),
                     item_count: Some(0),
@@ -444,12 +455,20 @@ pub(crate) fn build_table_description(
     // the state a readiness check should be written against (captured
     // eu-west-2, 2026-08-23). So does a global secondary index that is still
     // being created, or a pending change to the table itself.
-    let table_status =
-        if vector_phases.any_holding_table_updating() || an_index_is_creating || pending.table() {
-            "UPDATING".to_string()
-        } else {
-            meta.table_status.clone()
-        };
+    //
+    // A table that is itself still being created reports CREATING ahead of
+    // all of these, with its indexes CREATING beside it, which is how
+    // CreateTable answered. That a describe of such a table reports it so is
+    // captured (eu-west-2, 29 November 2026); the status of its indexes in
+    // that describe is not, and follows CreateTable's answer.
+    let table_status = if pending.creating() {
+        "CREATING".to_string()
+    } else if vector_phases.any_holding_table_updating() || an_index_is_creating || pending.table()
+    {
+        "UPDATING".to_string()
+    } else {
+        meta.table_status.clone()
+    };
 
     let billing_mode = meta.billing_mode.clone();
 

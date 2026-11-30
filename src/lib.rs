@@ -763,6 +763,52 @@ impl<S> Clone for Database<S> {
     }
 }
 
+impl<S> Database<S> {
+    /// Switch strict timing on or off, and hand the database back.
+    ///
+    /// Off, which is how every database starts, a table or an index is ready
+    /// the moment the request that made it returns, a deleted table is gone
+    /// at once, and nothing is refused because something is still being
+    /// built. That suits local code that creates a table and uses it straight
+    /// away, and it hides one kind of bug: code that uses a table or an index
+    /// before DynamoDB would have finished making it.
+    ///
+    /// On, tables and indexes pass through DynamoDB's transient states. A new
+    /// table is `CREATING`, a deleted one lingers as `DELETING`, an index
+    /// added by `UpdateTable` is `CREATING`, and a changed provisioned
+    /// throughput holds the table `UPDATING`, each with the refusals DynamoDB
+    /// gives meanwhile. A state moves on when the table is described, not on
+    /// a clock: twice for a new table, a deleted table and a new index, once
+    /// for a throughput change. Nothing else ends it but dropping the
+    /// database, so a caller that retries a refused request without
+    /// describing the table is refused every time. An SDK table waiter does
+    /// the describing.
+    ///
+    /// The setting belongs to the engine, so every clone shares it. Set it
+    /// before the database is shared. Switching it off settles everything
+    /// that was in a transient state. The states are held in memory: another
+    /// `Database` opened on the same file, in this process or another, sees
+    /// every table and index as finished.
+    ///
+    /// ```
+    /// # fn main() -> dynoxide::errors::Result<()> {
+    /// let db = dynoxide::Database::memory()?.with_strict_timing(true);
+    /// assert!(db.strict_timing());
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn with_strict_timing(self, strict: bool) -> Self {
+        self.pending_changes.set_strict_timing(strict);
+        self
+    }
+
+    /// Whether strict timing is on. See
+    /// [`with_strict_timing`](Self::with_strict_timing).
+    pub fn strict_timing(&self) -> bool {
+        self.pending_changes.strict_timing()
+    }
+}
+
 #[cfg(any(feature = "native-sqlite", feature = "_has-encryption"))]
 impl Database<RusqliteBackend> {
     /// Open a persistent database at the given path.
@@ -1884,6 +1930,7 @@ mod tests {
     fn a_restore_leaves_no_index_held_as_being_created() {
         let dir = tempfile::tempdir().unwrap();
         let (db, _) = database_with_snapshot(&dir);
+        let db = db.with_strict_timing(true);
         db.update_table(
             serde_json::from_value(serde_json::json!({
                 "TableName": "tbl",
@@ -1905,7 +1952,7 @@ mod tests {
         };
         assert!(
             scan_index().is_err(),
-            "the index is held as being created until the table is described"
+            "with strict timing on, the index is held as being created until the table is described"
         );
 
         // A snapshot taken now holds the index, and restoring it starts a
@@ -2030,14 +2077,6 @@ mod tests {
             .unwrap(),
         )
         .unwrap();
-
-        // The index is active once the table has been described twice.
-        for _ in 0..2 {
-            db.describe_table(
-                serde_json::from_value(serde_json::json!({"TableName": "tbl"})).unwrap(),
-            )
-            .unwrap();
-        }
 
         // The update doesn't touch g, and the stored set in its old order has
         // to read as untouched: the refusal is the one for a key the update

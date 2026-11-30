@@ -826,7 +826,7 @@ async fn execute_within_transaction<S: StorageBackend>(
         let outcome = match insert_keys {
             Err(e) => Err(e),
             Ok(()) => {
-                partiql::executor::execute_written_page_holding(
+                partiql::executor::execute_written_page(
                     storage,
                     &written.statement,
                     stmt,

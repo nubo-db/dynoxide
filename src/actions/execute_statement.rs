@@ -248,7 +248,7 @@ pub async fn execute<S: StorageBackend>(
 
     // The statement's text goes with it, so a continuation token is bound to
     // the statement as written, as DynamoDB binds it.
-    let run = partiql::executor::execute_written_page_holding(
+    let run = partiql::executor::execute_written_page(
         storage,
         &request.statement,
         &stmt,

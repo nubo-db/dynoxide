@@ -2016,53 +2016,6 @@ pub(crate) fn held_refusal(stmt: &Statement) -> Option<String> {
 /// DynamoDB's refusal of an UPDATE or DELETE naming an index.
 const WRITE_ON_INDEX_REFUSAL: &str = "This operation is not supported on an index";
 
-/// Run one page of a parsed statement, `written` being its text as the
-/// request carried it. A continuation token is bound to that text exactly as
-/// written, as DynamoDB binds it.
-///
-/// `next_token` continues a previous page; the returned token, when present,
-/// continues this one. A statement without a `limit` returns every matching
-/// row and no token.
-///
-/// `old_on_condition_failure` is `ReturnValuesOnConditionCheckFailure` set to
-/// `ALL_OLD`: an UPDATE or DELETE whose WHERE clause is false on an item that
-/// exists then fails carrying that item, as DynamoDB's does on all three
-/// PartiQL operations. A missing item never carries one (captured eu-west-2
-/// and us-east-1, 2026-10-10).
-///
-/// `item_fault`, when the caller passes one, is set when an UPDATE read its
-/// item and was refused for what the item holds, to the kind of refusal.
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn execute_written_page<S: StorageBackend>(
-    storage: &S,
-    written: &str,
-    stmt: &Statement,
-    parameters: &[AttributeValue],
-    limit: Option<usize>,
-    next_token: Option<&str>,
-    consistent_read: bool,
-    capacity_mode: Option<&str>,
-    resolved: Option<&ResolvedTable>,
-    old_on_condition_failure: bool,
-    item_fault: Option<&mut Option<ItemFault>>,
-) -> Result<StatementPage> {
-    execute_written_page_holding(
-        storage,
-        written,
-        stmt,
-        parameters,
-        limit,
-        next_token,
-        consistent_read,
-        capacity_mode,
-        resolved,
-        old_on_condition_failure,
-        item_fault,
-        None,
-    )
-    .await
-}
-
 /// Where an INSERT or UPDATE puts its refusal for one of two size limits when
 /// the caller wants it kept apart from the statement's other faults, in place
 /// of failing with it. The statement then writes nothing and reports a write
@@ -2098,10 +2051,27 @@ fn refuse_or_hold(
     }
 }
 
-/// [`execute_written_page`], for a caller that holds a size refusal back: see
-/// [`HeldBack`].
+/// Run one page of a parsed statement, `written` being its text as the
+/// request carried it. A continuation token is bound to that text exactly as
+/// written, as DynamoDB binds it.
+///
+/// `next_token` continues a previous page; the returned token, when present,
+/// continues this one. A statement without a `limit` returns every matching
+/// row and no token.
+///
+/// `old_on_condition_failure` is `ReturnValuesOnConditionCheckFailure` set to
+/// `ALL_OLD`: an UPDATE or DELETE whose WHERE clause is false on an item that
+/// exists then fails carrying that item, as DynamoDB's does on all three
+/// PartiQL operations. A missing item never carries one (captured eu-west-2
+/// and us-east-1, 2026-10-10).
+///
+/// `item_fault`, when the caller passes one, is set when an UPDATE read its
+/// item and was refused for what the item holds, to the kind of refusal.
+///
+/// `held_back`, when the caller passes one, takes an INSERT's or UPDATE's
+/// refusal for a size limit in place of failing with it: see [`HeldBack`].
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn execute_written_page_holding<S: StorageBackend>(
+pub(crate) async fn execute_written_page<S: StorageBackend>(
     storage: &S,
     written: &str,
     stmt: &Statement,

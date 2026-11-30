@@ -495,7 +495,7 @@ pub async fn execute<S: StorageBackend>(
                 // held back and gives way to it.
                 let held = partiql::executor::held_refusal(&stmt);
                 let mut over_a_limit = None;
-                let run = partiql::executor::execute_written_page_holding(
+                let run = partiql::executor::execute_written_page(
                     storage,
                     &stmt_req.statement,
                     &stmt,

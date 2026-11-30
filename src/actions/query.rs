@@ -702,18 +702,16 @@ async fn execute_by_name<S: StorageBackend>(
         ));
     }
 
-    // Parse full index definition to get projection type
-    let index_projection_type = if let Some(ref index_name) = request.index_name {
+    // Parse the full index definition, for what the index projects
+    let index_def = if let Some(ref index_name) = request.index_name {
         if is_lsi {
             super::lsi::parse_lsi_defs(&meta)?
                 .into_iter()
                 .find(|l| l.index_name == *index_name)
-                .map(|l| l.projection_type)
         } else {
             super::gsi::parse_gsi_defs(&meta)?
                 .into_iter()
                 .find(|g| g.index_name == *index_name)
-                .map(|g| g.projection_type)
         }
     } else {
         None
@@ -841,6 +839,7 @@ async fn execute_by_name<S: StorageBackend>(
 
     // Check FilterExpression for key attribute references (only for user-supplied expressions,
     // not those converted from QueryFilter - QueryFilter is checked separately above)
+    let mut filter_attrs = Vec::new();
     if request.query_filter.is_none()
         && let Some(ref fe) = request.filter_expression
         && let Ok(parsed_fe) = expressions::condition::parse(fe)
@@ -891,6 +890,7 @@ async fn execute_by_name<S: StorageBackend>(
                          list random access '[]' and map lookup '.' are not allowed: {prefix}: {attr}"
             )));
         }
+        filter_attrs = top_attrs;
     }
 
     let is_index_query = request.index_name.is_some();
@@ -947,8 +947,8 @@ async fn execute_by_name<S: StorageBackend>(
         .as_deref()
         .map(|s| s.eq_ignore_ascii_case("ALL_ATTRIBUTES"))
         .unwrap_or(false);
-    let fetch_from_base_table = if is_select_all_attributes {
-        if let Some(ref proj_type) = index_projection_type {
+    let mut fetch_from_base_table = if is_select_all_attributes {
+        if let Some(proj_type) = index_def.as_ref().map(|index| &index.projection_type) {
             if *proj_type != crate::types::ProjectionType::ALL {
                 if !is_lsi {
                     return Err(DynoxideError::ValidationException(format!(
@@ -969,6 +969,46 @@ async fn execute_by_name<S: StorageBackend>(
     } else {
         false
     };
+
+    // What an index does not hold, a Query may not always name (captured
+    // eu-west-2, 2026-11-29):
+    //
+    //   - A ProjectionExpression or AttributesToGet naming such an attribute
+    //     is refused on a global secondary index. A local one reads each item
+    //     from the table instead.
+    //   - A FilterExpression naming one is refused on either kind. A Scan
+    //     accepts the same filter and matches nothing.
+    //
+    // Two requests were not captured and are answered as they were: a legacy
+    // QueryFilter naming such an attribute, and a filter on a local index
+    // whose items are fetched from the table, which reads the fetched item.
+    if let Some(ref index) = index_def {
+        let table_pk = table_key_schema.partition_key.as_str();
+        let table_sk = table_key_schema.sort_key.as_deref();
+        let named = helpers::named_attributes(
+            projection_expr.as_ref(),
+            request.attributes_to_get.as_ref(),
+            &request.expression_attribute_names,
+        );
+        let missing = index.unprojected(&named, table_pk, table_sk);
+        if !missing.is_empty() {
+            if !is_lsi {
+                return Err(index.unprojected_refusal(&missing));
+            }
+            fetch_from_base_table = true;
+        }
+        let missing = index.unprojected(&filter_attrs, table_pk, table_sk);
+        if !missing.is_empty() && !fetch_from_base_table {
+            // "Secondary index", with no Global or Local in front of it, on
+            // both kinds.
+            return Err(DynoxideError::ValidationException(format!(
+                "One or more parameter values were invalid: Secondary index {} \
+                 does not project one or more filter attributes: [{}]",
+                index.index_name,
+                missing.join(", ")
+            )));
+        }
+    }
 
     // Two rules newer than everything above, checked once all of it has
     // passed: a function name not written in lower case in the key condition
@@ -1108,9 +1148,14 @@ async fn execute_by_name<S: StorageBackend>(
     let mut last_evaluated_item: Option<Item> = None;
     let mut truncated_by_size = false;
 
-    // Track sizes separately for ALL_ATTRIBUTES LSI queries where both
-    // index reads and base table reads contribute to ConsumedCapacity.
-    let mut base_table_cumulative_size = 0usize;
+    // Track the two reads separately for an LSI query that fetches from the
+    // table, where both contribute to ConsumedCapacity. Each item fetched is
+    // charged rounded up to 4KB on its own, at the request's consistency:
+    // items of 1,024, 5,120 and 9,216 bytes cost the table 1 + 2 + 3 units,
+    // not the 4 their summed bytes come to (captured eu-west-2 and us-west-2,
+    // 2026-11-29). The index entries are still added up and rounded once.
+    let consistent = request.consistent_read.unwrap_or(false);
+    let mut base_table_units = 0f64;
     let mut index_cumulative_size = 0usize;
 
     // A read of the table itself is charged on its items' billed size, a vector
@@ -1136,9 +1181,9 @@ async fn execute_by_name<S: StorageBackend>(
             DynoxideError::InternalServerError(format!("Bad item JSON in storage: {e}"))
         })?;
 
-        // If Select=ALL_ATTRIBUTES on LSI with non-ALL projection, fetch full
-        // item from the base table for the response while using the index item
-        // for cursor tracking.
+        // If an LSI is asked for more than it projects, by Select=ALL_ATTRIBUTES
+        // or by name, fetch the full item from the base table for the response
+        // while using the index item for cursor tracking.
         index_cumulative_size += crate::types::item_size(&index_item);
         let item = if fetch_from_base_table {
             let base_pk = index_item
@@ -1158,8 +1203,10 @@ async fn execute_by_name<S: StorageBackend>(
                 let full_item: Item = serde_json::from_str(&full_json).map_err(|e| {
                     DynoxideError::InternalServerError(format!("Bad item JSON: {e}"))
                 })?;
-                base_table_cumulative_size +=
-                    crate::types::billed_item_size(&full_item, &vector_defs);
+                base_table_units += crate::types::read_capacity_units_with_consistency(
+                    crate::types::billed_item_size(&full_item, &vector_defs),
+                    consistent,
+                );
                 full_item
             } else {
                 index_item.clone()
@@ -1263,7 +1310,6 @@ async fn execute_by_name<S: StorageBackend>(
 
     // Attribute read capacity to the index if querying one
     let is_gsi = is_gsi_query;
-    let consistent = request.consistent_read.unwrap_or(false);
     let consumed_capacity = if is_gsi {
         let mut gsi_units = std::collections::HashMap::new();
         gsi_units.insert(
@@ -1277,18 +1323,14 @@ async fn execute_by_name<S: StorageBackend>(
             &request.return_consumed_capacity,
         )
     } else if is_lsi {
-        // When fetching from the base table (ALL_ATTRIBUTES on non-ALL LSI),
-        // split capacity between the index read and the table read.
+        // When fetching from the base table, split capacity between the
+        // index read and the table reads.
         let (table_cap, lsi_cap) = if fetch_from_base_table {
-            let table_rcu = crate::types::read_capacity_units_with_consistency(
-                base_table_cumulative_size,
-                consistent,
-            );
             let lsi_rcu = crate::types::read_capacity_units_with_consistency(
                 index_cumulative_size,
                 consistent,
             );
-            (table_rcu, lsi_rcu)
+            (base_table_units, lsi_rcu)
         } else {
             (
                 0.0,

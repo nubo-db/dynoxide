@@ -82,6 +82,35 @@ impl IndexDef {
         }
     }
 
+    /// The attributes among `attrs` that an entry in this index does not
+    /// carry, each once, in the order given.
+    pub(crate) fn unprojected<'a>(
+        &self,
+        attrs: impl IntoIterator<Item = &'a String>,
+        table_pk: &str,
+        table_sk: Option<&str>,
+    ) -> Vec<String> {
+        let mut missing: Vec<String> = Vec::new();
+        for attr in attrs {
+            if !self.projects(attr, table_pk, table_sk) && !missing.contains(attr) {
+                missing.push(attr.clone());
+            }
+        }
+        missing
+    }
+
+    /// DynamoDB's refusal of a Query or Scan that asks a global secondary
+    /// index, by name, for attributes it does not hold (captured eu-west-2,
+    /// 2026-11-29). A local secondary index reads them from the table instead.
+    pub(crate) fn unprojected_refusal(&self, missing: &[String]) -> DynoxideError {
+        DynoxideError::ValidationException(format!(
+            "One or more parameter values were invalid: \
+             Global secondary index {} does not project [{}]",
+            self.index_name,
+            missing.join(", ")
+        ))
+    }
+
     /// Whether `attr` is one of this index's key attributes.
     pub fn is_key_attr(&self, attr: &str) -> bool {
         self.hash_attrs.iter().any(|a| a == attr) || self.range_attrs.iter().any(|a| a == attr)

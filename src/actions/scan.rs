@@ -686,6 +686,33 @@ async fn execute_by_name<S: StorageBackend>(
         }
     }
 
+    // A ProjectionExpression naming an attribute a global index does not hold
+    // is refused (captured eu-west-2, 2026-11-29), and so is AttributesToGet,
+    // by extension from Query, where both were captured. A filter naming one
+    // is accepted and matches nothing, where a Query refuses it. A Scan of a
+    // local index was not captured and is answered from its entries as before.
+    if let Some(ref index_name) = request.index_name
+        && !is_lsi
+        && (projection_expr.is_some() || request.attributes_to_get.is_some())
+    {
+        let named = helpers::named_attributes(
+            projection_expr.as_ref(),
+            request.attributes_to_get.as_ref(),
+            &request.expression_attribute_names,
+        );
+        let gsi_defs = super::gsi::parse_gsi_defs(&meta)?;
+        if let Some(gsi) = gsi_defs.iter().find(|g| g.index_name == *index_name) {
+            let missing = gsi.unprojected(
+                &named,
+                &table_key_schema.partition_key,
+                table_key_schema.sort_key.as_deref(),
+            );
+            if !missing.is_empty() {
+                return Err(gsi.unprojected_refusal(&missing));
+            }
+        }
+    }
+
     // ---- Validate ExclusiveStartKey structure against key schema ----
     // Stage 1+2: count check + index key type check
     if let Some(ref esk) = exclusive_start_key {

@@ -1540,6 +1540,33 @@ pub fn attributes_to_get_to_projection(
     crate::expressions::projection::ProjectionExpr { paths }
 }
 
+/// The top-level attributes a read asks for by name: the attribute each
+/// `ProjectionExpression` path starts at, a `#name` read as the attribute it
+/// stands for, or failing an expression the legacy `AttributesToGet` names as
+/// written. Empty for a read that names none.
+///
+/// An index read is judged on these, since an entry holds an attribute whole
+/// or not at all.
+pub(crate) fn named_attributes(
+    projection: Option<&crate::expressions::projection::ProjectionExpr>,
+    attributes_to_get: Option<&Vec<String>>,
+    names: &Option<HashMap<String, String>>,
+) -> Vec<String> {
+    match projection {
+        Some(projection) => projection
+            .paths
+            .iter()
+            .filter_map(|path| match path.first() {
+                Some(crate::expressions::PathElement::Attribute(name)) => {
+                    crate::expressions::resolve_name(name, names).ok()
+                }
+                _ => None,
+            })
+            .collect(),
+        None => attributes_to_get.cloned().unwrap_or_default(),
+    }
+}
+
 /// Convert legacy `Expected` parameter to a `ConditionExpression` string
 /// with the `ExpressionAttributeNames` and `ExpressionAttributeValues` it
 /// uses. Each attribute is named through a placeholder by its position,

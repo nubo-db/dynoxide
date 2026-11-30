@@ -478,10 +478,13 @@ impl ReferenceRefusal {
         matches!(self, ReferenceRefusal::DeleteOperand(_))
     }
 
-    /// The refusal's words. A DELETE operand that is not a set is held
-    /// against ADD's type set when the key holds an item (eu-west-2,
-    /// 2026-10-18), and against DELETE's own when it holds none (captured for
-    /// a string and a number operand in eu-west-2 and us-west-2, 2026-11-29).
+    /// The refusal's words. A DELETE operand that is not a set has two
+    /// captures, each matched for its own request: a stored item holding the
+    /// set named ADD's type set (eu-west-2, 2026-10-18), and a key holding no
+    /// item named DELETE's own (a string and a number operand, eu-west-2 and
+    /// us-west-2, 2026-11-29). That the item decides between them is inferred
+    /// from the pair. A stored item without the attribute is not captured and
+    /// follows the stored item.
     pub fn into_message(self, key_holds_an_item: bool) -> String {
         match self {
             ReferenceRefusal::Message(message) => message,

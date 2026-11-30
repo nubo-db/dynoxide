@@ -367,9 +367,10 @@ pub async fn execute<S: StorageBackend>(
 }
 
 /// Whether the request's key holds an item, for a refusal raised before the
-/// table is looked up whose words depend on it. A table or a key that can't
-/// be read counts as holding one, which leaves the refusal in the words it
-/// has for a stored item.
+/// table is looked up whose words depend on it. That dependence is inferred
+/// from two captures, not captured itself: see `ReferenceRefusal::into_message`.
+/// A table or a key that can't be read counts as holding one, which leaves
+/// the refusal in the words it has for a stored item.
 async fn key_holds_an_item<S: StorageBackend>(storage: &S, request: &UpdateItemRequest) -> bool {
     let Ok(meta) = helpers::require_table_for_item_op(storage, &request.table_name).await else {
         return true;

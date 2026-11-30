@@ -89,10 +89,14 @@ The crate moves to `dynoxide-rs` 5.0.0: see Breaking (Rust API).
   were invalid: Cannot update attribute pk. This attribute is part of the
   key`, as DynamoDB answered in eu-west-2 on 29 November 2026.
   A REMOVE, ADD or DELETE of a key attribute is refused the same way, as
-  UpdateItem already refuses it.
+  UpdateItem already refuses it. Those three were not captured for a
+  transaction.
 - **An UpdateExpression is held to more of DynamoDB's grammar.** Four shapes
   that were accepted and applied are now refused with DynamoDB's
-  `ValidationException`, in UpdateItem and in the Update of a transaction:
+  `ValidationException`. They were captured for UpdateItem, the first three
+  in eu-west-2 and the list index in eu-west-2 and us-west-2, on 29 November
+  2026. The Update of a transaction refuses them too because it shares the
+  parser, which is not captured:
   - parentheses around nothing but another pair, `SET n = ((:v))`: `The
     expression has redundant parentheses;`
   - a `list_append` as the first operand of another,
@@ -110,16 +114,20 @@ The crate moves to `dynoxide-rs` 5.0.0: see Breaking (Rust API).
   `ReturnValues` asks for. A REMOVE or DELETE through a nested path such as
   `REMOVE a.b` is accepted on a missing item too, where it was refused as an
   invalid document path. SET and ADD still create the item. Captured on
-  DynamoDB in eu-west-2 and us-west-2 on 29 November 2026.
+  DynamoDB in eu-west-2 and us-west-2 on 29 November 2026. The Update action
+  of TransactWriteItems is unchanged: an update there made only of REMOVE or
+  DELETE clauses on a missing key still stores an item holding just the key,
+  because DynamoDB's answer on that route has not been captured.
 - **`ReturnValues` UPDATED_OLD and UPDATED_NEW return only the list elements
   an update touched.** `SET l[1] = :v` used to return the whole of `l`. It now
   returns a one-element list, and the elements of several clauses come back
   packed together in index order, with only the addressed children of a map
   inside a list element. Each target is read at the index the expression
-  wrote, so a SET past the end of the list, which appends, returns nothing,
-  and a REMOVE returns under UPDATED_NEW the element that moved into the
-  index it named. Captured on DynamoDB in eu-west-2 and us-west-2 on
-  29 November 2026.
+  wrote. A SET at or past the end of the list appends, and its value is
+  returned only when the index it named is where the value landed: at exactly
+  the list's length it is, further out it is not. A REMOVE returns under
+  UPDATED_NEW the element that moved into the index it named. Captured on
+  DynamoDB in eu-west-2 and us-west-2 on 29 November 2026.
 
 ### Changed
 
@@ -159,9 +167,10 @@ The next crate release is `dynoxide-rs` 5.0.0.
 
 - **A list index in an UpdateExpression may have whitespace inside its
   brackets.** `SET l[ 1 ] = :v` was a syntax error and is now read as
-  `l[1]`. The shared tokenizer reads a ConditionExpression, a
-  FilterExpression, a KeyConditionExpression and a ProjectionExpression the
-  same way.
+  `l[1]`, as DynamoDB read it in eu-west-2 and us-west-2 on 29 November 2026.
+  A ConditionExpression, a FilterExpression, a KeyConditionExpression and a
+  ProjectionExpression accept the whitespace too, because they share the
+  tokenizer. That is not captured for those four.
 - **A malformed list index is refused at the token DynamoDB names.**
   `SET l[-1] = :v` is a syntax error at the `-` (`token: "-", near: "[-1"`)
   and `SET l[1.5] = :v` at the `.`, where both were reported at the digit
@@ -173,22 +182,29 @@ The next crate release is `dynoxide-rs` 5.0.0.
   set when the key holds no item.** The refusal always ended `typeSet:
   ALLOWED_FOR_ADD_OPERAND`. On a key with no item it now ends `typeSet:
   ALLOWED_FOR_DELETE_OPERAND`, as DynamoDB's did in eu-west-2 and us-west-2
-  on 29 November 2026. On a stored item it keeps the ADD wording captured in
-  eu-west-2 on 18 October 2026.
+  on 29 November 2026. On a stored item it keeps the ADD wording, captured in
+  eu-west-2 on 18 October 2026 for an item that held the set. Each capture is
+  matched for its own request. That the wording depends on the item is
+  inferred from the two, not captured, and a stored item without the
+  attribute follows the stored item.
 - **Three UpdateItem refusals use DynamoDB's words.** All three were refused
   before, in other words:
   - a SET `+` or `-`, or an ADD, whose result needs more than 38 significant
     digits is `Number overflow. Attempting to store a number with magnitude
     larger than supported range`, where it was `Attempting to store more than
-    38 significant digits in a Number`. A legacy `AttributeUpdates` ADD and
-    the Update of a transaction share the arithmetic and the message.
+    38 significant digits in a Number`. Captured for UpdateItem's SET and
+    ADD in eu-west-2 on 29 November 2026. A legacy `AttributeUpdates` ADD
+    and the Update of a transaction share the arithmetic and so the message,
+    which is not captured for them.
   - an empty set among `ExpressionAttributeValues` is `1 validation error
     detected: One or more parameter values were invalid: An string set  may
     not be empty` (or the number set and binary set forms), without the
     `ExpressionAttributeValues contains invalid value: ... for key :e`
     wrapper.
-  - a legacy `AttributeUpdates` ADD of a value it can't add to, such as a
-    Binary, has the `1 validation error detected: ` lead it lacked.
+  - a legacy `AttributeUpdates` ADD of a Binary value has the `1 validation
+    error detected: ` lead it lacked. Only Binary was captured. The other
+    values ADD can't add to, a string, a BOOL, a NULL and a map, get the same
+    lead from the same code.
 
 ## [1.8.2] - 2026-12-03
 

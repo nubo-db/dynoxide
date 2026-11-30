@@ -294,6 +294,8 @@ fn the_first_of_two_faults_in_a_key_condition_is_the_one_reported() {
         ("#u = :p OR sk = :s", undefined),
         // The other way round.
         ("pk = :p AND sk <> #u", invalid),
+        // A value nobody defined is looked for after the whole text is read.
+        ("pk = :u AND sk <> :s", invalid),
         // An operator, then `size()`; and `size()`, then an operator.
         ("pk = :p AND sk <> :s AND size(zz) = :n", invalid),
         ("size(pk) = :n OR pk = :p", nested),

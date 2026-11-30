@@ -1408,10 +1408,12 @@ fn missing_key_condition() -> DynoxideError {
 /// and redundant-parenthesis errors come first and keep their wording, as does
 /// every other failure of the key condition's own rules.
 ///
-/// A `#name` or `:value` the request doesn't define, met before anything a
-/// key condition may not hold, is still the fault reported (`pk = :p AND #u
-/// <> :s` names `#u`). Each of those messages was captured as the only fault
-/// in its expression, so nothing says which DynamoDB reports of the two.
+/// A `#name` the request doesn't define, met before anything a key condition
+/// may not hold, is still the fault reported (`pk = :p AND #u <> :s` names
+/// `#u`). Each of those messages was captured as the only fault in its
+/// expression, so nothing says which DynamoDB reports of the two. A `:value`
+/// nobody defined is looked for only once the text has been read through, so
+/// `pk = :u AND sk <> :s` names the operator.
 fn key_condition_error(expr: &str, err: String) -> String {
     if err.contains("Expression size has exceeded") || err.contains("redundant parentheses") {
         return err;

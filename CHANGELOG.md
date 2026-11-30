@@ -529,7 +529,8 @@ The next crate release is `dynoxide-rs` 5.0.0.
   - `UnprocessedKeys`, `UnprocessedItems` and a batch's
     `ItemCollectionMetrics` only ever came back empty, so keying them by the
     request's spelling follows `Responses`, which was captured with items in
-    it.
+    it. TransactWriteItems keys its `ItemCollectionMetrics` by the request's
+    spelling too, which wasn't captured for a table named by ARN.
   - A TransactWriteItems retry that reuses a `ClientRequestToken` and
     switches a table between its ARN and its name is an
     `IdempotentParameterMismatchException`, because the request is compared

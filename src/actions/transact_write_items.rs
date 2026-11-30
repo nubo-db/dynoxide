@@ -476,7 +476,10 @@ pub(crate) async fn execute_cached<S: StorageBackend>(
     // an action naming an item by ARN and another naming it by name are two
     // operations on one item. The answer's ConsumedCapacity names each table
     // the way the request did, and so does a same-token replay's, which is
-    // billed from the sizes kept here.
+    // billed from the sizes kept here. ItemCollectionMetrics is keyed the same
+    // way, as BatchWriteItem's is, and a replay returns it as it is kept
+    // here. Not captured: DynamoDB's metrics for a transaction were captured
+    // for a table given by name only.
     //
     // The token is keyed on the items as sent, before any of this, so a
     // retry of one token that switches a table between its ARN and its name
@@ -498,6 +501,10 @@ pub(crate) async fn execute_cached<S: StorageBackend>(
         })?;
     let mut cached = execute_cached_by_name(storage, request).await?;
     spellings.echo(&mut cached.response.consumed_capacity);
+    cached.response.item_collection_metrics = cached
+        .response
+        .item_collection_metrics
+        .map(|metrics| spellings.rekey(metrics));
     #[cfg(any(feature = "native-sqlite", feature = "_has-encryption"))]
     for (table_name, _) in &mut cached.replay_sizes {
         spellings.respell(table_name);

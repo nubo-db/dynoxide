@@ -820,6 +820,99 @@ async fn a_transaction_takes_the_arn_in_every_action() {
 }
 
 #[tokio::test]
+async fn a_transaction_keys_its_item_collection_metrics_by_the_spelling_it_was_given() {
+    // Not captured. DynamoDB's metrics for a transaction were captured for a
+    // table given by name. For one given by ARN they are keyed as a batch's
+    // answer is, by the request's spelling, so one answer spells its table
+    // one way.
+    let (url, _db) = start_server().await;
+    call(
+        &url,
+        "CreateTable",
+        json!({
+            "TableName": "Ledger",
+            "KeySchema": [
+                {"AttributeName": "pk", "KeyType": "HASH"},
+                {"AttributeName": "sk", "KeyType": "RANGE"}
+            ],
+            "AttributeDefinitions": [
+                {"AttributeName": "pk", "AttributeType": "S"},
+                {"AttributeName": "sk", "AttributeType": "S"},
+                {"AttributeName": "alt", "AttributeType": "S"}
+            ],
+            "LocalSecondaryIndexes": [{
+                "IndexName": "alt-index",
+                "KeySchema": [
+                    {"AttributeName": "pk", "KeyType": "HASH"},
+                    {"AttributeName": "alt", "KeyType": "RANGE"}
+                ],
+                "Projection": {"ProjectionType": "ALL"}
+            }],
+            "BillingMode": "PAY_PER_REQUEST"
+        }),
+    )
+    .await;
+    let arn = "arn:aws:dynamodb:eu-west-2:000000000000:table/Ledger";
+    let put = |table: &str, pk: &str| {
+        json!({"Put": {
+            "TableName": table,
+            "Item": {"pk": {"S": pk}, "sk": {"S": "1"}, "alt": {"S": "a"}}
+        }})
+    };
+    let collection = |pk: &str| {
+        json!([{
+            "ItemCollectionKey": {"pk": {"S": pk}},
+            "SizeEstimateRangeGB": [0.0, 1.0]
+        }])
+    };
+
+    for (table, pk) in [(arn, "by-arn"), ("Ledger", "by-name")] {
+        let request = json!({
+            "TransactItems": [put(table, pk)],
+            "ReturnItemCollectionMetrics": "SIZE",
+            "ReturnConsumedCapacity": "TOTAL",
+            "ClientRequestToken": format!("metrics-{pk}")
+        });
+        let written = call(&url, "TransactWriteItems", request.clone()).await;
+        assert_eq!(
+            written["ItemCollectionMetrics"],
+            json!({table: collection(pk)}),
+            "{table}"
+        );
+        assert_eq!(written["ConsumedCapacity"][0]["TableName"], table);
+
+        // The same request again, answered from the token, keys the metrics
+        // the same way.
+        let replayed = call(&url, "TransactWriteItems", request).await;
+        assert_eq!(
+            replayed["ItemCollectionMetrics"],
+            json!({table: collection(pk)}),
+            "{table}"
+        );
+    }
+
+    // Named both ways it is one table, under the spelling the request used
+    // first, which is how ConsumedCapacity names it.
+    for (first, second, pk) in [(arn, "Ledger", "arn-first"), ("Ledger", arn, "name-first")] {
+        let written = call(
+            &url,
+            "TransactWriteItems",
+            json!({
+                "TransactItems": [put(first, pk), put(second, &format!("{pk}-2"))],
+                "ReturnItemCollectionMetrics": "SIZE",
+                "ReturnConsumedCapacity": "TOTAL"
+            }),
+        )
+        .await;
+        let metrics = written["ItemCollectionMetrics"].as_object().unwrap();
+        assert_eq!(metrics.keys().collect::<Vec<_>>(), [first], "{first}");
+        assert_eq!(metrics[first].as_array().unwrap().len(), 2, "{first}");
+        assert_eq!(written["ConsumedCapacity"].as_array().unwrap().len(), 1);
+        assert_eq!(written["ConsumedCapacity"][0]["TableName"], first);
+    }
+}
+
+#[tokio::test]
 async fn a_retried_transaction_that_respells_its_table_is_a_different_request() {
     // Not captured. A ClientRequestToken is checked against the request as
     // it was sent, so a retry that names the table by its ARN where the

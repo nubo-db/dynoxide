@@ -361,8 +361,9 @@ impl Spellings {
     ///
     /// Captured for a batch's `Responses`. `UnprocessedKeys`,
     /// `UnprocessedItems` and BatchWriteItem's `ItemCollectionMetrics` were
-    /// only ever captured empty; they are keyed the same way so one answer
-    /// spells its table one way.
+    /// only ever captured empty, and TransactWriteItems' `ItemCollectionMetrics`
+    /// for a table given by name only; they are keyed the same way so one
+    /// answer spells its table one way.
     pub(crate) fn rekey<V>(
         &self,
         by_table: std::collections::HashMap<String, V>,

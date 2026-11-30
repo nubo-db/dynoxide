@@ -331,3 +331,99 @@ async fn run_legacy_gsi() -> std::result::Result<String, String> {
     be.close().await.map_err(|e| e.to_string())?;
     Ok(format!("{{\"legacy_rows\":{}}}", rows.len()))
 }
+
+/// Leave behind the database a build before 1.9.0 wrote with a `users` that a
+/// CreateTable before 1.8.1 left half made beside `Users`, for the browser
+/// spec to reopen through the engine.
+///
+/// `_tables` has no physical name columns and the file records schema version
+/// 12. `Users` and its GSI `byG` are stored under their own names and hold
+/// three items. `users` has a `_tables` row and no SQLite table of its own,
+/// so before the open gives it one, SQLite would resolve its name to
+/// `Users`'s table.
+#[wasm_bindgen]
+pub async fn pre_19_names_fixture() -> Result<JsValue, JsValue> {
+    run_pre_19_names()
+        .await
+        .map(|s| JsValue::from_str(&s))
+        .map_err(|e| JsValue::from_str(&e))
+}
+
+async fn run_pre_19_names() -> std::result::Result<String, String> {
+    const DB: &str = "dynoxide-pre-19-names.db";
+    const INDEX: &str = "byG";
+    let be = WasmBridgeBackend::open(DB)
+        .await
+        .map_err(|e| e.to_string())?;
+    let err = |e: crate::storage_backend::BackendError| e.to_string();
+
+    // OPFS persists across runs, and a run's reopen gives `users` encoded
+    // names, so drop the tables of both naming styles and both rows.
+    for table in ["Users", "users"] {
+        let _ = be
+            .drop_gsi_table(&IndexTable::pre_19(table, IndexKind::Gsi, INDEX))
+            .await;
+        let _ = be.drop_data_table(DataTable::pre_19(table)).await;
+        let encoded = crate::storage_backend::sql_builders::encoded_table_name(table);
+        let encoded_gsi =
+            crate::storage_backend::sql_builders::encoded_index_name(table, IndexKind::Gsi, INDEX);
+        for name in [encoded_gsi, encoded] {
+            be.exec(&format!("DROP TABLE IF EXISTS \"{name}\""), Vec::new())
+                .await
+                .map_err(err)?;
+        }
+        let _ = be.delete_table_metadata(table).await;
+    }
+
+    let gsi_definitions = serde_json::json!([{
+        "IndexName": INDEX,
+        "KeySchema": [{"AttributeName": "g", "KeyType": "HASH"}],
+        "Projection": {"ProjectionType": "ALL"}
+    }])
+    .to_string();
+    for table in ["Users", "users"] {
+        be.insert_table_metadata(&CreateTableMetadata {
+            table_name: table,
+            key_schema: r#"[{"AttributeName":"pk","KeyType":"HASH"}]"#,
+            attribute_definitions: r#"[{"AttributeName":"pk","AttributeType":"S"},{"AttributeName":"g","AttributeType":"S"}]"#,
+            gsi_definitions: Some(&gsi_definitions),
+            created_at: 0,
+            ..Default::default()
+        })
+        .await
+        .map_err(err)?;
+    }
+    let data = DataTable::pre_19("Users");
+    let gsi = IndexTable::pre_19("Users", IndexKind::Gsi, INDEX);
+    be.create_data_table(data).await.map_err(err)?;
+    be.create_gsi_table(&gsi).await.map_err(err)?;
+    let mut rows = Vec::new();
+    for pk in ["k0", "k1", "k2"] {
+        let item = serde_json::json!({"pk": {"S": pk}, "g": {"S": "x"}, "v": {"S": format!("Users {pk}")}});
+        let item_json = item.to_string();
+        be.put_item(data, &format!("S:{pk}"), "", &item_json, item_json.len())
+            .await
+            .map_err(err)?;
+        rows.push(crate::storage_backend::GsiItemRow {
+            gsi_pk: "S:x".to_string(),
+            gsi_sk: String::new(),
+            table_pk: format!("S:{pk}"),
+            table_sk: String::new(),
+            item_json,
+        });
+    }
+    be.insert_gsi_items(&gsi, &rows).await.map_err(err)?;
+
+    // Back to the shape schema version 12 left: no physical name columns.
+    for column in ["physical_name", "index_tables"] {
+        be.exec(
+            &format!("ALTER TABLE _tables DROP COLUMN {column}"),
+            Vec::new(),
+        )
+        .await
+        .map_err(err)?;
+    }
+    be.record_schema_version(12).await.map_err(err)?;
+    be.close().await.map_err(err)?;
+    Ok(format!("{{\"items\":{}}}", rows.len()))
+}

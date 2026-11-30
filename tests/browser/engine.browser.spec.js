@@ -1143,3 +1143,67 @@ test("a multi-attribute GSI an earlier version wrote is rebuilt when the databas
   expect(result.fixture.legacy_rows).toBe(3);
   expect(result.pks).toEqual(["2", "1"]);
 });
+
+test("a database from before 1.9.0 gives a half-created table names of its own when it opens (OPFS)", async ({ page }) => {
+  // The fixture (a --harness op) writes the shape a build before 1.9.0 left
+  // after a CreateTable before 1.8.1 failed half way: `_tables` without the
+  // physical name columns, schema version 12, `Users` with three items and a
+  // GSI, and a `users` row with no SQLite table of its own. SQLite compares
+  // table names ignoring case, so until the open gives `users` tables of its
+  // own, its reads reach `Users`. Opening it through the engine must leave
+  // `Users` as it was and give `users` empty tables.
+  //
+  // Like the GSI rebuild test above, this needs a harness build and skips
+  // against the shipping one.
+  const result = await page.evaluate(async () => {
+    const raw = globalThis.dynoxide.makeRawWorker();
+    let fixture;
+    try {
+      fixture = JSON.parse(await raw.call("pre19Names"));
+    } catch (e) {
+      raw.terminate();
+      if (/UnsupportedOperation/.test(e.message)) return { skipped: true };
+      throw e;
+    }
+    raw.terminate();
+
+    const client = globalThis.dynoxide.makeClient({ name: "dynoxide-pre-19-names.db" });
+    await client.ready();
+    const values = (items) => items.map((i) => i.v.S).sort();
+    const scan = async (table) => values((await client.execute("Scan", { TableName: table })).Items);
+    const byG = async (table) =>
+      values(
+        (
+          await client.execute("Query", {
+            TableName: table,
+            IndexName: "byG",
+            KeyConditionExpression: "g = :g",
+            ExpressionAttributeValues: { ":g": { S: "x" } },
+          })
+        ).Items,
+      );
+    const before = {
+      upper: await scan("Users"),
+      upperByG: await byG("Users"),
+      lower: await scan("users"),
+      lowerByG: await byG("users"),
+    };
+    await client.execute("PutItem", {
+      TableName: "users",
+      Item: { pk: { S: "k0" }, g: { S: "x" }, v: { S: "lower" } },
+    });
+    const after = {
+      upper: await scan("Users"),
+      lower: await scan("users"),
+      lowerByG: await byG("users"),
+    };
+    client.terminate();
+    return { fixture, before, after };
+  });
+
+  test.skip(result.skipped === true, "needs a --harness build (npm run build:wasm:harness)");
+  const users = ["Users k0", "Users k1", "Users k2"];
+  expect(result.fixture.items).toBe(3);
+  expect(result.before).toEqual({ upper: users, upperByG: users, lower: [], lowerByG: [] });
+  expect(result.after).toEqual({ upper: users, lower: ["lower"], lowerByG: ["lower"] });
+});

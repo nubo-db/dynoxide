@@ -1313,16 +1313,25 @@ pub fn validate_operand_semantics(
 /// and for a path that ends in a list index (rendered `[l, [0]]`), and
 /// BETWEEN with a bound of any other unordered type.
 ///
-/// An operation runs this once, at the point where it is about to evaluate
-/// the caller's condition or filter, and whether or not there is an item to
-/// evaluate it against. Every other refusal it can make of the request has
-/// been made by then: a missing table, a key that doesn't fit the schema, a
-/// bad starting key. Where a request has one of these faults and another
-/// fault besides, nothing captured says which DynamoDB reports, so the other
-/// fault, which Dynoxide already reported, still is. For the same reason
-/// every older rule is checked across the whole expression before any of
-/// these, and BETWEEN's bounds of two types are reported as that, not as an
-/// unordered type.
+/// Where a request has one of these faults and another fault besides,
+/// nothing captured says which DynamoDB reports, so the other fault, which
+/// Dynoxide already reported, still is. An operation makes this check once,
+/// whether or not there is an item to evaluate the condition against, and
+/// what it finds refuses only a request that would otherwise have run:
+///
+/// - PutItem, DeleteItem, Query and Scan make it where they are about to
+///   evaluate the caller's condition or filter. Every other refusal they can
+///   make has been made by then: a missing table, a key that doesn't fit the
+///   schema, a bad starting key.
+/// - UpdateItem reports it where the update would have failed its condition
+///   or been written, since an update can be refused after its condition has
+///   held (a SET on a key attribute, an operand of the wrong type).
+/// - TransactWriteItems reports it once the actions have been run, unless one
+///   of them cancels the transaction with a `ValidationError` reason.
+///
+/// For the same reason every older rule is checked across the whole
+/// expression before any of these, and BETWEEN's bounds of two types are
+/// reported as that, not as an unordered type.
 pub fn validate_operand_rules(
     expr: &ConditionExpr,
     names: &Option<HashMap<String, String>>,

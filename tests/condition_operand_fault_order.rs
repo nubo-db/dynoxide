@@ -6,9 +6,9 @@
 //! None of this was captured. DynamoDB was asked about each operand rule in a
 //! request with nothing else wrong, so nothing says which fault it reports
 //! when there is a second. Dynoxide reported the other fault before it had
-//! these rules, and still does: they are applied last, where the condition or
-//! filter is about to be evaluated. The one exception is a transaction, which
-//! applies them just before it starts, and is noted where it is tested.
+//! these rules, and still does: an operand rule refuses only a request that
+//! would otherwise have run, whether to a write, a page of results or a
+//! failed condition.
 
 use dynoxide::Database;
 use serde_json::{Value, json};
@@ -462,10 +462,12 @@ fn what_else_a_read_refuses_is_reported_ahead_of_an_operand_rule() {
 /// check it makes before it starts has passed, so another action's fault of
 /// that kind is the one reported, whichever comes first in the request.
 ///
-/// What DynamoDB was shown to do is the last pair here: an action with an
-/// operand fault beside one with nothing wrong, or one whose condition merely
-/// fails, is a ValidationException for the whole request, not a cancellation
-/// (captured in eu-west-2, 2026-11-29, for `n > :v` with a BOOL).
+/// What DynamoDB was shown to do is the last case here, one way round: an
+/// action with an operand fault followed by a Put with nothing wrong is a
+/// ValidationException for the whole request, not a cancellation, and the Put
+/// is not written (captured in eu-west-2, 2026-11-29, for `n > :v` with a
+/// BOOL). The Put coming first, and an action whose condition merely fails in
+/// its place, are inferred from that.
 #[test]
 fn another_actions_fault_is_reported_ahead_of_an_operand_rule_in_a_transaction() {
     let db = db();
@@ -536,4 +538,146 @@ fn another_actions_fault_is_reported_ahead_of_an_operand_rule_in_a_transaction()
         })))
         .unwrap();
     assert!(got.item.is_none());
+}
+
+/// An update can be refused after its condition has held: for a SET on a key
+/// attribute, or an operand of the wrong type. It was refused for that before
+/// the operand rules existed, and still is.
+#[test]
+fn what_stops_an_update_whose_condition_holds_is_reported_ahead_of_an_operand_rule() {
+    let db = db();
+    let update = |condition: &str, update: &str, values: Value| {
+        answer(
+            &db,
+            "UpdateItem",
+            json!({
+                "TableName": "Tbl", "Key": stored_key(),
+                "UpdateExpression": update, "ConditionExpression": condition,
+                "ExpressionAttributeValues": values
+            }),
+        )
+    };
+    let stopped = [
+        (
+            "SET sk = :x",
+            json!({":x": {"S": "z"}}),
+            "ValidationException: One or more parameter values were invalid: Cannot update \
+             attribute sk. This attribute is part of the key",
+        ),
+        (
+            "SET tag = tag + :x",
+            json!({":x": {"N": "1"}}),
+            "ValidationException: An operand in the update expression has an incorrect data type",
+        ),
+    ];
+    for (expression, values, message) in stopped {
+        // `score = score` holds for the stored item when it is run, so the
+        // update goes on to what stops it.
+        assert_eq!(
+            update("score = score", expression, values.clone()),
+            message,
+            "{expression}"
+        );
+        // `score < :b` fails when it is run, so nothing else is found wrong
+        // with the request and the operand rule is what refuses it.
+        let mut with_bool = values;
+        with_bool[":b"] = json!({"BOOL": true});
+        assert_eq!(
+            update("score < :b", expression, with_bool),
+            "ValidationException: 1 validation error detected: Invalid ConditionExpression: \
+             Incorrect operand type for operator or function; operator or function: <, operand \
+             type: BOOL",
+            "{expression}"
+        );
+    }
+    let stored = db
+        .get_item(request(json!({"TableName": "Tbl", "Key": stored_key()})))
+        .unwrap();
+    let item = serde_json::to_value(stored.item.unwrap()).unwrap();
+    assert_eq!(item["tag"], json!({"S": "t"}));
+}
+
+/// An action a transaction cannot run at all cancels it with a
+/// `ValidationError` reason, and an empty key value refuses the request. Both
+/// did so before the operand rules existed, and still do, in the faulty
+/// action itself or in another, whichever comes first.
+#[test]
+fn an_action_that_cannot_be_run_stops_a_transaction_ahead_of_an_operand_rule() {
+    let db = db();
+    let cancelled = |codes: &str| {
+        format!(
+            "TransactionCanceledException: Transaction cancelled, please refer cancellation \
+             reasons for specific reasons [{codes}]"
+        )
+    };
+    let wrong_type = json!({"pk": {"N": "1"}, "sk": {"S": "9"}});
+    let no_sort_key = json!({"pk": {"S": "q"}});
+    let empty_value = json!({"pk": {"S": ""}, "sk": {"S": "9"}});
+    let empty_refused = "ValidationException: One or more parameter values are not valid. The \
+                         AttributeValue for a key attribute cannot contain an empty string value. \
+                         Key: pk";
+    let mut checked = 0;
+    for (expr, values, _) in operand_faults() {
+        // The faulty action itself has the key that doesn't fit.
+        for action in ["Put", "Update", "Delete", "ConditionCheck"] {
+            for key in [&wrong_type, &no_sort_key] {
+                let body = build(action, "Tbl", key, expr, &json!(null), &values);
+                assert_eq!(
+                    answer(&db, action, body),
+                    cancelled("ValidationError"),
+                    "{action} {key}: {expr}"
+                );
+                checked += 1;
+            }
+            let body = build(action, "Tbl", &empty_value, expr, &json!(null), &values);
+            assert_eq!(answer(&db, action, body), empty_refused, "{action}: {expr}");
+            checked += 1;
+        }
+        // Another action has it. The faulty one is given the reason it had
+        // before its operands were checked: its condition is run, and fails
+        // or holds.
+        let faulty = json!({"ConditionCheck": build(
+            "ConditionCheck", "Tbl", &stored_key(), expr, &json!(null), &values
+        )});
+        let when_run = if expr == "score = score" {
+            "None"
+        } else {
+            "ConditionalCheckFailed"
+        };
+        let unrunnable = [
+            json!({"Delete": {"TableName": "Tbl", "Key": wrong_type}}),
+            json!({"Put": {"TableName": "Tbl", "Item": no_sort_key}}),
+            json!({"Update": {
+                "TableName": "Tbl", "Key": {"pk": {"S": "q"}, "sk": {"S": "9"}},
+                "UpdateExpression": "SET tag = tag + :x",
+                "ExpressionAttributeValues": {":x": {"N": "1"}}
+            }}),
+        ];
+        for other in unrunnable {
+            assert_eq!(
+                described(transaction(&db, json!([faulty.clone(), other.clone()]))),
+                cancelled(&format!("{when_run}, ValidationError")),
+                "{expr}: {other}"
+            );
+            assert_eq!(
+                described(transaction(&db, json!([other.clone(), faulty.clone()]))),
+                cancelled(&format!("ValidationError, {when_run}")),
+                "{expr}: {other}"
+            );
+            checked += 2;
+        }
+        let empty = json!({"Delete": {"TableName": "Tbl", "Key": empty_value}});
+        for actions in [
+            json!([faulty.clone(), empty.clone()]),
+            json!([empty.clone(), faulty.clone()]),
+        ] {
+            assert_eq!(
+                described(transaction(&db, actions)),
+                empty_refused,
+                "{expr}"
+            );
+            checked += 1;
+        }
+    }
+    assert_eq!(checked, 3 * (4 * 3 + 3 * 2 + 2));
 }

@@ -118,8 +118,10 @@ The crate moves to `dynoxide-rs` 5.0.0: see Breaking (Rust API).
   Nothing captured says which fault DynamoDB reports when a request has one
   of these and another besides. Dynoxide reports the other, as it did before:
   an undefined `#name` or `:value`, a missing table, a key that doesn't fit
-  the schema, a bad starting key. These checks are made once those have
-  passed, and whether or not there is an item to evaluate.
+  the schema, a bad starting key, an update refused after its condition has
+  held, an action that cancels a transaction with a `ValidationError` reason.
+  One of these checks refuses only a request that would otherwise have run,
+  whether or not there is an item to evaluate.
 - **Function names in a condition are matched as written.** `Size(a)` or
   `BEGINS_WITH(a, :v)` used to be read as `size` and `begins_with`. They are
   now refused with `Invalid function name; function: Size`. Captured for

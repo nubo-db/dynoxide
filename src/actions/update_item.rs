@@ -750,24 +750,30 @@ async fn execute_inner<S: StorageBackend>(
         }
     }
 
-    // The operand rules added later are applied to the caller's own condition
-    // here, where it is about to be evaluated, whatever the table holds (see
-    // `validate_operand_rules`).
-    if let Some(ref cond_expr) = request.condition_expression
-        && !generated_condition
-    {
-        crate::expressions::condition::parse(cond_expr)
-            .and_then(|parsed| {
-                crate::expressions::condition::validate_operand_rules(
-                    &parsed,
-                    &request.expression_attribute_names,
-                    &request.expression_attribute_values,
-                )
-            })
-            .map_err(|e| {
-                DynoxideError::EnvelopedValidation(format!("Invalid ConditionExpression: {e}"))
-            })?;
-    }
+    // The operand rules added later are applied to the caller's own condition,
+    // whatever the table holds (see `validate_operand_rules`). What they find
+    // is reported only where the update would otherwise have failed its
+    // condition or been written: an update can still be refused after its
+    // condition has held (a SET on a key attribute, an operand of the wrong
+    // type, an item grown too large), and it was refused for that before
+    // these rules existed.
+    let mut operand_fault = match request.condition_expression {
+        Some(ref cond_expr) if !generated_condition => {
+            crate::expressions::condition::parse(cond_expr)
+                .and_then(|parsed| {
+                    crate::expressions::condition::validate_operand_rules(
+                        &parsed,
+                        &request.expression_attribute_names,
+                        &request.expression_attribute_values,
+                    )
+                })
+                .map_err(|e| {
+                    DynoxideError::EnvelopedValidation(format!("Invalid ConditionExpression: {e}"))
+                })
+                .err()
+        }
+        _ => None,
+    };
 
     // Wrap the condition check, base write and the GSI/LSI fan-out in a single
     // transaction so a mid-fan-out failure rolls the whole update back, leaving
@@ -794,6 +800,9 @@ async fn execute_inner<S: StorageBackend>(
                     crate::expressions::condition::evaluate(&parsed, &existing_item, &tracker)
                         .map_err(DynoxideError::ValidationException)?;
                 if !result {
+                    if let Some(fault) = operand_fault.take() {
+                        return Err(fault);
+                    }
                     let return_item = if request.return_values_on_condition_check_failure.as_deref()
                         == Some("ALL_OLD")
                         && existing_json.is_some()
@@ -906,6 +915,11 @@ async fn execute_inner<S: StorageBackend>(
                 return Err(DynoxideError::ValidationException(
                     "Item size to update has exceeded the maximum allowed size".to_string(),
                 ));
+            }
+
+            // Nothing else refuses this update, so its condition's operands do.
+            if let Some(fault) = operand_fault.take() {
+                return Err(fault);
             }
 
             // What the row records and the write is charged: the billed size, with

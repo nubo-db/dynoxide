@@ -550,11 +550,12 @@ async fn execute_cached_by_name<S: StorageBackend>(
         )));
     }
 
-    // Each condition's operands, in request order, once every older check
-    // has passed (see `validate_condition_operands`).
-    for item in items {
-        validate_condition_operands(item)?;
-    }
+    // The first condition, in request order, whose operands DynamoDB refuses.
+    // It is reported once the actions have been run, and only if nothing
+    // else stops the transaction (see `validate_condition_operands`).
+    let operand_fault = items
+        .iter()
+        .find_map(|item| validate_condition_operands(item).err());
 
     // All actions run inside one SQLite transaction (all-or-nothing), and so
     // do the reads the item collection metrics are sized from.
@@ -566,6 +567,7 @@ async fn execute_cached_by_name<S: StorageBackend>(
             items,
             capacity_mode,
             &request.return_item_collection_metrics,
+            operand_fault,
         ),
     )
     .await?;
@@ -825,11 +827,20 @@ pub(crate) fn replay_response(
 /// without the refusal, since how DynamoDB orders the two is not captured.
 /// The refusal is decided after every action has run, so a fault found as an
 /// action runs, such as an empty key value, still comes first.
+///
+/// `operand_fault` is what [`validate_condition_operands`] found in the
+/// request, if anything. It is returned in place of a commit, or of a
+/// cancellation made of failed conditions alone, and the transaction is
+/// rolled back for it as it is for a cancellation. An action that cannot be
+/// run at all (a key that doesn't fit its table, an update that fails) still
+/// cancels the transaction with its own reason, as it did before the operand
+/// rules existed.
 async fn execute_within_transaction<S: StorageBackend>(
     storage: &S,
     items: &[TransactWriteItem],
     capacity_mode: Option<&str>,
     return_item_collection_metrics: &Option<String>,
+    operand_fault: Option<DynoxideError>,
 ) -> Result<(Vec<WriteCapacity>, Option<CollectionMetrics>)> {
     let mut cancellation_reasons: Vec<CancellationReason> = Vec::with_capacity(items.len());
     let mut capacity: Vec<WriteCapacity> = Vec::with_capacity(items.len());
@@ -890,6 +901,15 @@ async fn execute_within_transaction<S: StorageBackend>(
         && !failure_outside_refusal
     {
         return Err(refusal);
+    }
+
+    let unrunnable = cancellation_reasons
+        .iter()
+        .any(|reason| reason.code == "ValidationError");
+    if let Some(fault) = operand_fault
+        && !unrunnable
+    {
+        return Err(fault);
     }
 
     if has_failure {
@@ -1252,10 +1272,14 @@ fn validate_condition_syntax(expression: Option<&str>) -> Result<()> {
 /// round, `begins_with` with a value that is no string, an operand compared
 /// with itself.
 ///
-/// This runs once every other check made before the transaction starts has
-/// passed, the tables' existence included. Nothing captured says where
-/// DynamoDB puts it among them, so a request with another fault besides still
-/// reports that one.
+/// Nothing captured says where DynamoDB puts this among a transaction's other
+/// refusals, so a request with another fault besides still reports that one.
+/// The fault found here is kept until every check made before the
+/// transaction starts has passed, the tables' existence included, and the
+/// actions have been run: an empty key value, or an action that cancels the
+/// transaction with a `ValidationError` reason, is reported as it was. Only a
+/// transaction that would otherwise commit, or be cancelled for failed
+/// conditions alone, is refused for its operands.
 ///
 /// [`condition::validate_static`]: crate::expressions::condition::validate_static
 /// [`condition::validate_operand_semantics`]: crate::expressions::condition::validate_operand_semantics

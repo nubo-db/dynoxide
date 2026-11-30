@@ -175,12 +175,23 @@ pub struct CreateGsiAction {
 
 impl CreateGsiAction {
     /// The index definition this action stores.
+    ///
+    /// The throughput is stored only when it names both units. Every table
+    /// that has throughput of its own refuses a create that names one unit or
+    /// neither before this is asked. A table created with neither a billing
+    /// mode nor throughput, which only Dynoxide accepts, takes such a create,
+    /// and the index is then stored without throughput, as it was before
+    /// indexes kept theirs, where a half-filled pair would be described as
+    /// one unit beside a zero.
     fn definition(&self) -> GlobalSecondaryIndex {
         GlobalSecondaryIndex {
             index_name: self.index_name.clone(),
             key_schema: self.key_schema.clone(),
             projection: self.projection.clone(),
-            provisioned_throughput: self.provisioned_throughput.clone(),
+            provisioned_throughput: self
+                .provisioned_throughput
+                .clone()
+                .filter(|pt| pt.read_capacity_units.is_some() && pt.write_capacity_units.is_some()),
         }
     }
 }
@@ -616,8 +627,10 @@ pub async fn execute<S: StorageBackend>(
     }
 
     // An Update of an index the table does not have is not found, on either
-    // billing mode (eu-west-2, 29 November 2026). With a capacity too large
-    // to be read as one, DynamoDB answers the blocked-action message instead.
+    // billing mode (eu-west-2, 29 November 2026). With a capacity above
+    // 10^12 the answer is the blocked-action message every such Update got
+    // before that capture. DynamoDB was not asked about the two together, so
+    // the older answer is kept for that case without a capture behind it.
     if let Some(ref updates) = request.global_secondary_index_updates {
         for update in updates {
             if let Some(ref upd) = update.update
@@ -665,7 +678,9 @@ pub async fn execute<S: StorageBackend>(
 
     if let Some(ref provided) = request.attribute_definitions {
         // A name given twice in the request's own list is refused, whatever
-        // the two types are (eu-west-2, 29 November 2026). A clash with a
+        // the two types are. DynamoDB was sent such a list beside an index
+        // Create (eu-west-2, 29 November 2026); the same answer is given to
+        // any UpdateTable carrying one, which was not sent. A clash with a
         // definition the table already stores is not a duplicate: see below.
         let mut seen = std::collections::HashSet::new();
         for def in provided {
@@ -783,6 +798,15 @@ pub async fn execute<S: StorageBackend>(
                 // own. A table created with neither a billing mode nor
                 // throughput has no capacity to match, so its indexes need
                 // none either.
+                //
+                // DynamoDB's two answers below were captured for an index
+                // sent with no throughput to a provisioned table, and with
+                // throughput to an on-demand one (eu-west-2, 29 November
+                // 2026). A throughput naming one unit, or neither, was not
+                // sent: on a provisioned table it gets the both-units message
+                // by extension. Nor was a capacity above 10^12, which the
+                // table's own throughput is refused for and an index's is
+                // not, here or on CreateTable.
                 let target_billing_mode = request
                     .billing_mode
                     .as_deref()
@@ -819,8 +843,10 @@ pub async fn execute<S: StorageBackend>(
                     )));
                 }
                 // The budget of projected attributes every index of the table
-                // shares. DynamoDB's answer is captured for CreateTable; the
-                // same rule and message are applied to an index added later.
+                // shares. DynamoDB's answer is captured for CreateTable, with
+                // global secondary indexes only; the same rule and message
+                // are applied to an index added later, and local secondary
+                // indexes are counted in both places by extension.
                 let projected = current_gsis
                     .iter()
                     .map(|g| &g.projection.non_key_attributes)
@@ -1085,6 +1111,16 @@ pub async fn execute<S: StorageBackend>(
     // table is next described, and DynamoDB takes no second one meanwhile
     // (eu-west-2, 29 November 2026). Checked last, so a request that is wrong
     // in itself is still told so.
+    //
+    // What was captured is a second change of the table's throughput sent
+    // straight after a first. The edges are this engine's reading of it:
+    // - The window opens on any accepted request carrying
+    //   `ProvisionedThroughput`, a switch to PROVISIONED included.
+    // - Only another request carrying `ProvisionedThroughput` is refused. A
+    //   throughput Update for one index, and a switch to PAY_PER_REQUEST, are
+    //   accepted meanwhile.
+    // - A request for the values the table already has is told they will not
+    //   change, by the check further up, and never reaches this one.
     if is_pt_update && pending_changes::on_table(&request.table_name).table() {
         return Err(DynoxideError::ResourceInUseException(format!(
             "Attempt to change a resource which is still in use: Table IOPS are currently being \
@@ -1678,7 +1714,9 @@ fn validate_update_request(request: &UpdateTableRequest) -> Result<()> {
     // BillingMode PAY_PER_REQUEST with ProvisionedThroughput is not allowed.
     // The message names the member, not its two units: those are named when
     // throughput is sent alone to a table that is already on demand
-    // (eu-west-2, 29 November 2026, on an on-demand table).
+    // (eu-west-2, 29 November 2026, on an on-demand table). A provisioned
+    // table sent the same pair, to switch it, gets the same message by
+    // extension: that request was not sent.
     if request.billing_mode.as_deref() == Some("PAY_PER_REQUEST")
         && request.provisioned_throughput.is_some()
     {

@@ -245,6 +245,68 @@ fn a_table_created_without_throughput_takes_a_new_index_without_any() {
     assert_eq!(index_names(&db, "NoThroughput"), ["by-gk"]);
 }
 
+/// Such a table also takes a new index whose throughput names one unit only,
+/// as it did before an index kept its throughput. Nothing is stored for it:
+/// the index is described with neither unit, never with one beside a zero. A
+/// throughput naming both units is kept. DynamoDB has no such table, so none
+/// of this is its behaviour.
+#[test]
+fn a_table_created_without_throughput_stores_an_index_throughput_only_when_it_is_whole() {
+    let db = database();
+    create(
+        &db,
+        json!({
+            "TableName": "NoThroughput",
+            "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}],
+            "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}]
+        }),
+    );
+    let cases = [
+        ("read-only", json!({"ReadCapacityUnits": 1}), (0, 0)),
+        ("write-only", json!({"WriteCapacityUnits": 1}), (0, 0)),
+        ("empty", json!({}), (0, 0)),
+        (
+            "whole",
+            json!({"ReadCapacityUnits": 3, "WriteCapacityUnits": 2}),
+            (3, 2),
+        ),
+    ];
+    for (n, (index, throughput, _)) in cases.iter().enumerate() {
+        let attribute = format!("g{n}");
+        let mut action = create_action(index, &attribute);
+        action["Create"]["ProvisionedThroughput"] = throughput.clone();
+        update(
+            &db,
+            json!({
+                "TableName": "NoThroughput",
+                "AttributeDefinitions": [string(&attribute)],
+                "GlobalSecondaryIndexUpdates": [action]
+            }),
+        )
+        .unwrap();
+        // Twice, so the index is active before the next is asked for.
+        describe(&db, "NoThroughput");
+        describe(&db, "NoThroughput");
+    }
+    let table = describe(&db, "NoThroughput");
+    for (index, _, (read, write)) in cases {
+        let described = table["GlobalSecondaryIndexes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|g| g["IndexName"] == index)
+            .unwrap();
+        assert_eq!(
+            described["ProvisionedThroughput"]["ReadCapacityUnits"], read,
+            "{index}"
+        );
+        assert_eq!(
+            described["ProvisionedThroughput"]["WriteCapacityUnits"], write,
+            "{index}"
+        );
+    }
+}
+
 #[test]
 fn an_include_projection_that_names_no_attributes_is_refused() {
     let db = database();

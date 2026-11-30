@@ -593,7 +593,10 @@ fn js_err(e: JsValue) -> BackendError {
                 .and_then(|v| v.as_string())
         })
         .unwrap_or_else(|| format!("{e:?}"));
-    BackendError::Other(format!("sqlite-wasm: {msg}"))
+    // A data or index table that isn't there, as the native backend reports
+    // it, so the request is answered as for a table that isn't there.
+    super::error::missing_table(&msg)
+        .unwrap_or_else(|| BackendError::Other(format!("sqlite-wasm: {msg}")))
 }
 
 /// A capability this backend does not provide. Some are simply not

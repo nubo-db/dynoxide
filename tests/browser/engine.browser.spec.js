@@ -1207,3 +1207,38 @@ test("a database from before 1.9.0 gives a half-created table names of its own w
   expect(result.before).toEqual({ upper: users, upperByG: users, lower: [], lowerByG: [] });
   expect(result.after).toEqual({ upper: users, lower: ["lower"], lowerByG: ["lower"] });
 });
+
+test("a listed table whose SQLite table is gone is not found, and the reply names no SQLite table (OPFS)", async ({ page }) => {
+  // The fixture (a --harness op) lists `Gone` under an encoded name with no
+  // SQLite table behind it. GetItem must answer as for a table that isn't
+  // there, and the error must not carry the encoded name.
+  const result = await page.evaluate(async () => {
+    const raw = globalThis.dynoxide.makeRawWorker();
+    let fixture;
+    try {
+      fixture = JSON.parse(await raw.call("missingTable"));
+    } catch (e) {
+      raw.terminate();
+      if (/UnsupportedOperation/.test(e.message)) return { skipped: true };
+      throw e;
+    }
+    raw.terminate();
+
+    const client = globalThis.dynoxide.makeClient({ name: "dynoxide-missing-table.db" });
+    await client.ready();
+    let error = null;
+    try {
+      await client.execute("GetItem", { TableName: "Gone", Key: { pk: { S: "k0" } } });
+    } catch (e) {
+      error = { type: e.type, message: e.message };
+    }
+    client.terminate();
+    return { fixture, error };
+  });
+
+  test.skip(result.skipped === true, "needs a --harness build (npm run build:wasm:harness)");
+  expect(result.fixture.physicalName).toMatch(/^t::/);
+  expect(result.error).not.toBeNull();
+  expect(result.error.type).toContain("ResourceNotFoundException");
+  expect(JSON.stringify(result.error)).not.toContain("t::");
+});

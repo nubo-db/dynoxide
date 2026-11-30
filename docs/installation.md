@@ -111,7 +111,7 @@ new, empty tables for the table that was left listed, and rebuilt indexes
 where two indexes whose names differ only in case shared one SQLite table.
 
 The open takes longer the more index rows the file holds: about a second for
-180,000 and 12 to 18 seconds for 1,200,000 on one laptop. The server prints a
+180,000 and 10 to 18 seconds for 1,200,000 on one laptop. The server prints a
 line to stderr that starts `Dynoxide is upgrading this database` before it
 begins and answers nothing until it is done. The npm and Python launchers
 wait for it instead of giving up at their ready timeout. The copy needs free

@@ -75,7 +75,7 @@ you upgrade. See the second entry under Behaviour changes. The crate moves to
     its next start, which copies it.
   - **The first open can take a while.** Each index is copied in a
     transaction of its own. On one laptop that took about a second for
-    180,000 index rows in a 157 MB file, and 12 to 18 seconds for 1,200,000
+    180,000 index rows in a 157 MB file, and 10 to 18 seconds for 1,200,000
     in a 1,051 MB one. The server answers nothing until it is done. It prints
     a line to stderr that starts `Dynoxide is upgrading this database` before
     it begins, with the number of index tables and rows, and one that starts

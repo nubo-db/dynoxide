@@ -348,8 +348,8 @@ mod tests {
             ("storage.rs", 3),
             // The two constructors and the fallback for a row with no names.
             ("storage_backend/names.rs", 4),
-            // The browser harness's fixture of a file an older build wrote.
-            ("wasm_harness.rs", 2),
+            // The browser harness's fixtures of files older builds wrote.
+            ("wasm_harness.rs", 6),
         ]
         .map(|(name, count)| (name.to_string(), count));
         assert_eq!(found, expected);

@@ -1926,6 +1926,49 @@ mod tests {
             }
         }
 
+        #[test]
+        fn strict_timing_parses_on_every_command_that_serves() {
+            let cli = Cli::try_parse_from(["dynoxide", "--strict-timing"]).unwrap();
+            assert!(cli.strict_timing);
+            assert!(!Cli::try_parse_from(["dynoxide"]).unwrap().strict_timing);
+
+            let cli = Cli::try_parse_from(["dynoxide", "serve", "--strict-timing"]).unwrap();
+            match cli.command {
+                Some(Commands::Serve(args)) => assert!(args.strict_timing),
+                _ => panic!("expected serve subcommand"),
+            }
+
+            #[cfg(feature = "mcp-server")]
+            {
+                let cli = Cli::try_parse_from(["dynoxide", "mcp", "--strict-timing"]).unwrap();
+                match cli.command {
+                    Some(Commands::Mcp(args)) => assert!(args.strict_timing),
+                    _ => panic!("expected mcp subcommand"),
+                }
+            }
+
+            #[cfg(feature = "import")]
+            {
+                let argv = [
+                    "dynoxide",
+                    "import",
+                    "--source",
+                    "s",
+                    "--schema",
+                    "f.json",
+                    "--serve",
+                    "--strict-timing",
+                ];
+                match Cli::try_parse_from(argv).unwrap().command {
+                    Some(Commands::Import(args)) => assert!(args.strict_timing),
+                    _ => panic!("expected import subcommand"),
+                }
+            }
+
+            // The health check serves nothing, so it has no such flag.
+            assert!(Cli::try_parse_from(["dynoxide", "healthcheck", "--strict-timing"]).is_err());
+        }
+
         /// `--log` only changes what a started server prints, so on a file
         /// import it would be accepted and then ignored. Refuse it instead.
         #[cfg(all(

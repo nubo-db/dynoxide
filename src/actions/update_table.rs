@@ -540,12 +540,12 @@ pub async fn execute<S: StorageBackend>(
     if let Some(ref updates) = request.global_secondary_index_updates {
         for update in updates {
             if let Some(ref create) = update.create {
-                // Ignoring case: whether DynamoDB accepts `BYG` beside `byG`
-                // is not yet captured, so it is refused as before, though
-                // each index has an SQLite table of its own.
+                // Compared exactly: DynamoDB accepts `BYG` beside `byG` as a
+                // second index (captured against eu-west-2 on 29 November
+                // 2026), and each index has an SQLite table of its own.
                 if current_gsis
                     .iter()
-                    .any(|g| g.index_name.eq_ignore_ascii_case(&create.index_name))
+                    .any(|g| g.index_name == create.index_name)
                 {
                     return Err(DynoxideError::ValidationException(format!(
                         "One or more parameter values were invalid: \
@@ -712,11 +712,9 @@ pub async fn execute<S: StorageBackend>(
                 // index families: a name held by a live GSI or LSI collides
                 // too, with the same wording. Captured from real DynamoDB
                 // (eu-west-2 and us-east-1, 2026-08-12).
-                // A vector index ignores case against its own family, whose
-                // SQLite tables share a prefix (see the GSI check above).
                 if current_vixs
                     .iter()
-                    .any(|v| v.index_name.eq_ignore_ascii_case(&create.index_name))
+                    .any(|v| v.index_name == create.index_name)
                     || current_gsis
                         .iter()
                         .any(|g| g.index_name == create.index_name)
@@ -1429,9 +1427,8 @@ fn validate_update_request(request: &UpdateTableRequest) -> Result<()> {
             }
         }
 
-        // Check repeated index names, ignoring case: whether DynamoDB accepts
-        // `byG` and `BYG` created together is not yet captured, so they are
-        // refused as before, though each index has an SQLite table of its own.
+        // Check repeated index names. Names that differ only in case are
+        // different indexes (see the duplicate check on a create below).
         let mut seen_names = std::collections::HashSet::new();
         for update in updates {
             let name = if let Some(ref u) = update.update {
@@ -1442,7 +1439,7 @@ fn validate_update_request(request: &UpdateTableRequest) -> Result<()> {
                 update.delete.as_ref().map(|d| d.index_name.as_str())
             };
             if let Some(name) = name
-                && !seen_names.insert(name.to_ascii_lowercase())
+                && !seen_names.insert(name)
             {
                 return Err(DynoxideError::ValidationException(format!(
                     "One or more parameter values were invalid: Only one global secondary index update per index is allowed simultaneously. Index: {}",

@@ -503,70 +503,263 @@ fn vector(name: &str) -> Value {
     })
 }
 
-// Whether DynamoDB accepts two indexes whose names differ only in case is
-// still to be captured, so these keep Dynoxide's refusal for now.
+// DynamoDB accepts two indexes whose names differ only in case, GSIs and LSIs
+// alike, in CreateTable and in UpdateTable, and treats them as different
+// indexes: a Query naming `byg` on a table with `byG` is refused (captured
+// against eu-west-2 on 29 November 2026). Vector indexes follow the GSIs.
+
+/// A GSI or LSI on `attr` as its key attribute of `key_type`.
+fn index(name: &str, keys: Value, projection: &str) -> Value {
+    json!({
+        "IndexName": name,
+        "KeySchema": keys,
+        "Projection": {"ProjectionType": projection}
+    })
+}
+
+/// Every item a Query of `index` for `attr = value` returns, sorted by `pk`
+/// and then `sk`.
+fn query_index(
+    db: &Database,
+    table: &str,
+    index: &str,
+    attr: &str,
+    value: &str,
+) -> Result<Vec<Value>, String> {
+    let req = json!({
+        "TableName": table,
+        "IndexName": index,
+        "KeyConditionExpression": "#a = :v",
+        "ExpressionAttributeNames": {"#a": attr},
+        "ExpressionAttributeValues": {":v": {"S": value}}
+    });
+    db.query(from(req))
+        .map(|res| {
+            let mut items: Vec<Value> = res
+                .items
+                .unwrap_or_default()
+                .iter()
+                .map(|item| serde_json::to_value(item).unwrap())
+                .collect();
+            items.sort_by_key(|item| item.to_string());
+            items
+        })
+        .map_err(|e| format!("{e:?}"))
+}
+
+fn put_item(db: &Database, table: &str, item: Value) {
+    db.put_item(from(json!({"TableName": table, "Item": item})))
+        .unwrap();
+}
+
+/// The items a SearchVectors of `index` returns, nearest first.
+fn search(db: &Database, table: &str, index: &str) -> Result<Vec<Value>, String> {
+    db.search_vectors(from(json!({
+        "TableName": table,
+        "IndexName": index,
+        "SearchVector": [{"N": "1"}, {"N": "0"}, {"N": "0"}],
+        "TopK": 10
+    })))
+    .map(|res| {
+        serde_json::to_value(res).unwrap()["SearchResults"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|result| result["Item"].clone())
+            .collect()
+    })
+    .map_err(|e| format!("{e:?}"))
+}
+
+fn vector_with(name: &str, projection: &str) -> Value {
+    let mut vix = vector(name);
+    vix["Projection"] = json!({"ProjectionType": projection});
+    vix
+}
+
+const NO_SUCH_INDEX: &str = "The table does not have the specified index: byg";
 
 #[test]
-fn index_names_that_differ_only_in_case_are_refused_by_create_table() {
+fn gsis_whose_names_differ_only_in_case_each_hold_their_own_entries() {
     let db = Database::memory().unwrap();
-    let gsi = |name: &str| {
-        json!({
-            "IndexName": name,
-            "KeySchema": [{"AttributeName": "g", "KeyType": "HASH"}],
-            "Projection": {"ProjectionType": "ALL"}
-        })
-    };
     let req = json!({
         "TableName": "Two",
         "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
         "AttributeDefinitions": [
             {"AttributeName": "pk", "AttributeType": "S"},
-            {"AttributeName": "g", "AttributeType": "S"}
+            {"AttributeName": "g", "AttributeType": "S"},
+            {"AttributeName": "h", "AttributeType": "S"}
         ],
-        "GlobalSecondaryIndexes": [gsi("byG"), gsi("BYG")],
+        "GlobalSecondaryIndexes": [
+            index("byG", json!([{"AttributeName": "g", "KeyType": "HASH"}]), "ALL"),
+            index("BYG", json!([{"AttributeName": "h", "KeyType": "HASH"}]), "KEYS_ONLY")
+        ],
         "BillingMode": "PAY_PER_REQUEST"
     });
-    let error = format!("{:?}", db.create_table(from(req)).unwrap_err());
-    assert!(error.contains("ValidationException"), "{error}");
-    assert!(error.contains("Duplicate index name: BYG"), "{error}");
+    db.create_table(from(req)).unwrap();
+    let item = json!({"pk": {"S": "k"}, "g": {"S": "x"}, "h": {"S": "x"}, "v": {"S": "one"}});
+    put_item(&db, "Two", item.clone());
 
+    assert_eq!(query_index(&db, "Two", "byG", "g", "x").unwrap(), [item]);
+    assert_eq!(
+        query_index(&db, "Two", "BYG", "h", "x").unwrap(),
+        [json!({"pk": {"S": "k"}, "h": {"S": "x"}})]
+    );
+    let error = query_index(&db, "Two", "byg", "g", "x").unwrap_err();
+    assert!(error.contains("ValidationException"), "{error}");
+    assert!(error.contains(NO_SUCH_INDEX), "{error}");
+
+    let described = db
+        .describe_table(from(json!({"TableName": "Two"})))
+        .unwrap();
+    let mut names: Vec<String> = described
+        .table
+        .global_secondary_indexes
+        .unwrap()
+        .into_iter()
+        .map(|g| g.index_name)
+        .collect();
+    names.sort();
+    assert_eq!(names, ["BYG", "byG"]);
+}
+
+#[test]
+fn lsis_whose_names_differ_only_in_case_each_hold_their_own_entries() {
+    let db = Database::memory().unwrap();
+    let lsi = |name: &str, attr: &str, projection: &str| {
+        index(
+            name,
+            json!([
+                {"AttributeName": "pk", "KeyType": "HASH"},
+                {"AttributeName": attr, "KeyType": "RANGE"}
+            ]),
+            projection,
+        )
+    };
+    let req = json!({
+        "TableName": "Two",
+        "KeySchema": [
+            {"AttributeName": "pk", "KeyType": "HASH"},
+            {"AttributeName": "sk", "KeyType": "RANGE"}
+        ],
+        "AttributeDefinitions": [
+            {"AttributeName": "pk", "AttributeType": "S"},
+            {"AttributeName": "sk", "AttributeType": "S"},
+            {"AttributeName": "l", "AttributeType": "S"},
+            {"AttributeName": "m", "AttributeType": "S"}
+        ],
+        "LocalSecondaryIndexes": [lsi("byL", "l", "ALL"), lsi("BYL", "m", "KEYS_ONLY")],
+        "BillingMode": "PAY_PER_REQUEST"
+    });
+    db.create_table(from(req)).unwrap();
+    let both = json!({"pk": {"S": "p"}, "sk": {"S": "1"}, "l": {"S": "a"}, "m": {"S": "b"}, "v": {"S": "both"}});
+    let l_only = json!({"pk": {"S": "p"}, "sk": {"S": "2"}, "l": {"S": "c"}, "v": {"S": "l only"}});
+    put_item(&db, "Two", both.clone());
+    put_item(&db, "Two", l_only.clone());
+
+    let mut by_l = vec![both, l_only];
+    by_l.sort_by_key(|item| item.to_string());
+    assert_eq!(query_index(&db, "Two", "byL", "pk", "p").unwrap(), by_l);
+    assert_eq!(
+        query_index(&db, "Two", "BYL", "pk", "p").unwrap(),
+        [json!({"pk": {"S": "p"}, "sk": {"S": "1"}, "m": {"S": "b"}})]
+    );
+    let error = query_index(&db, "Two", "byl", "pk", "p").unwrap_err();
+    assert!(
+        error.contains("The table does not have the specified index: byl"),
+        "{error}"
+    );
+}
+
+#[test]
+fn vector_indexes_whose_names_differ_only_in_case_each_hold_their_own_entries() {
+    let db = Database::memory().unwrap();
     let req = json!({
         "TableName": "Two",
         "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
         "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}],
-        "VectorIndexes": [vector("cos"), vector("COS")],
+        "VectorIndexes": [vector_with("cos", "ALL"), vector_with("COS", "KEYS_ONLY")],
         "BillingMode": "PAY_PER_REQUEST"
     });
-    let error = format!("{:?}", db.create_table(from(req)).unwrap_err());
-    assert!(error.contains("Duplicate index name: COS"), "{error}");
-    assert!(tables(&db).is_empty());
+    db.create_table(from(req)).unwrap();
+    put_item(
+        &db,
+        "Two",
+        json!({
+            "pk": {"S": "k"},
+            "v": {"S": "one"},
+            "embedding": {"L": [{"N": "1"}, {"N": "0"}, {"N": "0"}]}
+        }),
+    );
+
+    assert_eq!(
+        search(&db, "Two", "cos").unwrap(),
+        [json!({"pk": {"S": "k"}, "v": {"S": "one"}})]
+    );
+    assert_eq!(
+        search(&db, "Two", "COS").unwrap(),
+        [json!({"pk": {"S": "k"}})]
+    );
+    let error = search(&db, "Two", "Cos").unwrap_err();
+    assert!(
+        error.contains("The table does not have the specified index: Cos"),
+        "{error}"
+    );
 }
 
 #[test]
-fn adding_a_gsi_whose_name_differs_only_in_case_is_refused_and_keeps_the_other() {
+fn adding_a_gsi_whose_name_differs_only_in_case_keeps_both() {
     let db = Database::memory().unwrap();
     create(&db, "Users").unwrap();
     put(&db, "Users", "k", "real");
 
-    let error = update(
+    update(
         &db,
         json!({
             "TableName": "Users",
-            "AttributeDefinitions": [{"AttributeName": "g", "AttributeType": "S"}],
-            "GlobalSecondaryIndexUpdates": [{"Create": {
-                "IndexName": "BYG",
-                "KeySchema": [{"AttributeName": "g", "KeyType": "HASH"}],
-                "Projection": {"ProjectionType": "ALL"}
-            }}]
+            "AttributeDefinitions": [{"AttributeName": "v", "AttributeType": "S"}],
+            "GlobalSecondaryIndexUpdates": [{"Create": index(
+                "BYG",
+                json!([{"AttributeName": "v", "KeyType": "HASH"}]),
+                "KEYS_ONLY"
+            )}]
         }),
     )
-    .unwrap_err();
-    assert!(error.contains("Index already exists: BYG"), "{error}");
+    .unwrap();
     assert_eq!(query_g(&db, "Users").unwrap(), ["real"]);
+    assert_eq!(
+        query_index(&db, "Users", "BYG", "v", "real").unwrap(),
+        [json!({"pk": {"S": "k"}, "v": {"S": "real"}})]
+    );
+    put(&db, "Users", "k2", "later");
+    assert_eq!(query_g(&db, "Users").unwrap(), ["later", "real"]);
+    assert_eq!(
+        query_index(&db, "Users", "BYG", "v", "later")
+            .unwrap()
+            .len(),
+        1
+    );
+    let error = query_index(&db, "Users", "byg", "g", "x").unwrap_err();
+    assert!(error.contains(NO_SUCH_INDEX), "{error}");
+
+    // Deleting either leaves the other.
+    update(
+        &db,
+        json!({
+            "TableName": "Users",
+            "GlobalSecondaryIndexUpdates": [{"Delete": {"IndexName": "byG"}}]
+        }),
+    )
+    .unwrap();
+    assert_eq!(
+        query_index(&db, "Users", "BYG", "v", "real").unwrap().len(),
+        1
+    );
+    assert!(query_g(&db, "Users").is_err());
 }
 
 #[test]
-fn adding_a_vector_index_whose_name_differs_only_in_case_keeps_the_other() {
+fn adding_a_vector_index_whose_name_differs_only_in_case_keeps_both() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("vector-case.db");
     let db = Database::new(path.to_str().unwrap()).unwrap();
@@ -578,56 +771,64 @@ fn adding_a_vector_index_whose_name_differs_only_in_case_keeps_the_other() {
         "BillingMode": "PAY_PER_REQUEST"
     });
     db.create_table(from(req)).unwrap();
-    let error = update(
+    let item = json!({
+        "pk": {"S": "k"},
+        "embedding": {"L": [{"N": "1"}, {"N": "0"}, {"N": "0"}]}
+    });
+    put_item(&db, "Vec", item);
+    update(
         &db,
         json!({"TableName": "Vec", "VectorIndexUpdates": [{"Create": vector("COS")}]}),
     )
-    .unwrap_err();
-    assert!(
-        error.contains("Attempting to create an index which already exists"),
-        "{error}"
+    .unwrap();
+    assert_eq!(
+        search(&db, "Vec", "cos").unwrap(),
+        [json!({"pk": {"S": "k"}})]
     );
     drop(db);
-    assert_eq!(sqlite_tables(&path, "::vector::").len(), 1);
+    assert_eq!(
+        sqlite_tables(&path, &encoded("Vec")).len(),
+        3,
+        "the data table and two indexes"
+    );
 }
 
+/// Two GSI creates in one UpdateTable call get the same answer whether their
+/// names differ only in case or altogether.
 #[test]
-fn two_gsi_creates_in_one_call_whose_names_differ_only_in_case_are_refused() {
-    let db = Database::memory().unwrap();
-    db.create_table(from(json!({
-        "TableName": "Users",
-        "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
-        "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}],
-        "BillingMode": "PAY_PER_REQUEST"
-    })))
-    .unwrap();
+fn two_gsi_creates_in_one_call_are_answered_alike_whatever_the_case() {
     let gsi = |name: &str| {
-        json!({"Create": {
-            "IndexName": name,
-            "KeySchema": [{"AttributeName": "g", "KeyType": "HASH"}],
-            "Projection": {"ProjectionType": "ALL"}
-        }})
+        json!({"Create": index(
+            name,
+            json!([{"AttributeName": "g", "KeyType": "HASH"}]),
+            "ALL"
+        )})
     };
-    let error = update(
-        &db,
-        json!({
+    let run = |second: &str| {
+        let db = Database::memory().unwrap();
+        db.create_table(from(json!({
             "TableName": "Users",
-            "AttributeDefinitions": [{"AttributeName": "g", "AttributeType": "S"}],
-            "GlobalSecondaryIndexUpdates": [gsi("byG"), gsi("BYG")]
-        }),
-    )
-    .unwrap_err();
-    assert!(error.contains("ValidationException"), "{error}");
-    assert!(
-        error.contains(
-            "Only one global secondary index update per index is allowed simultaneously. Index: BYG"
-        ),
-        "{error}"
-    );
-    let described = db
-        .describe_table(from(json!({"TableName": "Users"})))
+            "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
+            "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}],
+            "BillingMode": "PAY_PER_REQUEST"
+        })))
         .unwrap();
-    assert!(described.table.global_secondary_indexes.is_none());
+        put(&db, "Users", "k", "real");
+        let result = update(
+            &db,
+            json!({
+                "TableName": "Users",
+                "AttributeDefinitions": [{"AttributeName": "g", "AttributeType": "S"}],
+                "GlobalSecondaryIndexUpdates": [gsi("byG"), gsi(second)]
+            }),
+        );
+        let entries = query_index(&db, "Users", second, "g", "x").map(|items| items.len());
+        (result.map_err(|e| e.replace(second, "<second>")), entries)
+    };
+    let (distinct, distinct_entries) = run("byH");
+    let (case_only, case_only_entries) = run("BYG");
+    assert_eq!(case_only, distinct);
+    assert_eq!(case_only_entries, distinct_entries);
 }
 
 // --- Streams, TTL, tags, import and PartiQL on a case-only pair -----------

@@ -336,6 +336,50 @@ async fn the_item_operations_read_and_write_by_arn_what_the_name_does() {
 }
 
 #[tokio::test]
+async fn an_arn_reaches_the_table_whose_name_it_spells_of_a_case_only_pair() {
+    // Not captured with an ARN. Table names that differ only in case are two
+    // tables, and the name inside an ARN is held to the same rule.
+    let (url, _db) = server_with_orders().await;
+    call(&url, "CreateTable", orders_table("orders")).await;
+    let lower_arn = "arn:aws:dynamodb:eu-west-2:000000000000:table/orders";
+
+    for (arn, v) in [(ARN, "upper"), (lower_arn, "lower")] {
+        call(
+            &url,
+            "PutItem",
+            json!({"TableName": arn, "Item": item("same", v)}),
+        )
+        .await;
+    }
+    for (name, arn, v) in [(TABLE, ARN, "upper"), ("orders", lower_arn, "lower")] {
+        for table in [name, arn] {
+            let got = call(
+                &url,
+                "GetItem",
+                json!({"TableName": table, "Key": key("same"), "ConsistentRead": true}),
+            )
+            .await;
+            assert_eq!(got["Item"], item("same", v), "{table}");
+        }
+    }
+
+    // One batch keyed by both ARNs reads each table under its own key.
+    let got = call(
+        &url,
+        "BatchGetItem",
+        json!({"RequestItems": {
+            ARN: {"Keys": [key("same")], "ConsistentRead": true},
+            lower_arn: {"Keys": [key("same")], "ConsistentRead": true}
+        }}),
+    )
+    .await;
+    assert_eq!(
+        got["Responses"],
+        json!({ARN: [item("same", "upper")], lower_arn: [item("same", "lower")]})
+    );
+}
+
+#[tokio::test]
 async fn consumed_capacity_names_the_table_the_way_the_request_did() {
     let (url, _db) = server_with_orders().await;
 
@@ -1142,6 +1186,39 @@ async fn a_partiql_statement_takes_no_arn() {
     // The name still works.
     let rows = call(&url, "ExecuteStatement", json!({"Statement": by_name})).await;
     assert_eq!(rows["Items"], json!([item("row", "kept")]));
+}
+
+#[tokio::test]
+async fn an_exists_statement_takes_no_arn() {
+    // Not captured. An EXISTS statement in a transaction holds its table to
+    // the table-name rules as the other statements do.
+    let (url, _db) = server_with_orders().await;
+    call(
+        &url,
+        "PutItem",
+        json!({"TableName": TABLE, "Item": item("row", "kept")}),
+    )
+    .await;
+    let transaction = |table: &str| {
+        json!({"TransactStatements": [
+            {"Statement": format!(
+                "EXISTS(SELECT * FROM \"{table}\" WHERE pk = 'row' AND v = 'kept')"
+            )},
+            {"Statement": format!("INSERT INTO \"{TABLE}\" VALUE {{'pk': 'beside'}}")}
+        ]})
+    };
+
+    assert_eq!(
+        refused(&url, "ExecuteTransaction", transaction(ARN)).await,
+        validation(format!(
+            "Validation failed in TransactStatements[0]: {STATEMENT_NAME_RULE}"
+        )),
+    );
+    assert_eq!(read(&url, "beside").await, Value::Null);
+
+    // The name still works.
+    call(&url, "ExecuteTransaction", transaction(TABLE)).await;
+    assert_eq!(read(&url, "beside").await, key("beside"));
 }
 
 #[tokio::test]

@@ -1480,17 +1480,18 @@ mod physical_name_tests {
             &[indexed_table("Indexed"), streamed, plain_table("Empty", 0)],
         );
         let conn = Connection::open(&path).unwrap();
-        conn.execute_batch(
+        let shard = crate::streams::shard_id("Streamed");
+        conn.execute_batch(&format!(
             "UPDATE _tables SET ttl_attribute = 'expires', ttl_enabled = 1, \
-                 tags = '[{\"Key\":\"team\",\"Value\":\"core\"}]' \
+                 tags = '[{{\"Key\":\"team\",\"Value\":\"core\"}}]' \
                  WHERE table_name = 'Streamed';
              INSERT INTO _stream_records (table_name, event_name, keys_json, new_image, \
                  sequence_number, shard_id, created_at, event_id) VALUES \
-                 ('Streamed', 'INSERT', '{\"pk\":{\"S\":\"k0\"}}', '{\"pk\":{\"S\":\"k0\"}}', \
-                  '000000000000000000001', 'shardId-1', 1700000000, 'e1'), \
-                 ('Streamed', 'INSERT', '{\"pk\":{\"S\":\"k1\"}}', '{\"pk\":{\"S\":\"k1\"}}', \
-                  '000000000000000000002', 'shardId-1', 1700000001, 'e2');",
-        )
+                 ('Streamed', 'INSERT', '{{\"pk\":{{\"S\":\"k0\"}}}}', '{{\"pk\":{{\"S\":\"k0\"}}}}', \
+                  '000000000000000000001', '{shard}', 1700000000, 'e1'), \
+                 ('Streamed', 'INSERT', '{{\"pk\":{{\"S\":\"k1\"}}}}', '{{\"pk\":{{\"S\":\"k1\"}}}}', \
+                  '000000000000000000002', '{shard}', 1700000001, 'e2');"
+        ))
         .unwrap();
         drop(conn);
         let schema = schema_without_tables(&path);
@@ -1526,6 +1527,61 @@ mod physical_name_tests {
             serde_json::to_value(ttl).unwrap()["TimeToLiveDescription"]["AttributeName"],
             "expires"
         );
+        fn request<T: serde::de::DeserializeOwned>(value: Value) -> T {
+            serde_json::from_value(value).unwrap()
+        }
+        let described = serde_json::to_value(
+            db.describe_table(request(json!({"TableName": "Streamed"})))
+                .unwrap(),
+        )
+        .unwrap();
+        let tags = serde_json::to_value(
+            db.list_tags_of_resource(request(
+                json!({"ResourceArn": described["Table"]["TableArn"]}),
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(tags["Tags"], json!([{"Key": "team", "Value": "core"}]));
+        let stream_arn = described["Table"]["LatestStreamArn"].clone();
+        let stream = serde_json::to_value(
+            db.describe_stream(request(json!({"StreamArn": stream_arn})))
+                .unwrap(),
+        )
+        .unwrap();
+        let shard_id = stream["StreamDescription"]["Shards"][0]["ShardId"].clone();
+        let iterator = serde_json::to_value(
+            db.get_shard_iterator(request(json!({
+                "StreamArn": stream_arn,
+                "ShardId": shard_id,
+                "ShardIteratorType": "TRIM_HORIZON"
+            })))
+            .unwrap(),
+        )
+        .unwrap()["ShardIterator"]
+            .clone();
+        // An iterator a build before 1.9.0 handed out for the same shard.
+        let from_before =
+            crate::actions::get_shard_iterator::encode_shard_iterator("Streamed", &shard, 0);
+        for iterator in [iterator, json!(from_before)] {
+            let records = serde_json::to_value(
+                db.get_records(request(json!({"ShardIterator": iterator})))
+                    .unwrap(),
+            )
+            .unwrap();
+            let keys: Vec<_> = records["Records"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|r| {
+                    r["dynamodb"]["Keys"]["pk"]["S"]
+                        .as_str()
+                        .unwrap()
+                        .to_string()
+                })
+                .collect();
+            assert_eq!(keys, ["k0", "k1"]);
+        }
         drop(db);
 
         assert_eq!(recorded(&path), current());

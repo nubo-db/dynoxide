@@ -423,15 +423,19 @@ pub const TABLES_WITH_A_STREAM: &str = "SELECT COUNT(*) FROM _tables \
 /// release that stored none), its view type and key schema, and the table's
 /// creation time, which is what DescribeStream reported for it until now.
 /// Running it again adds nothing.
+///
+/// `_stream_records` has no index on the table name, so the highest number of
+/// every table name is found in one pass over it, rather than a pass for each
+/// disabled stream.
 pub const BACKFILL_STREAM_HISTORY: &str = "INSERT INTO \"_dynoxide::streams\" \
      (table_name, label, view_type, key_schema, starts_after, ends_at, created_at) \
      SELECT t.table_name, COALESCE(t.stream_label, ''), \
      COALESCE(t.stream_view_type, 'NEW_AND_OLD_IMAGES'), t.key_schema, 0, \
-     CASE WHEN COALESCE(t.stream_enabled, 0) = 1 THEN NULL ELSE \
-     COALESCE((SELECT MAX(CAST(r.sequence_number AS INTEGER)) FROM _stream_records r \
-     WHERE r.table_name = t.table_name), 0) END, \
+     CASE WHEN COALESCE(t.stream_enabled, 0) = 1 THEN NULL ELSE COALESCE(h.highest, 0) END, \
      t.created_at \
      FROM _tables t \
+     LEFT JOIN (SELECT table_name, MAX(CAST(sequence_number AS INTEGER)) AS highest \
+     FROM _stream_records GROUP BY table_name) h ON h.table_name = t.table_name \
      WHERE (COALESCE(t.stream_enabled, 0) = 1 OR t.stream_label IS NOT NULL) \
      AND NOT EXISTS (SELECT 1 FROM \"_dynoxide::streams\" s WHERE s.table_name = t.table_name)";
 
@@ -2728,5 +2732,26 @@ mod tests {
             ),
             "{plan:?}"
         );
+    }
+
+    #[test]
+    fn the_stream_history_backfill_reads_the_stream_records_once() {
+        // `_stream_records` has no index on the table name, so a lookup made
+        // for each table would read every record once per table.
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(INIT_SCHEMA).unwrap();
+        let plan = query_plan_steps(&conn, BACKFILL_STREAM_HISTORY);
+        let reads: Vec<_> = plan
+            .iter()
+            .filter(|(_, _, detail)| detail.contains("_stream_records"))
+            .collect();
+        assert_eq!(reads.len(), 1, "{plan:?}");
+        // The read is not inside a subquery run again for each table.
+        let mut parent = reads[0].1;
+        while let Some((id, up, detail)) = plan.iter().find(|(id, _, _)| *id == parent) {
+            assert!(!detail.contains("CORRELATED"), "{plan:?}");
+            assert_ne!(*up, *id);
+            parent = *up;
+        }
     }
 }

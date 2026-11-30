@@ -955,11 +955,14 @@ The next crate release is `dynoxide-rs` 5.0.0.
   now answers that way for a statement made only of the forms measured that
   day: SET clauses writing a value to an attribute, a list index of one or an
   attribute of a map, and `if_not_exists` given a value and written to an
-  attribute. A
-  statement with an ADD, REMOVE or DELETE clause, arithmetic, `list_append`,
-  parentheses, a path as the value or a deeper target keeps the charge
-  captured on 9 October 2026, because nothing has measured those forms since.
-  The fixed costs have probably gone from them too.
+  attribute. Several plain SET clauses in one statement are sized the same
+  way, which follows from those measurements and was not measured itself.
+  Every other statement keeps the charge captured on 9 October 2026, because
+  nothing has measured its forms since: one with an ADD, REMOVE or DELETE
+  clause, arithmetic, `list_append`, parentheses, a path as the value, a
+  target more than one step deep, or an `if_not_exists` that reads a nested
+  path or is written through one. The fixed costs have probably gone from
+  those too.
 - **UpdateItem evaluates a condition against a value nested 32 levels.** A
   value in `ExpressionAttributeValues` nested 32 levels, one more than an item
   may store, was refused for its depth. eu-west-2 has let such a value through

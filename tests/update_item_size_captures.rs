@@ -20,10 +20,14 @@
 //! - 34 are made only of the forms measured again (`MEASURED_AGAIN`). Their
 //!   acceptances and stored items still stand. Their refusals do not: the 31
 //!   that stopped below 409,600 are now stored one byte larger, and the three
-//!   at 409,600 are still refused one over.
+//!   at 409,600 are still refused one over. Fifteen of the 34 put two plain
+//!   SET clauses or more in one statement, which no statement of 21 November
+//!   did: they follow from the plain clause measured beside an
+//!   `if_not_exists`, and are an inference to that extent.
 //! - 52 use a form nobody has measured since: ADD, REMOVE, DELETE,
-//!   arithmetic, `list_append`, a path as the value, parentheses, or a target
-//!   more than one step deep. They are replayed exactly as captured, refusal
+//!   arithmetic, `list_append`, a path as the value, parentheses, a target
+//!   more than one step deep, or an `if_not_exists` that reads a nested path
+//!   or is written through one. They are replayed exactly as captured, refusal
 //!   included. The fixed costs have probably gone from these too, but that
 //!   is a guess until someone measures them.
 //! - 4 use the legacy AttributeUpdates parameter, which was always held by
@@ -350,8 +354,7 @@ fn every_captured_update_answers_to_the_newest_measurement_of_its_forms() {
 
 /// One limit on what the SET clauses write, as eu-west-2 measured it on
 /// 21 November 2026: the statement, the item it was sent against, and the
-/// largest padded value accepted. One byte more was refused. The 9 October
-/// charge would have stopped each of these at least 77 bytes sooner.
+/// largest padded value accepted. One byte more was refused.
 struct Measured {
     what: &'static str,
     expression: &'static str,

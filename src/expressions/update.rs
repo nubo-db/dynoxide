@@ -118,9 +118,11 @@ impl UpdateExpr {
     ///   alone, each writing a `:value` to an attribute, a list index of one
     ///   or an attribute of a map, or `if_not_exists(name, :value)` to an
     ///   attribute.
-    /// - 9 October 2026: `request_charge`, for a statement with an ADD, REMOVE
-    ///   or DELETE clause, arithmetic, `list_append`, parentheses, a path as
-    ///   the value, or a target more than one step deep.
+    /// - 9 October 2026: `request_charge`, for every other statement: one with
+    ///   an ADD, REMOVE or DELETE clause, arithmetic, `list_append`,
+    ///   parentheses, a path as the value, a target more than one step deep,
+    ///   or an `if_not_exists` that reads a nested path or is written through
+    ///   one.
     ///
     /// The fixed costs are probably gone from those forms too, but nobody has
     /// measured them since, so they answer as they were last seen to.

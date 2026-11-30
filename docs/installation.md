@@ -85,33 +85,44 @@ dynoxide-rs = { version = "4.2", default-features = false, features = ["native-s
 
 ## Upgrading to 1.9.0
 
-**Database files move to schema version 14 when 1.9.0 first opens them
-writable.** After that, 1.3.0 to 1.8.x refuse them and leave them as they
-are. 1.2.x and earlier don't check a file's schema version at all, so they
-must not open it.
+**Database files move to schema version 15 when 1.9.0 first opens them
+writable, and the open copies their secondary index tables into a new
+layout.** After that, 1.3.0 to 1.8.x refuse them and leave them as they are.
+1.2.x and earlier don't check a file's schema version at all, so they must
+not open it.
 
 Before upgrading:
 
 1. Stop every older Dynoxide process using the file, such as a server left
    running in another terminal or a test run's background process. The check
    that refuses a newer file runs only when a process opens it, so a process
-   that already has it open would carry on writing to it in the old way.
+   that already has it open would carry on writing to it in the old way, and
+   its writes to a table with a secondary index fail once the index has been
+   copied.
 2. Copy the file (and its `-wal` file, if there is one) if you might need to
    go back to an older release.
 
 On a healthy file the upgrade adds two columns to `_tables` and one table,
-`_dynoxide::streams`, which records each table's stream, and nothing else,
-however many tables it holds. Stream records are left as they are. Only a file
-damaged by a CreateTable before
-1.8.1 that failed half way gets more: new, empty tables for the table that was
-left listed, and rebuilt indexes where two indexes whose names differ only in
-case shared one SQLite table.
+`_dynoxide::streams`, which records each table's stream. Stream records are
+left as they are. Each GSI and LSI table an earlier release made is copied
+into a table keyed on the digest that orders rows sharing an index key. Only
+a file damaged by a CreateTable before 1.8.1 that failed half way gets more:
+new, empty tables for the table that was left listed, and rebuilt indexes
+where two indexes whose names differ only in case shared one SQLite table.
+
+The open takes longer the more index rows the file holds: about a second for
+180,000 and 12 to 18 seconds for 1,200,000 on one laptop. The server prints a
+line to stderr that starts `Dynoxide is upgrading this database` before it
+begins and answers nothing until it is done. The npm and Python launchers
+wait for it instead of giving up at their ready timeout. The copy needs free
+space of about 2.2 times the size of the largest index while it runs. If it is
+stopped part way, the next open carries on.
 
 A file opened read-only, such as one bundled with an app or kept as a CI
-fixture, opens as it is if it's healthy and no table in it has or had a
-stream. A damaged one, or one with a stream, is refused with a message saying
-to open it writable once. For that writable open, the `-wal` and
-`-shm` files beside the database need to be writable too.
+fixture, opens as it is if it's healthy, no table in it has or had a stream
+and it has no secondary index an earlier release made. Any other is refused
+with a message saying to open it writable once. For that writable open, the
+`-wal` and `-shm` files beside the database need to be writable too.
 
 **Depending on the `dynoxide-rs` crate?** It's now 5.0.0. The storage layer
 takes the stored SQLite names of a table and its indexes, and `TableMetadata`

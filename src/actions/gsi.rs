@@ -157,11 +157,14 @@ impl IndexDef {
     /// index key, for the entry of the base item stored under the key strings
     /// `table_pk` and `table_sk`.
     ///
-    /// DynamoDB returns such entries in ascending order of
-    /// `MD5("Outliers" + key bytes)`, read as an unsigned big-endian number,
-    /// and in the exact reverse on a descending read. The key bytes are those
-    /// of the base table's key attributes that are not part of the index key,
-    /// partition key first, with nothing between them.
+    /// Every read of such entries recorded from DynamoDB has them in
+    /// ascending order of `MD5("Outliers" + key bytes)`, read as an unsigned
+    /// big-endian number, and in the exact reverse on a descending read. The
+    /// key bytes are those of the base table's key attributes that are not
+    /// part of the index key, partition key first, with nothing between
+    /// them. The rule reproduces every recorded read, which is not to say it
+    /// is DynamoDB's own: a shorter prefix of the same digest fits the
+    /// recordings equally well.
     ///
     /// What was captured on DynamoDB, all with string keys on a table with a
     /// partition key and a sort key:
@@ -179,7 +182,10 @@ impl IndexDef {
     /// Every other shape, such as a global index keyed on the table's
     /// partition key or an index on a table without a sort key, follows the
     /// same rule by extrapolation. So do number and binary keys, which take
-    /// the bytes the parallel Scan digest uses for them.
+    /// the bytes the parallel Scan digest uses for them, and string keys
+    /// outside ASCII. Entries whose key bytes run together into the same
+    /// bytes share a digest and keep table key order among themselves, which
+    /// was not captured either.
     ///
     /// Every writer of an index entry and every reader resuming a page calls
     /// this with the stored key strings, so the two can't disagree.
@@ -792,8 +798,11 @@ mod tests {
     }
 
     /// The tie digest covers the base key attributes the index key leaves
-    /// out. The first three shapes are the ones captured on DynamoDB; the
-    /// rest follow the same rule by extrapolation.
+    /// out. The first two shapes are the ones captured on DynamoDB. The
+    /// third, a global index whose sort key is the table's, has one captured
+    /// pair of rows, which the partition key bytes alone fit and which plain
+    /// table key order fits as well. The rest follow the same rule by
+    /// extrapolation.
     #[test]
     fn the_tie_digest_covers_the_base_key_attributes_the_index_key_leaves_out() {
         let on_table = |def: &IndexDef| def.tie_hash("pk", Some("sk"), "S:tie", "S:row-a");

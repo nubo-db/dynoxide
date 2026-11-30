@@ -181,17 +181,6 @@ pub async fn execute<S: StorageBackend>(
                 ));
             }
 
-            // Every check has passed, so the delete goes ahead. Forget the
-            // entries here rather than after the drops below: the guard has just
-            // proved every one of them has settled, so none can affect an answer,
-            // and any of the drops can fail and return early. Left until the end,
-            // a half-finished delete would leak an entry per attempt.
-            lifecycle.forget_table(&request.table_name);
-            // What is still pending on the table, an entry for an index that has
-            // since gone, goes with it for the same reason: a later table of this
-            // name starts with nothing pending even if a drop below fails.
-            super::pending_changes::forget_table(&request.table_name);
-
             // Drop every table the row records, then the row. Each drop allows
             // for a table that isn't there, as one an interrupted create in an
             // earlier release can have left without its tables. An index whose
@@ -236,6 +225,13 @@ pub async fn execute<S: StorageBackend>(
         })
         .await?;
 
+    // Forgotten once the table has gone, and not before: a delete that failed
+    // has left the table as it was, with whatever was pending on it. What is
+    // still pending, an entry for an index that has since gone, goes with the
+    // table, so a later table of this name starts with nothing pending.
+    lifecycle.forget_table(&request.table_name);
+    super::pending_changes::forget_table(&request.table_name);
+
     // Build response with DELETING status. The guard above ruled out an index
     // being created, so every phase in the set reports ACTIVE, and nothing is
     // pending on a table that has just been forgotten.
@@ -255,7 +251,8 @@ pub async fn execute<S: StorageBackend>(
     // With strict timing on, the name stays held as DELETING, with this
     // answer as its description, until it has been described twice, deleted
     // eight more times, or answered by any other request as a table that is
-    // not there. The data is already gone.
+    // not there. Held only once the table has gone, so a delete that failed
+    // leaves nothing held.
     super::pending_changes::hold_deleted_table(&request.table_name, &desc);
 
     Ok(DeleteTableResponse {

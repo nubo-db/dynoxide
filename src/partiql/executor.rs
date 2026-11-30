@@ -2302,11 +2302,18 @@ async fn execute_select<S: StorageBackend>(
                 .filter(|attr| !idx.projects(attr, table_key_schema))
                 .collect();
             if !missing.is_empty() {
+                // The list follows neither the statement nor the alphabet:
+                // `nonproj, lsiSk` and `lsiSk, nonproj` both come back as
+                // `[nonproj, lsiSk]` (captured eu-west-2 and us-east-1,
+                // 2026-11-14). That is the order a Java hash set of the two
+                // names iterates in, which is taken to be the rule; one pair
+                // of names does not prove it.
+                let names: Vec<&str> = missing.iter().map(String::as_str).collect();
                 return Err(DynoxideError::ValidationException(format!(
                     "One or more parameter values were invalid: Global secondary index {} \
                      does not project [{}]",
                     idx.name(),
-                    missing.join(", ")
+                    crate::validation::java_hash_order(&names, false).join(", ")
                 )));
             }
         }
@@ -3564,6 +3571,13 @@ fn translate_sk_conditions(
 /// captured in eu-west-2 and us-east-1 on 2026-10-23 (#272), and a shared
 /// multi-value `IN` on 2026-11-03 (`g IN ['k', 'a'] AND (x = 1 OR x = 2)` is
 /// refused as `g IN ['k', 'a'] AND x = 1` is).
+///
+/// In each of those the partition key is pinned beside the OR, joined to it
+/// by AND. Pinned only inside the branches it is not a key condition beside
+/// the filter, and the filter is not refused: `(pk = 'P' AND lsk = 1 AND x =
+/// 1) OR (pk = 'P' AND lsk = 3 AND y = 2)` runs on a local index that does
+/// not carry `x`, which reads as absent (run on DynamoDB in eu-west-2,
+/// 2026-11-29).
 fn keys_index(
     where_clause: Option<&WhereClause>,
     pk_name: &str,
@@ -3573,8 +3587,19 @@ fn keys_index(
         return false;
     };
     if wc.groups.len() != 1 {
-        return pk_in_every_group(wc, pk_name, parameters).is_some()
-            || same_partitions_in_every_group(wc, pk_name, parameters);
+        let pinned_beside_the_or =
+            top_level_conditions(&wc.written)
+                .into_iter()
+                .any(|c| match &**c {
+                    WhereCondition::Comparison(cond) => {
+                        names_attribute(&cond.path, pk_name) && cond.op == CompOp::Eq
+                    }
+                    WhereCondition::In(path, _) => names_attribute(path, pk_name),
+                    _ => false,
+                });
+        return pinned_beside_the_or
+            && (pk_in_every_group(wc, pk_name, parameters).is_some()
+                || same_partitions_in_every_group(wc, pk_name, parameters));
     }
     wc.groups[0].iter().any(|c| match &**c {
         WhereCondition::Comparison(cond) => {

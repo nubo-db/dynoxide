@@ -812,14 +812,19 @@ The crate moves to `dynoxide-rs` 5.0.0: see Breaking (Rust API).
     under the name starts after their last record.
 
   The open that moves a file to schema version 14 records each table's
-  stream from `_tables`, and that stream holds every record stored before.
+  stream from `_tables`, and that stream holds the records stored before,
+  apart from a deleted table's.
   A stream an earlier release disabled, which it answered as missing, is now
   listed and described as `DISABLED`, can be read, and shows as its table's
-  `LatestStreamArn`. In a file where an earlier release deleted a table and
-  created it again, the table gets one stream, holding the records of both,
-  since they can't be told apart. Dynoxide keeps every stream and its
-  records, where DynamoDB documents that a stream's records go after 24
-  hours.
+  `LatestStreamArn`. Earlier releases kept no record of a deleted table, so
+  a table deleted before the upgrade gets no stream and isn't listed. In a
+  file where an earlier release deleted a table and created it again with a
+  stream, the table gets one stream, holding the records of both, since they
+  can't be told apart. Created again without a stream, it gets none, and a
+  stream enabled on it later starts empty, so the deleted table's records
+  aren't read through any stream, as they weren't before. Dynoxide keeps
+  every stream and its records, where DynamoDB documents that a stream's
+  records go after 24 hours.
 
   The MCP tools follow. `describe_table`'s `stream_enabled` says whether a
   stream is enabled now, `list_streams` takes `exclusive_start_stream_arn`

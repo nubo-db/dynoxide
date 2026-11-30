@@ -105,12 +105,23 @@ Dynoxide keeps every stream and its records. DynamoDB removes a stream's
 records after 24 hours.
 
 The first writable open by 1.9.0 of a database file from an earlier release
-records each table's stream, enabled or disabled, and that stream holds every
-record stored before. A stream an earlier release disabled was answered as
-missing, and is now listed as `DISABLED`. In a file where an earlier release
-deleted a table and created it again, that table has one stream holding the
-records of both. An iterator handed out by an earlier release reads the stream
-that holds its position, or, from the start, the table's current stream.
+records each table's stream, enabled or disabled, and that stream holds the
+records stored before, apart from a deleted table's (see below). Stop any older Dynoxide process using the file first, as
+[the upgrade steps](installation.md#upgrading-to-190) say. A stream an earlier
+release disabled was answered as missing, and is now listed as `DISABLED`.
+
+Earlier releases kept no record of a deleted table, so a table deleted before
+the upgrade gets no stream and isn't listed. Where an earlier release deleted a
+table and created it again with a stream, that table has one stream holding the
+records of both. Created again without a stream, it has none, and a stream
+enabled on it later starts empty, so the deleted table's records aren't read
+through any stream, as they weren't before the upgrade.
+
+An iterator handed out by an earlier release reads the stream that holds its
+position, or, from the start, the table's current stream. The shard IDs earlier
+releases used, `shardId-00000001-<table>` and the form an import used before
+1.5.0, name no stream: given with any of the table's stream ARNs, they read
+that stream's records.
 
 ## Tags on a stream
 

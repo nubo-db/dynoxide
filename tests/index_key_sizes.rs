@@ -628,7 +628,12 @@ fn a_request_with_another_fault_is_answered_for_that_fault() {
     // nothing else wrong with it, so no capture says which fault DynamoDB
     // reports when there are two. The limit is checked last, and each request
     // here gets the answer it gets with the key at 2,048 bytes, where the
-    // limit plays no part.
+    // limit plays no part. A few cases (PutItem with no sort key, both
+    // UpdateItem cases with a condition or an unused value, and the PartiQL
+    // UPDATE of an absent item) got that answer when the limit was checked
+    // earlier too, so they only guard against a regression. Every operation
+    // has at least one other case that the earlier order answered for the
+    // limit instead.
     type Case = (&'static str, fn(&Database, usize) -> String);
     let cases: Vec<Case> = vec![
         ("PutItem whose condition fails", |db, len| {
@@ -798,8 +803,18 @@ fn a_request_with_another_fault_is_answered_for_that_fault() {
                 ))
             },
         ),
+        ("an import with a later wrong-typed index key", |db, len| {
+            answer(db.import_items(
+                TABLE,
+                vec![
+                    from(item("new", len)),
+                    from(json!({"pk": {"S": "typed"}, "sk": {"S": "s"}, "gpk": {"N": "1"}})),
+                ],
+                dynoxide::ImportOptions::default(),
+            ))
+        }),
     ];
-    assert_eq!(cases.len(), 17);
+    assert_eq!(cases.len(), 18);
     for (name, send) in cases {
         let seeded = || {
             let db = make_db();

@@ -420,6 +420,49 @@ fn assert_previous_layout_reads_off(db: &Database, off: &str) {
     assert_eq!(read(db, off), (vec!["x0".to_string()], true));
 }
 
+/// A release from before stream labels were stored leaves an enabled stream
+/// with none. Its ARN ends `/stream/`, and that stays its ARN once it is
+/// disabled.
+#[test]
+fn a_stream_with_no_stored_label_is_still_there_once_it_is_disabled() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = temp_path(&dir);
+    {
+        let db = Database::new(&path).unwrap();
+        create(&db, "Evt", Some("NEW_IMAGE"));
+        put(&db, "Evt", "a");
+    }
+    sql(
+        &path,
+        &format!(
+            "UPDATE _tables SET stream_label = NULL WHERE table_name = 'Evt';
+             DROP TABLE {STREAMS_TABLE};"
+        ),
+    );
+
+    let db = Database::new(&path).unwrap();
+    let arn = stream_arns(&db, "Evt").remove(0);
+    assert!(arn.ends_with(":table/Evt/stream/"), "{arn}");
+    let shard_id = describe(&db, &arn)["Shards"][0]["ShardId"].clone();
+    assert_eq!(read(&db, &arn), (vec!["a".to_string()], false));
+
+    let updated = set_stream(&db, "Evt", None).unwrap();
+    assert_eq!(updated["LatestStreamArn"], arn.as_str());
+    assert_eq!(stream_arns(&db, "Evt"), std::slice::from_ref(&arn));
+    assert_eq!(state(&db, &arn).0, "DISABLED");
+    assert_eq!(describe(&db, &arn)["Shards"][0]["ShardId"], shard_id);
+    assert_eq!(read(&db, &arn), (vec!["a".to_string()], true));
+
+    let second = set_stream(&db, "Evt", Some("KEYS_ONLY")).unwrap()["LatestStreamArn"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    put(&db, "Evt", "b");
+    assert_eq!(stream_arns(&db, "Evt"), [arn.clone(), second.clone()]);
+    assert_eq!(read(&db, &arn), (vec!["a".to_string()], true));
+    assert_eq!(read(&db, &second), (vec!["b".to_string()], false));
+}
+
 #[cfg(unix)]
 #[test]
 fn a_read_only_file_from_such_a_release_is_read_without_the_table_it_cannot_be_given() {
@@ -764,7 +807,11 @@ fn an_enable_that_fails_part_way_leaves_no_new_stream() {
     };
     // Enabling inserts the new stream's row and then switches the stream on
     // in `_tables` under its label. Fail the second.
-    fail_on(&path, "stop_label", "UPDATE OF stream_label ON _tables");
+    fail_on(
+        &path,
+        "stop_label",
+        "UPDATE OF stream_label ON _tables WHEN NEW.stream_enabled = 1",
+    );
     let before = (table_row(&path, "Evt"), stream_rows(&path, "Evt"));
     assert_eq!(before.0.0, 0);
     assert_eq!(before.1.len(), 1);

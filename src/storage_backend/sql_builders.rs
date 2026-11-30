@@ -517,9 +517,17 @@ pub fn enable_table_stream<'a>(
 
 /// Switch a table's stream off in `_tables`. The view type and label stay,
 /// as the table's latest stream.
+///
+/// An enabled stream with no label stored, which only a release that stored
+/// none leaves, is given the empty label it has always gone by. Without one
+/// nothing would say the table had a stream once this is switched off.
 pub fn disable_table_stream(table_name: &str) -> (String, Vec<SqlParam<'_>>) {
     (
-        "UPDATE _tables SET stream_enabled = 0 WHERE table_name = ?1".to_string(),
+        "UPDATE _tables SET \
+         stream_label = CASE WHEN stream_enabled = 1 THEN COALESCE(stream_label, '') \
+         ELSE stream_label END, \
+         stream_enabled = 0 WHERE table_name = ?1"
+            .to_string(),
         vec![SqlParam::text(table_name)],
     )
 }

@@ -3,8 +3,9 @@
 //! `condition_operand_checks.rs`, `legacy_filter_conditions.rs` and
 //! `key_condition_refusals.rs` cover each rule through the typed API. A wire
 //! request is read by a different path, values included, so one request of
-//! each kind is sent here to see it answered the same way. Captured on
-//! DynamoDB in eu-west-2, 2026-11-29.
+//! each kind is sent here to see it answered the same way. Each refused
+//! request is on an operation its rule was captured on, on DynamoDB in
+//! eu-west-2, 2026-11-29.
 
 #![cfg(feature = "http-server")]
 
@@ -77,10 +78,11 @@ fn refused() -> Vec<(&'static str, Value, String)> {
     let key = json!({"pk": {"S": "p"}, "sk": {"S": "1"}});
     let on_pk = json!({"ComparisonOperator": "EQ", "AttributeValueList": [{"S": "p"}]});
     let hundred_and_one: Vec<String> = (0..101).map(|i| format!(":v{i}")).collect();
-    let in_values: serde_json::Map<String, Value> = hundred_and_one
+    let mut in_values: serde_json::Map<String, Value> = hundred_and_one
         .iter()
         .map(|name| (name.clone(), json!({"N": "1"})))
         .collect();
+    in_values.insert(":p".to_string(), json!({"S": "p"}));
     vec![
         (
             "PutItem",
@@ -101,10 +103,12 @@ fn refused() -> Vec<(&'static str, Value, String)> {
         (
             "TransactWriteItems",
             json!({"TransactItems": [{"ConditionCheck": {
-                "TableName": "Tbl", "Key": key, "ConditionExpression": "score < :v",
+                "TableName": "Tbl", "Key": key, "ConditionExpression": "score > :v",
                 "ExpressionAttributeValues": {":v": {"BOOL": true}}
             }}]}),
-            format!("Invalid ConditionExpression: {operand_type}"),
+            "Invalid ConditionExpression: Incorrect operand type for operator or function; \
+             operator or function: >, operand type: BOOL"
+                .to_string(),
         ),
         (
             "DeleteItem",
@@ -126,9 +130,9 @@ fn refused() -> Vec<(&'static str, Value, String)> {
                 .to_string(),
         ),
         (
-            "Scan",
+            "Query",
             json!({
-                "TableName": "Tbl",
+                "TableName": "Tbl", "KeyConditionExpression": "pk = :p",
                 "FilterExpression": format!("score IN ({})", hundred_and_one.join(", ")),
                 "ExpressionAttributeValues": in_values
             }),
@@ -138,9 +142,9 @@ fn refused() -> Vec<(&'static str, Value, String)> {
         ),
         (
             "Scan",
-            json!({"TableName": "Tbl", "ScanFilter": {"score": {
+            json!({"TableName": "Tbl", "ScanFilter": {"payload": {
                 "ComparisonOperator": "BETWEEN",
-                "AttributeValueList": [{"N": "20"}, {"N": "10"}]
+                "AttributeValueList": [{"B": "gA=="}, {"B": "AQ=="}]
             }}}),
             "One or more parameter values were invalid: The BETWEEN condition was provided a \
              range where the lower bound is greater than the upper bound"

@@ -1922,4 +1922,87 @@ mod physical_name_tests {
         );
         assert_eq!(std::fs::read(&path).unwrap(), before);
     }
+
+    /// How long the first open of the file at `path` by this build takes,
+    /// printed, and checked against the npm launcher's 10 s start timeout
+    /// with room to spare.
+    fn open_well_inside_the_launcher_timeout(path: &str, what: &str) -> Database {
+        let started = std::time::Instant::now();
+        let db = Database::new(path).unwrap();
+        let took = started.elapsed();
+        println!("{what}: the first open took {took:?}");
+        assert!(took < std::time::Duration::from_secs(3), "{what}: {took:?}");
+        assert_eq!(recorded(path), current());
+        db
+    }
+
+    /// A file with 2,000,000 items in a table with a GSI. Slow to write, so
+    /// run by hand: `cargo test --release --lib -- --ignored --nocapture
+    /// first_open_of`.
+    #[test]
+    #[ignore = "writes a large file; run by hand with --release"]
+    fn first_open_of_a_file_with_two_million_items_is_quick() {
+        const ITEMS: i64 = 2_000_000;
+        let (_dir, path) = temp_path();
+        let mut table = gsi_table("Big", "byG");
+        table.items.truncate(1);
+        write_pre_19_file(&path, 12, &[table]);
+        {
+            let conn = Connection::open(&path).unwrap();
+            let gsi = pre_19_index_name("Big", IndexKind::Gsi, "byG");
+            let (item_json, size, prefix): (String, i64, String) = conn
+                .query_row(
+                    "SELECT item_json, item_size, hash_prefix FROM \"Big\"",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .unwrap();
+            conn.execute_batch("BEGIN").unwrap();
+            conn.execute(
+                "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?1)
+                 INSERT INTO \"Big\" (pk, sk, item_json, item_size, hash_prefix)
+                 SELECT 'S:m' || i, '', ?2, ?3, ?4 FROM n",
+                rusqlite::params![ITEMS - 1, item_json, size, prefix],
+            )
+            .unwrap();
+            conn.execute(
+                &format!(
+                    "INSERT INTO \"{gsi}\" (gsi_pk, gsi_sk, table_pk, table_sk, item_json)
+                     SELECT 'S:g0', '', pk, '', item_json FROM \"Big\" WHERE pk LIKE 'S:m%'"
+                ),
+                [],
+            )
+            .unwrap();
+            conn.execute_batch("COMMIT").unwrap();
+        }
+        assert_eq!(row_count(&path, "Big"), ITEMS as usize);
+
+        let db = open_well_inside_the_launcher_timeout(&path, "2,000,000 items");
+        assert!(get(&db, "Big", json!({"pk": {"S": "k0"}})).is_some());
+        assert_eq!(stored_names(&path, "Big"), (None, None));
+    }
+
+    /// A file with 2,000 tables, each with a GSI and items in it.
+    #[test]
+    #[ignore = "writes a large file; run by hand with --release"]
+    fn first_open_of_a_file_with_two_thousand_tables_is_quick() {
+        const TABLES: usize = 2_000;
+        let (_dir, path) = temp_path();
+        let tables: Vec<OldTable> = (0..TABLES)
+            .map(|i| gsi_table(&format!("Table{i:04}"), "byG"))
+            .collect();
+        write_pre_19_file(&path, 12, &tables);
+
+        let db = open_well_inside_the_launcher_timeout(&path, "2,000 tables");
+        assert_eq!(
+            db.list_tables(serde_json::from_value(json!({})).unwrap())
+                .unwrap()
+                .table_names
+                .len(),
+            100
+        );
+        assert!(get(&db, "Table1999", json!({"pk": {"S": "k5"}})).is_some());
+        drop(db);
+        assert_eq!(assert_physical_names_hold(&path), TABLES * 2);
+    }
 }

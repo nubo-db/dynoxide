@@ -109,13 +109,19 @@ pub fn compute_hash_prefix(pk_value: &AttributeValue) -> String {
 /// does not read back as a key contributes no bytes, so every row still gets
 /// a digest.
 pub fn index_tie_hash(key_strings: &[&str]) -> String {
-    let mut bytes = Vec::new();
+    let mut context = md5::Context::new();
+    context.consume(KEY_DIGEST_SALT);
     for key_string in key_strings {
-        if let Some(value) = crate::types::key_value_from_key_string(key_string) {
-            bytes.extend_from_slice(&key_digest_bytes(&value));
+        // A string key is stored as `S:` and the string itself, so its bytes
+        // are read where they lie. A number or a binary key is stored in
+        // another form than the one the digest takes, and is read back first.
+        if let Some(string) = key_string.strip_prefix("S:") {
+            context.consume(string.as_bytes());
+        } else if let Some(value) = crate::types::key_value_from_key_string(key_string) {
+            context.consume(key_digest_bytes(&value));
         }
     }
-    salted_key_digest(&bytes)
+    format!("{:x}", context.compute())
 }
 
 /// Compute the hash bucket (0..4095) from a 6-character hex hash prefix.

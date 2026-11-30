@@ -220,6 +220,8 @@ pub async fn maintain_lsis_after_write_with_defs<S: StorageBackend>(
     let want_capacity = crate::types::capacity_wanted(target.capacity_mode);
     let mut lsi_units: HashMap<String, f64> = HashMap::new();
     let mut ops: Vec<IndexWriteOp> = Vec::new();
+    let mut tie_hashes =
+        super::gsi::TieHashes::new(target.pk_attr, target.sk_attr, target.pk, target.sk);
 
     for lsi in lsi_defs {
         let index = target
@@ -247,7 +249,7 @@ pub async fn maintain_lsis_after_write_with_defs<S: StorageBackend>(
                 index,
                 pk: lsi_pk,
                 sk: lsi_sk,
-                tie_hash: lsi.tie_hash(target.pk_attr, target.sk_attr, target.pk, target.sk),
+                tie_hash: tie_hashes.for_index(lsi),
                 base_pk: target.pk.to_string(),
                 base_sk: target.sk.to_string(),
                 item_json,

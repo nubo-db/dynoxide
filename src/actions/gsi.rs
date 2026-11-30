@@ -221,6 +221,55 @@ impl IndexDef {
     }
 }
 
+/// The tie digests of one base key, for a write that fans out to several
+/// indexes. Which base key attributes an index leaves out of its own key
+/// decides the digest, and there are four such sets at most, so each is
+/// worked out once however many indexes share it.
+pub(crate) struct TieHashes<'a> {
+    table_pk_attr: &'a str,
+    table_sk_attr: Option<&'a str>,
+    table_pk: &'a str,
+    table_sk: &'a str,
+    /// By whether the digest covers the partition key, then the sort key.
+    worked_out: [Option<String>; 4],
+}
+
+impl<'a> TieHashes<'a> {
+    pub(crate) fn new(
+        table_pk_attr: &'a str,
+        table_sk_attr: Option<&'a str>,
+        table_pk: &'a str,
+        table_sk: &'a str,
+    ) -> Self {
+        Self {
+            table_pk_attr,
+            table_sk_attr,
+            table_pk,
+            table_sk,
+            worked_out: [None, None, None, None],
+        }
+    }
+
+    /// What [`IndexDef::tie_hash`] gives for `index` and this base key.
+    pub(crate) fn for_index(&mut self, index: &IndexDef) -> String {
+        let covers_pk = !index.is_key_attr(self.table_pk_attr);
+        let covers_sk = self
+            .table_sk_attr
+            .is_some_and(|attr| !index.is_key_attr(attr));
+        let slot = usize::from(covers_pk) * 2 + usize::from(covers_sk);
+        self.worked_out[slot]
+            .get_or_insert_with(|| {
+                index.tie_hash(
+                    self.table_pk_attr,
+                    self.table_sk_attr,
+                    self.table_pk,
+                    self.table_sk,
+                )
+            })
+            .clone()
+    }
+}
+
 /// [`IndexDef::tie_hash`] for a caller that holds the index's key attribute
 /// names rather than its definition: `is_index_key` says whether an attribute
 /// is one of them.
@@ -444,6 +493,7 @@ pub async fn maintain_gsis_after_write_with_defs<S: StorageBackend>(
     let want_capacity = crate::types::capacity_wanted(target.capacity_mode);
     let mut gsi_units: HashMap<String, f64> = HashMap::new();
     let mut ops: Vec<IndexWriteOp> = Vec::new();
+    let mut tie_hashes = TieHashes::new(target.pk_attr, target.sk_attr, target.pk, target.sk);
 
     for gsi in gsi_defs {
         let index = target
@@ -470,7 +520,7 @@ pub async fn maintain_gsis_after_write_with_defs<S: StorageBackend>(
                 index,
                 gsi_pk,
                 gsi_sk,
-                tie_hash: gsi.tie_hash(target.pk_attr, target.sk_attr, target.pk, target.sk),
+                tie_hash: tie_hashes.for_index(gsi),
                 table_pk: target.pk.to_string(),
                 table_sk: target.sk.to_string(),
                 item_json,

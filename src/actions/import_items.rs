@@ -311,6 +311,15 @@ async fn execute_inner<S: StorageBackend>(
             let index_fan_out =
                 !skip_gsi_deletes || last_occurrence.get(&(pk.clone(), sk.clone())) == Some(&idx);
 
+            // The tie digest of this item's key, once for each set of key
+            // attributes its indexes leave out.
+            let mut tie_hashes = gsi::TieHashes::new(
+                &key_schema.partition_key,
+                key_schema.sort_key.as_deref(),
+                &pk,
+                &sk,
+            );
+
             // 8. Maintain GSI tables (sparse: skip items missing the GSI pk or sk)
             for (gsi_def, gsi_table) in gsi_defs.iter().zip(&gsi_tables).filter(|_| index_fan_out) {
                 // Delete any existing GSI entry for this base table key
@@ -340,12 +349,7 @@ async fn execute_inner<S: StorageBackend>(
                             })?
                         };
 
-                    let tie_hash = gsi_def.tie_hash(
-                        &key_schema.partition_key,
-                        key_schema.sort_key.as_deref(),
-                        &pk,
-                        &sk,
-                    );
+                    let tie_hash = tie_hashes.for_index(gsi_def);
                     storage
                         .insert_gsi_item(
                             gsi_table,
@@ -387,12 +391,7 @@ async fn execute_inner<S: StorageBackend>(
                             })?
                         };
 
-                    let tie_hash = lsi_def.tie_hash(
-                        &key_schema.partition_key,
-                        key_schema.sort_key.as_deref(),
-                        &pk,
-                        &sk,
-                    );
+                    let tie_hash = tie_hashes.for_index(lsi_def);
                     storage
                         .insert_lsi_item(
                             lsi_table,

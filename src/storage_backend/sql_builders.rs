@@ -256,10 +256,13 @@ fn setting_changes_key(table_name: &str) -> String {
     format!("setting_changes:{table_name}")
 }
 
-/// The stored record of a table's setting changes, if it has one.
+/// The stored record of a table's setting changes, if it has one. Only a
+/// text value is a record: a row holding anything else, such as a BLOB put
+/// there by another tool, selects nothing, so both backends read it as a
+/// table with no record rather than failing to read the column.
 pub fn get_table_setting_changes(table_name: &str) -> (String, Vec<SqlParam<'static>>) {
     (
-        "SELECT value FROM _config WHERE key = ?1".to_string(),
+        "SELECT value FROM _config WHERE key = ?1 AND typeof(value) = 'text'".to_string(),
         vec![SqlParam::text(setting_changes_key(table_name))],
     )
 }
@@ -2680,7 +2683,7 @@ mod tests {
         assert_eq!(
             get_table_setting_changes("T"),
             (
-                "SELECT value FROM _config WHERE key = ?1".to_string(),
+                "SELECT value FROM _config WHERE key = ?1 AND typeof(value) = 'text'".to_string(),
                 vec![SqlParam::text("setting_changes:T")],
             )
         );

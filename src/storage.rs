@@ -1234,16 +1234,19 @@ impl Storage {
     }
 
     /// The stored record of when a table's settings were last changed, as
-    /// JSON. `None` when nothing has been recorded for the table.
+    /// JSON. `None` when nothing has been recorded for the table, and when
+    /// what is stored can't be read as text: the query passes over a value
+    /// of another type, and text that isn't UTF-8 is passed over here.
     pub fn get_table_setting_changes(&self, table_name: &str) -> Result<Option<String>> {
         use rusqlite::OptionalExtension;
         let (sql, params) = sql_builders::get_table_setting_changes(table_name);
         Ok(self
             .conn
             .query_row(&sql, rusqlite::params_from_iter(params.iter()), |row| {
-                row.get(0)
+                Ok(row.get_ref(0)?.as_str().ok().map(str::to_owned))
             })
-            .optional()?)
+            .optional()?
+            .flatten())
     }
 
     /// Store a table's record of setting changes, or remove it with `None`.

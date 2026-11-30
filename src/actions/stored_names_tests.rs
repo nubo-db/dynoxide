@@ -344,6 +344,95 @@ fn writes_reach_both_case_only_gsis_that_once_shared_a_table() {
     assert_eq!(query_index(&db, "Tbl", "BYG", "h", "h0").len(), 2);
 }
 
+/// Delete and recreate the table named by `DYNOXIDE_TEST_CHILD_TABLE` in the
+/// database named by `DYNOXIDE_TEST_CHILD_RECREATE`, for
+/// [`recreate_in_child`]. Without those variables it does nothing.
+#[test]
+fn child_recreate() {
+    let (Ok(path), Ok(table)) = (
+        std::env::var("DYNOXIDE_TEST_CHILD_RECREATE"),
+        std::env::var("DYNOXIDE_TEST_CHILD_TABLE"),
+    ) else {
+        return;
+    };
+    let db = Database::new(&path).unwrap();
+    delete(&db, &table);
+    create(&db, &table);
+    println!("\nCHILD-RECREATED");
+}
+
+/// Delete and recreate `table` in the file at `path` from another process
+/// running this test binary.
+fn recreate_in_child(path: &str, table: &str) {
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "actions::stored_names_tests::child_recreate",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env("DYNOXIDE_TEST_CHILD_RECREATE", path)
+        .env("DYNOXIDE_TEST_CHILD_TABLE", table)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.lines().any(|line| line == "CHILD-RECREATED"),
+        "{stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// Another process deletes and recreates pre-1.9 tables this process has
+/// cached, so each new table is stored under an encoded name and the cached
+/// rows name tables that are gone. The next PutItem here is refused and writes
+/// nothing anywhere, and the one after it reaches the new table. A GetItem,
+/// which runs outside a transaction, misses once the same way.
+#[test]
+fn a_table_recreated_by_another_process_is_missed_once_then_found() {
+    let (_dir, path) = temp_path();
+    write_pre_19_file(&path, 12, &[gsi_table("Users", 3), gsi_table("Reads", 1)]);
+    let db = Database::new(&path).unwrap();
+    assert_eq!(scan_v(&db, "Users").len(), 3);
+    assert_eq!(
+        get_v(&db, "Reads", "k0").unwrap().as_deref(),
+        Some("Reads 0")
+    );
+
+    recreate_in_child(&path, "Users");
+    assert_eq!(
+        stored_names(&path, "Users").0,
+        Some(encoded_table_name("Users"))
+    );
+
+    let error = put(&db, "Users", "k0", "stale").unwrap_err();
+    assert!(
+        matches!(error, crate::DynoxideError::ResourceNotFoundException(_)),
+        "{error:?}"
+    );
+    let other = Database::new(&path).unwrap();
+    assert!(scan_v(&other, "Users").is_empty());
+    assert!(!sqlite_tables(&path).contains("Users"));
+
+    put(&db, "Users", "k0", "fresh").unwrap();
+    assert_eq!(scan_v(&other, "Users"), ["fresh"]);
+    assert_eq!(query_g(&other, "Users"), ["fresh"]);
+
+    // The miss above forgot every cached row, so read `Reads` into the cache
+    // again before it too is recreated.
+    assert_eq!(
+        get_v(&db, "Reads", "k0").unwrap().as_deref(),
+        Some("Reads 0")
+    );
+    recreate_in_child(&path, "Reads");
+    let error = get_v(&db, "Reads", "k0").unwrap_err();
+    assert!(
+        matches!(error, crate::DynoxideError::ResourceNotFoundException(_)),
+        "{error:?}"
+    );
+    assert_eq!(get_v(&db, "Reads", "k0").unwrap(), None);
+}
+
 /// Another handle on the same file deletes and recreates a table these
 /// handles have cached, so the cached rows name a table that is gone. The next read or
 /// write through this handle misses, writing nothing, and the one after it

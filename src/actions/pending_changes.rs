@@ -400,6 +400,12 @@ impl PendingChanges {
         self.change_held(|held| held.deleted.clear());
     }
 
+    /// Whether nothing at all is held, whatever the setting.
+    #[cfg(test)]
+    pub(crate) fn holds_nothing(&self) -> bool {
+        self.armed.load(Ordering::Acquire) == 0
+    }
+
     /// Whether this table has been deleted and its name is still held.
     #[cfg(test)]
     fn is_deleting(&self, table_name: &str) -> bool {

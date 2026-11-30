@@ -1785,6 +1785,45 @@ mod tests {
         (db, snapshot)
     }
 
+    // What is pending on a table goes with it. Left behind, an entry would
+    // apply to nothing, since a new table of the name has an id of its own,
+    // but every write to every table would go on asking the registry.
+    #[test]
+    fn deleting_a_table_forgets_what_was_pending_on_it() {
+        let db = Database::memory().unwrap().with_strict_timing(true);
+        fn request<T: serde::de::DeserializeOwned>(value: serde_json::Value) -> T {
+            serde_json::from_value(value).unwrap()
+        }
+        db.create_table(request(serde_json::json!({
+            "TableName": "Paid",
+            "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}],
+            "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
+            "ProvisionedThroughput": {"ReadCapacityUnits": 1, "WriteCapacityUnits": 1}
+        })))
+        .unwrap();
+        db.describe_table(request(serde_json::json!({"TableName": "Paid"})))
+            .unwrap();
+        db.describe_table(request(serde_json::json!({"TableName": "Paid"})))
+            .unwrap();
+        db.update_table(request(serde_json::json!({
+            "TableName": "Paid",
+            "ProvisionedThroughput": {"ReadCapacityUnits": 6, "WriteCapacityUnits": 6}
+        })))
+        .unwrap();
+        assert!(!db.pending_changes.holds_nothing());
+
+        db.delete_table(request(serde_json::json!({"TableName": "Paid"})))
+            .unwrap();
+        // The deleted name is held until it is described twice.
+        db.describe_table(request(serde_json::json!({"TableName": "Paid"})))
+            .unwrap();
+        assert!(
+            db.describe_table(request(serde_json::json!({"TableName": "Paid"})))
+                .is_err()
+        );
+        assert!(db.pending_changes.holds_nothing());
+    }
+
     /// Stand in for a tokened transaction that has taken its cache (the first
     /// half of `run_idempotent`), let `restore` run on another thread, then
     /// take the storage lock (the transaction's second half). The storage step

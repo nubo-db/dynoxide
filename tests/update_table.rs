@@ -1217,6 +1217,73 @@ fn test_same_read_write_validation() {
     );
 }
 
+fn set_throughput(db: &Database, name: &str, rcu: i64, wcu: i64) -> Result<(), String> {
+    let req: UpdateTableRequest = serde_json::from_value(json!({
+        "TableName": name,
+        "ProvisionedThroughput": {"ReadCapacityUnits": rcu, "WriteCapacityUnits": wcu}
+    }))
+    .unwrap();
+    db.update_table(req)
+        .map(|_| ())
+        .map_err(|e| format!("{}: {e}", e.error_type().rsplit('#').next().unwrap()))
+}
+
+// DynamoDB applies a throughput change in the background and takes no second
+// one until it is done (eu-west-2, 29 November 2026). Here the change is made
+// inside the request and held as still applying until the table is described.
+#[test]
+fn a_second_throughput_change_is_refused_until_the_table_is_described() {
+    let db = make_db();
+    create_provisioned_table(&db, "TestTable", 1, 1);
+    set_throughput(&db, "TestTable", 3, 3).unwrap();
+
+    assert_eq!(
+        set_throughput(&db, "TestTable", 5, 5),
+        Err(
+            "ResourceInUseException: Attempt to change a resource which is still in use: Table \
+             IOPS are currently being updated. Table: TestTable"
+                .to_string()
+        )
+    );
+
+    // The describe finds the first change applied and the table active.
+    let desc = describe(&db, "TestTable");
+    assert_eq!(desc.table_status, "ACTIVE");
+    let pt = desc.provisioned_throughput.unwrap();
+    assert_eq!((pt.read_capacity_units, pt.write_capacity_units), (3, 3));
+
+    set_throughput(&db, "TestTable", 5, 5).unwrap();
+}
+
+#[test]
+fn a_throughput_change_being_applied_holds_off_only_another_throughput_change() {
+    let db = make_db();
+    create_provisioned_table(&db, "TestTable", 1, 1);
+    create_provisioned_table(&db, "Other", 1, 1);
+    set_throughput(&db, "TestTable", 3, 3).unwrap();
+
+    // Another table is not held.
+    set_throughput(&db, "Other", 3, 3).unwrap();
+
+    // A request wrong in itself is still told so.
+    let err = set_throughput(&db, "TestTable", 3, 3).unwrap_err();
+    assert!(
+        err.contains("The provisioned throughput for the table will not change"),
+        "{err}"
+    );
+
+    // An update that changes no throughput is accepted, and describes the
+    // table as still UPDATING.
+    let req: UpdateTableRequest = serde_json::from_value(json!({
+        "TableName": "TestTable",
+        "DeletionProtectionEnabled": false
+    }))
+    .unwrap();
+    let resp = db.update_table(req).unwrap();
+    assert_eq!(resp.table_description.table_status, "UPDATING");
+    assert!(set_throughput(&db, "TestTable", 5, 5).is_err());
+}
+
 #[test]
 fn test_triple_rates_and_reduce() {
     let db = make_db();

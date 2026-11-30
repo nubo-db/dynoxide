@@ -1978,6 +1978,59 @@ fn billing_switch_combined_with_delete_of_last_vector_index_rejected() {
 }
 
 #[test]
+fn deleting_a_vector_index_answers_with_the_index_deleting() {
+    // The answer to the delete still lists the index, as DELETING, and the
+    // next description has dropped it (eu-west-2, 29 November 2026). The
+    // index kept beside it is described as it was.
+    let db = make_db();
+    db.create_table(parse(base_request(
+        "VecGoing",
+        json!([vix_json("going"), vix_json("staying")]),
+    )))
+    .unwrap();
+    let req: UpdateTableRequest = serde_json::from_value(json!({
+        "TableName": "VecGoing",
+        "VectorIndexUpdates": [{"Delete": {"IndexName": "going"}}]
+    }))
+    .unwrap();
+    let answered = db.update_table(req).unwrap().table_description;
+
+    let statuses = |desc: &dynoxide::actions::TableDescription| -> Vec<(String, String)> {
+        let mut statuses: Vec<(String, String)> = desc
+            .vector_indexes
+            .iter()
+            .flatten()
+            .map(|v| (v.index_name.clone(), v.index_status.clone()))
+            .collect();
+        statuses.sort();
+        statuses
+    };
+    assert_eq!(
+        statuses(&answered),
+        [
+            ("going".to_string(), "DELETING".to_string()),
+            ("staying".to_string(), "ACTIVE".to_string())
+        ]
+    );
+    let going = answered
+        .vector_indexes
+        .iter()
+        .flatten()
+        .find(|v| v.index_name == "going")
+        .unwrap();
+    assert!(going.backfilling.is_none());
+
+    let described = db
+        .describe_table(serde_json::from_value(json!({"TableName": "VecGoing"})).unwrap())
+        .unwrap()
+        .table;
+    assert_eq!(
+        statuses(&described),
+        [("staying".to_string(), "ACTIVE".to_string())]
+    );
+}
+
+#[test]
 fn fifth_vector_index_via_update_table_accepted_at_the_boundary() {
     // A manual clock, because the assertion below reads the fifth index's
     // creation phase and a real one would put a wall-clock deadline on a test

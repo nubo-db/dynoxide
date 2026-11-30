@@ -8,7 +8,8 @@
 //! straight after asking for it would pass here and fail against DynamoDB.
 //!
 //! A change is held here as pending until its table has been described a set
-//! number of times: once, for an index build. The describe that uses up the
+//! number of times: once, for an index build or a change of provisioned
+//! throughput. The describe that uses up the
 //! last of them reports the change finished, and so does everything after it,
 //! so an SDK waiter returns on its first poll and nothing waits on a clock.
 //! [`vector_lifecycle`](super::vector_lifecycle) times its window instead,
@@ -34,18 +35,14 @@ use std::sync::{Arc, Mutex};
 /// pending for.
 pub(crate) const INDEX_BUILD_DESCRIBES: u32 = 1;
 
+/// How many describes of a table a change to its provisioned throughput stays
+/// pending for.
+pub(crate) const THROUGHPUT_CHANGE_DESCRIBES: u32 = 1;
+
 /// What a pending change is being made to.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) enum Subject {
-    /// The table itself.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "no change to a table itself is held pending yet; the registry is keyed \
-                      for one so a table being restored from a backup can use it"
-        )
-    )]
+    /// The table itself: a change to its provisioned throughput.
     Table,
     /// One of the table's global secondary indexes, by name.
     Index(String),
@@ -278,6 +275,14 @@ pub(crate) fn arm_index_build(table_name: &str, index_name: &str) {
             Subject::Index(index_name.to_string()),
             INDEX_BUILD_DESCRIBES,
         );
+    });
+}
+
+/// Hold a table whose provisioned throughput `UpdateTable` just changed as
+/// still applying the change until it is next described.
+pub(crate) fn arm_throughput_change(table_name: &str) {
+    in_force(|registry| {
+        registry.arm(table_name, Subject::Table, THROUGHPUT_CHANGE_DESCRIBES);
     });
 }
 

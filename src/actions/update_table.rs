@@ -1054,6 +1054,18 @@ pub async fn execute<S: StorageBackend>(
         (echo, effective)
     });
 
+    // A throughput change is still being applied, which here is until the
+    // table is next described, and DynamoDB takes no second one meanwhile
+    // (eu-west-2, 29 November 2026). Checked last, so a request that is wrong
+    // in itself is still told so.
+    if is_pt_update && pending_changes::on_table(&request.table_name).table() {
+        return Err(DynoxideError::ResourceInUseException(format!(
+            "Attempt to change a resource which is still in use: Table IOPS are currently being \
+             updated. Table: {}",
+            request.table_name
+        )));
+    }
+
     // All validation passed; perform mutations inside a single transaction.
     helpers::with_write_transaction(storage, async {
         // The SQLite tables the table's indexes are stored in, read again from
@@ -1339,6 +1351,10 @@ pub async fn execute<S: StorageBackend>(
         if let Some(ref delete) = update.delete {
             pending_changes::forget_index(&request.table_name, &delete.index_name);
         }
+    }
+    // A throughput change holds the table UPDATING the same way.
+    if is_pt_update {
+        pending_changes::arm_throughput_change(&request.table_name);
     }
 
     // Build response from updated metadata

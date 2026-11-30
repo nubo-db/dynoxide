@@ -1140,6 +1140,14 @@ The crate moves to `dynoxide-rs` 5.0.0: see Breaking (Rust API).
   that removes the attribute is accepted too, and a TransactWriteItems Update
   and a PartiQL `UPDATE` follow the same rule; DynamoDB's answers for those
   three weren't captured.
+- **A second throughput change is refused until the table is described.**
+  UpdateTable with `ProvisionedThroughput` already answered with the table
+  `UPDATING`, and then took another change straight away. A second one now gets
+  `ResourceInUseException` with `Attempt to change a resource which is still
+  in use: Table IOPS are currently being updated. Table: <table>`, as DynamoDB
+  answered in eu-west-2 on 29 November 2026, until a DescribeTable for the
+  table has reported it `ACTIVE`. An UpdateTable that changes no throughput is
+  still accepted meanwhile, which DynamoDB may not do: that wasn't captured.
 - **UpdateTable refuses the index changes DynamoDB refuses.** These requests
   used to be accepted and are now answered as DynamoDB answered them in
   eu-west-2 on 29 November 2026:
@@ -1548,6 +1556,11 @@ The next crate release is `dynoxide-rs` 5.0.0.
   secondary index gets `ValidationException` with `Cannot delete an index that
   is not a GlobalSecondaryIndex: <index>`. Captured against eu-west-2 on 29
   November 2026.
+- **UpdateTable's answer to a vector index delete lists the index as
+  `DELETING`.** The index was missing from the answer. It is now in
+  `VectorIndexes` with `IndexStatus` `DELETING`, as eu-west-2 answered on 29
+  November 2026, and gone from the next DescribeTable as before. A deleted
+  global secondary index is still left out of the answer.
 - **UpdateTable's wording for three refusals matches DynamoDB's.** Creating an
   index under a name a global secondary index already has answers `Attempting
   to create an index which already exists`. `BillingMode: PAY_PER_REQUEST`

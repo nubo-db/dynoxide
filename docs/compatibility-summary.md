@@ -70,6 +70,10 @@ Conformance fixes ship as patch releases (minor releases up to 1.8.0), so behavi
   call a Query or Scan of the index is refused, as is another index create or
   delete. Code that waits for the table with an SDK waiter is unaffected; code
   that reads the index straight after UpdateTable needs a DescribeTable first.
+- **A second change to a table's provisioned throughput is refused until the
+  table is described.** UpdateTable answers the first with the table
+  `UPDATING`, and a second sent before a DescribeTable gets
+  `ResourceInUseException`.
 - **Items with an index key of the wrong type are treated as DynamoDB treats
   them.** A new index's backfill leaves them out, where it used to index them.
   UpdateItem on such an item is refused with `The update expression attempted

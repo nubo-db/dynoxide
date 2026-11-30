@@ -488,7 +488,14 @@ pub async fn execute<S: StorageBackend>(
                     continue;
                 }
                 let mut item_fault = None;
-                let run = partiql::executor::execute_written_page(
+                // A refusal of a statement that used to run fails its slot
+                // once the statement has got as far as it used to, and what
+                // an INSERT wrote goes with its transaction. A size limit the
+                // statement is also over came after that refusal, so it is
+                // held back and gives way to it.
+                let held = partiql::executor::held_refusal(&stmt);
+                let mut over_a_limit = None;
+                let run = partiql::executor::execute_written_page_holding(
                     storage,
                     &stmt_req.statement,
                     &stmt,
@@ -500,11 +507,8 @@ pub async fn execute<S: StorageBackend>(
                     table.as_deref().and_then(|t| tables.get(t)),
                     stmt_req.return_values_on_condition_check_failure.as_deref() == Some("ALL_OLD"),
                     Some(&mut item_fault),
+                    held.is_some().then_some(&mut over_a_limit),
                 );
-                // A refusal of a statement that used to run fails its slot
-                // once the statement has got as far as it used to, and what
-                // an INSERT wrote goes with its transaction.
-                let held = partiql::executor::held_refusal(&stmt);
                 let mut refused_as_read = false;
                 let run = async {
                     let page = run.await?;

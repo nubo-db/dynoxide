@@ -1003,3 +1003,83 @@ mod over_http {
         assert_eq!((status, &scan["Count"]), (200, &json!(0)));
     }
 }
+
+/// Not captured: a PartiQL INSERT that DynamoDB refuses as not well formed,
+/// here for a keyword as an attribute name, whose item also holds an index
+/// key value over the limit. The statement's own refusal was made before the
+/// size limit was enforced, so it is the one reported, as any other fault the
+/// request had before is: by ExecuteStatement, by a batch for the member,
+/// which charges the member nothing, and by a transaction. Nothing is written.
+#[test]
+fn an_insert_that_is_not_well_formed_is_refused_for_that_ahead_of_an_oversized_index_key() {
+    use dynoxide::actions::batch_execute_statement::{
+        BatchExecuteStatementRequest, BatchStatementRequest,
+    };
+    use dynoxide::actions::execute_transaction::{
+        ExecuteTransactionRequest, ParameterizedStatement,
+    };
+    const NOT_WELL_FORMED: &str =
+        "Statement wasn't well formed, can't be processed: Unexpected keyword";
+    let db = make_db();
+    let insert =
+        format!("INSERT INTO \"{TABLE}\" VALUE {{'pk': 'kw', 'sk': 's', 'gpk': ?, size: 'x'}}");
+    let oversized = "g".repeat(2049);
+
+    assert_eq!(
+        answer(statement(&db, &insert, &oversized)),
+        format!(
+            "{:?}",
+            DynoxideError::ValidationException(NOT_WELL_FORMED.to_string())
+        )
+    );
+
+    let batch = |gpk: &str| {
+        let mut member = BatchStatementRequest::default();
+        member.statement = insert.clone();
+        member.parameters = Some(vec![dynoxide::AttributeValue::S(gpk.to_string())]);
+        db.batch_execute_statement(BatchExecuteStatementRequest {
+            statements: vec![member],
+            return_consumed_capacity: Some("TOTAL".to_string()),
+            ..Default::default()
+        })
+        .unwrap()
+    };
+    let refused = batch(&oversized);
+    let error = refused.responses[0]
+        .error
+        .as_ref()
+        .expect("the slot failed");
+    assert_eq!(
+        (error.code.as_str(), error.message.as_str()),
+        ("ValidationError", NOT_WELL_FORMED)
+    );
+    // Charged as the same member with a key value that fits.
+    let fits = batch("g");
+    assert_eq!(
+        serde_json::to_value(&refused.consumed_capacity).unwrap(),
+        serde_json::to_value(&fits.consumed_capacity).unwrap()
+    );
+
+    let mut sound = ParameterizedStatement::default();
+    sound.statement = format!("INSERT INTO \"{TABLE}\" VALUE {{'pk': 'sound', 'sk': 's'}}");
+    let mut both = ParameterizedStatement::default();
+    both.statement = insert.clone();
+    both.parameters = Some(vec![dynoxide::AttributeValue::S(oversized.clone())]);
+    let outcome = db.execute_transaction(ExecuteTransactionRequest {
+        transact_statements: vec![sound, both],
+        ..Default::default()
+    });
+    assert_eq!(
+        answer(outcome),
+        format!(
+            "{:?}",
+            DynoxideError::ValidationException(format!(
+                "Validation failed in TransactStatements[1]: {NOT_WELL_FORMED}"
+            ))
+        )
+    );
+
+    for pk in ["kw", "sound"] {
+        assert_eq!(stored(&db, pk), None, "{pk}");
+    }
+}

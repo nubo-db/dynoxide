@@ -145,11 +145,13 @@ pub async fn execute<S: StorageBackend>(
             }
         }
         storage.drop_data_table(current.data_table()).await?;
-        // A table's streams go with it, the disabled ones too, so a table
-        // created again under the name starts with none.
-        if storage.supports_streams() {
-            storage.delete_table_streams(&request.table_name).await?;
-        }
+        // A table's streams outlive it, as DynamoDB's do (eu-west-2, 26
+        // November 2026): the one it has enabled ends here, and each is still
+        // described, as DISABLED, listed and read. Ending it and removing the
+        // table's row commit together, after every drop has succeeded. A
+        // table created again under the name starts a new stream after the
+        // last record of this one.
+        storage.close_stream(&request.table_name).await?;
         storage.delete_table_metadata(&request.table_name).await?;
         Ok((current, vector_phases))
     })

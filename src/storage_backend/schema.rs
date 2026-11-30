@@ -30,8 +30,14 @@ pub const HASH_PREFIXES: u32 = 12;
 /// could confuse with another's.
 pub const PHYSICAL_NAMES: u32 = 13;
 
+/// The version that first records every stream a table has had, in the
+/// `_dynoxide::streams` table. A database recorded below it has no such table,
+/// and the open creates it and gives each table with a stream in `_tables` a
+/// row for that stream, which owns every record stored before.
+pub const STREAM_HISTORY: u32 = 14;
+
 // The version this build writes is the version its last migration records.
-const _: () = assert!(SCHEMA_VERSION == PHYSICAL_NAMES);
+const _: () = assert!(SCHEMA_VERSION == STREAM_HISTORY);
 
 /// What opening a database at a recorded schema version needs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -45,11 +51,14 @@ pub struct OpenMigrations {
     /// Add the physical name columns to `_tables`, and give a name of its own
     /// to each table and index whose name SQLite could confuse with another's.
     pub record_physical_names: bool,
-    /// The file is open read-only. Only the hash prefix fill and the physical
-    /// names look at this: with nothing to change, each is skipped and the
-    /// recorded version left as it is, so a file that needs no change still
-    /// opens; with something to change, the open is refused. The steps before
-    /// them are unaffected.
+    /// Create the stream history table and give each table with a stream a
+    /// row for it.
+    pub record_stream_history: bool,
+    /// The file is open read-only. Only the hash prefix fill, the physical
+    /// names and the stream history look at this: with nothing to change,
+    /// each is skipped and the recorded version left as it is, so a file that
+    /// needs no change still opens; with something to change, the open is
+    /// refused. The steps before them are unaffected.
     pub read_only: bool,
     /// The version a newer build than this one recorded, when one did.
     /// Nothing is migrated, and the open refuses the file.
@@ -69,6 +78,7 @@ pub fn open_migrations(recorded: Option<u32>) -> OpenMigrations {
             recompute_vector_sizes: true,
             fill_hash_prefixes: true,
             record_physical_names: true,
+            record_stream_history: true,
             read_only: false,
             newer_than_this_build: None,
         },
@@ -77,6 +87,7 @@ pub fn open_migrations(recorded: Option<u32>) -> OpenMigrations {
             recompute_vector_sizes: version < VECTOR_BILLED_SIZES,
             fill_hash_prefixes: version < HASH_PREFIXES,
             record_physical_names: version < PHYSICAL_NAMES,
+            record_stream_history: version < STREAM_HISTORY,
             read_only: false,
             newer_than_this_build: (version > SCHEMA_VERSION).then_some(version),
         },
@@ -150,6 +161,24 @@ pub fn read_only_needs_physical_names() -> String {
     )
 }
 
+/// What an open says of a database open read-only that has a table with a
+/// stream, enabled or disabled, and no record of its streams: making one is a
+/// write.
+///
+/// The `-wal` and `-shm` files need to be writable too, for the reason
+/// [`read_only_needs_hash_prefixes`] gives.
+pub fn read_only_needs_stream_history() -> String {
+    format!(
+        "this database has a table with a stream, from a release before Dynoxide \
+         1.9.0, which kept no record of a table's earlier streams, and it is open \
+         read-only. Make the database file writable, and its -wal and -shm files \
+         beside it as well: a read-only open gives them the database file's \
+         permissions when it creates them or finds them empty. Then open it once so \
+         this build can record each table's stream and bring the database up to \
+         schema version {STREAM_HISTORY}. The database has not been changed."
+    )
+}
+
 /// Read a recorded schema version as [`parse_recorded`] does and refuse one a
 /// newer build wrote, as [`refuse_newer`] does: the version an open may go on
 /// with.
@@ -205,6 +234,7 @@ mod tests {
         recompute_vector_sizes: true,
         fill_hash_prefixes: true,
         record_physical_names: true,
+        record_stream_history: true,
         read_only: false,
         newer_than_this_build: None,
     };
@@ -230,6 +260,7 @@ mod tests {
                 recompute_vector_sizes: true,
                 fill_hash_prefixes: true,
                 record_physical_names: true,
+                record_stream_history: true,
                 read_only: false,
                 newer_than_this_build: None,
             }
@@ -245,6 +276,7 @@ mod tests {
                 recompute_vector_sizes: false,
                 fill_hash_prefixes: true,
                 record_physical_names: true,
+                record_stream_history: true,
                 read_only: false,
                 newer_than_this_build: None,
             }
@@ -252,7 +284,7 @@ mod tests {
     }
 
     #[test]
-    fn a_database_at_hash_prefixes_only_records_physical_names() {
+    fn a_database_at_hash_prefixes_records_physical_names_and_stream_history() {
         assert_eq!(
             open_migrations(Some(HASH_PREFIXES)),
             OpenMigrations {
@@ -260,6 +292,23 @@ mod tests {
                 recompute_vector_sizes: false,
                 fill_hash_prefixes: false,
                 record_physical_names: true,
+                record_stream_history: true,
+                read_only: false,
+                newer_than_this_build: None,
+            }
+        );
+    }
+
+    #[test]
+    fn a_database_at_physical_names_only_records_stream_history() {
+        assert_eq!(
+            open_migrations(Some(PHYSICAL_NAMES)),
+            OpenMigrations {
+                rebuild_multi_attribute_gsis: false,
+                recompute_vector_sizes: false,
+                fill_hash_prefixes: false,
+                record_physical_names: false,
+                record_stream_history: true,
                 read_only: false,
                 newer_than_this_build: None,
             }
@@ -275,6 +324,7 @@ mod tests {
                 recompute_vector_sizes: false,
                 fill_hash_prefixes: false,
                 record_physical_names: false,
+                record_stream_history: false,
                 read_only: false,
                 newer_than_this_build: None,
             }
@@ -290,6 +340,7 @@ mod tests {
                 recompute_vector_sizes: false,
                 fill_hash_prefixes: false,
                 record_physical_names: false,
+                record_stream_history: false,
                 read_only: false,
                 newer_than_this_build: Some(SCHEMA_VERSION + 1),
             }

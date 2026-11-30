@@ -65,25 +65,24 @@ pub async fn execute<S: StorageBackend>(
         )));
     }
 
-    // Every stream of every table, a table's disabled streams beside the one
-    // it has enabled. DynamoDB listed a table's disabled stream with the one
-    // enabled after it (eu-west-2, 29 November 2026). That a disabled stream
-    // is listed when it is the only one its table has, and the order, were
-    // not captured: tables in name order and, within a table, oldest first.
-    let tables = match request.table_name {
-        Some(ref table_name) => vec![table_name.clone()],
-        None => storage.tables_with_streams().await?,
+    // Every stream of every table name, a table's disabled streams beside
+    // the one it has enabled, and a deleted table's streams too, newest first
+    // within a table (eu-west-2, 26 and 29 November 2026). The order across
+    // tables, which a single table's listing doesn't show, is Dynoxide's
+    // choice: by table name. ExclusiveStartStreamArn and Limit walk this
+    // order.
+    let found = match request.table_name {
+        Some(ref table_name) => storage.table_streams(table_name).await?,
+        None => storage.all_streams().await?,
     };
-    let mut summaries: Vec<StreamSummary> = Vec::new();
-    for table_name in tables {
-        for stream in storage.table_streams(&table_name).await? {
-            summaries.push(StreamSummary {
-                stream_arn: streams::stream_arn(&table_name, &stream.label),
-                table_name: table_name.clone(),
-                stream_label: stream.label,
-            });
-        }
-    }
+    let mut summaries: Vec<StreamSummary> = found
+        .into_iter()
+        .map(|stream| StreamSummary {
+            stream_arn: streams::stream_arn(&stream.table_name, &stream.label),
+            table_name: stream.table_name,
+            stream_label: stream.label,
+        })
+        .collect();
 
     // Apply ExclusiveStartStreamArn pagination
     if let Some(ref start_arn) = request.exclusive_start_stream_arn

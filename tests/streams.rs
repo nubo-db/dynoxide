@@ -38,12 +38,27 @@ fn put_item(db: &Database, table: &str, pk: &str, val: &str) {
 }
 
 /// The ARN of a table's latest stream. ListStreams lists a table's streams
-/// oldest first, the disabled ones before the one it has enabled.
+/// newest first.
 fn get_stream_arn(db: &Database, table: &str) -> String {
     let req: serde_json::Value = json!({"TableName": table});
     let list_req = serde_json::from_value(req).unwrap();
     let resp = db.list_streams(list_req).unwrap();
-    resp.streams.last().unwrap().stream_arn.clone()
+    resp.streams.first().unwrap().stream_arn.clone()
+}
+
+/// Make the file at `path` look as a release before Dynoxide 1.9.0 left it,
+/// once `changes` have been made to it: with no record of a table's streams
+/// but what `_tables` holds, at schema version 13. The next open records each
+/// table's stream from `_tables`.
+fn as_a_file_from_before_stream_history(path: &str, changes: &str) {
+    rusqlite::Connection::open(path)
+        .unwrap()
+        .execute_batch(&format!(
+            "{changes}
+             DROP TABLE \"_dynoxide::streams\";
+             UPDATE _config SET value = '13' WHERE key = 'schema_version';"
+        ))
+        .unwrap();
 }
 
 fn get_trim_horizon_iterator(db: &Database, stream_arn: &str, shard_id: &str) -> String {
@@ -778,14 +793,12 @@ fn write_legacy_stream_file(path: &str) {
         put_item(&db, "Evt", "k0", "v");
         put_item(&db, "Evt", "k1", "v");
     }
-    let conn = rusqlite::Connection::open(path).unwrap();
-    conn.execute_batch(
+    as_a_file_from_before_stream_history(
+        path,
         "UPDATE _stream_records SET sequence_number = CASE
              WHEN json_extract(keys_json, '$.pk.S') = 'k0' THEN '1' ELSE '2' END;
-         ALTER TABLE _stream_records DROP COLUMN event_id;
-         DROP TABLE \"_dynoxide::streams\";",
-    )
-    .unwrap();
+         ALTER TABLE _stream_records DROP COLUMN event_id;",
+    );
 }
 
 #[test]
@@ -1023,12 +1036,10 @@ fn a_shard_id_carries_the_stream_creation_time() {
         let db = Database::new(path).unwrap();
         create_stream_table(&db, "Evt", "NEW_IMAGE");
     }
-    rusqlite::Connection::open(path)
-        .unwrap()
-        .execute_batch(
-            "UPDATE _tables SET stream_label = '1700000000.123456789' WHERE table_name = 'Evt'",
-        )
-        .unwrap();
+    as_a_file_from_before_stream_history(
+        path,
+        "UPDATE _tables SET stream_label = '1700000000.123456789' WHERE table_name = 'Evt';",
+    );
     let db = Database::new(path).unwrap();
     let id = described_shard_id(&db, "Evt");
     assert_aws_shard_id(&id);
@@ -1182,14 +1193,43 @@ fn an_invalid_request_is_refused_before_its_shard_id_is_looked_up() {
 fn a_shard_id_from_an_earlier_stream_is_refused() {
     let db = Database::memory().unwrap();
     create_stream_table(&db, "Evt", "NEW_IMAGE");
+    let old_arn = get_stream_arn(&db, "Evt");
     let old = described_shard_id(&db, "Evt");
+    put_item(&db, "Evt", "old", "1");
     set_stream(&db, "Evt", false);
     set_stream(&db, "Evt", true);
     put_item(&db, "Evt", "a", "1");
 
+    // The earlier stream's shard is refused through the new stream's ARN,
+    // and reads that stream's own records through its own.
     assert_eq!(shard_not_found(&db, "Evt", &old), SHARD_NOT_FOUND);
+    let through_old = |shard_id: &str| {
+        let request = json!({
+            "StreamArn": old_arn,
+            "ShardId": shard_id,
+            "ShardIteratorType": "TRIM_HORIZON"
+        });
+        db.get_shard_iterator(serde_json::from_value(request).unwrap())
+    };
+    let iterator = through_old(&old).unwrap().shard_iterator.unwrap();
+    let page = get_records(&db, &iterator);
+    assert_eq!(record_keys(&page), ["old"]);
+    assert!(page.next_shard_iterator.is_none());
+
     let current = iterator_for(&db, "Evt", &described_shard_id(&db, "Evt"), "TRIM_HORIZON");
     assert_eq!(record_keys(&get_records(&db, &current)), ["a"]);
+
+    // The shard ID earlier releases described names no stream in particular,
+    // so it is read as the table's current stream's, and refused through an
+    // earlier stream's ARN.
+    let stored = iterator_for(&db, "Evt", "shardId-00000001-Evt", "TRIM_HORIZON");
+    assert_eq!(record_keys(&get_records(&db, &stored)), ["a"]);
+    match through_old("shardId-00000001-Evt") {
+        Err(dynoxide::DynoxideError::ResourceNotFoundException(message)) => {
+            assert_eq!(message, SHARD_NOT_FOUND)
+        }
+        other => panic!("{other:?}"),
+    }
 }
 
 #[test]
@@ -1311,10 +1351,10 @@ fn a_stream_with_no_stored_label_still_gets_a_valid_shard_id() {
         let db = Database::new(path).unwrap();
         create_stream_table(&db, "Evt", "NEW_IMAGE");
     }
-    rusqlite::Connection::open(path)
-        .unwrap()
-        .execute_batch("UPDATE _tables SET stream_label = NULL WHERE table_name = 'Evt'")
-        .unwrap();
+    as_a_file_from_before_stream_history(
+        path,
+        "UPDATE _tables SET stream_label = NULL WHERE table_name = 'Evt';",
+    );
 
     let id = {
         let db = Database::new(path).unwrap();

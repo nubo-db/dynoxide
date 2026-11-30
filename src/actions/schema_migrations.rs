@@ -14,9 +14,10 @@ use crate::storage_backend::{DataTable, IndexTable, StorageBackend};
 
 /// Bring a database an earlier build wrote up to date, as `plan` says: rebuild
 /// its multi-attribute GSIs, recompute the stored sizes of its vector tables,
-/// fill in the hash prefixes its oldest items lack, then give each table and
-/// index whose name SQLite could confuse with another's a name of its own. A
-/// database a newer build wrote is refused.
+/// fill in the hash prefixes its oldest items lack, give each table and index
+/// whose name SQLite could confuse with another's a name of its own, then
+/// record each table's stream in the stream history. A database a newer
+/// build wrote is refused.
 ///
 /// Each step is one write transaction that records the step's version as it
 /// commits, so an open that fails part way leaves the database as the last
@@ -87,6 +88,24 @@ pub(crate) async fn run_open_migrations<S: StorageBackend>(
             // Only once the step has committed, by this open or another, are
             // the columns there to select.
             storage.reload_metadata_columns().await?;
+        }
+    }
+    if plan.record_stream_history {
+        if plan.read_only {
+            // A read-only file with no stream anywhere is read as it is,
+            // without the history table: it has no stream to describe. One
+            // with a stream is refused, since recording it is a write.
+            if storage.streams_to_record().await? > 0 {
+                return Err(DynoxideError::InternalServerError(
+                    schema::read_only_needs_stream_history(),
+                ));
+            }
+        } else {
+            migrate_step(storage, schema::STREAM_HISTORY, || async {
+                storage.record_stream_history().await?;
+                Ok(())
+            })
+            .await?;
         }
     }
     Ok(())
@@ -2212,7 +2231,7 @@ mod physical_name_tests {
         let (_dir, path) = temp_path();
         write_pre_19_file(&path, 12, &[plain_table("Users", 2)]);
         drop(Database::new(&path).unwrap());
-        assert_eq!(recorded(&path).as_deref(), Some("13"));
+        assert_eq!(recorded(&path), current());
         let newer = SCHEMA_VERSION + 1;
         Connection::open(&path)
             .unwrap()

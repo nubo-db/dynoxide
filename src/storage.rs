@@ -707,8 +707,14 @@ impl Storage {
         // before this reads, and nothing has been written yet.
         refuse_newer_schema(&self.conn)?;
         let new_database = !table_exists(&self.conn, "_tables")?;
-        // The metadata tables, shared with the wasm backend.
-        self.conn.execute_batch(sql_builders::INIT_SCHEMA)?;
+        // The metadata tables, shared with the wasm backend. An existing
+        // database gains the stream history in the step to schema version 14,
+        // not here, so one below it that is open read-only is never written.
+        self.conn.execute_batch(if new_database {
+            sql_builders::INIT_SCHEMA
+        } else {
+            sql_builders::METADATA_SCHEMA
+        })?;
         // A database recorded before schema version 13 has no physical name
         // columns until its step adds them, so reads select NULL for them.
         self.reload_metadata_columns()?;
@@ -727,15 +733,6 @@ impl Storage {
                 .execute_batch(sql_builders::ADD_STREAM_EVENT_ID_COLUMN)?;
             self.conn
                 .execute_batch(sql_builders::BACKFILL_STREAM_EVENT_IDS)?;
-        }
-        // The table that describes each stream. It needs no migration step:
-        // a stream with no row in it is worked out from `_tables` and the
-        // table's records (see `derive_streams`), so a file from a release
-        // without the table reads the same before and after it gains one. A
-        // read-only file can't gain it, and is read without it.
-        if !self.conn.is_readonly(rusqlite::MAIN_DB)? {
-            self.conn
-                .execute_batch(sql_builders::CREATE_STREAMS_TABLE)?;
         }
         if new_database {
             let (sql, params) = sql_builders::init_schema_version(SCHEMA_VERSION);
@@ -2199,47 +2196,47 @@ impl Storage {
     // Stream operations
     // -----------------------------------------------------------------------
 
-    /// Enable a stream on a table, under `label`.
+    /// Enable a new stream on a table, under `label`.
     ///
-    /// A stream the table has enabled already is closed first, and the new
-    /// one starts after every sequence number the table has used, so it
-    /// starts empty and the earlier stream keeps its own records. A label
-    /// the table's latest stream already has opens that stream again; a
-    /// label an earlier stream of the table has is refused. The steps take
-    /// effect together or not at all, inside a transaction or outside one.
+    /// A stream the table has enabled is ended first. The new stream starts
+    /// after every sequence number the table name has used, so it starts
+    /// empty and every earlier stream keeps its own records. When the table
+    /// name has had a stream with `label` (two changes in the same instant,
+    /// or a table created again under a pinned clock), the stream takes the
+    /// first label after it that the name hasn't had, so each stream keeps an
+    /// ARN of its own; `_tables` records the label taken. A table that
+    /// doesn't exist is left alone. The steps take effect together or not at
+    /// all, inside a transaction or outside one.
     pub fn enable_stream(&self, table_name: &str, view_type: &str, label: &str) -> Result<()> {
         let result = self.change_streams(|| {
-            // Switching the table's stream off comes first: it takes the
-            // write lock before anything is read, and lets the stream that
-            // was enabled be closed like any other.
-            if self.run(sql_builders::disable_table_stream(table_name))? == 0 {
-                // No such table. Nothing to do, as before.
+            // Ending the open stream comes first: it is a write, so the reads
+            // below are made under the write lock however this was called.
+            self.run(sql_builders::close_open_stream(table_name))?;
+            let (sql, params) = sql_builders::table_key_schema(table_name);
+            use rusqlite::OptionalExtension;
+            let key_schema: Option<String> = self
+                .conn
+                .query_row(&sql, rusqlite::params_from_iter(params.iter()), |row| {
+                    row.get(0)
+                })
+                .optional()?;
+            let Some(key_schema) = key_schema else {
                 return Ok(());
+            };
+            let mut label = label.to_string();
+            while self.stream_label_taken(table_name, &label)? {
+                label = crate::streams::next_stream_label(&label);
             }
-            let (table_id, streams) = self.settle_streams(table_name)?;
-            match streams.iter().position(|stream| stream.label == label) {
-                Some(at) if at + 1 == streams.len() => {
-                    self.run(sql_builders::set_stream_view_type(
-                        table_name, &table_id, label, view_type,
-                    ))?;
-                    self.run(sql_builders::set_stream_end(
-                        table_name, &table_id, label, None,
-                    ))?;
-                }
-                Some(_) => {
-                    return Err(DynoxideError::InternalServerError(format!(
-                        "table {table_name} already has an earlier stream with the label {label}"
-                    )));
-                }
-                None => {
-                    let start = self.next_stream_sequence_number(table_name)? - 1;
-                    self.run(sql_builders::insert_stream(
-                        table_name, &table_id, label, view_type, start, None,
-                    ))?;
-                }
-            }
+            let created_at = self.clock().now_unix_secs() as i64;
+            self.run(sql_builders::open_stream(
+                table_name,
+                &label,
+                view_type,
+                &key_schema,
+                created_at,
+            ))?;
             self.run(sql_builders::enable_table_stream(
-                table_name, view_type, label,
+                table_name, view_type, &label,
             ))?;
             Ok(())
         });
@@ -2249,49 +2246,49 @@ impl Storage {
 
     /// Disable the stream on a table.
     ///
-    /// The stream is closed at the last sequence number it issued and stays
-    /// in [`Self::table_streams`], with its records and its tags, as the
-    /// table's latest stream.
+    /// The stream ends at the last record it holds, and stays, with its
+    /// records and its tags, as the table's latest stream: `_tables` keeps its
+    /// label and view type.
     pub fn disable_stream(&self, table_name: &str) -> Result<()> {
         let result = self.change_streams(|| {
+            self.run(sql_builders::close_open_stream(table_name))?;
             self.run(sql_builders::disable_table_stream(table_name))?;
-            self.settle_streams(table_name)?;
             Ok(())
         });
         self.metadata_cache.borrow_mut().remove(table_name);
         result
     }
 
-    /// Every stream a table has had, oldest first: the one it has enabled,
-    /// if any, last, and before it the streams that were disabled. A table
-    /// that doesn't exist has none.
-    ///
-    /// Which stream is enabled is read from `_tables` each time, not from a
-    /// stored status, so a stream another process or an earlier release
-    /// enabled or disabled is reported as it is now. A table's latest stream
-    /// with no row of its own (one an earlier release created) is worked out
-    /// from `_tables` and the table's records: it covers every record the
-    /// table name holds after the streams before it, which is what that
-    /// release returned from it.
-    pub fn table_streams(&self, table_name: &str) -> Result<Vec<TableStream>> {
-        Ok(self
-            .derive_streams(table_name)?
-            .map(|(_, streams)| streams.into_iter().map(|d| d.stream).collect())
-            .unwrap_or_default())
+    /// End the stream a table has enabled, if it has one, at the last record
+    /// it holds, and leave `_tables` as it is. DeleteTable calls this in the
+    /// write transaction that removes the table's row, so the stream outlives
+    /// the table: still described, listed and read, as disabled.
+    pub fn close_stream(&self, table_name: &str) -> Result<()> {
+        self.change_streams(|| {
+            self.run(sql_builders::close_open_stream(table_name))?;
+            Ok(())
+        })
     }
 
-    /// The tables that have, or have had, a stream, in name order.
-    pub fn tables_with_streams(&self) -> Result<Vec<String>> {
-        let mut stmt = self.conn.prepare(sql_builders::TABLES_WITH_STREAMS)?;
-        let names = stmt
-            .query_map([], |row| row.get(0))?
-            .collect::<std::result::Result<Vec<String>, _>>()?;
-        Ok(names)
+    /// Every stream a table name has had, newest first, a deleted table's
+    /// included. A name that never had one has none.
+    ///
+    /// Read from the file each time, not from the metadata cache, so a stream
+    /// another process enabled or disabled is reported as it is now.
+    pub fn table_streams(&self, table_name: &str) -> Result<Vec<TableStream>> {
+        let (sql, params) = sql_builders::table_streams(table_name);
+        self.read_streams(&sql, rusqlite::params_from_iter(params.iter()))
+    }
+
+    /// Every stream of every table name, by table name (as bytes) and,
+    /// within one, newest first.
+    pub fn all_streams(&self) -> Result<Vec<TableStream>> {
+        self.read_streams(&sql_builders::all_streams(), [])
     }
 
     /// Set (merge) tags on one stream of a table, as [`Self::set_tags`] does
-    /// on the table. Returns `false`, changing nothing, when the table has no
-    /// stream with that label.
+    /// on the table. Returns `false`, changing nothing, when the table name
+    /// has had no stream with that label.
     pub fn set_stream_tags(
         &self,
         table_name: &str,
@@ -2302,7 +2299,8 @@ impl Storage {
     }
 
     /// Remove tags by key from one stream of a table. Returns `false`,
-    /// changing nothing, when the table has no stream with that label.
+    /// changing nothing, when the table name has had no stream with that
+    /// label.
     pub fn remove_stream_tags(
         &self,
         table_name: &str,
@@ -2315,13 +2313,75 @@ impl Storage {
         })
     }
 
-    /// Forget every stream of a table. DeleteTable calls this: a table's
-    /// streams go with it.
-    pub fn delete_table_streams(&self, table_name: &str) -> Result<()> {
-        if table_exists(&self.conn, sql_builders::STREAMS_TABLE)? {
-            self.run(sql_builders::delete_table_streams(table_name))?;
-        }
-        Ok(())
+    /// How many tables `_tables` gives a stream, enabled or disabled. See
+    /// `StorageBackend::streams_to_record`.
+    pub(crate) fn streams_to_record(&self) -> Result<usize> {
+        let count: i64 = self
+            .conn
+            .query_row(sql_builders::TABLES_WITH_A_STREAM, [], |row| row.get(0))?;
+        Ok(usize::try_from(count).unwrap_or(0))
+    }
+
+    /// Create the stream history afresh and record each table's stream in
+    /// it. See `StorageBackend::record_stream_history`.
+    pub(crate) fn record_stream_history(&self) -> Result<usize> {
+        self.conn
+            .execute_batch(sql_builders::RECREATE_STREAM_HISTORY)?;
+        Ok(self
+            .conn
+            .execute(sql_builders::BACKFILL_STREAM_HISTORY, [])?)
+    }
+
+    /// Whether a table name has had a stream with `label`.
+    fn stream_label_taken(&self, table_name: &str, label: &str) -> Result<bool> {
+        let (sql, params) = sql_builders::stream_label_taken(table_name, label);
+        Ok(self
+            .conn
+            .query_row(&sql, rusqlite::params_from_iter(params.iter()), |row| {
+                row.get(0)
+            })?)
+    }
+
+    /// Run a stream history read. A file below schema version 14 opened
+    /// read-only has no history table, and opened only because no table in it
+    /// has a stream, so it has none to read.
+    fn read_streams(&self, sql: &str, params: impl rusqlite::Params) -> Result<Vec<TableStream>> {
+        let mut stmt = match self.conn.prepare(sql) {
+            Ok(stmt) => stmt,
+            Err(rusqlite::Error::SqliteFailure(_, Some(message)))
+                if message == sql_builders::STREAM_HISTORY_MISSING =>
+            {
+                return Ok(Vec::new());
+            }
+            Err(e) => return Err(e.into()),
+        };
+        let rows = stmt
+            .query_map(params, |row| {
+                Ok((
+                    TableStream {
+                        table_name: row.get(0)?,
+                        label: row.get(1)?,
+                        view_type: row.get(2)?,
+                        key_schema: row.get(3)?,
+                        starts_after: row.get(4)?,
+                        ends_at: row.get(5)?,
+                        created_at: row.get(6)?,
+                        tags: Vec::new(),
+                    },
+                    row.get::<_, Option<String>>(7)?,
+                ))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        rows.into_iter()
+            .map(|(mut stream, tags)| {
+                if let Some(json) = tags {
+                    stream.tags = serde_json::from_str(&json).map_err(|e| {
+                        DynoxideError::InternalServerError(format!("Bad tags JSON: {e}"))
+                    })?;
+                }
+                Ok(stream)
+            })
+            .collect()
     }
 
     /// Replace one stream's tags with what `change` makes of them, the read
@@ -2333,11 +2393,24 @@ impl Storage {
         change: impl FnOnce(Vec<crate::types::Tag>) -> Result<Vec<crate::types::Tag>>,
     ) -> Result<bool> {
         self.change_streams(|| {
-            let (table_id, streams) = self.settle_streams(table_name)?;
-            let Some(stream) = streams.into_iter().find(|stream| stream.label == label) else {
+            let (sql, params) = sql_builders::stream_tags(table_name, label);
+            use rusqlite::OptionalExtension;
+            let stored: Option<Option<String>> = self
+                .conn
+                .query_row(&sql, rusqlite::params_from_iter(params.iter()), |row| {
+                    row.get(0)
+                })
+                .optional()?;
+            let Some(stored) = stored else {
                 return Ok(false);
             };
-            let tags = change(stream.tags)?;
+            let existing = match stored {
+                Some(json) => serde_json::from_str(&json).map_err(|e| {
+                    DynoxideError::InternalServerError(format!("Bad tags JSON: {e}"))
+                })?,
+                None => Vec::new(),
+            };
+            let tags = change(existing)?;
             let json = if tags.is_empty() {
                 None
             } else {
@@ -2348,7 +2421,6 @@ impl Storage {
             };
             self.run(sql_builders::set_stream_tags(
                 table_name,
-                &table_id,
                 label,
                 json.as_deref(),
             ))?;
@@ -2364,18 +2436,20 @@ impl Storage {
     }
 
     /// Run `body`, whose statements change a table's streams, so that they
-    /// take effect together or not at all. A savepoint does that whether the
-    /// caller has a transaction open (CreateTable and UpdateTable do) or not
-    /// (a caller of this type's own methods).
+    /// take effect together or not at all, with the write lock held from the
+    /// start. With no transaction open (a caller of this type's own methods)
+    /// that is a `BEGIN IMMEDIATE` transaction of its own; inside one
+    /// (CreateTable, UpdateTable and DeleteTable each hold one) it is a
+    /// savepoint.
     fn change_streams<T>(&self, body: impl FnOnce() -> Result<T>) -> Result<T> {
-        // A read-only file from a release before the stream table has no
-        // such table to write, so refuse here, as SQLite refuses any other
-        // write to the file.
-        if self.conn.is_readonly(rusqlite::MAIN_DB)? {
-            return Err(DynoxideError::SqliteError(rusqlite::Error::SqliteFailure(
-                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_READONLY),
-                Some("attempt to write a readonly database".to_string()),
-            )));
+        if self.conn.is_autocommit() {
+            let transaction = rusqlite::Transaction::new_unchecked(
+                &self.conn,
+                rusqlite::TransactionBehavior::Immediate,
+            )?;
+            let value = body()?;
+            transaction.commit()?;
+            return Ok(value);
         }
         self.conn.execute_batch(sql_builders::STREAM_CHANGE_BEGIN)?;
         match body() {
@@ -2390,175 +2464,6 @@ impl Storage {
                 Err(e)
             }
         }
-    }
-
-    /// Store what [`Self::derive_streams`] works out for a table, so that a
-    /// change made next starts from rows that say it: drop the rows a table
-    /// of the same name left behind, give the latest stream a row if it has
-    /// none, and record the end of each closed stream that has none
-    /// recorded. Returns the table's id and its streams. Call it inside
-    /// [`Self::change_streams`].
-    fn settle_streams(&self, table_name: &str) -> Result<(String, Vec<TableStream>)> {
-        // A write, and the first statement of every change that didn't start
-        // with one, so the reads below are made under the write lock.
-        self.run(sql_builders::delete_streams_of_earlier_tables(table_name))?;
-        let Some((table_id, derived)) = self.derive_streams(table_name)? else {
-            return Ok((String::new(), Vec::new()));
-        };
-        for d in &derived {
-            let stream = &d.stream;
-            if !d.stored {
-                self.run(sql_builders::insert_stream(
-                    table_name,
-                    &table_id,
-                    &stream.label,
-                    &stream.view_type,
-                    stream.starting_sequence_number,
-                    stream.ending_sequence_number,
-                ))?;
-            } else if d.stored_end != stream.ending_sequence_number {
-                self.run(sql_builders::set_stream_end(
-                    table_name,
-                    &table_id,
-                    &stream.label,
-                    stream.ending_sequence_number,
-                ))?;
-            }
-        }
-        Ok((table_id, derived.into_iter().map(|d| d.stream).collect()))
-    }
-
-    /// A table's id and its streams, oldest first, or `None` when there is
-    /// no such table. See [`Self::table_streams`].
-    fn derive_streams(&self, table_name: &str) -> Result<Option<(String, Vec<DerivedStream>)>> {
-        use rusqlite::OptionalExtension;
-
-        let (sql, params) = sql_builders::table_stream_state(table_name);
-        let state: Option<(bool, Option<String>, Option<String>, String)> = self
-            .conn
-            .query_row(&sql, rusqlite::params_from_iter(params.iter()), |row| {
-                Ok((
-                    row.get::<_, Option<i64>>(0)?.unwrap_or(0) != 0,
-                    row.get(1)?,
-                    row.get(2)?,
-                    row.get(3)?,
-                ))
-            })
-            .optional()?;
-        let Some((enabled, view_type, label, table_id)) = state else {
-            return Ok(None);
-        };
-        // The table's latest stream. One enabled with no label stored is a
-        // stream from a release that stored none, and goes by the empty one.
-        let latest = label.or_else(|| enabled.then(String::new));
-
-        // A read-only file from a release before the table has none, and
-        // can't be given one: every stream it has is then worked out below.
-        let mut streams: Vec<DerivedStream> = Vec::new();
-        if table_exists(&self.conn, sql_builders::STREAMS_TABLE)? {
-            let (sql, params) = sql_builders::stored_streams(table_name, &table_id);
-            let mut stmt = self.conn.prepare(&sql)?;
-            let rows = stmt
-                .query_map(rusqlite::params_from_iter(params.iter()), |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, i64>(2)?,
-                        row.get::<_, Option<i64>>(3)?,
-                        row.get::<_, Option<String>>(4)?,
-                    ))
-                })?
-                .collect::<std::result::Result<Vec<_>, _>>()?;
-            for (label, view_type, start, end, tags) in rows {
-                let tags = match tags {
-                    Some(json) => serde_json::from_str(&json).map_err(|e| {
-                        DynoxideError::InternalServerError(format!("Bad tags JSON: {e}"))
-                    })?,
-                    None => Vec::new(),
-                };
-                streams.push(DerivedStream {
-                    stream: TableStream {
-                        table_name: table_name.to_string(),
-                        label,
-                        view_type,
-                        enabled: false,
-                        starting_sequence_number: start,
-                        ending_sequence_number: end,
-                        tags,
-                    },
-                    stored: true,
-                    stored_end: end,
-                });
-            }
-        }
-
-        let (sql, params) = sql_builders::stream_record_bounds(table_name);
-        let (first_record, last_record): (Option<i64>, Option<i64>) =
-            self.conn
-                .query_row(&sql, rusqlite::params_from_iter(params.iter()), |row| {
-                    Ok((row.get(0)?, row.get(1)?))
-                })?;
-
-        if let Some(label) = &latest
-            && !streams.iter().any(|d| &d.stream.label == label)
-        {
-            // The latest stream has no row. It starts where the streams
-            // before it leave off, or, with none before it, just before the
-            // table name's first record or the moment its label was made,
-            // whichever is earlier. Neither changes once it is so, so the
-            // start is the same on every read.
-            let made = crate::streams::label_micros(label).map(|micros| micros - 1);
-            let start = match streams
-                .iter()
-                .map(|d| d.stored_end.unwrap_or(d.stream.starting_sequence_number))
-                .max()
-            {
-                Some(earlier) => earlier.max(made.unwrap_or(0)),
-                None => match (made, first_record.map(|first| first - 1)) {
-                    (Some(made), Some(first)) => made.min(first),
-                    (Some(start), None) | (None, Some(start)) => start,
-                    (None, None) => 0,
-                },
-            };
-            streams.push(DerivedStream {
-                stream: TableStream {
-                    table_name: table_name.to_string(),
-                    label: label.clone(),
-                    view_type: view_type.unwrap_or_else(|| "NEW_AND_OLD_IMAGES".to_string()),
-                    enabled: false,
-                    starting_sequence_number: start.max(0),
-                    ending_sequence_number: None,
-                    tags: Vec::new(),
-                },
-                stored: false,
-                stored_end: None,
-            });
-        }
-
-        // Only the latest stream can be enabled, and `_tables` says whether
-        // it is. Every other stream is closed: at the end recorded for it,
-        // or else where the next stream starts, or, for the last of them, at
-        // the last record the table name holds.
-        let starts: Vec<i64> = streams
-            .iter()
-            .map(|d| d.stream.starting_sequence_number)
-            .collect();
-        for (at, d) in streams.iter_mut().enumerate() {
-            let stream = &mut d.stream;
-            stream.enabled = enabled && latest.as_deref() == Some(stream.label.as_str());
-            stream.ending_sequence_number = if stream.enabled {
-                None
-            } else {
-                Some(d.stored_end.unwrap_or_else(|| {
-                    let start = stream.starting_sequence_number;
-                    match starts.get(at + 1) {
-                        Some(next) => (*next).max(start),
-                        None => last_record.unwrap_or(start).max(start),
-                    }
-                }))
-            };
-        }
-        Ok(Some((table_id, streams)))
     }
 
     /// Insert a stream record.
@@ -2809,13 +2714,14 @@ pub struct StreamRecord {
     pub user_identity: Option<String>,
 }
 
-/// One stream of a table, enabled or disabled, as `Storage::table_streams`
-/// returns it.
+/// One stream a table name has had, enabled or disabled, as
+/// `Storage::table_streams` returns it. A stream outlives its table: one whose
+/// table was deleted is still here, ended.
 ///
-/// The stream's records are those of its table with a sequence number after
-/// `starting_sequence_number` and, once it has ended, up to and including
-/// `ending_sequence_number`. Both are in the stored form, which
-/// `_stream_records` holds, not the 21-digit form the API returns.
+/// The stream's records are those of its table name with a sequence number
+/// after `starts_after` and, once it has ended, up to and including `ends_at`.
+/// Both are in the stored form, which `_stream_records` holds, not the
+/// 21-digit form the API returns.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct TableStream {
@@ -2823,26 +2729,34 @@ pub struct TableStream {
     /// The last part of the stream's ARN. Empty for a stream from a release
     /// that stored no label.
     pub label: String,
+    /// The view type the stream was enabled with, which its records carry.
     pub view_type: String,
-    /// Whether this is the stream the table writes to now. At most one of a
-    /// table's streams is.
-    pub enabled: bool,
-    pub starting_sequence_number: i64,
-    /// `None` while the stream is enabled.
-    pub ending_sequence_number: Option<i64>,
+    /// The key schema of the stream's table, as JSON.
+    pub key_schema: String,
+    /// The sequence number the stream's records come after.
+    pub starts_after: i64,
+    /// The last sequence number the stream holds, once it has ended: on a
+    /// disable, or when its table was deleted. `None` while it is enabled.
+    pub ends_at: Option<i64>,
+    /// When the stream was enabled, in seconds since the epoch. For a stream
+    /// enabled before Dynoxide 1.9.0, its table's creation time.
+    pub created_at: i64,
     /// The stream's own tags, which are not its table's.
     pub tags: Vec<crate::types::Tag>,
 }
 
-/// A stream as `Storage::derive_streams` works it out, with what its stored
-/// row says, if it has one.
-#[cfg(any(feature = "native-sqlite", feature = "_has-encryption"))]
-struct DerivedStream {
-    stream: TableStream,
-    /// Whether the stream has a row of its own.
-    stored: bool,
-    /// The end its row records.
-    stored_end: Option<i64>,
+impl TableStream {
+    /// Whether this is the stream its table writes to now. At most one of a
+    /// table's streams is.
+    pub fn is_enabled(&self) -> bool {
+        self.ends_at.is_none()
+    }
+
+    /// Whether a sequence number is one of this stream's: after its start and
+    /// at or before its end.
+    pub fn holds(&self, sequence_number: i64) -> bool {
+        sequence_number > self.starts_after && self.ends_at.is_none_or(|end| sequence_number <= end)
+    }
 }
 
 /// `new_tags` merged over `existing`, in key order. A key in both takes the

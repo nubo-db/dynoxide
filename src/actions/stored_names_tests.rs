@@ -759,7 +759,11 @@ fn a_restored_pre_19_snapshot_is_brought_up_to_date_on_the_copy() {
 
     assert_eq!(
         crate::actions::pre_19_files::recorded(&live).as_deref(),
-        Some("13")
+        Some(
+            crate::storage_backend::sql_builders::SCHEMA_VERSION
+                .to_string()
+                .as_str()
+        )
     );
     assert_eq!(stored_names(&live, "Users"), (None, None));
     assert_eq!(

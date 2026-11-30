@@ -60,23 +60,10 @@ pub(crate) fn parse_stream_arn(arn: &str) -> Option<(&str, &str)> {
     (!table_name.is_empty()).then_some((table_name, label))
 }
 
-/// The moment a stream label was made, in microseconds since the epoch, or
-/// `None` for a label not in the `<secs>.<nanos>` shape
-/// [`generate_stream_label`] gives one.
+/// The label after `label`: the same moment, one nanosecond on. A table name
+/// that has already had a stream with the label the clock gives takes the next
+/// one, so each of its streams keeps an ARN of its own.
 #[cfg(any(feature = "native-sqlite", feature = "_has-encryption"))]
-pub(crate) fn label_micros(label: &str) -> Option<i64> {
-    let (secs, nanos) = label.split_once('.')?;
-    let secs: i64 = secs.parse().ok()?;
-    let nanos: i64 = nanos.parse().ok()?;
-    if secs < 0 || !(0..1_000_000_000).contains(&nanos) {
-        return None;
-    }
-    secs.checked_mul(1_000_000)?.checked_add(nanos / 1000)
-}
-
-/// The label after `label`: the same moment, one nanosecond on. A table that
-/// already has a stream with the label the clock gives takes the next one, so
-/// each of its streams keeps an ARN of its own.
 pub(crate) fn next_stream_label(label: &str) -> String {
     let parsed = label
         .split_once('.')
@@ -150,18 +137,6 @@ pub(crate) fn public_shard_id(table_name: &str, label: Option<&str>) -> String {
     };
     let hex = format!("{digest:x}");
     format!("shardId-{millis:020}-{}", &hex[..8])
-}
-
-/// The stored shard ID a GetShardIterator `ShardId` refers to, when it is one
-/// the stream answers to: its public ID, or the stored form, which releases
-/// before 1.8.1 returned from DescribeStream. Anything else is `None`.
-pub(crate) fn requested_shard_id(
-    table_name: &str,
-    label: Option<&str>,
-    requested: &str,
-) -> Option<String> {
-    let stored = shard_id(table_name);
-    (requested == stored || requested == public_shard_id(table_name, label)).then_some(stored)
 }
 
 /// Offset that turns a stored sequence number into its 21-digit public form.

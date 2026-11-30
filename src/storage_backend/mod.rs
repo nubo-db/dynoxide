@@ -838,6 +838,9 @@ pub trait StorageBackend: private::Sealed {
     // Streams
     // -----------------------------------------------------------------------
 
+    /// Enable a new stream on a table, under `label`, or under the label
+    /// after it when the table name has had a stream with that one. The new
+    /// stream starts empty. A stream the table has enabled is ended first.
     async fn enable_stream(
         &self,
         table_name: &str,
@@ -845,7 +848,14 @@ pub trait StorageBackend: private::Sealed {
         label: &str,
     ) -> Result<(), BackendError>;
 
+    /// Disable a table's stream: end it at the last record it holds, and
+    /// keep it, with its records and tags, as the table's latest stream.
     async fn disable_stream(&self, table_name: &str) -> Result<(), BackendError>;
+
+    /// End the stream a table has enabled, if it has one, without changing
+    /// `_tables`. DeleteTable calls this before it removes the table's row,
+    /// so the table's streams outlive it.
+    async fn close_stream(&self, table_name: &str) -> Result<(), BackendError>;
 
     #[allow(clippy::too_many_arguments)]
     async fn insert_stream_record(
@@ -897,13 +907,13 @@ pub trait StorageBackend: private::Sealed {
 
     async fn list_stream_enabled_tables(&self) -> Result<Vec<TableMetadata>, BackendError>;
 
-    /// Every stream a table has had, oldest first: those that were disabled,
-    /// then the one it has enabled, if any. A table that doesn't exist has
-    /// none.
+    /// Every stream a table name has had, newest first, a deleted table's
+    /// included. None for a name that never had one.
     async fn table_streams(&self, table_name: &str) -> Result<Vec<TableStream>, BackendError>;
 
-    /// The tables that have, or have had, a stream, in name order.
-    async fn tables_with_streams(&self) -> Result<Vec<String>, BackendError>;
+    /// Every stream of every table name, by table name and, within one,
+    /// newest first.
+    async fn all_streams(&self) -> Result<Vec<TableStream>, BackendError>;
 
     /// As `get_stream_records_with_event_ids`, stopping at `up_to`, the last
     /// sequence number of a stream that has ended, when one is given.
@@ -935,8 +945,17 @@ pub trait StorageBackend: private::Sealed {
         keys: &[String],
     ) -> Result<bool, BackendError>;
 
-    /// Forget every stream of a table that is being deleted.
-    async fn delete_table_streams(&self, table_name: &str) -> Result<(), BackendError>;
+    /// How many tables `_tables` gives a stream, enabled or disabled, that
+    /// the stream history doesn't record. Only the open of a file below schema
+    /// version 14 asks, before the history exists.
+    #[doc(hidden)]
+    async fn streams_to_record(&self) -> Result<usize, BackendError>;
+
+    /// Create the stream history table afresh and give each table with a
+    /// stream a row for it, returning how many rows that added. Only the step
+    /// to schema version 14 calls this, inside its write transaction.
+    #[doc(hidden)]
+    async fn record_stream_history(&self) -> Result<usize, BackendError>;
 
     // -----------------------------------------------------------------------
     // TTL operations

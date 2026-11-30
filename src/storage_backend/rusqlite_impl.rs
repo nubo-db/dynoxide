@@ -612,6 +612,10 @@ impl StorageBackend for Storage {
         Storage::disable_stream(self, table_name).map_err(|e| self.backend_error(e))
     }
 
+    async fn close_stream(&self, table_name: &str) -> Result<(), BackendError> {
+        Storage::close_stream(self, table_name).map_err(|e| self.backend_error(e))
+    }
+
     async fn insert_stream_record(
         &self,
         table_name: &str,
@@ -698,8 +702,8 @@ impl StorageBackend for Storage {
         Storage::table_streams(self, table_name).map_err(dyno_to_backend)
     }
 
-    async fn tables_with_streams(&self) -> Result<Vec<String>, BackendError> {
-        Storage::tables_with_streams(self).map_err(dyno_to_backend)
+    async fn all_streams(&self) -> Result<Vec<TableStream>, BackendError> {
+        Storage::all_streams(self).map_err(dyno_to_backend)
     }
 
     async fn get_stream_records_between(
@@ -732,8 +736,12 @@ impl StorageBackend for Storage {
         Storage::remove_stream_tags(self, table_name, label, keys).map_err(dyno_to_backend)
     }
 
-    async fn delete_table_streams(&self, table_name: &str) -> Result<(), BackendError> {
-        Storage::delete_table_streams(self, table_name).map_err(dyno_to_backend)
+    async fn streams_to_record(&self) -> Result<usize, BackendError> {
+        Storage::streams_to_record(self).map_err(|e| self.backend_error(e))
+    }
+
+    async fn record_stream_history(&self) -> Result<usize, BackendError> {
+        Storage::record_stream_history(self).map_err(|e| self.backend_error(e))
     }
 
     async fn update_ttl_config(

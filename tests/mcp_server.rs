@@ -9146,8 +9146,8 @@ fn the_stream_tools_follow_a_stream_once_it_is_disabled_and_replaced() {
     );
     assert!(page.get("NextShardIterator").is_none(), "{page}");
 
-    // A stream enabled again is a second one, and the list can be continued
-    // from the first.
+    // A stream enabled again is a second one, listed first, as the newer, and
+    // the list can be continued from it.
     call(
         "update_table",
         json!({
@@ -9157,20 +9157,21 @@ fn the_stream_tools_follow_a_stream_once_it_is_disabled_and_replaced() {
     );
     let listed = call("list_streams", json!({"table_name": "Evt"}));
     assert_eq!(listed["Streams"].as_array().unwrap().len(), 2);
-    assert_eq!(listed["Streams"][0]["StreamArn"], first.as_str());
-    let second = listed["Streams"][1]["StreamArn"]
+    assert_eq!(listed["Streams"][1]["StreamArn"], first.as_str());
+    let second = listed["Streams"][0]["StreamArn"]
         .as_str()
         .unwrap()
         .to_string();
+    assert_ne!(second, first);
     let page = call("list_streams", json!({"table_name": "Evt", "limit": 1}));
     assert_eq!(page["Streams"].as_array().unwrap().len(), 1);
-    assert_eq!(page["LastEvaluatedStreamArn"], first.as_str());
+    assert_eq!(page["LastEvaluatedStreamArn"], second.as_str());
     let rest = call(
         "list_streams",
-        json!({"table_name": "Evt", "exclusive_start_stream_arn": first}),
+        json!({"table_name": "Evt", "exclusive_start_stream_arn": second}),
     );
     assert_eq!(rest["Streams"].as_array().unwrap().len(), 1);
-    assert_eq!(rest["Streams"][0]["StreamArn"], second.as_str());
+    assert_eq!(rest["Streams"][0]["StreamArn"], first.as_str());
     assert_eq!(
         call("describe_stream", json!({"stream_arn": second}))["StreamDescription"]["StreamStatus"],
         "ENABLED"

@@ -450,9 +450,10 @@ on_both_routes!(
 );
 
 /// DynamoDB's read of a closed shard ends with a page that has no
-/// NextShardIterator. Which page that is was not captured: here it is the
-/// first page short of its limit. Nor was an iterator handed out before the
-/// stream was disabled, which ends the same way.
+/// NextShardIterator, and one with few records ended on its first read. Which
+/// page ends a longer one was not captured: here it is the page that reaches
+/// the shard's last record. Nor was an iterator handed out before the stream
+/// was disabled, which ends the same way.
 async fn a_closed_shard_ends_on_the_page_that_reaches_its_end(route: Route) {
     let arn = latest_stream_arn(&route.create("Paged", Some("KEYS_ONLY")).await);
     for pk in ["a", "b", "c"] {
@@ -462,8 +463,8 @@ async fn a_closed_shard_ends_on_the_page_that_reaches_its_end(route: Route) {
     let from_before = route.iterator(&arn, "TRIM_HORIZON", None).await;
     route.set_stream("Paged", None).await;
 
-    // Two to a page: the page of two has an iterator, and the page of one,
-    // short of its limit, has reached the end and has none.
+    // Two to a page: the page of two stops short of the end and has an
+    // iterator, and the page of one reaches it and has none.
     let first = route
         .page(&route.iterator(&arn, "TRIM_HORIZON", None).await, Some(2))
         .await;
@@ -477,19 +478,13 @@ async fn a_closed_shard_ends_on_the_page_that_reaches_its_end(route: Route) {
     assert_eq!(keys(second["Records"].as_array().unwrap()), ["c"]);
     assert!(second.get("NextShardIterator").is_none(), "{second}");
 
-    // Three to a page: a full page can't tell that it reached the end, so it
-    // has an iterator, and the empty page after it has none.
+    // Three to a page: a full page that reaches the last record ends the
+    // read too.
     let full = route
         .page(&route.iterator(&arn, "TRIM_HORIZON", None).await, Some(3))
         .await;
     assert_eq!(keys(full["Records"].as_array().unwrap()), ["a", "b", "c"]);
-    let empty = route
-        .page(
-            text(&full["NextShardIterator"], "NextShardIterator"),
-            Some(3),
-        )
-        .await;
-    assert_eq!(empty, json!({"Records": []}));
+    assert!(full.get("NextShardIterator").is_none(), "{full}");
 
     let page = route.page(&from_before, None).await;
     assert_eq!(keys(page["Records"].as_array().unwrap()), ["a", "b", "c"]);
@@ -535,10 +530,10 @@ async fn enabling_a_stream_again_makes_a_new_one_beside_the_old(route: Route) {
     assert_eq!(closed["StreamStatus"], "DISABLED");
     assert_eq!(closed["StreamViewType"], "NEW_AND_OLD_IMAGES");
 
-    // Both are listed.
+    // Both are listed, the newer first (eu-west-2, 26 November 2026).
     assert_eq!(
         route.stream_arns("Twice").await,
-        [first.clone(), second.clone()]
+        [second.clone(), first.clone()]
     );
 
     // What follows was not captured. It follows from the two streams being
@@ -611,8 +606,8 @@ async fn every_stream_a_table_has_had_is_listed_with_the_other_tables(route: Rou
     route.set_stream("Baker", None).await;
     let b3 = latest_stream_arn(&route.set_stream("Baker", Some("OLD_IMAGE")).await);
 
-    // Not captured beyond one table's two streams: tables in name order,
-    // and a table's streams oldest first.
+    // A table's streams are listed newest first (eu-west-2, 26 November
+    // 2026). The order across tables was not captured: by table name.
     let arns = |listed: &Value| -> Vec<String> {
         listed["Streams"]
             .as_array()
@@ -622,20 +617,28 @@ async fn every_stream_a_table_has_had_is_listed_with_the_other_tables(route: Rou
             .collect()
     };
     let all = route.ok("ListStreams", json!({})).await;
-    assert_eq!(arns(&all), [a.clone(), b1.clone(), b2.clone(), b3.clone()]);
+    assert_eq!(arns(&all), [a.clone(), b3.clone(), b2.clone(), b1.clone()]);
     assert!(all.get("LastEvaluatedStreamArn").is_none(), "{all}");
 
     // A page ends at the stream its token names, and the next starts after
     // it, within one table's streams as between tables.
     let page = route.ok("ListStreams", json!({"Limit": 2})).await;
-    assert_eq!(arns(&page), [a.clone(), b1.clone()]);
-    assert_eq!(page["LastEvaluatedStreamArn"], b1.as_str());
+    assert_eq!(arns(&page), [a.clone(), b3.clone()]);
+    assert_eq!(page["LastEvaluatedStreamArn"], b3.as_str());
     let rest = route
-        .ok("ListStreams", json!({"ExclusiveStartStreamArn": b1}))
+        .ok("ListStreams", json!({"ExclusiveStartStreamArn": b3}))
         .await;
-    assert_eq!(arns(&rest), [b2.clone(), b3.clone()]);
+    assert_eq!(arns(&rest), [b2.clone(), b1.clone()]);
+    let last = route
+        .ok(
+            "ListStreams",
+            json!({"TableName": "Baker", "ExclusiveStartStreamArn": b2, "Limit": 1}),
+        )
+        .await;
+    assert_eq!(arns(&last), [b1.clone()]);
+    assert!(last.get("LastEvaluatedStreamArn").is_none(), "{last}");
 
-    assert_eq!(route.stream_arns("Baker").await, [b1, b2, b3]);
+    assert_eq!(route.stream_arns("Baker").await, [b3, b2, b1]);
     assert_eq!(route.stream_arns("Charlie").await, Vec::<String>::new());
     assert_eq!(route.stream_arns("Absent").await, Vec::<String>::new());
 }
@@ -691,12 +694,15 @@ on_both_routes!(
 // Deleting the table
 // ------------------------------------------------------------------
 
-async fn a_deleted_table_takes_its_streams_with_it(route: Route) {
+async fn a_deleted_tables_streams_outlive_it(route: Route) {
     let first = latest_stream_arn(&route.create("Gone", Some("NEW_IMAGE")).await);
     route.put("Gone", "old", "1").await;
     route.set_stream("Gone", None).await;
-    let second = latest_stream_arn(&route.set_stream("Gone", Some("NEW_IMAGE")).await);
+    let second = latest_stream_arn(&route.set_stream("Gone", Some("KEYS_ONLY")).await);
     route.put("Gone", "older", "2").await;
+    let before = route.describe_stream(&second).await;
+    // An iterator handed out before the delete, at the stream's start.
+    let from_before = route.iterator(&second, "TRIM_HORIZON", None).await;
 
     route.ok("DeleteTable", json!({"TableName": "Gone"})).await;
     assert_eq!(
@@ -708,40 +714,97 @@ async fn a_deleted_table_takes_its_streams_with_it(route: Route) {
             "Requested resource not found: Table: Gone not found".to_string()
         )
     );
-    assert_eq!(route.stream_arns("Gone").await, Vec::<String>::new());
-    for arn in [&first, &second] {
-        assert_eq!(
-            route
-                .refused("DescribeStream", json!({"StreamArn": arn}))
-                .await,
-            (
-                "ResourceNotFoundException".to_string(),
-                format!("Requested resource not found: Stream: {arn} not found")
-            )
-        );
-    }
 
-    // Not captured: a table created again under the name has the one stream
-    // it was created with, and that stream holds none of the records the
-    // deleted table's streams did.
+    // Both streams are still listed, newest first, and the one that was
+    // enabled is now DISABLED, its shard closed at its last record, with its
+    // view type and key schema (eu-west-2, 26 November 2026).
+    assert_eq!(
+        route.stream_arns("Gone").await,
+        [second.clone(), first.clone()]
+    );
+    let closed = route.describe_stream(&second).await;
+    assert_eq!(closed["StreamStatus"], "DISABLED");
+    assert_eq!(closed["StreamViewType"], "KEYS_ONLY");
+    assert_eq!(closed["TableName"], "Gone");
+    assert_eq!(closed["KeySchema"], before["KeySchema"]);
+    assert_eq!(shard(&closed)["ShardId"], shard(&before)["ShardId"]);
+    let (records, ended) = route.read(&second).await;
+    assert_eq!(keys(&records), ["older"]);
+    assert!(ended);
+    assert_eq!(
+        shard(&closed)["SequenceNumberRange"],
+        json!({
+            "StartingSequenceNumber":
+                shard(&before)["SequenceNumberRange"]["StartingSequenceNumber"],
+            "EndingSequenceNumber": sequence_numbers(&records)[0],
+        })
+    );
+    assert_eq!(
+        route.describe_stream(&first).await["StreamStatus"],
+        "DISABLED"
+    );
+    let (records, ended) = route.read(&first).await;
+    assert_eq!(keys(&records), ["old"]);
+    assert!(ended);
+
+    // A table created again under the name has a third stream, listed first,
+    // which starts after the deleted table's last record and holds none of
+    // the records its streams did.
     let again = latest_stream_arn(&route.create("Gone", Some("NEW_IMAGE")).await);
     assert_ne!(again, first);
     assert_ne!(again, second);
     assert_eq!(
         route.stream_arns("Gone").await,
-        std::slice::from_ref(&again)
+        [again.clone(), second.clone(), first.clone()]
+    );
+    let fresh = route.describe_stream(&again).await;
+    assert_eq!(fresh["StreamStatus"], "ENABLED");
+    assert!(
+        sequence_number(
+            &shard(&fresh)["SequenceNumberRange"]["StartingSequenceNumber"],
+            "the new start"
+        ) >= sequence_number(
+            &shard(&closed)["SequenceNumberRange"]["EndingSequenceNumber"],
+            "the old end"
+        )
     );
     let (records, _) = route.read(&again).await;
     assert!(records.is_empty(), "{records:?}");
     route.put("Gone", "new", "3").await;
     let (records, _) = route.read(&again).await;
     assert_eq!(keys(&records), ["new"]);
+
+    // The deleted table's streams still hold only their own records, and
+    // the iterator handed out before the delete reads to its stream's end
+    // and no further.
+    assert_eq!(keys(&route.read(&second).await.0), ["older"]);
+    assert_eq!(keys(&route.read(&first).await.0), ["old"]);
+    let page = route.page(&from_before, None).await;
+    assert_eq!(keys(page["Records"].as_array().unwrap()), ["older"]);
+    assert!(page.get("NextShardIterator").is_none(), "{page}");
+
+    // Only the stream the table has now takes a tag of its own; a deleted
+    // table's stream keeps none it never had.
+    route
+        .ok(
+            "TagResource",
+            json!({"ResourceArn": again, "Tags": [{"Key": "k", "Value": "v"}]}),
+        )
+        .await;
+    for arn in [&first, &second] {
+        assert_eq!(
+            route
+                .ok("ListTagsOfResource", json!({"ResourceArn": arn}))
+                .await["Tags"],
+            json!([])
+        );
+    }
 }
 
 on_both_routes!(
-    a_deleted_table_takes_its_streams_with_it_typed,
-    a_deleted_table_takes_its_streams_with_it_over_http,
-    a_deleted_table_takes_its_streams_with_it
+    a_deleted_tables_streams_outlive_it_typed,
+    a_deleted_tables_streams_outlive_it_over_http,
+    a_deleted_tables_streams_outlive_it
 );
 
 // ------------------------------------------------------------------

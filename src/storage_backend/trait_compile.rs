@@ -505,6 +505,10 @@ impl StorageBackend for TestBackend {
         unimplemented!()
     }
 
+    async fn close_stream(&self, _table_name: &str) -> Result<(), BackendError> {
+        unimplemented!()
+    }
+
     async fn insert_stream_record(
         &self,
         _table_name: &str,
@@ -566,7 +570,7 @@ impl StorageBackend for TestBackend {
         unimplemented!()
     }
 
-    async fn tables_with_streams(&self) -> Result<Vec<String>, BackendError> {
+    async fn all_streams(&self) -> Result<Vec<TableStream>, BackendError> {
         unimplemented!()
     }
 
@@ -599,7 +603,11 @@ impl StorageBackend for TestBackend {
         unimplemented!()
     }
 
-    async fn delete_table_streams(&self, _table_name: &str) -> Result<(), BackendError> {
+    async fn streams_to_record(&self) -> Result<usize, BackendError> {
+        unimplemented!()
+    }
+
+    async fn record_stream_history(&self) -> Result<usize, BackendError> {
         unimplemented!()
     }
 

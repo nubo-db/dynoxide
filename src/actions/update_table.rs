@@ -463,7 +463,7 @@ pub async fn execute<S: StorageBackend>(
             .table_streams(&request.table_name)
             .await?
             .iter()
-            .any(|stream| stream.enabled),
+            .any(|stream| stream.is_enabled()),
         None => meta.stream_enabled,
     };
 
@@ -1116,8 +1116,11 @@ pub async fn execute<S: StorageBackend>(
             // and another process may have enabled or disabled a stream
             // since, so they are made again here, where nothing can change
             // before the write.
-            let existing = storage.table_streams(&request.table_name).await?;
-            let enabled = existing.iter().any(|stream| stream.enabled);
+            let enabled = storage
+                .table_streams(&request.table_name)
+                .await?
+                .iter()
+                .any(|stream| stream.is_enabled());
             if spec.stream_enabled {
                 if enabled {
                     return Err(stream_already_enabled(&request.table_name));
@@ -1128,13 +1131,10 @@ pub async fn execute<S: StorageBackend>(
                     .unwrap_or("NEW_AND_OLD_IMAGES");
                 // Enabling a stream again makes a new one, with an ARN of
                 // its own, beside the one that was disabled (eu-west-2,
-                // 29 November 2026). The label comes from the clock, so one
-                // enabled in the instant the last was created takes the next
-                // label rather than that stream's.
-                let mut label = streams::generate_stream_label(storage.clock());
-                while existing.iter().any(|stream| stream.label == label) {
-                    label = streams::next_stream_label(&label);
-                }
+                // 29 November 2026). The label comes from the clock, and one
+                // enabled in the instant an earlier stream of the table name
+                // was takes the next label free (see `enable_stream`).
+                let label = streams::generate_stream_label(storage.clock());
                 storage
                     .enable_stream(&request.table_name, view_type, &label)
                     .await?;

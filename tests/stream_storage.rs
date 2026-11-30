@@ -1,11 +1,12 @@
-//! How a table's streams are kept in the database file: what a file from a
-//! release that kept only the latest stream reads as, what is left when a
-//! change to a stream fails part way, and what a second process or an
-//! earlier release working on the same file can change underneath.
+//! How a table's streams are kept in the database file: the record of every
+//! stream a table has had, what a file from a release before that record
+//! existed opens as, what is left when a change to a stream fails part way,
+//! and what a second process on the same file can change underneath.
 //!
-//! A stream's row lives in a table of its own, `_dynoxide::streams`, which
-//! an open creates where it is missing. `_tables` still says which stream is
-//! enabled, so nothing here needed a migration step.
+//! Each stream has a row in `_dynoxide::streams`, which the open that brings a
+//! file to schema version 14 creates and fills from `_tables`. A stream's
+//! records are the rows of `_stream_records` for its table name with a
+//! sequence number after its start and, once it has ended, up to its end.
 
 use dynoxide::storage::Storage;
 use dynoxide::storage_backend::ManualClock;
@@ -30,9 +31,20 @@ fn create(db: &Database, table: &str, view_type: Option<&str>) {
         .unwrap();
 }
 
+fn delete_table(db: &Database, table: &str) {
+    db.delete_table(serde_json::from_value(json!({"TableName": table})).unwrap())
+        .unwrap();
+}
+
 fn put(db: &Database, table: &str, pk: &str) {
     let request = json!({"TableName": table, "Item": {"pk": {"S": pk}}});
     db.put_item(serde_json::from_value(request).unwrap())
+        .unwrap();
+}
+
+fn delete_item(db: &Database, table: &str, pk: &str) {
+    let request = json!({"TableName": table, "Key": {"pk": {"S": pk}}});
+    db.delete_item(serde_json::from_value(request).unwrap())
         .unwrap();
 }
 
@@ -46,7 +58,14 @@ fn set_stream(db: &Database, table: &str, view_type: Option<&str>) -> Result<Val
         .map(|answer| serde_json::to_value(answer).unwrap()["TableDescription"].clone())
 }
 
-/// What ListStreams returns for one table: each stream's ARN.
+fn enable(db: &Database, table: &str, view_type: &str) -> String {
+    set_stream(db, table, Some(view_type)).unwrap()["LatestStreamArn"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+/// What ListStreams returns for one table: each stream's ARN, newest first.
 fn stream_arns(db: &Database, table: &str) -> Vec<String> {
     let request = json!({"TableName": table});
     db.list_streams(serde_json::from_value(request).unwrap())
@@ -65,8 +84,7 @@ fn describe(db: &Database, arn: &str) -> Value {
     serde_json::to_value(answer).unwrap()["StreamDescription"].clone()
 }
 
-/// A stream's status, view type and its shard's range, the three things a
-/// stream's row decides.
+/// A stream's status, view type and its shard's range.
 fn state(db: &Database, arn: &str) -> (String, String, Value) {
     let description = describe(db, arn);
     (
@@ -76,9 +94,10 @@ fn state(db: &Database, arn: &str) -> (String, String, Value) {
     )
 }
 
-/// The keys of every record a stream returns from TRIM_HORIZON through
-/// `shard_id`, or through its described shard, and whether the read ended.
-fn read_through(db: &Database, arn: &str, shard_id: Option<&str>) -> (Vec<String>, bool) {
+/// Every record a stream returns from TRIM_HORIZON through `shard_id`, or
+/// through its described shard, as (key, sequence number), and whether the
+/// read ended.
+fn read_records(db: &Database, arn: &str, shard_id: Option<&str>) -> (Vec<(String, String)>, bool) {
     let described = describe(db, arn)["Shards"][0]["ShardId"].clone();
     let shard_id = shard_id.map_or(described, |id| json!(id));
     let request =
@@ -88,7 +107,7 @@ fn read_through(db: &Database, arn: &str, shard_id: Option<&str>) -> (Vec<String
         .unwrap()
         .shard_iterator
         .unwrap();
-    let mut keys = Vec::new();
+    let mut records = Vec::new();
     loop {
         let request = json!({"ShardIterator": iterator});
         let page = db
@@ -97,18 +116,30 @@ fn read_through(db: &Database, arn: &str, shard_id: Option<&str>) -> (Vec<String
         let empty = page.records.is_empty();
         for record in page.records {
             let key = serde_json::to_value(&record.dynamodb.keys).unwrap();
-            keys.push(key["pk"]["S"].as_str().unwrap().to_string());
+            records.push((
+                key["pk"]["S"].as_str().unwrap().to_string(),
+                record.dynamodb.sequence_number,
+            ));
         }
         match page.next_shard_iterator {
-            None => return (keys, true),
-            Some(_) if empty => return (keys, false),
+            None => return (records, true),
+            Some(_) if empty => return (records, false),
             Some(next) => iterator = next,
         }
     }
 }
 
+fn read_through(db: &Database, arn: &str, shard_id: Option<&str>) -> (Vec<String>, bool) {
+    let (records, ended) = read_records(db, arn, shard_id);
+    (records.into_iter().map(|(key, _)| key).collect(), ended)
+}
+
 fn read(db: &Database, arn: &str) -> (Vec<String>, bool) {
     read_through(db, arn, None)
+}
+
+fn keys(keys: &[&str]) -> Vec<String> {
+    keys.iter().map(|key| key.to_string()).collect()
 }
 
 fn tags(db: &Database, arn: &str) -> Value {
@@ -139,11 +170,22 @@ fn count(path: &str, query: &str) -> i64 {
         .unwrap()
 }
 
-fn table_exists(path: &str) -> bool {
+fn history_exists(path: &str) -> bool {
     count(
         path,
         "SELECT count(*) FROM sqlite_master WHERE name = '_dynoxide::streams'",
     ) == 1
+}
+
+fn recorded(path: &str) -> String {
+    rusqlite::Connection::open(path)
+        .unwrap()
+        .query_row(
+            "SELECT value FROM _config WHERE key = 'schema_version'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap()
 }
 
 /// `(stream_enabled, stream_label)` as `_tables` holds them.
@@ -158,28 +200,131 @@ fn table_row(path: &str, table: &str) -> (i64, Option<String>) {
         .unwrap()
 }
 
-/// Each stored stream row of a table: `(label, end, tags)`, oldest first.
-fn stream_rows(path: &str, table: &str) -> Vec<(String, Option<i64>, Option<String>)> {
+/// One stream's row: label, view type, start, end and tags.
+type HistoryRow = (String, String, i64, Option<i64>, Option<String>);
+
+/// Each stream row of a table name, oldest first.
+fn history_rows(path: &str, table: &str) -> Vec<HistoryRow> {
     let conn = rusqlite::Connection::open(path).unwrap();
     let mut statement = conn
         .prepare(&format!(
-            "SELECT label, ending_sequence_number, tags FROM {STREAMS_TABLE} \
-             WHERE table_name = ?1 ORDER BY starting_sequence_number, id"
+            "SELECT label, view_type, starts_after, ends_at, tags FROM {STREAMS_TABLE} \
+             WHERE table_name = ?1 ORDER BY id"
         ))
         .unwrap();
     statement
-        .query_map([table], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+        .query_map([table], |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+            ))
+        })
         .unwrap()
         .collect::<Result<_, _>>()
         .unwrap()
+}
+
+/// Every stored stream record, every column, in the order stored.
+fn record_rows(path: &str) -> Vec<Vec<rusqlite::types::Value>> {
+    let conn = rusqlite::Connection::open(path).unwrap();
+    let mut statement = conn
+        .prepare("SELECT * FROM _stream_records ORDER BY id")
+        .unwrap();
+    let width = statement.column_count();
+    statement
+        .query_map([], |row| (0..width).map(|i| row.get(i)).collect())
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+
+/// Make the file at `path` look as a release before Dynoxide 1.9.0 left it,
+/// once `changes` have been made to it: no record of a table's streams but
+/// what `_tables` holds, at schema version 13.
+fn as_a_file_from_before_stream_history(path: &str, changes: &str) {
+    sql(
+        path,
+        &format!(
+            "{changes}
+             DROP TABLE IF EXISTS {STREAMS_TABLE};
+             UPDATE _config SET value = '13' WHERE key = 'schema_version';"
+        ),
+    );
+    assert!(!history_exists(path));
 }
 
 fn temp_path(dir: &tempfile::TempDir) -> String {
     dir.path().join("streams.db").to_str().unwrap().to_string()
 }
 
+/// Make the statement that matches `event` fail, as a full disk or a lost
+/// lock would at that step.
+fn fail_on(path: &str, name: &str, event: &str) {
+    sql(
+        path,
+        &format!(
+            "CREATE TRIGGER {name} BEFORE {event} BEGIN SELECT RAISE(ABORT, 'stopped here'); END"
+        ),
+    );
+}
+
+fn assert_stopped<T: std::fmt::Debug>(result: Result<T, DynoxideError>) {
+    let error = result.unwrap_err();
+    assert!(error.to_string().contains("stopped here"), "{error}");
+}
+
+/// Every record a table name holds belongs to exactly one of its streams: in
+/// the file, where each record's sequence number falls in one stream's range,
+/// and through the API, where reading every stream the name has had through
+/// its described shard returns each record stored under that shard once.
+fn assert_every_record_in_one_stream(db: &Database, path: &str, table: &str, step: &str) {
+    let stored_shard = count(
+        path,
+        &format!(
+            "SELECT count(*) FROM _stream_records WHERE table_name = '{table}' \
+             AND shard_id = 'shardId-00000001-{table}'"
+        ),
+    );
+    let owners: Vec<(String, i64)> = {
+        let conn = rusqlite::Connection::open(path).unwrap();
+        let mut statement = conn
+            .prepare(&format!(
+                "SELECT r.sequence_number, \
+                 (SELECT count(*) FROM {STREAMS_TABLE} s WHERE s.table_name = r.table_name \
+                  AND CAST(r.sequence_number AS INTEGER) > s.starts_after \
+                  AND (s.ends_at IS NULL OR CAST(r.sequence_number AS INTEGER) <= s.ends_at)) \
+                 FROM _stream_records r WHERE r.table_name = ?1"
+            ))
+            .unwrap();
+        statement
+            .query_map([table], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    };
+    for (number, streams) in &owners {
+        assert_eq!(
+            *streams, 1,
+            "after {step}: record {number} is in {streams} streams"
+        );
+    }
+    let mut read: Vec<String> = stream_arns(db, table)
+        .iter()
+        .flat_map(|arn| read_records(db, arn, None).0)
+        .map(|(_, number)| number)
+        .collect();
+    read.sort();
+    let unique = read.len();
+    read.dedup();
+    assert_eq!(read.len(), unique, "after {step}: a record was read twice");
+    assert_eq!(read.len() as i64, stored_shard, "after {step}: {read:?}");
+}
+
 // ------------------------------------------------------------------
-// Sequence numbers under a clock that stands still
+// Sequence numbers and labels under a clock that stands still
 // ------------------------------------------------------------------
 
 #[test]
@@ -192,10 +337,10 @@ fn a_shards_range_and_its_records_never_share_a_number_when_the_clock_stands_sti
     let first = stream_arns(&db, "Evt").remove(0);
     assert!(first.ends_with("/stream/1700000000.000000000"), "{first}");
 
-    // The shard starts one below the first number a record can take.
+    // A table's first stream starts after every number it could be given.
     assert_eq!(
         state(&db, &first).2,
-        json!({"StartingSequenceNumber": "100001699999999999999"})
+        json!({"StartingSequenceNumber": "100000000000000000000"})
     );
     put(&db, "Evt", "a");
     assert_eq!(read(&db, &first).0, ["a"]);
@@ -205,34 +350,28 @@ fn a_shards_range_and_its_records_never_share_a_number_when_the_clock_stands_sti
     assert_eq!(
         state(&db, &first).2,
         json!({
-            "StartingSequenceNumber": "100001699999999999999",
+            "StartingSequenceNumber": "100000000000000000000",
             "EndingSequenceNumber": "100001700000000000000"
         })
     );
 
     // A stream enabled in the same instant takes the next label, so the two
     // have an ARN each, and starts where the first ended.
-    let second = set_stream(&db, "Evt", Some("KEYS_ONLY")).unwrap()["LatestStreamArn"]
-        .as_str()
-        .unwrap()
-        .to_string();
+    let second = enable(&db, "Evt", "KEYS_ONLY");
     assert!(second.ends_with("/stream/1700000000.000000001"), "{second}");
-    assert_eq!(stream_arns(&db, "Evt"), [first.clone(), second.clone()]);
+    assert_eq!(stream_arns(&db, "Evt"), [second.clone(), first.clone()]);
     assert_eq!(
         state(&db, &second).2,
         json!({"StartingSequenceNumber": "100001700000000000000"})
     );
     put(&db, "Evt", "b");
-    assert_eq!(read(&db, &second), (vec!["b".to_string()], false));
-    assert_eq!(read(&db, &first), (vec!["a".to_string()], true));
+    assert_eq!(read(&db, &second), (keys(&["b"]), false));
+    assert_eq!(read(&db, &first), (keys(&["a"]), true));
 
     // A stream disabled before it took a record is closed and empty: it
     // ends where it started.
     set_stream(&db, "Evt", None).unwrap();
-    let third = set_stream(&db, "Evt", Some("KEYS_ONLY")).unwrap()["LatestStreamArn"]
-        .as_str()
-        .unwrap()
-        .to_string();
+    let third = enable(&db, "Evt", "KEYS_ONLY");
     assert!(third.ends_with("/stream/1700000000.000000002"), "{third}");
     set_stream(&db, "Evt", None).unwrap();
     assert_eq!(
@@ -243,14 +382,32 @@ fn a_shards_range_and_its_records_never_share_a_number_when_the_clock_stands_sti
         })
     );
     assert_eq!(read(&db, &third), (Vec::<String>::new(), true));
-    assert_eq!(read(&db, &second), (vec!["b".to_string()], true));
+    assert_eq!(read(&db, &second), (keys(&["b"]), true));
+}
+
+#[test]
+fn a_table_created_again_in_the_same_instant_gets_a_label_of_its_own() {
+    let clock = ManualClock::new(1_700_000_000);
+    let db = Database::memory_with_clock(clock.arc()).unwrap();
+    create(&db, "Evt", Some("KEYS_ONLY"));
+    put(&db, "Evt", "a");
+    let first = stream_arns(&db, "Evt").remove(0);
+    delete_table(&db, "Evt");
+    create(&db, "Evt", Some("NEW_IMAGE"));
+    let again = stream_arns(&db, "Evt").remove(0);
+
+    assert!(first.ends_with("/stream/1700000000.000000000"), "{first}");
+    assert!(again.ends_with("/stream/1700000000.000000001"), "{again}");
+    assert_eq!(stream_arns(&db, "Evt"), [again.clone(), first.clone()]);
+    assert_eq!(state(&db, &first).0, "DISABLED");
+    assert_eq!(state(&db, &again).0, "ENABLED");
+    put(&db, "Evt", "b");
+    assert_eq!(read(&db, &again), (keys(&["b"]), false));
+    assert_eq!(read(&db, &first), (keys(&["a"]), true));
 }
 
 #[test]
 fn a_record_written_after_the_clock_goes_back_still_falls_in_its_stream() {
-    // A stream starts at the clock's floor when it is enabled. A record
-    // numbered from an earlier clock alone would fall before that start,
-    // and the stream would never return it.
     let clock = ManualClock::new(1_700_000_000);
     let db = Database::memory_with_clock(clock.arc()).unwrap();
     create(&db, "Evt", Some("KEYS_ONLY"));
@@ -259,231 +416,365 @@ fn a_record_written_after_the_clock_goes_back_still_falls_in_its_stream() {
 
     put(&db, "Evt", "a");
     put(&db, "Evt", "b");
-    assert_eq!(
-        read(&db, &arn),
-        (vec!["a".to_string(), "b".to_string()], false)
-    );
+    assert_eq!(read(&db, &arn), (keys(&["a", "b"]), false));
 
-    // The same holds for the stream enabled next, which starts after the
-    // one before it ended whatever the clock says.
+    // The stream enabled next starts after the one before it ended whatever
+    // the clock says, and its records are numbered after that.
     set_stream(&db, "Evt", None).unwrap();
     let first_end = state(&db, &arn).2["EndingSequenceNumber"].clone();
-    let second = set_stream(&db, "Evt", Some("KEYS_ONLY")).unwrap()["LatestStreamArn"]
-        .as_str()
-        .unwrap()
-        .to_string();
+    clock.set(1_500_000_000);
+    let second = enable(&db, "Evt", "KEYS_ONLY");
     assert_eq!(
         state(&db, &second).2,
         json!({"StartingSequenceNumber": first_end})
     );
     put(&db, "Evt", "c");
-    assert_eq!(read(&db, &second), (vec!["c".to_string()], false));
-    assert_eq!(
-        read(&db, &arn),
-        (vec!["a".to_string(), "b".to_string()], true)
-    );
+    assert_eq!(read(&db, &second), (keys(&["c"]), false));
+    assert_eq!(read(&db, &arn), (keys(&["a", "b"]), true));
 }
 
 // ------------------------------------------------------------------
-// A file from a release that kept only a table's latest stream
+// The stream history in the file
 // ------------------------------------------------------------------
 
-/// Write the file such a release leaves: no `_dynoxide::streams`, a table
-/// with an enabled stream, two records and a tag, a table whose stream was
-/// disabled with its label still in `_tables`, a table with no stream, and a
-/// record under the shard ID an import before 1.5.0 used. Returns the ARNs of
-/// the first two tables' streams.
-fn write_previous_layout(path: &str) -> (String, String) {
+#[test]
+fn a_new_file_has_the_stream_history_and_is_at_schema_version_14() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = temp_path(&dir);
+    drop(Database::new(&path).unwrap());
+    assert!(history_exists(&path));
+    assert_eq!(recorded(&path), "14");
+    assert_eq!(dynoxide::storage_backend::sql_builders::SCHEMA_VERSION, 14);
+}
+
+#[test]
+fn a_table_has_a_row_for_each_stream_it_has_had_and_never_two_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = temp_path(&dir);
+    let db = Database::new(&path).unwrap();
+
+    // A table created without a stream has none; enabling one adds a row.
+    create(&db, "Evt", None);
+    assert_eq!(history_rows(&path, "Evt"), Vec::new());
+    enable(&db, "Evt", "NEW_IMAGE");
+    put(&db, "Evt", "a");
+    let rows = history_rows(&path, "Evt");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        (rows[0].1.as_str(), rows[0].2, rows[0].3),
+        ("NEW_IMAGE", 0, None)
+    );
+
+    // Disabling ends the row at the last record; enabling again adds a row
+    // that starts there, and a record written now belongs to it only.
+    set_stream(&db, "Evt", None).unwrap();
+    let rows = history_rows(&path, "Evt");
+    let end = rows[0].3.unwrap();
+    assert!(end > 0);
+    enable(&db, "Evt", "KEYS_ONLY");
+    put(&db, "Evt", "b");
+    let rows = history_rows(&path, "Evt");
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].3, Some(end));
+    assert_eq!(
+        (rows[1].1.as_str(), rows[1].2, rows[1].3),
+        ("KEYS_ONLY", end, None)
+    );
+    assert_every_record_in_one_stream(&db, &path, "Evt", "enable again");
+
+    // The file itself refuses a second open stream for a table.
+    let refused = rusqlite::Connection::open(&path).unwrap().execute(
+        &format!(
+            "INSERT INTO {STREAMS_TABLE} (table_name, label, view_type, key_schema, \
+             starts_after, created_at) VALUES ('Evt', 'another', 'KEYS_ONLY', '[]', 0, 0)"
+        ),
+        [],
+    );
+    assert!(refused.is_err(), "{refused:?}");
+    // And a label a table name has already had.
+    let refused = rusqlite::Connection::open(&path).unwrap().execute(
+        &format!(
+            "INSERT INTO {STREAMS_TABLE} (table_name, label, view_type, key_schema, \
+             starts_after, ends_at, created_at) VALUES ('Evt', ?1, 'KEYS_ONLY', '[]', 0, 0, 0)"
+        ),
+        [&rows[0].0],
+    );
+    assert!(refused.is_err(), "{refused:?}");
+    assert_eq!(history_rows(&path, "Evt"), rows);
+}
+
+#[test]
+fn deleting_a_table_ends_its_stream_and_keeps_every_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = temp_path(&dir);
+    let db = Database::new(&path).unwrap();
+    create(&db, "Evt", Some("NEW_IMAGE"));
+    create(&db, "Other", Some("NEW_IMAGE"));
+    put(&db, "Evt", "a");
+    set_stream(&db, "Evt", None).unwrap();
+    enable(&db, "Evt", "KEYS_ONLY");
+    put(&db, "Evt", "b");
+    let last = count(
+        &path,
+        "SELECT MAX(CAST(sequence_number AS INTEGER)) FROM _stream_records \
+         WHERE table_name = 'Evt'",
+    );
+
+    delete_table(&db, "Evt");
+    let rows = history_rows(&path, "Evt");
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[1].3, Some(last));
+    assert_eq!(history_rows(&path, "Other")[0].3, None);
+    assert_every_record_in_one_stream(&db, &path, "Evt", "the delete");
+
+    // Created again, the table starts a new stream after the deleted
+    // table's last record.
+    create(&db, "Evt", Some("NEW_IMAGE"));
+    let rows = history_rows(&path, "Evt");
+    assert_eq!(rows.len(), 3);
+    assert_eq!((rows[2].2, rows[2].3), (last, None));
+
+    // A table whose stream was already disabled leaves the history as it was
+    // when it is deleted.
+    set_stream(&db, "Evt", None).unwrap();
+    let before = history_rows(&path, "Evt");
+    delete_table(&db, "Evt");
+    assert_eq!(history_rows(&path, "Evt"), before);
+}
+
+/// A long run of every change a stream can go through, with the records
+/// counted after each: every record belongs to exactly one stream, and
+/// reading every stream returns each record once.
+#[test]
+fn every_record_belongs_to_one_stream_after_every_change() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = temp_path(&dir);
+    let db = Database::new(&path).unwrap();
+    let check = |step: &str| assert_every_record_in_one_stream(&db, &path, "Evt", step);
+
+    create(&db, "Evt", Some("NEW_AND_OLD_IMAGES"));
+    check("create");
+    put(&db, "Evt", "a");
+    put(&db, "Evt", "b");
+    check("two writes");
+    set_stream(&db, "Evt", None).unwrap();
+    check("disable");
+    put(&db, "Evt", "unstreamed");
+    check("a write with no stream");
+    enable(&db, "Evt", "NEW_IMAGE");
+    check("enable");
+    put(&db, "Evt", "a");
+    delete_item(&db, "Evt", "b");
+    check("a write and a delete");
+    set_stream(&db, "Evt", None).unwrap();
+    enable(&db, "Evt", "KEYS_ONLY");
+    check("disable and enable with no writes");
+    set_stream(&db, "Evt", None).unwrap();
+    check("disable an empty stream");
+    enable(&db, "Evt", "OLD_IMAGE");
+    put(&db, "Evt", "c");
+    check("enable and write");
+    delete_table(&db, "Evt");
+    check("delete the table");
+    create(&db, "Evt", Some("NEW_IMAGE"));
+    check("create it again");
+    put(&db, "Evt", "d");
+    set_stream(&db, "Evt", None).unwrap();
+    enable(&db, "Evt", "KEYS_ONLY");
+    put(&db, "Evt", "e");
+    check("write, disable, enable, write");
+    delete_table(&db, "Evt");
+    create(&db, "Evt", None);
+    check("delete and create without a stream");
+    enable(&db, "Evt", "NEW_IMAGE");
+    put(&db, "Evt", "f");
+    check("enable on the new table and write");
+    drop(db);
+
+    let db = Database::new(&path).unwrap();
+    assert_every_record_in_one_stream(&db, &path, "Evt", "reopening");
+    assert_eq!(stream_arns(&db, "Evt").len(), 7);
+    let total = count(
+        &path,
+        "SELECT count(*) FROM _stream_records WHERE table_name = 'Evt'",
+    );
+    assert_eq!(total, 8);
+}
+
+// ------------------------------------------------------------------
+// A file from a release before the stream history
+// ------------------------------------------------------------------
+
+/// Write the file such a release leaves: no stream history, a table with an
+/// enabled stream, three records and a tag, a table whose stream was
+/// disabled with its label still in `_tables`, a table with no stream, a user
+/// table called `_streams`, and a record under the shard ID an import before
+/// 1.5.0 used. Returns the ARNs of the first two tables' streams.
+fn write_file_from_before_stream_history(path: &str) -> (String, String) {
     let db = Database::new(path).unwrap();
     create(&db, "Live", Some("NEW_IMAGE"));
     put(&db, "Live", "k0");
     put(&db, "Live", "k1");
+    put(&db, "Live", "k2");
     create(&db, "Off", Some("KEYS_ONLY"));
     put(&db, "Off", "x0");
     let live = stream_arns(&db, "Live").remove(0);
     let off = stream_arns(&db, "Off").remove(0);
     create(&db, "Plain", None);
+    create(&db, "_streams", None);
+    put(&db, "_streams", "mine");
     drop(db);
-    sql(
+    as_a_file_from_before_stream_history(
         path,
-        &format!(
-            "UPDATE _tables SET stream_enabled = 0 WHERE table_name = 'Off';
-             INSERT INTO _stream_records (table_name, event_name, keys_json, sequence_number,
-                 shard_id, created_at, event_id)
-             VALUES ('Live', 'INSERT', '{{\"pk\":{{\"S\":\"imported\"}}}}', '5',
-                 'shardId-Live-000000', 0, '5');
-             DROP TABLE {STREAMS_TABLE};"
-        ),
+        "UPDATE _tables SET stream_enabled = 0 WHERE table_name = 'Off';
+         INSERT INTO _stream_records (table_name, event_name, keys_json, sequence_number,
+             shard_id, created_at, event_id)
+         VALUES ('Live', 'INSERT', '{\"pk\":{\"S\":\"imported\"}}', '5',
+             'shardId-Live-000000', 0, '5');",
     );
-    assert!(!table_exists(path));
     (live, off)
 }
 
-/// The answers a previous-layout file gives, whether or not the open could
-/// add the stream table to it.
-fn assert_previous_layout_reads(db: &Database, live: &str, off: &str) {
+/// The answers such a file gives once it is open.
+fn assert_file_from_before_stream_history_reads(db: &Database, live: &str, off: &str) {
     assert_eq!(stream_arns(db, "Live"), [live]);
     assert_eq!(stream_arns(db, "Off"), [off]);
     assert_eq!(stream_arns(db, "Plain"), Vec::<String>::new());
+    assert_eq!(stream_arns(db, "_streams"), Vec::<String>::new());
 
-    // The enabled stream is as it was, and still returns every record its
-    // table name holds, under both shard IDs.
+    // The enabled stream owns every record stored before, under both shard
+    // IDs, and starts after 0.
     let (status, view_type, range) = state(db, live);
     assert_eq!(
         (status.as_str(), view_type.as_str()),
         ("ENABLED", "NEW_IMAGE")
     );
-    // It starts just before the oldest record it has ever returned.
     assert_eq!(
         range,
-        json!({"StartingSequenceNumber": "100000000000000000004"})
+        json!({"StartingSequenceNumber": "100000000000000000000"})
     );
-    assert_eq!(
-        read(db, live),
-        (vec!["k0".to_string(), "k1".to_string()], false)
-    );
+    assert_eq!(read(db, live), (keys(&["k0", "k1", "k2"]), false));
     assert_eq!(
         read_through(db, live, Some("shardId-Live-000000")),
-        (vec!["imported".to_string()], false)
+        (keys(&["imported"]), false)
     );
     assert_eq!(tags(db, live), json!([]));
     let table_arn = live.split_once("/stream/").unwrap().0;
     assert_eq!(tags(db, table_arn), json!([{"Key": "team", "Value": "a"}]));
 
     // The stream that release disabled, which it then answered as missing,
-    // is a disabled stream: listed, described as closed at its last record,
-    // and read to its end.
+    // is a disabled stream under the label `_tables` kept: listed, described
+    // as closed at its last record, and read to its end.
     let (status, view_type, range) = state(db, off);
     assert_eq!(
         (status.as_str(), view_type.as_str()),
         ("DISABLED", "KEYS_ONLY")
     );
     assert!(range["EndingSequenceNumber"].as_str() > range["StartingSequenceNumber"].as_str());
-    assert_eq!(read(db, off), (vec!["x0".to_string()], true));
+    assert_eq!(read(db, off), (keys(&["x0"]), true));
     let described = db
         .describe_table(serde_json::from_value(json!({"TableName": "Off"})).unwrap())
         .unwrap()
         .table;
     assert_eq!(described.latest_stream_arn.as_deref(), Some(off));
     assert!(described.stream_specification.is_none());
+
+    // The user table named like the history table is a table like any other.
+    let item = db
+        .get_item(
+            serde_json::from_value(json!({"TableName": "_streams", "Key": {"pk": {"S": "mine"}}}))
+                .unwrap(),
+        )
+        .unwrap();
+    assert!(item.item.is_some());
 }
 
 #[test]
-fn a_file_from_a_release_with_one_stream_to_a_table_reads_as_it_did() {
+fn a_file_from_before_the_stream_history_opens_with_each_streams_row() {
     let dir = tempfile::tempdir().unwrap();
     let path = temp_path(&dir);
-    let (live, off) = write_previous_layout(&path);
+    let (live, off) = write_file_from_before_stream_history(&path);
+    let records = record_rows(&path);
 
-    // The open adds the table, empty: every stream is still worked out from
-    // `_tables` and the records, on this open and on the next.
-    for _ in 0..2 {
-        let db = Database::new(&path).unwrap();
-        assert!(table_exists(&path));
-        assert_eq!(
-            count(&path, &format!("SELECT count(*) FROM {STREAMS_TABLE}")),
-            0
-        );
-        assert_previous_layout_reads(&db, &live, &off);
+    let db = Database::new(&path).unwrap();
+    assert_eq!(recorded(&path), "14");
+    let live_rows = history_rows(&path, "Live");
+    let off_rows = history_rows(&path, "Off");
+    assert_eq!(live_rows.len(), 1);
+    assert_eq!(off_rows.len(), 1);
+    assert_eq!(
+        (live_rows[0].1.as_str(), live_rows[0].2, live_rows[0].3),
+        ("NEW_IMAGE", 0, None)
+    );
+    let off_last = count(
+        &path,
+        "SELECT MAX(CAST(sequence_number AS INTEGER)) FROM _stream_records \
+         WHERE table_name = 'Off'",
+    );
+    assert_eq!(
+        (off_rows[0].1.as_str(), off_rows[0].2, off_rows[0].3),
+        ("KEYS_ONLY", 0, Some(off_last))
+    );
+    assert_eq!(history_rows(&path, "Plain"), Vec::new());
+    assert_eq!(history_rows(&path, "_streams"), Vec::new());
+    assert_file_from_before_stream_history_reads(&db, &live, &off);
+    for table in ["Live", "Off"] {
+        assert_every_record_in_one_stream(&db, &path, table, "the open");
     }
+    assert_eq!(record_rows(&path), records);
+    drop(db);
+
+    // Opening it again changes nothing.
+    let history = count(&path, &format!("SELECT count(*) FROM {STREAMS_TABLE}"));
+    let db = Database::new(&path).unwrap();
+    assert_eq!(
+        count(&path, &format!("SELECT count(*) FROM {STREAMS_TABLE}")),
+        history
+    );
+    assert_eq!(history_rows(&path, "Live"), live_rows);
+    assert_eq!(history_rows(&path, "Off"), off_rows);
+    assert_eq!(record_rows(&path), records);
+    assert_file_from_before_stream_history_reads(&db, &live, &off);
 
     // From here the file is used as any other: the stream takes a tag, is
     // disabled with what it held, and the one enabled after it starts empty.
-    let db = Database::new(&path).unwrap();
     tag(&db, &live, "kept").unwrap();
-    put(&db, "Live", "k2");
-    set_stream(&db, "Live", None).unwrap();
-    let keys = vec!["k0".to_string(), "k1".to_string(), "k2".to_string()];
-    assert_eq!(read(&db, &live), (keys.clone(), true));
-    let second = set_stream(&db, "Live", Some("KEYS_ONLY")).unwrap()["LatestStreamArn"]
-        .as_str()
-        .unwrap()
-        .to_string();
     put(&db, "Live", "k3");
-    drop(db);
-
-    let db = Database::new(&path).unwrap();
-    assert_eq!(stream_arns(&db, "Live"), [live.clone(), second.clone()]);
-    assert_eq!(read(&db, &live), (keys, true));
-    assert_eq!(
-        read_through(&db, &live, Some("shardId-Live-000000")),
-        (vec!["imported".to_string()], true)
-    );
-    assert_eq!(read(&db, &second), (vec!["k3".to_string()], false));
+    set_stream(&db, "Live", None).unwrap();
+    assert_eq!(read(&db, &live), (keys(&["k0", "k1", "k2", "k3"]), true));
+    let second = enable(&db, "Live", "KEYS_ONLY");
+    put(&db, "Live", "k4");
+    assert_eq!(stream_arns(&db, "Live"), [second.clone(), live.clone()]);
+    assert_eq!(read(&db, &second), (keys(&["k4"]), false));
     assert_eq!(tags(&db, &live), json!([{"Key": "kept", "Value": "v"}]));
     assert_eq!(tags(&db, &second), json!([]));
-    assert_previous_layout_reads_off(&db, &off);
-}
-
-fn assert_previous_layout_reads_off(db: &Database, off: &str) {
-    assert_eq!(stream_arns(db, "Off"), [off]);
-    assert_eq!(state(db, off).0, "DISABLED");
-    assert_eq!(read(db, off), (vec!["x0".to_string()], true));
-}
-
-/// The first change to a stream in such a file writes the rows for the
-/// streams the file already had and makes the change, together. Stopped part
-/// way, the file is as the earlier release left it, and the same change goes
-/// through once the fault has gone.
-#[test]
-fn a_first_change_to_such_a_file_that_stops_part_way_leaves_it_as_it_was() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = temp_path(&dir);
-    let (live, off) = write_previous_layout(&path);
-    // The open adds the table, empty. Every write to it now fails.
-    drop(Database::new(&path).unwrap());
-    fail_on(&path, "stop_row", &format!("INSERT ON {STREAMS_TABLE}"));
-    let rows = format!("SELECT count(*) FROM {STREAMS_TABLE}");
-    let before = (table_row(&path, "Live"), table_row(&path, "Off"));
-
-    // Disabling the stream the file has enabled, and enabling one beside the
-    // stream it has disabled: on the store with no transaction around the
-    // call, and then through UpdateTable, which has one.
-    {
-        let store = Storage::new(&path).unwrap();
-        let stopped = [
-            store.disable_stream("Live"),
-            store.enable_stream("Off", "NEW_IMAGE", "4000000000.000000001"),
-        ];
-        for result in stopped {
-            let error = result.unwrap_err();
-            assert!(error.to_string().contains("stopped here"), "{error}");
-            assert_eq!(count(&path, &rows), 0);
-            assert_eq!((table_row(&path, "Live"), table_row(&path, "Off")), before);
-        }
-    }
-    {
-        let db = Database::new(&path).unwrap();
-        for (table, view_type) in [("Live", None), ("Off", Some("NEW_IMAGE"))] {
-            let error = set_stream(&db, table, view_type).unwrap_err();
-            assert!(error.to_string().contains("stopped here"), "{error}");
-            assert_eq!(count(&path, &rows), 0);
-            assert_eq!((table_row(&path, "Live"), table_row(&path, "Off")), before);
-        }
-        assert_previous_layout_reads(&db, &live, &off);
-    }
-    let db = Database::new(&path).unwrap();
-    assert_previous_layout_reads(&db, &live, &off);
-
-    sql(&path, "DROP TRIGGER stop_row");
-    set_stream(&db, "Live", None).unwrap();
+    // The import's ShardId names no stream, so it is read through the
+    // table's current stream only, where it holds nothing, and refused
+    // through the earlier one.
     assert_eq!(
-        read(&db, &live),
-        (vec!["k0".to_string(), "k1".to_string()], true)
+        read_through(&db, &second, Some("shardId-Live-000000")),
+        (Vec::<String>::new(), false)
     );
-    let second = set_stream(&db, "Off", Some("NEW_IMAGE")).unwrap()["LatestStreamArn"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    assert_eq!(stream_arns(&db, "Off"), [off.clone(), second.clone()]);
-    assert_eq!(read(&db, &off), (vec!["x0".to_string()], true));
-    assert_eq!(read(&db, &second), (Vec::<String>::new(), false));
+    let request = json!({
+        "StreamArn": live,
+        "ShardId": "shardId-Live-000000",
+        "ShardIteratorType": "TRIM_HORIZON"
+    });
+    match db.get_shard_iterator(serde_json::from_value(request).unwrap()) {
+        Err(DynoxideError::ResourceNotFoundException(message)) => {
+            assert_eq!(
+                message,
+                "Requested resource not found: Shard does not exist"
+            )
+        }
+        other => panic!("{other:?}"),
+    }
 }
 
-/// A release from before stream labels were stored leaves an enabled stream
-/// with none. Its ARN ends `/stream/`, and that stays its ARN once it is
-/// disabled.
+/// A release that stored no stream label leaves an enabled stream with none.
+/// Its ARN ends `/stream/`, which it keeps once it is disabled.
 #[test]
-fn a_stream_with_no_stored_label_is_still_there_once_it_is_disabled() {
+fn a_stream_with_no_stored_label_is_recorded_under_the_empty_one() {
     let dir = tempfile::tempdir().unwrap();
     let path = temp_path(&dir);
     {
@@ -491,188 +782,215 @@ fn a_stream_with_no_stored_label_is_still_there_once_it_is_disabled() {
         create(&db, "Evt", Some("NEW_IMAGE"));
         put(&db, "Evt", "a");
     }
+    as_a_file_from_before_stream_history(
+        &path,
+        "UPDATE _tables SET stream_label = NULL WHERE table_name = 'Evt';",
+    );
+
+    let db = Database::new(&path).unwrap();
+    assert_eq!(history_rows(&path, "Evt")[0].0, "");
+    let arn = stream_arns(&db, "Evt").remove(0);
+    assert!(arn.ends_with(":table/Evt/stream/"), "{arn}");
+    let shard_id = describe(&db, &arn)["Shards"][0]["ShardId"].clone();
+    assert_eq!(read(&db, &arn), (keys(&["a"]), false));
+
+    let updated = set_stream(&db, "Evt", None).unwrap();
+    assert_eq!(updated["LatestStreamArn"], arn.as_str());
+    assert_eq!(state(&db, &arn).0, "DISABLED");
+    assert_eq!(describe(&db, &arn)["Shards"][0]["ShardId"], shard_id);
+    assert_eq!(read(&db, &arn), (keys(&["a"]), true));
+
+    let second = enable(&db, "Evt", "KEYS_ONLY");
+    put(&db, "Evt", "b");
+    assert_eq!(stream_arns(&db, "Evt"), [second.clone(), arn.clone()]);
+    assert_eq!(read(&db, &arn), (keys(&["a"]), true));
+    assert_eq!(read(&db, &second), (keys(&["b"]), false));
+}
+
+/// A build between 1.8.1 and this one kept a table of the same name in
+/// another shape, created on open with no step of its own. The step to schema
+/// version 14 replaces it and records each stream from `_tables`.
+#[test]
+fn a_stream_table_in_another_shape_is_replaced() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = temp_path(&dir);
+    let arn = {
+        let db = Database::new(&path).unwrap();
+        create(&db, "Evt", Some("NEW_IMAGE"));
+        put(&db, "Evt", "a");
+        stream_arns(&db, "Evt").remove(0)
+    };
+    as_a_file_from_before_stream_history(&path, "");
     sql(
         &path,
         &format!(
-            "UPDATE _tables SET stream_label = NULL WHERE table_name = 'Evt';
-             DROP TABLE {STREAMS_TABLE};"
+            "CREATE TABLE {STREAMS_TABLE} (
+                 id INTEGER PRIMARY KEY, table_name TEXT NOT NULL, table_id TEXT,
+                 label TEXT NOT NULL, view_type TEXT NOT NULL,
+                 starting_sequence_number INTEGER NOT NULL, ending_sequence_number INTEGER,
+                 tags TEXT, UNIQUE (table_name, table_id, label));
+             INSERT INTO {STREAMS_TABLE} (table_name, table_id, label, view_type,
+                 starting_sequence_number) VALUES ('Evt', 'x', 'stale', 'KEYS_ONLY', 99);"
         ),
     );
 
     let db = Database::new(&path).unwrap();
-    let arn = stream_arns(&db, "Evt").remove(0);
-    assert!(arn.ends_with(":table/Evt/stream/"), "{arn}");
-    let shard_id = describe(&db, &arn)["Shards"][0]["ShardId"].clone();
-    assert_eq!(read(&db, &arn), (vec!["a".to_string()], false));
-
-    let updated = set_stream(&db, "Evt", None).unwrap();
-    assert_eq!(updated["LatestStreamArn"], arn.as_str());
-    assert_eq!(stream_arns(&db, "Evt"), std::slice::from_ref(&arn));
-    assert_eq!(state(&db, &arn).0, "DISABLED");
-    assert_eq!(describe(&db, &arn)["Shards"][0]["ShardId"], shard_id);
-    assert_eq!(read(&db, &arn), (vec!["a".to_string()], true));
-
-    let second = set_stream(&db, "Evt", Some("KEYS_ONLY")).unwrap()["LatestStreamArn"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    put(&db, "Evt", "b");
-    assert_eq!(stream_arns(&db, "Evt"), [arn.clone(), second.clone()]);
-    assert_eq!(read(&db, &arn), (vec!["a".to_string()], true));
-    assert_eq!(read(&db, &second), (vec!["b".to_string()], false));
+    assert_eq!(recorded(&path), "14");
+    let rows = history_rows(&path, "Evt");
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(
+        (rows[0].1.as_str(), rows[0].2, rows[0].3),
+        ("NEW_IMAGE", 0, None)
+    );
+    assert_eq!(stream_arns(&db, "Evt"), [arn.clone()]);
+    assert_eq!(read(&db, &arn), (keys(&["a"]), false));
 }
 
-#[cfg(unix)]
+/// A release before this one forgot a deleted table's stream, and its
+/// records stayed in the file. A table created again under the name then
+/// had one stream as far as `_tables` says, and the step records just that
+/// one, which holds the deleted table's records as well as its own. That
+/// is what the file holds, as it read before the upgrade; the records can't
+/// be told apart.
 #[test]
-fn a_read_only_file_from_such_a_release_is_read_without_the_table_it_cannot_be_given() {
-    use std::os::unix::fs::PermissionsExt;
-
+fn a_table_an_earlier_release_deleted_and_created_again_has_one_stream_with_every_record() {
     let dir = tempfile::tempdir().unwrap();
     let path = temp_path(&dir);
-    let (live, off) = write_previous_layout(&path);
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444)).unwrap();
-    let before = std::fs::read(&path).unwrap();
-
     {
-        let db = Database::new(&path).unwrap();
-        assert_previous_layout_reads(&db, &live, &off);
-
-        // A change to a stream is refused as any write to the file is, not
-        // with a complaint about a table the file doesn't have.
-        for refused in [
-            set_stream(&db, "Live", None).map(|_| ()),
-            set_stream(&db, "Off", Some("KEYS_ONLY")).map(|_| ()),
-            tag(&db, &live, "kept"),
-        ] {
-            let message = refused.unwrap_err().to_string();
-            assert!(message.contains("readonly database"), "{message}");
-        }
-        assert_previous_layout_reads(&db, &live, &off);
-    }
-    assert_eq!(std::fs::read(&path).unwrap(), before);
-
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
-    for suffix in ["-wal", "-shm"] {
-        let _ = std::fs::remove_file(format!("{path}{suffix}"));
-    }
-    assert!(!table_exists(&path));
-}
-
-// ------------------------------------------------------------------
-// An earlier release working on a file this one has written
-// ------------------------------------------------------------------
-
-/// An earlier release reads and writes `_tables` and `_stream_records` and
-/// knows nothing of the stream table. Whatever it does to a table's stream,
-/// this release reads the result from `_tables` and is not misled by the
-/// rows it wrote before.
-#[test]
-fn what_an_earlier_release_does_to_a_stream_is_read_from_its_own_tables() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = temp_path(&dir);
-    let first = {
         let db = Database::new(&path).unwrap();
         create(&db, "Evt", Some("NEW_IMAGE"));
-        put(&db, "Evt", "a");
-        tag(&db, &stream_arns(&db, "Evt")[0], "kept").unwrap();
-        stream_arns(&db, "Evt").remove(0)
-    };
-    assert_eq!(stream_rows(&path, "Evt").len(), 1);
-
-    // It disables the stream: the row still says nothing of an end.
-    sql(
+        put(&db, "Evt", "old");
+    }
+    // What such a release leaves: the first table's records, and the new
+    // table's row with its own label and a record of its own.
+    as_a_file_from_before_stream_history(
         &path,
-        "UPDATE _tables SET stream_enabled = 0 WHERE table_name = 'Evt'",
+        "UPDATE _tables SET stream_label = '5000000000.000000000', table_id = 'again'
+             WHERE table_name = 'Evt';",
     );
     {
         let db = Database::new(&path).unwrap();
-        assert_eq!(state(&db, &first).0, "DISABLED");
-        assert_eq!(read(&db, &first), (vec!["a".to_string()], true));
-        assert_eq!(stream_rows(&path, "Evt")[0].1, None);
+        put(&db, "Evt", "new");
     }
+    as_a_file_from_before_stream_history(&path, "");
 
-    // It enables a stream again, under a label of its own, and writes to it.
-    sql(
-        &path,
-        "UPDATE _tables SET stream_enabled = 1, stream_view_type = 'KEYS_ONLY',
-             stream_label = '4000000000.000000000' WHERE table_name = 'Evt';
-         INSERT INTO _stream_records (table_name, event_name, keys_json, sequence_number,
-             shard_id, created_at, event_id)
-         VALUES ('Evt', 'INSERT', '{\"pk\":{\"S\":\"b\"}}', '4000000000000005',
-             'shardId-00000001-Evt', 0, 'e');",
-    );
-    let second = {
-        let db = Database::new(&path).unwrap();
-        let arns = stream_arns(&db, "Evt");
-        assert_eq!(arns.len(), 2, "{arns:?}");
-        assert_eq!(arns[0], first);
-        let second = arns[1].clone();
-        assert!(second.ends_with("/stream/4000000000.000000000"), "{second}");
-
-        let (status, view_type, old_range) = state(&db, &first);
-        assert_eq!(
-            (status.as_str(), view_type.as_str()),
-            ("DISABLED", "NEW_IMAGE")
-        );
-        assert_eq!(read(&db, &first), (vec!["a".to_string()], true));
-        assert_eq!(tags(&db, &first), json!([{"Key": "kept", "Value": "v"}]));
-
-        let (status, view_type, new_range) = state(&db, &second);
-        assert_eq!(
-            (status.as_str(), view_type.as_str()),
-            ("ENABLED", "KEYS_ONLY")
-        );
-        assert_eq!(
-            new_range,
-            json!({"StartingSequenceNumber": old_range["EndingSequenceNumber"]})
-        );
-        assert_eq!(read(&db, &second), (vec!["b".to_string()], false));
-        assert_eq!(tags(&db, &second), json!([]));
-
-        // This release's next change starts from that, and stores it.
-        set_stream(&db, "Evt", None).unwrap();
-        assert_eq!(read(&db, &second), (vec!["b".to_string()], true));
-        second
-    };
-    let rows = stream_rows(&path, "Evt");
-    assert_eq!(rows.len(), 2, "{rows:?}");
-    assert!(rows.iter().all(|(_, end, _)| end.is_some()), "{rows:?}");
-
-    // It deletes the table and creates it again: a new table id under the
-    // same name, with the old table's rows and records left behind. The new
-    // table has the one stream `_tables` gives it and none of the old rows.
-    sql(
-        &path,
-        "UPDATE _tables SET table_id = 'a-new-table', stream_enabled = 1,
-             stream_view_type = 'NEW_IMAGE', stream_label = '5000000000.000000000'
-         WHERE table_name = 'Evt'",
-    );
     let db = Database::new(&path).unwrap();
     let arns = stream_arns(&db, "Evt");
-    assert_eq!(arns.len(), 1, "{arns:?}");
+    assert_eq!(arns.len(), 1);
     assert!(
         arns[0].ends_with("/stream/5000000000.000000000"),
         "{arns:?}"
     );
-    assert_eq!(state(&db, &arns[0]).0, "ENABLED");
-    assert_eq!(tags(&db, &arns[0]), json!([]));
-    for gone in [&first, &second] {
-        let request = json!({"StreamArn": gone});
-        match db.describe_stream(serde_json::from_value(request).unwrap()) {
-            Err(DynoxideError::ResourceNotFoundException(message)) => assert_eq!(
-                message,
-                format!("Requested resource not found: Stream: {gone} not found")
-            ),
-            other => panic!("{other:?}"),
-        }
+    assert_eq!(read(&db, &arns[0]), (keys(&["old", "new"]), false));
+    assert_every_record_in_one_stream(&db, &path, "Evt", "the open");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_read_only_file_from_before_the_stream_history_is_refused_only_when_it_has_a_stream() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = temp_path(&dir);
+    write_file_from_before_stream_history(&path);
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444)).unwrap();
+    let before = std::fs::read(&path).unwrap();
+
+    let message = match Database::new(&path) {
+        Ok(_) => panic!("a read-only file with a stream to record opened"),
+        Err(e) => e.to_string(),
+    };
+    assert!(message.contains("open it once"), "{message}");
+    assert!(message.contains("schema version 14"), "{message}");
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    tidy_read_only(&path);
+    assert!(!history_exists(&path));
+    assert_eq!(recorded(&path), "13");
+
+    // One with no stream anywhere opens as it is, and has none to list.
+    let dir = tempfile::tempdir().unwrap();
+    let path = temp_path(&dir);
+    {
+        let db = Database::new(&path).unwrap();
+        create(&db, "Plain", None);
+        put(&db, "Plain", "a");
     }
-    // The rows left behind go at this release's next change to the table's
-    // streams.
-    assert_eq!(stream_rows(&path, "Evt").len(), 2);
-    set_stream(&db, "Evt", None).unwrap();
-    let rows = stream_rows(&path, "Evt");
-    assert_eq!(rows.len(), 1, "{rows:?}");
-    assert_eq!(rows[0].0, "5000000000.000000000");
+    as_a_file_from_before_stream_history(&path, "");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444)).unwrap();
+    let before = std::fs::read(&path).unwrap();
+    {
+        let db = Database::new(&path).unwrap();
+        assert_eq!(stream_arns(&db, "Plain"), Vec::<String>::new());
+        let all = db
+            .list_streams(serde_json::from_value(json!({})).unwrap())
+            .unwrap();
+        assert!(all.streams.is_empty());
+        let request =
+            json!({"StreamArn": "arn:aws:dynamodb:dynoxide:000000000000:table/Plain/stream/1"});
+        assert!(matches!(
+            db.describe_stream(serde_json::from_value(request).unwrap()),
+            Err(DynoxideError::ResourceNotFoundException(_))
+        ));
+    }
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    tidy_read_only(&path);
+    assert!(!history_exists(&path));
+}
+
+#[cfg(unix)]
+fn tidy_read_only(path: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    for suffix in ["-wal", "-shm"] {
+        let _ = std::fs::remove_file(format!("{path}{suffix}"));
+    }
+}
+
+/// The step runs in one transaction with the version it records. Stopped
+/// there, it leaves the file as it was, and the next open runs it again.
+#[test]
+fn a_step_to_the_stream_history_that_stops_part_way_leaves_the_file_as_it_was() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = temp_path(&dir);
+    let (live, off) = write_file_from_before_stream_history(&path);
+    fail_on(
+        &path,
+        "stop_version",
+        "INSERT ON _config WHEN NEW.key = 'schema_version' AND NEW.value = '14'",
+    );
+    let records = record_rows(&path);
+    let tables = count(&path, "SELECT count(*) FROM _tables");
+
+    assert_stopped(Database::new(&path).map(|_| ()));
+    assert!(!history_exists(&path));
+    assert_eq!(recorded(&path), "13");
+    assert_eq!(record_rows(&path), records);
+    assert_eq!(count(&path, "SELECT count(*) FROM _tables"), tables);
+
+    sql(&path, "DROP TRIGGER stop_version");
+    let db = Database::new(&path).unwrap();
+    assert_eq!(recorded(&path), "14");
+    assert_file_from_before_stream_history_reads(&db, &live, &off);
+}
+
+#[test]
+fn a_restored_snapshot_from_before_the_stream_history_describes_its_streams() {
+    let dir = tempfile::tempdir().unwrap();
+    let snapshot = temp_path(&dir);
+    let (live, off) = write_file_from_before_stream_history(&snapshot);
+    let before = std::fs::read(&snapshot).unwrap();
+
+    let other = tempfile::tempdir().unwrap();
+    let path = temp_path(&other);
+    let db = Database::new(&path).unwrap();
+    create(&db, "Live", Some("KEYS_ONLY"));
+    put(&db, "Live", "replaced");
+    db.restore_from(&snapshot).unwrap();
+
+    assert_file_from_before_stream_history_reads(&db, &live, &off);
+    assert_eq!(recorded(&path), "14");
+    assert_eq!(history_rows(&path, "Live").len(), 1);
+    assert_eq!(std::fs::read(&snapshot).unwrap(), before);
 }
 
 // ------------------------------------------------------------------
@@ -716,13 +1034,23 @@ fn a_stream_another_process_enabled_is_not_replaced_and_one_it_disabled_is_not_d
         other => panic!("{other:?}"),
     }
     assert_eq!(state(&here, &arn).0, "DISABLED");
-    assert_eq!(stream_rows(&path, "Evt").len(), 1);
+    assert_eq!(history_rows(&path, "Evt").len(), 1);
+
+    // A record the other writes after it enables a stream again falls in
+    // that stream, though this handle still holds the table as it read it.
+    put(&here, "Evt", "unstreamed");
+    let second = enable(&there, "Evt", "NEW_IMAGE");
+    put(&there, "Evt", "a");
+    assert_eq!(read(&here, &second), (keys(&["a"]), false));
+    assert_eq!(read(&here, &arn), (Vec::<String>::new(), true));
+    assert_every_record_in_one_stream(&here, &path, "Evt", "the other process");
 }
 
 /// UpdateTable reads whether the table has a stream once before it takes the
-/// write lock and again once it holds it. A trigger stands in for a process
-/// that changes the stream between the two: it fires on the table class
-/// change the same request makes first.
+/// write lock and again once it holds it. A trigger stands in for another
+/// process that changes the stream between the two, writing both the history
+/// and `_tables` as this build does: it fires on the table class change the
+/// same request makes first.
 #[test]
 fn a_stream_that_changes_after_the_first_check_is_caught_by_the_one_under_the_write_lock() {
     let dir = tempfile::tempdir().unwrap();
@@ -731,10 +1059,15 @@ fn a_stream_that_changes_after_the_first_check_is_caught_by_the_one_under_the_wr
     create(&db, "Evt", None);
     sql(
         &path,
-        "CREATE TRIGGER enabled_meanwhile AFTER UPDATE OF table_class ON _tables BEGIN
-             UPDATE _tables SET stream_enabled = 1, stream_view_type = 'KEYS_ONLY',
-                 stream_label = '7000000000.000000000' WHERE table_name = NEW.table_name;
-         END",
+        &format!(
+            "CREATE TRIGGER enabled_meanwhile AFTER UPDATE OF table_class ON _tables BEGIN
+                 INSERT INTO {STREAMS_TABLE} (table_name, label, view_type, key_schema,
+                     starts_after, created_at)
+                 VALUES (NEW.table_name, '7000000000.000000000', 'KEYS_ONLY', '[]', 0, 0);
+                 UPDATE _tables SET stream_enabled = 1, stream_view_type = 'KEYS_ONLY',
+                     stream_label = '7000000000.000000000' WHERE table_name = NEW.table_name;
+             END"
+        ),
     );
     let request = json!({
         "TableName": "Evt",
@@ -752,7 +1085,7 @@ fn a_stream_that_changes_after_the_first_check_is_caught_by_the_one_under_the_wr
     }
     // The request changed nothing, the table class included.
     assert_eq!(table_row(&path, "Evt"), (0, None));
-    assert_eq!(stream_rows(&path, "Evt"), Vec::new());
+    assert_eq!(history_rows(&path, "Evt"), Vec::new());
     assert_eq!(
         count(
             &path,
@@ -765,12 +1098,16 @@ fn a_stream_that_changes_after_the_first_check_is_caught_by_the_one_under_the_wr
     // The same for a stream that is disabled meanwhile.
     sql(
         &path,
-        "DROP TRIGGER enabled_meanwhile;
-         CREATE TRIGGER disabled_meanwhile AFTER UPDATE OF table_class ON _tables BEGIN
-             UPDATE _tables SET stream_enabled = 0 WHERE table_name = NEW.table_name;
-         END",
+        &format!(
+            "DROP TRIGGER enabled_meanwhile;
+             CREATE TRIGGER disabled_meanwhile AFTER UPDATE OF table_class ON _tables BEGIN
+                 UPDATE {STREAMS_TABLE} SET ends_at = starts_after
+                     WHERE table_name = NEW.table_name AND ends_at IS NULL;
+                 UPDATE _tables SET stream_enabled = 0 WHERE table_name = NEW.table_name;
+             END"
+        ),
     );
-    set_stream(&db, "Evt", Some("NEW_IMAGE")).unwrap();
+    enable(&db, "Evt", "NEW_IMAGE");
     let request = json!({
         "TableName": "Evt",
         "TableClass": "STANDARD_INFREQUENT_ACCESS",
@@ -783,23 +1120,12 @@ fn a_stream_that_changes_after_the_first_check_is_caught_by_the_one_under_the_wr
         other => panic!("{other:?}"),
     }
     assert_eq!(table_row(&path, "Evt").0, 1);
-    assert_eq!(stream_rows(&path, "Evt")[0].1, None);
+    assert_eq!(history_rows(&path, "Evt")[0].3, None);
 }
 
 // ------------------------------------------------------------------
 // A change that fails part way
 // ------------------------------------------------------------------
-
-/// Make the statement that matches `event` fail, as a full disk or a lost
-/// lock would at that step.
-fn fail_on(path: &str, name: &str, event: &str) {
-    sql(
-        path,
-        &format!(
-            "CREATE TRIGGER {name} BEFORE {event} BEGIN SELECT RAISE(ABORT, 'stopped here'); END"
-        ),
-    );
-}
 
 #[test]
 fn a_disable_that_fails_part_way_leaves_the_stream_enabled() {
@@ -811,46 +1137,37 @@ fn a_disable_that_fails_part_way_leaves_the_stream_enabled() {
         put(&db, "Evt", "a");
         stream_arns(&db, "Evt").remove(0)
     };
-    // Disabling switches the stream off in `_tables` and then records where
-    // its row ends. Fail the second.
-    fail_on(
-        &path,
-        "stop_end",
-        &format!("UPDATE OF ending_sequence_number ON {STREAMS_TABLE}"),
-    );
-    let before = (table_row(&path, "Evt"), stream_rows(&path, "Evt"));
+    // Disabling ends the stream's row and then switches the stream off in
+    // `_tables`. Fail the second.
+    fail_on(&path, "stop_off", "UPDATE OF stream_enabled ON _tables");
+    let before = (table_row(&path, "Evt"), history_rows(&path, "Evt"));
     assert_eq!(before.0.0, 1);
 
     // Called on the store with no transaction around it, and then through
     // UpdateTable, which has one.
-    let error = Storage::new(&path)
-        .unwrap()
-        .disable_stream("Evt")
-        .unwrap_err();
-    assert!(error.to_string().contains("stopped here"), "{error}");
-    assert_eq!((table_row(&path, "Evt"), stream_rows(&path, "Evt")), before);
+    assert_stopped(Storage::new(&path).unwrap().disable_stream("Evt"));
+    assert_eq!(
+        (table_row(&path, "Evt"), history_rows(&path, "Evt")),
+        before
+    );
     {
         let db = Database::new(&path).unwrap();
-        let error = set_stream(&db, "Evt", None).unwrap_err();
-        assert!(error.to_string().contains("stopped here"), "{error}");
+        assert_stopped(set_stream(&db, "Evt", None));
     }
-    assert_eq!((table_row(&path, "Evt"), stream_rows(&path, "Evt")), before);
+    assert_eq!(
+        (table_row(&path, "Evt"), history_rows(&path, "Evt")),
+        before
+    );
 
     let db = Database::new(&path).unwrap();
     assert_eq!(state(&db, &arn).0, "ENABLED");
     put(&db, "Evt", "b");
-    assert_eq!(
-        read(&db, &arn),
-        (vec!["a".to_string(), "b".to_string()], false)
-    );
+    assert_eq!(read(&db, &arn), (keys(&["a", "b"]), false));
 
     // With the fault gone the same request goes through.
-    sql(&path, "DROP TRIGGER stop_end");
+    sql(&path, "DROP TRIGGER stop_off");
     set_stream(&db, "Evt", None).unwrap();
-    assert_eq!(
-        read(&db, &arn),
-        (vec!["a".to_string(), "b".to_string()], true)
-    );
+    assert_eq!(read(&db, &arn), (keys(&["a", "b"]), true));
 }
 
 #[test]
@@ -864,37 +1181,71 @@ fn an_enable_that_fails_part_way_leaves_no_new_stream() {
         set_stream(&db, "Evt", None).unwrap();
         stream_arns(&db, "Evt").remove(0)
     };
-    // Enabling inserts the new stream's row and then switches the stream on
-    // in `_tables` under its label. Fail the second.
+    // Enabling adds the new stream's row and then switches the stream on in
+    // `_tables` under its label. Fail the second.
     fail_on(
         &path,
         "stop_label",
         "UPDATE OF stream_label ON _tables WHEN NEW.stream_enabled = 1",
     );
-    let before = (table_row(&path, "Evt"), stream_rows(&path, "Evt"));
+    let before = (table_row(&path, "Evt"), history_rows(&path, "Evt"));
     assert_eq!(before.0.0, 0);
     assert_eq!(before.1.len(), 1);
 
-    let error = Storage::new(&path)
-        .unwrap()
-        .enable_stream("Evt", "KEYS_ONLY", "6000000000.000000000")
-        .unwrap_err();
-    assert!(error.to_string().contains("stopped here"), "{error}");
-    assert_eq!((table_row(&path, "Evt"), stream_rows(&path, "Evt")), before);
+    assert_stopped(Storage::new(&path).unwrap().enable_stream(
+        "Evt",
+        "KEYS_ONLY",
+        "6000000000.000000000",
+    ));
+    assert_eq!(
+        (table_row(&path, "Evt"), history_rows(&path, "Evt")),
+        before
+    );
     {
         let db = Database::new(&path).unwrap();
-        let error = set_stream(&db, "Evt", Some("KEYS_ONLY")).unwrap_err();
-        assert!(error.to_string().contains("stopped here"), "{error}");
+        assert_stopped(set_stream(&db, "Evt", Some("KEYS_ONLY")));
     }
-    assert_eq!((table_row(&path, "Evt"), stream_rows(&path, "Evt")), before);
+    assert_eq!(
+        (table_row(&path, "Evt"), history_rows(&path, "Evt")),
+        before
+    );
 
     let db = Database::new(&path).unwrap();
     assert_eq!(stream_arns(&db, "Evt"), std::slice::from_ref(&arn));
     assert_eq!(state(&db, &arn).0, "DISABLED");
 
     sql(&path, "DROP TRIGGER stop_label");
-    set_stream(&db, "Evt", Some("KEYS_ONLY")).unwrap();
+    enable(&db, "Evt", "KEYS_ONLY");
     assert_eq!(stream_arns(&db, "Evt").len(), 2);
+}
+
+/// DeleteTable ends the table's stream and removes its row in one write
+/// transaction, after every drop. Stopped at the last step, the table and
+/// its open stream are as they were.
+#[test]
+fn a_delete_that_fails_part_way_leaves_the_table_and_its_stream() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = temp_path(&dir);
+    let db = Database::new(&path).unwrap();
+    create(&db, "Evt", Some("NEW_IMAGE"));
+    put(&db, "Evt", "a");
+    let arn = stream_arns(&db, "Evt").remove(0);
+    fail_on(&path, "stop_delete", "DELETE ON _tables");
+    let before = (table_row(&path, "Evt"), history_rows(&path, "Evt"));
+
+    assert_stopped(db.delete_table(serde_json::from_value(json!({"TableName": "Evt"})).unwrap()));
+    assert_eq!(
+        (table_row(&path, "Evt"), history_rows(&path, "Evt")),
+        before
+    );
+    assert_eq!(state(&db, &arn).0, "ENABLED");
+    put(&db, "Evt", "b");
+    assert_eq!(read(&db, &arn), (keys(&["a", "b"]), false));
+
+    sql(&path, "DROP TRIGGER stop_delete");
+    delete_table(&db, "Evt");
+    assert_eq!(state(&db, &arn).0, "DISABLED");
+    assert_eq!(read(&db, &arn), (keys(&["a", "b"]), true));
 }
 
 #[test]
@@ -913,75 +1264,12 @@ fn a_tag_change_that_fails_leaves_the_streams_tags_as_they_were() {
         "stop_tags",
         &format!("UPDATE OF tags ON {STREAMS_TABLE}"),
     );
-    let before = stream_rows(&path, "Evt");
+    let before = history_rows(&path, "Evt");
 
     let db = Database::new(&path).unwrap();
-    let error = tag(&db, &arn, "lost").unwrap_err();
-    assert!(error.to_string().contains("stopped here"), "{error}");
+    assert_stopped(tag(&db, &arn, "lost"));
     let request = json!({"ResourceArn": arn, "TagKeys": ["kept"]});
-    let error = db
-        .untag_resource(serde_json::from_value(request).unwrap())
-        .unwrap_err();
-    assert!(error.to_string().contains("stopped here"), "{error}");
-    assert_eq!(stream_rows(&path, "Evt"), before);
+    assert_stopped(db.untag_resource(serde_json::from_value(request).unwrap()));
+    assert_eq!(history_rows(&path, "Evt"), before);
     assert_eq!(tags(&db, &arn), json!([{"Key": "kept", "Value": "v"}]));
-
-    // A stream with no row yet is given one before its tags are written.
-    // When the tags then fail, the row goes too.
-    sql(&path, &format!("DELETE FROM {STREAMS_TABLE}"));
-    let error = tag(&db, &arn, "lost").unwrap_err();
-    assert!(error.to_string().contains("stopped here"), "{error}");
-    assert_eq!(stream_rows(&path, "Evt"), Vec::new());
-}
-
-/// DeleteTable drops a table's parts one by one, with no transaction around
-/// them. If it stops once the stream rows are gone and the table is still
-/// listed, the table reads as one from a release that kept no rows, and
-/// deleting it again finishes the job.
-#[test]
-fn a_delete_that_stops_after_the_stream_rows_leaves_a_table_that_still_reads_and_deletes() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = temp_path(&dir);
-    let db = Database::new(&path).unwrap();
-    create(&db, "Evt", Some("NEW_IMAGE"));
-    put(&db, "Evt", "a");
-    set_stream(&db, "Evt", None).unwrap();
-    let second = set_stream(&db, "Evt", Some("KEYS_ONLY")).unwrap()["LatestStreamArn"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    put(&db, "Evt", "b");
-    sql(
-        &path,
-        &format!("DELETE FROM {STREAMS_TABLE} WHERE table_name = 'Evt'"),
-    );
-
-    // The stream `_tables` names is still there, and is the only one.
-    assert_eq!(stream_arns(&db, "Evt"), std::slice::from_ref(&second));
-    assert_eq!(state(&db, &second).0, "ENABLED");
-
-    db.delete_table(serde_json::from_value(json!({"TableName": "Evt"})).unwrap())
-        .unwrap();
-    assert_eq!(stream_arns(&db, "Evt"), Vec::<String>::new());
-    assert_eq!(stream_rows(&path, "Evt"), Vec::new());
-}
-
-#[test]
-fn deleting_a_table_removes_the_rows_of_every_stream_it_had() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = temp_path(&dir);
-    let db = Database::new(&path).unwrap();
-    create(&db, "Evt", Some("NEW_IMAGE"));
-    create(&db, "Other", Some("NEW_IMAGE"));
-    set_stream(&db, "Evt", None).unwrap();
-    set_stream(&db, "Evt", Some("KEYS_ONLY")).unwrap();
-    assert_eq!(stream_rows(&path, "Evt").len(), 2);
-
-    db.delete_table(serde_json::from_value(json!({"TableName": "Evt"})).unwrap())
-        .unwrap();
-    assert_eq!(stream_rows(&path, "Evt"), Vec::new());
-    assert_eq!(stream_rows(&path, "Other").len(), 1);
-
-    create(&db, "Evt", Some("NEW_IMAGE"));
-    assert_eq!(stream_rows(&path, "Evt").len(), 1);
 }

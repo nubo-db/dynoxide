@@ -26,7 +26,9 @@ pub struct GetShardIteratorResponse {
 /// as `stream_label`.
 ///
 /// An iterator from a release before a table kept its disabled streams has
-/// no label. It reads every record its table name holds, as it did then.
+/// no label. GetRecords reads it as an iterator over the stream that holds its
+/// position, or, when none does, over the table's enabled stream, or its
+/// latest.
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct ShardIteratorData {
     table_name: String,
@@ -113,10 +115,11 @@ pub async fn execute<S: StorageBackend>(
         crate::streams::parse_stream_arn(&request.stream_arn).ok_or_else(not_found)?;
 
     // The stream the ARN names. One that was disabled still hands out
-    // iterators, over the records it holds (eu-west-2, 29 November 2026).
-    let stream = storage
-        .table_streams(table_name)
-        .await?
+    // iterators, over the records it holds (eu-west-2, 29 November 2026), and
+    // so does one whose table has been deleted.
+    let streams = storage.table_streams(table_name).await?;
+    let newest = streams.first().map(|stream| stream.label.clone());
+    let stream = streams
         .into_iter()
         .find(|stream| stream.label == label)
         .ok_or_else(not_found)?;
@@ -133,7 +136,8 @@ pub async fn execute<S: StorageBackend>(
     // gets the same answer whether or not the shard exists. `None` is LATEST,
     // whose position needs the shard.
     let requested_position = match kind {
-        "TRIM_HORIZON" => Some(0),
+        // The oldest record the stream holds: the first after its start.
+        "TRIM_HORIZON" => Some(stream.starts_after),
         "LATEST" => None,
         // AT includes the named record, so position just before it.
         "AT_SEQUENCE_NUMBER" => Some(requested_sequence_number(&request)? - 1),
@@ -145,37 +149,49 @@ pub async fn execute<S: StorageBackend>(
         }
     };
 
-    // A ShardId the stream doesn't answer to is refused as DynamoDB refuses it
-    // (eu-west-2, 26 November 2026). Records an import wrote before 1.5.0, in
-    // the form `shardId-{table}-000000`, are still reachable by that ID.
-    let shard_id =
-        match crate::streams::requested_shard_id(table_name, Some(label), &request.shard_id) {
-            Some(stored) => stored,
-            None => {
-                let (first, _) = storage
-                    .get_shard_sequence_range(table_name, &request.shard_id)
-                    .await?;
-                if first.is_none() {
-                    return Err(DynoxideError::ResourceNotFoundException(
-                        "Requested resource not found: Shard does not exist".to_string(),
-                    ));
-                }
-                request.shard_id.clone()
-            }
-        };
+    // A ShardId the stream doesn't answer to is refused as DynamoDB refuses it,
+    // a shard of the table's earlier stream given with the ARN of its later
+    // one included (eu-west-2, 26 November 2026).
+    //
+    // Two older forms are still read, through the table's newest stream only,
+    // since they name no stream: the stored form, which releases before 1.8.1
+    // returned from DescribeStream, and `shardId-{table}-000000`, which an
+    // import wrote records under before 1.5.0.
+    let shard_missing = || {
+        DynoxideError::ResourceNotFoundException(
+            "Requested resource not found: Shard does not exist".to_string(),
+        )
+    };
+    let shard_id = if request.shard_id == crate::streams::public_shard_id(table_name, Some(label)) {
+        crate::streams::shard_id(table_name)
+    } else if newest.as_deref() != Some(label) {
+        return Err(shard_missing());
+    } else if request.shard_id == crate::streams::shard_id(table_name) {
+        request.shard_id.clone()
+    } else {
+        let (first, _) = storage
+            .get_shard_sequence_range(table_name, &request.shard_id)
+            .await?;
+        if first.is_none() {
+            return Err(shard_missing());
+        }
+        request.shard_id.clone()
+    };
 
-    let position = match (requested_position, stream.ending_sequence_number) {
+    let position = match (requested_position, stream.ends_at) {
         (Some(position), _) => position,
         // LATEST on a stream that has ended, which was not captured: its
         // end, after which it holds nothing, so the read ends at once.
         (None, Some(end)) => end,
         (None, None) => {
             // LATEST: position at the shard's last record, so only later ones
-            // return.
+            // return, and at the stream's start when it has taken none.
             let (_, last) = storage
                 .get_shard_sequence_range(table_name, &shard_id)
                 .await?;
-            last.and_then(|seq| seq.parse().ok()).unwrap_or(0)
+            last.and_then(|seq| seq.parse().ok())
+                .unwrap_or(0)
+                .max(stream.starts_after)
         }
     };
 

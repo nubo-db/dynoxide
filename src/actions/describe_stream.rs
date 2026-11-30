@@ -84,14 +84,12 @@ pub async fn execute<S: StorageBackend>(
     let (table_name, label) =
         streams::parse_stream_arn(&request.stream_arn).ok_or_else(not_found)?;
 
-    let meta = storage
-        .get_table_metadata(table_name)
-        .await?
-        .ok_or_else(not_found)?;
-
     // The stream the ARN names, which need not be the table's latest: a
     // stream that was disabled is still described, as DISABLED, beside the
-    // one enabled after it (eu-west-2, 29 November 2026).
+    // one enabled after it (eu-west-2, 29 November 2026). So is the stream of
+    // a table that has been deleted, which DynamoDB still lists (eu-west-2,
+    // 26 November 2026): it is read from the stream's own record, not from
+    // the table's.
     let stream = storage
         .table_streams(table_name)
         .await?
@@ -104,8 +102,8 @@ pub async fn execute<S: StorageBackend>(
     Ok(DescribeStreamResponse {
         stream_description: StreamDescription {
             stream_arn: request.stream_arn.clone(),
-            stream_label: stream.label,
-            stream_status: if stream.enabled {
+            stream_label: stream.label.clone(),
+            stream_status: if stream.is_enabled() {
                 "ENABLED"
             } else {
                 "DISABLED"
@@ -116,26 +114,29 @@ pub async fn execute<S: StorageBackend>(
             table_name: table_name.to_string(),
             // The table's key schema, as DynamoDB reports it here (eu-west-2,
             // 29 November 2026).
-            key_schema: serde_json::from_str(&meta.key_schema).unwrap_or_default(),
+            key_schema: serde_json::from_str(&stream.key_schema).unwrap_or_default(),
             shards: vec![Shard {
                 shard_id: public_sid,
                 // A shard has a StartingSequenceNumber from the moment its
                 // stream is enabled, before any record is written to it, and
                 // an EndingSequenceNumber only once the stream is disabled,
                 // which closes it (eu-west-2, 29 November 2026). DynamoDB's
-                // end was at or after its last record's number. Dynoxide's
-                // is that number exactly, or the start of a shard that took
+                // first record had a number above the start and its end was
+                // at or after its last record's number. Dynoxide's start is
+                // the number its records come after, and its end is the last
+                // record's number exactly, or the start of a shard that took
                 // no record.
                 sequence_number_range: SequenceNumberRange {
                     starting_sequence_number: Some(streams::format_sequence_number(
-                        stream.starting_sequence_number,
+                        stream.starts_after,
                     )),
-                    ending_sequence_number: stream
-                        .ending_sequence_number
-                        .map(streams::format_sequence_number),
+                    ending_sequence_number: stream.ends_at.map(streams::format_sequence_number),
                 },
             }],
-            creation_request_date_time: meta.created_at as f64,
+            // When the stream was enabled. A stream from before Dynoxide
+            // 1.9.0 recorded no such time, and reports its table's creation,
+            // as it always did.
+            creation_request_date_time: stream.created_at as f64,
         },
     })
 }

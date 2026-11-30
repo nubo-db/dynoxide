@@ -405,14 +405,17 @@ pub(crate) fn assert_physical_names_hold(path: &str) -> usize {
 }
 
 /// The names of the SQLite tables in the file at `path`, with the SQL that
-/// made each of them and of their SQLite indexes, `_tables` left out: what
-/// adding its columns must not change.
+/// made each of them and of their SQLite indexes, `_tables` and the stream
+/// history left out: what adding the columns of `_tables` must not change.
+/// The open that brings a file to schema version 14 adds the stream history,
+/// which `stream_history_tests` covers.
 pub(crate) fn schema_without_tables(path: &str) -> Vec<(String, String, Option<String>)> {
     let conn = Connection::open(path).unwrap();
     let mut stmt = conn
         .prepare(
             "SELECT type, name, sql FROM sqlite_master WHERE name <> '_tables' \
-             AND name NOT LIKE 'sqlite_autoindex__tables_%' ORDER BY type, name",
+             AND name NOT LIKE 'sqlite_autoindex__tables_%' \
+             AND COALESCE(tbl_name, '') <> '_dynoxide::streams' ORDER BY type, name",
         )
         .unwrap();
     stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
@@ -421,15 +424,15 @@ pub(crate) fn schema_without_tables(path: &str) -> Vec<(String, String, Option<S
         .unwrap()
 }
 
-/// Every row of every SQLite table in the file at `path` but `_config` and
-/// `_tables`, by table name, each table's rows sorted: what the file holds
-/// besides its metadata.
+/// Every row of every SQLite table in the file at `path` but `_config`,
+/// `_tables` and the stream history, by table name, each table's rows sorted:
+/// what the file holds besides its metadata.
 pub(crate) fn contents(path: &str) -> Vec<(String, Vec<Vec<rusqlite::types::Value>>)> {
     let conn = Connection::open(path).unwrap();
     let names: Vec<String> = conn
         .prepare(
             "SELECT name FROM sqlite_master WHERE type = 'table' \
-             AND name NOT IN ('_config', '_tables') ORDER BY name",
+             AND name NOT IN ('_config', '_tables', '_dynoxide::streams') ORDER BY name",
         )
         .unwrap()
         .query_map([], |r| r.get(0))

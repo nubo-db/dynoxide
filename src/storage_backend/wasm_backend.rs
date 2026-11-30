@@ -138,9 +138,27 @@ impl WasmBridgeBackend {
         // writes to it, so it is left as it was found.
         refuse_newer_schema(&handle).await?;
         // Bootstrap the same metadata/config/stream schema the native backend
-        // creates in `initialize`. `INIT_SCHEMA` is a multi-statement batch;
-        // the bridge runs each statement in turn.
-        bridge_exec(&handle, sql_builders::INIT_SCHEMA, js_sys::Array::new())
+        // creates in `initialize`: all of it on a new database, and all but
+        // the stream history on an existing one, which the step to schema
+        // version 14 creates. Each is a multi-statement batch; the bridge runs
+        // each statement in turn.
+        let tables_exist = bridge_query(
+            &handle,
+            sql_builders::TABLE_EXISTS,
+            params_to_js(&[SqlParam::text("_tables")]),
+        )
+        .await
+        .map_err(js_err)?;
+        let new_database = js_sys::Array::from(&tables_exist)
+            .iter()
+            .next()
+            .is_none_or(|row| col_i64(&js_sys::Array::from(&row), 0) == 0);
+        let schema = if new_database {
+            sql_builders::INIT_SCHEMA
+        } else {
+            sql_builders::METADATA_SCHEMA
+        };
+        bridge_exec(&handle, schema, js_sys::Array::new())
             .await
             .map_err(js_err)?;
         // A database persisted before schema version 9 lacks the
@@ -1405,6 +1423,10 @@ impl StorageBackend for WasmBridgeBackend {
         Err(unsupported("streams"))
     }
 
+    async fn close_stream(&self, _table_name: &str) -> Result<(), BackendError> {
+        Ok(())
+    }
+
     async fn insert_stream_record(
         &self,
         _table_name: &str,
@@ -1466,7 +1488,7 @@ impl StorageBackend for WasmBridgeBackend {
         Err(unsupported("streams"))
     }
 
-    async fn tables_with_streams(&self) -> Result<Vec<String>, BackendError> {
+    async fn all_streams(&self) -> Result<Vec<TableStream>, BackendError> {
         Err(unsupported("streams"))
     }
 
@@ -1499,8 +1521,28 @@ impl StorageBackend for WasmBridgeBackend {
         Err(unsupported("streams"))
     }
 
-    async fn delete_table_streams(&self, _table_name: &str) -> Result<(), BackendError> {
-        Err(unsupported("streams"))
+    // The step to schema version 14 runs on a browser file as on a native one,
+    // so the stream history is created and filled here too, by the same SQL,
+    // though this backend has no streams to read it.
+
+    async fn streams_to_record(&self) -> Result<usize, BackendError> {
+        let rows = self
+            .query(sql_builders::TABLES_WITH_A_STREAM, Vec::new())
+            .await?;
+        if rows.length() == 0 {
+            return Ok(0);
+        }
+        let row: js_sys::Array = rows.get(0).unchecked_into();
+        Ok(usize::try_from(col_i64(&row, 0)).unwrap_or(0))
+    }
+
+    async fn record_stream_history(&self) -> Result<usize, BackendError> {
+        self.exec(sql_builders::RECREATE_STREAM_HISTORY, Vec::new())
+            .await?;
+        let before = self.streams_to_record().await?;
+        self.exec(sql_builders::BACKFILL_STREAM_HISTORY, Vec::new())
+            .await?;
+        Ok(before)
     }
 
     async fn get_shard_sequence_range(

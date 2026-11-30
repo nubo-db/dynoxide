@@ -1006,7 +1006,10 @@ The next crate release is `dynoxide-rs` 5.0.0.
   an item over 400 KB to a table that doesn't exist answered `Item size has
   exceeded the maximum allowed size`. It is now `ResourceNotFoundException`,
   as in eu-west-2 on 29 November 2026. BatchWriteItem still reports the size
-  first, as DynamoDB does.
+  first, as DynamoDB does. An unused value in `ExpressionAttributeValues` is
+  now reported ahead of the size too. That was not captured: it follows from
+  the missing table being reported first, since DynamoDB checks a request's
+  own parameters before it looks the table up.
 - **UpdateItem is held to the two size limits DynamoDB uses.** An UpdateItem
   was held to a charge worked out from its statement: three bytes, nineteen
   for each SET clause and more for each function, with the key left out. So

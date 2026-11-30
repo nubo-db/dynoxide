@@ -285,7 +285,9 @@ pub async fn execute<S: StorageBackend>(
     // `LatestStreamLabel`, `StreamSpecification` and `TableClassSummary`, as
     // DescribeTable reports them. Leaving the members out of a vector index's
     // table without the other indexes, and keeping the encryption and
-    // on-demand throughput members, are extensions of those captures.
+    // on-demand throughput members, are extensions of those captures. An
+    // on-demand table also keeps `TableThroughputModeSummary`, which none of
+    // the 30 November answers had, DescribeTable's included.
     desc.key_schema = Vec::new();
     desc.attribute_definitions = Vec::new();
     desc.creation_date_time = None;

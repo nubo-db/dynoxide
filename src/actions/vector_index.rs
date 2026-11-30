@@ -93,6 +93,13 @@ pub(crate) async fn recompute_billed_sizes<S: StorageBackend>(
 pub(crate) async fn recompute_vector_table_sizes<S: StorageBackend>(storage: &S) -> Result<usize> {
     let mut tables = 0;
     for table_name in storage.list_table_names().await? {
+        // A row named like one of Dynoxide's own tables, or a name SQLite
+        // keeps for itself, was left by a CreateTable before 1.8.1 that failed
+        // part way, and the SQLite table of its name isn't its own. Step 13
+        // gives it tables of its own.
+        if crate::storage_backend::sql_builders::is_reserved_table_name(&table_name) {
+            continue;
+        }
         let Some(meta) = storage.get_table_metadata(&table_name).await? else {
             continue;
         };

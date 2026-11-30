@@ -862,6 +862,13 @@ impl Storage {
             .collect::<std::result::Result<Vec<_>, _>>()?;
         let mut present = Vec::with_capacity(names.len());
         for name in names {
+            // A row named like one of Dynoxide's own tables, or a name SQLite
+            // keeps for itself, was left by a CreateTable before 1.8.1 that
+            // failed part way, and the SQLite table of its name isn't its
+            // own. Step 13 gives it tables of its own.
+            if sql_builders::is_reserved_table_name(&name) {
+                continue;
+            }
             if table_exists(&self.conn, &name)? {
                 present.push(name);
             }
@@ -906,6 +913,10 @@ impl Storage {
             .collect::<std::result::Result<Vec<_>, _>>()?;
 
         for (table_name, gsi_json, lsi_json) in &tables {
+            // Not this row's tables: see `tables_with_data`.
+            if sql_builders::is_reserved_table_name(table_name) {
+                continue;
+            }
             for (definitions, kind, columns) in [
                 (gsi_json, IndexKind::Gsi, "table_pk, table_sk"),
                 (lsi_json, IndexKind::Lsi, "base_pk, base_sk"),

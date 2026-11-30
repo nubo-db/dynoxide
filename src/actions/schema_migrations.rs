@@ -109,6 +109,13 @@ async fn fill_hash_prefixes<S: StorageBackend>(storage: &S, write: bool) -> Resu
     const BATCH_SIZE: usize = 1000;
     let mut filled = 0;
     for table_name in storage.list_table_names().await? {
+        // A row named like one of Dynoxide's own tables, or a name SQLite
+        // keeps for itself, was left by a CreateTable before 1.8.1 that failed
+        // part way, and the SQLite table of its name isn't its own. Step 13
+        // gives it tables of its own.
+        if sql_builders::is_reserved_table_name(&table_name) {
+            continue;
+        }
         // A listed table without its data table, as an interrupted CreateTable
         // or DeleteTable can leave, has no items to fill in.
         // Only a file below schema version 6 runs this step, and such a file
@@ -1525,13 +1532,65 @@ mod physical_name_tests {
     /// empty tables; the tables whose names they took are left as they were.
     #[test]
     fn rows_named_after_own_tables_get_tables_of_their_own() {
+        own_table_rows_from(12);
+    }
+
+    /// The same from versions whose steps before 13 would otherwise reach
+    /// Dynoxide's own tables through those rows: filling hash prefixes (below
+    /// 12), rebuilding multi-attribute GSIs (below 10) and the native steps
+    /// that add columns to every listed table (below 6, and below 2).
+    #[test]
+    fn rows_named_after_own_tables_are_left_alone_by_every_earlier_step() {
+        for version in [11, 9, 5, 1] {
+            own_table_rows_from(version);
+        }
+    }
+
+    /// The column names and types of `table`.
+    fn table_info(conn: &Connection, table: &str) -> Vec<(String, String)> {
+        conn.prepare(&format!("PRAGMA table_info(\"{table}\")"))
+            .unwrap()
+            .query_map([], |r| Ok((r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    }
+
+    fn own_table_rows_from(version: u32) {
         let (_dir, path) = temp_path();
         let mut real = plain_table("Real", 3);
         real.request["StreamSpecification"] = json!({"StreamEnabled": true});
         let ghosts = ["_config", "_stream_records", "sqlite_sequence"];
         let mut tables = vec![real];
-        tables.extend(ghosts.iter().map(|name| plain_table(name, 0)));
-        write_pre_19_file(&path, 12, &tables);
+        tables.extend(ghosts.iter().map(|name| {
+            let mut ghost = plain_table(name, 0);
+            // A multi-attribute GSI, which the step for files below 10
+            // rebuilds from the table's items.
+            ghost.request["AttributeDefinitions"] = json!([
+                {"AttributeName": "pk", "AttributeType": "S"},
+                {"AttributeName": "a", "AttributeType": "S"},
+                {"AttributeName": "b", "AttributeType": "S"}
+            ]);
+            ghost.request["GlobalSecondaryIndexes"] = json!([{
+                "IndexName": "byTwo",
+                "KeySchema": [
+                    {"AttributeName": "a", "KeyType": "HASH"},
+                    {"AttributeName": "b", "KeyType": "HASH"}
+                ],
+                "Projection": {"ProjectionType": "ALL"}
+            }]);
+            // A vector index, whose billed sizes the step for files below 11
+            // recounts.
+            ghost.request["VectorIndexes"] = json!([{
+                "IndexName": "vix",
+                "VectorAttribute": {"AttributeName": "embedding"},
+                "Dimensions": 3,
+                "DistanceFunction": "COSINE",
+                "Projection": {"ProjectionType": "ALL"}
+            }]);
+            ghost
+        }));
+        write_pre_19_file(&path, version, &tables);
         let conn = Connection::open(&path).unwrap();
         conn.execute_batch(
             "INSERT INTO _stream_records (table_name, event_name, keys_json, sequence_number, \
@@ -1540,48 +1599,73 @@ mod physical_name_tests {
         )
         .unwrap();
         let config_before = table_rows(&conn, "_config");
+        let shapes_before: Vec<_> = ghosts.iter().map(|t| table_info(&conn, t)).collect();
         drop(conn);
         let rows = contents(&path);
 
-        assert_eq!(
-            dry_run(&path),
-            PhysicalNames {
-                rows_checked: 4,
-                rows_kept: 1,
-                rows_given_names: 3,
-                tables_created: 3,
-                ..PhysicalNames::default()
-            }
-        );
+        if version == 12 {
+            assert_eq!(
+                dry_run(&path),
+                PhysicalNames {
+                    rows_checked: 4,
+                    rows_kept: 1,
+                    rows_given_names: 3,
+                    tables_created: 9,
+                    ..PhysicalNames::default()
+                }
+            );
+        }
 
-        let db = Database::new(&path).unwrap();
+        let db = Database::new(&path).unwrap_or_else(|e| panic!("version {version}: {e}"));
         assert!(get(&db, "Real", json!({"pk": {"S": "k2"}})).is_some());
+        for ghost in ghosts {
+            let items = db
+                .scan(serde_json::from_value(json!({"TableName": ghost})).unwrap())
+                .unwrap()
+                .items
+                .unwrap_or_default();
+            assert!(items.is_empty(), "version {version}: {ghost}");
+        }
         drop(db);
 
         assert_eq!(recorded(&path), current());
         let conn = Connection::open(&path).unwrap();
+        let shapes_after: Vec<_> = ghosts.iter().map(|t| table_info(&conn, t)).collect();
+        assert_eq!(shapes_after, shapes_before, "version {version}");
         let config_after: Vec<_> = table_rows(&conn, "_config");
-        assert_eq!(config_after.len(), config_before.len());
+        assert_eq!(config_after.len(), config_before.len(), "version {version}");
         assert_eq!(
             table_rows(&conn, "_stream_records"),
-            rows_of(&rows, "_stream_records")
+            rows_of(&rows, "_stream_records"),
+            "version {version}"
         );
         assert_eq!(
             table_rows(&conn, "sqlite_sequence"),
-            rows_of(&rows, "sqlite_sequence")
+            rows_of(&rows, "sqlite_sequence"),
+            "version {version}"
         );
-        assert_eq!(table_rows(&conn, "Real"), rows_of(&rows, "Real"));
         drop(conn);
         assert_eq!(stored_names(&path, "Real"), (None, None));
         for ghost in ghosts {
             let physical = encoded_table_name(ghost);
+            assert_eq!(stored_names(&path, ghost).0, Some(physical.clone()));
             assert_eq!(
-                stored_names(&path, ghost),
-                (Some(physical.clone()), Some("{}".into()))
+                index_tables(&path, ghost),
+                [
+                    (
+                        "gsi:byTwo".to_string(),
+                        encoded_index_name(ghost, IndexKind::Gsi, "byTwo")
+                    ),
+                    (
+                        "vector:vix".to_string(),
+                        encoded_index_name(ghost, IndexKind::Vector, "vix")
+                    )
+                ]
+                .into()
             );
             assert_eq!(row_count(&path, &physical), 0, "{ghost}");
         }
-        assert_eq!(assert_physical_names_hold(&path), 4);
+        assert_eq!(assert_physical_names_hold(&path), 10);
     }
 
     fn rows_of(

@@ -153,6 +153,14 @@ fn test_user_creation() {
 
 There's no Docker, no port to fight over and no need for table name prefixes, so tests run in parallel without any coordination.
 
+A table is ready as soon as `create_table` returns, and an index as soon as the `update_table` that adds it returns. To have them pass through DynamoDB's `CREATING`, `UPDATING` and `DELETING` states instead, and refuse what DynamoDB refuses meanwhile, build the database with strict timing on:
+
+```rust
+let db = Database::memory().unwrap().with_strict_timing(true);
+```
+
+Each state ends when the table is described with `describe_table`, never after a delay. `db.strict_timing()` reads the setting back, and clones of a database share it. [Strict timing](compatibility-summary.md#strict-timing) lists what each state answers.
+
 ## Feature flags
 
 | Flag | Default | Description |

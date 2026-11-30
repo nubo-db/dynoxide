@@ -240,7 +240,11 @@ impl WasmBridgeBackend {
     }
 
     /// Run a statement that returns no rows.
-    async fn exec(&self, sql: &str, params: Vec<SqlParam<'_>>) -> Result<(), BackendError> {
+    pub(crate) async fn exec(
+        &self,
+        sql: &str,
+        params: Vec<SqlParam<'_>>,
+    ) -> Result<(), BackendError> {
         bridge_exec(&self.handle, sql, params_to_js(&params))
             .await
             .map_err(js_err)?;

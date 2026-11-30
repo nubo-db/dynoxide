@@ -9,6 +9,10 @@ const GRACE_MS = 5000;
 const STDERR_LINES = 20;
 const STDERR_BYTES = 64 * 1024;
 const EXIT_PORT_IN_USE = 4;
+// How the stderr line starts that a server writes before it upgrades a
+// database an older Dynoxide wrote (launcher contract 3). The upgrade can take
+// minutes on a large file, so the ready timeout stops counting from that line.
+const UPGRADING = /(^|\n)Dynoxide is upgrading this database/;
 
 // Every running server, so one exit listener can close all their stdin pipes.
 // A server whose stdin closes shuts itself down (--exit-with-parent).
@@ -182,7 +186,9 @@ function watch(child, graceMs) {
 
 // Resolves with the parsed ready line, or rejects with one of the contract's
 // startup errors. Output after the first line keeps being read and dropped,
-// so a chatty server can't fill the pipe.
+// so a chatty server can't fill the pipe. A server that says it is upgrading
+// its database is waited for without a limit: it either prints its ready line
+// when the upgrade is done or exits, and both are seen here.
 function readyLine(child, watcher, timeoutMs, port) {
   return new Promise((resolve, reject) => {
     let buffer = "";
@@ -194,10 +200,21 @@ function readyLine(child, watcher, timeoutMs, port) {
       fn(value);
     };
 
-    const timer = setTimeout(
+    let timer = setTimeout(
       () => finish(reject, coded("DYNOXIDE_TIMEOUT", `Dynoxide wasn't ready within ${timeoutMs / 1000} seconds.`)),
       timeoutMs
     );
+
+    let seen = "";
+    child.stderr.on("data", (chunk) => {
+      if (done || timer === null) return;
+      // Enough to hold the line however the chunks fall.
+      seen = (seen + chunk).slice(-4096);
+      if (UPGRADING.test(seen)) {
+        clearTimeout(timer);
+        timer = null;
+      }
+    });
 
     child.stdout.on("data", (chunk) => {
       if (done) return;

@@ -3,7 +3,9 @@
 // A stand-in for the dynoxide binary, run through Node so it works on every
 // platform. FAKE_MODE picks the behaviour; FAKE_RECORD, if set, is a file that
 // gets the arguments and whether DYNOXIDE_ENCRYPTION_KEY reached it;
-// FAKE_MARKER, if set, is written with how the fake was stopped.
+// FAKE_MARKER, if set, is written with how the fake was stopped. FAKE_STDERR,
+// if set, is a line written to stderr first, and FAKE_DELAY_MS a wait after
+// it before the fake goes on.
 
 const fs = require("fs");
 const http = require("http");
@@ -62,6 +64,10 @@ const untilEndOfInput = (onEnd) => {
   process.stdin.on("end", onEnd);
 };
 
+if (process.env.FAKE_STDERR) process.stderr.write(process.env.FAKE_STDERR + "\n");
+setTimeout(serve, Number(process.env.FAKE_DELAY_MS || 0));
+
+function serve() {
 switch (mode) {
   case "port-in-use": {
     // What the engine prints and exits with when its --port is taken.
@@ -132,4 +138,5 @@ switch (mode) {
       process.exit(0);
     });
   }
+}
 }

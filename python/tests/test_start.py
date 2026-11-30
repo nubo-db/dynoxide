@@ -107,6 +107,38 @@ def test_no_ready_line_times_out_and_stops_the_server(start_fake: StartFake, tmp
     assert _gone(int(record.read_text()))
 
 
+# What the engine writes to stderr before it upgrades a database an older
+# Dynoxide wrote (src/storage_backend/schema.rs, `upgrading_line`).
+UPGRADING = (
+    "Dynoxide is upgrading this database: copying 3 secondary index tables (1200000 rows) into the layout this "
+    "version reads. A large database can take a while, and nothing else can use it until this is done."
+)
+
+
+@pytest.mark.parametrize("mode", ["ready", "legacy"])
+def test_a_server_upgrading_its_database_is_waited_for_past_the_timeout(start_fake: StartFake, mode: str) -> None:
+    env = {"FAKE_STDERR": UPGRADING, "FAKE_DELAY": "1.5"}
+    if mode == "legacy":
+        env["FAKE_VERSION"] = "1.6.3"
+    began = time.monotonic()
+    server = start_fake(mode, ready_timeout=0.5, env=env)
+    assert time.monotonic() - began >= 1.5
+    assert server.endpoint.startswith("http://127.0.0.1:")
+
+
+def test_only_a_line_that_starts_that_way_stops_the_timeout(start_fake: StartFake) -> None:
+    with pytest.raises(DynoxideError) as caught:
+        start_fake("ready", ready_timeout=0.5, env={"FAKE_STDERR": f"note: {UPGRADING}", "FAKE_DELAY": "1.5"})
+    assert caught.value.code == "TIMEOUT"
+
+
+def test_a_server_that_exits_while_upgrading_fails_as_one_that_exited(start_fake: StartFake) -> None:
+    with pytest.raises(DynoxideError) as caught:
+        start_fake("exit-3", ready_timeout=0.3, env={"FAKE_STDERR": UPGRADING, "FAKE_DELAY": "0.8"})
+    assert caught.value.code == "EXITED"
+    assert any(line.startswith("Dynoxide is upgrading this database") for line in caught.value.stderr_tail)
+
+
 def test_exit_before_ready(start_fake: StartFake) -> None:
     with pytest.raises(DynoxideError) as caught:
         start_fake("exit-3")

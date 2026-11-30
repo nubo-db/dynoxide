@@ -26,7 +26,11 @@ export interface StartOptions {
    * an older binary rejects with DYNOXIDE_EXITED.
    */
   port?: number;
-  /** How long to wait for the server to be ready. Defaults to 10000. */
+  /**
+   * How long to wait for the server to be ready. Defaults to 10000. A server
+   * that says it is upgrading a database an older Dynoxide wrote is waited
+   * for without this limit.
+   */
   readyTimeoutMs?: number;
 }
 

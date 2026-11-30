@@ -177,6 +177,47 @@ test("no ready line within the timeout fails, with stderr, and the child is stop
   assert.strictEqual(alive(Number(fs.readFileSync(record, "utf8"))), false);
 });
 
+// What the engine writes to stderr before it upgrades a database an older
+// Dynoxide wrote (src/storage_backend/schema.rs, `upgrading_line`).
+const UPGRADING =
+  "Dynoxide is upgrading this database: copying 3 secondary index tables (1200000 rows) into the layout this " +
+  "version reads. A large database can take a while, and nothing else can use it until this is done.";
+
+test("a server that says it is upgrading its database is waited for past the timeout", async () => {
+  const started = Date.now();
+  const server = await fake("ready", {
+    env: { FAKE_STDERR: UPGRADING, FAKE_DELAY_MS: "1500" },
+    options: { readyTimeoutMs: 500 },
+  });
+  try {
+    assert.ok(Date.now() - started >= 1500);
+    assert.match(server.endpoint, /^http:\/\/127\.0\.0\.1:\d+$/);
+  } finally {
+    await server.stop();
+  }
+});
+
+test("only a line that starts that way stops the timeout", async () => {
+  await assert.rejects(
+    fake("ready", {
+      env: { FAKE_STDERR: `note: ${UPGRADING}`, FAKE_DELAY_MS: "1500" },
+      options: { readyTimeoutMs: 500 },
+    }),
+    { code: "DYNOXIDE_TIMEOUT" }
+  );
+});
+
+test("a server that exits while upgrading fails as one that exited", async () => {
+  await assert.rejects(
+    fake("exit-127", { env: { FAKE_STDERR: UPGRADING, FAKE_DELAY_MS: "800" }, options: { readyTimeoutMs: 300 } }),
+    (err) => {
+      assert.strictEqual(err.code, "DYNOXIDE_EXITED");
+      assert.match(err.message, /Dynoxide is upgrading this database/);
+      return true;
+    }
+  );
+});
+
 test("a server that ignores stdin is stopped with SIGTERM", { skip: !unix && "SIGTERM is a kill on Windows" }, async () => {
   const marker = path.join(tmp(), "marker");
   const server = await fake("ignore-stdin", { env: { FAKE_MARKER: marker }, graceMs: 500 });

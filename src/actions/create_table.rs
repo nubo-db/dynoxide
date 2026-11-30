@@ -187,6 +187,11 @@ pub async fn execute<S: StorageBackend>(
         return Err(table_already_exists(&request.table_name));
     }
 
+    // Checked after everything an earlier release checked, the table lookup
+    // included, so that a request with one of these faults and a fault that
+    // was already reported still reports that one: no capture orders them.
+    validate_added_checks(&request)?;
+
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -474,8 +479,7 @@ fn ve(msg: String) -> DynoxideError {
 /// The validation order matches DynamoDB's actual behaviour (as verified by the Dynalite
 /// conformance suite):
 ///
-/// 1. Table name (missing, length, pattern), then the lengths of the key
-///    schema's and the attribute definitions' names
+/// 1. Table name (missing, length, pattern)
 /// 2. BillingMode + ProvisionedThroughput consistency
 /// 3. ProvisionedThroughput out-of-bounds
 /// 4. Missing ProvisionedThroughput (default PROVISIONED billing)
@@ -489,7 +493,10 @@ fn ve(msg: String) -> DynoxideError {
 /// 11. Attribute definition count mismatch (SearchSchema attributes join the
 ///     used set)
 /// 12. StreamSpecification consistency (a disabled stream must not set a view
-///     type, and an enabled one must)
+///     type, an enabled one must, and one outside the enum is reported as such)
+///
+/// The checks added since, which come after the table lookup, are in
+/// [`validate_added_checks`].
 fn validate_typed_request(request: &CreateTableRequest) -> Result<()> {
     if request.table_name.is_empty() {
         return Err(DynoxideError::ValidationException(
@@ -519,28 +526,6 @@ fn validate_typed_request(request: &CreateTableRequest) -> Result<()> {
             "1 validation error detected: Value '{}' at 'tableName' failed to satisfy constraint: \
              Member must satisfy regular expression pattern: [a-zA-Z0-9_.-]+",
             request.table_name
-        )));
-    }
-
-    // Attribute names over the length limit, as the body is checked when it
-    // is read: the key schema's, then the definitions'.
-    let key_names = (request.key_schema.iter().enumerate()).filter_map(|(i, key)| {
-        attribute_name_length_error(&key.attribute_name, &format!("keySchema.{}", i + 1))
-    });
-    let defined_names =
-        (request.attribute_definitions.iter().enumerate()).filter_map(|(i, definition)| {
-            attribute_name_length_error(
-                &definition.attribute_name,
-                &format!("attributeDefinitions.{}", i + 1),
-            )
-        });
-    let name_errors: Vec<String> = key_names.chain(defined_names).take(10).collect();
-    if !name_errors.is_empty() {
-        return Err(DynoxideError::ValidationException(format!(
-            "{} validation error{} detected: {}",
-            name_errors.len(),
-            if name_errors.len() == 1 { "" } else { "s" },
-            name_errors.join("; ")
         )));
     }
 
@@ -595,8 +580,10 @@ fn validate_typed_request(request: &CreateTableRequest) -> Result<()> {
     // (eu-west-2, 29 November 2026). Dynoxide takes such a request when the
     // rest of it is in order, so the missing throughput is reported only when
     // a later check refuses the request: the refusal is then DynamoDB's.
+    // A view type outside the enum is reported as such, ahead of the missing
+    // throughput (eu-west-2 and us-west-2, 30 November 2026).
     match validate_keys_and_indexes(request) {
-        Err(_) if no_throughput => Err(throughput_missing()),
+        Err(_) if no_throughput && enum_faults(request).is_none() => Err(throughput_missing()),
         result => result,
     }
 }
@@ -689,11 +676,17 @@ fn validate_keys_and_indexes(request: &CreateTableRequest) -> Result<()> {
 
     // StreamSpecification consistency: a disabled stream must not carry a view
     // type. Real DynamoDB rejects the combination, because a view type only has
-    // meaning when the stream is enabled.
+    // meaning when the stream is enabled. A view type outside the enum is
+    // refused for that instead, as it is on an enabled stream (eu-west-2 and
+    // us-west-2, 30 November 2026), with an `SSEType` outside its enum beside
+    // it in the same message.
     if let Some(ref spec) = request.stream_specification
         && !spec.stream_enabled
         && spec.stream_view_type.is_some()
     {
+        if let Some(fault) = enum_faults(request) {
+            return Err(fault);
+        }
         return Err(DynoxideError::ValidationException(
             "One or more parameter values were invalid: Table is being created with a stream \
                  disabled, UpdateViewType should not be specified"
@@ -712,6 +705,112 @@ fn validate_keys_and_indexes(request: &CreateTableRequest) -> Result<()> {
                  enabled, UpdateViewType is required"
                 .to_string(),
         ));
+    }
+
+    Ok(())
+}
+
+/// The values `StreamViewType` can take, in the order DynamoDB lists them.
+const STREAM_VIEW_TYPES: [&str; 4] = ["OLD_IMAGE", "KEYS_ONLY", "NEW_AND_OLD_IMAGES", "NEW_IMAGE"];
+
+/// The values `SSEType` can take.
+const SSE_TYPES: [&str; 2] = ["AES256", "KMS"];
+
+/// The refusal of an `SSEType` or a `StreamViewType` outside its enum, both
+/// in one message with the `SSEType` first, whether or not either is enabled
+/// (eu-west-2 and us-west-2, 30 November 2026).
+fn enum_faults(request: &CreateTableRequest) -> Option<DynoxideError> {
+    let outside = |value: &Option<String>, allowed: &[&str], member: &str| {
+        let value = value.as_deref()?;
+        (!allowed.contains(&value)).then(|| {
+            format!(
+                "Value '{value}' at '{member}' failed to satisfy constraint: Member must satisfy enum value set: [{}]",
+                allowed.join(", ")
+            )
+        })
+    };
+    let faults: Vec<String> = [
+        (request.sse_specification.as_ref())
+            .and_then(|spec| outside(&spec.sse_type, &SSE_TYPES, "sSESpecification.sSEType")),
+        (request.stream_specification.as_ref()).and_then(|spec| {
+            outside(
+                &spec.stream_view_type,
+                &STREAM_VIEW_TYPES,
+                "streamSpecification.streamViewType",
+            )
+        }),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    (!faults.is_empty()).then(|| {
+        DynoxideError::ValidationException(format!(
+            "{} validation error{} detected: {}",
+            faults.len(),
+            if faults.len() == 1 { "" } else { "s" },
+            faults.join("; ")
+        ))
+    })
+}
+
+/// The checks CreateTable has gained since the table lookup was its last,
+/// run after it in this order. Each refusal is DynamoDB's to a request with
+/// no other fault (eu-west-2 and us-west-2, 30 November 2026, unless a check
+/// says otherwise). The order between them, and between them and the checks
+/// before the lookup, is Dynoxide's: an earlier release reported the other
+/// fault, and still does.
+fn validate_added_checks(request: &CreateTableRequest) -> Result<()> {
+    // An `SSEType` or a `StreamViewType` outside its enum.
+    if let Some(fault) = enum_faults(request) {
+        return Err(fault);
+    }
+
+    // An `SSEType` DynamoDB has but doesn't take, and one sent with
+    // encryption turned off.
+    if let Some(ref spec) = request.sse_specification
+        && let Some(ref sse_type) = spec.sse_type
+    {
+        if spec.enabled == Some(false) {
+            return Err(ve(
+                "One or more parameter values were invalid: SSEType can not be specified if Enabled is false"
+                    .to_string(),
+            ));
+        }
+        if sse_type == "AES256" {
+            return Err(ve(
+                "One or more parameter values were invalid: SSEType AES256 is not supported"
+                    .to_string(),
+            ));
+        }
+    }
+
+    // `Tags` are refused as TagResource refuses them, for a reserved or
+    // repeated key and for more than 50 keys, and no table is made.
+    if let Some(fault) = (request.tags.as_deref()).and_then(super::tag_resource::tag_list_fault) {
+        return Err(fault);
+    }
+
+    // Key attribute names over the length limit: the key schema's, then the
+    // definitions'. A 256-character key attribute is listed once for the key
+    // schema and once for its definition (eu-west-2, 29 November 2026).
+    let key_names = (request.key_schema.iter().enumerate()).filter_map(|(i, key)| {
+        attribute_name_length_error(&key.attribute_name, &format!("keySchema.{}", i + 1))
+    });
+    let defined_names =
+        (request.attribute_definitions.iter().enumerate()).filter_map(|(i, definition)| {
+            attribute_name_length_error(
+                &definition.attribute_name,
+                &format!("attributeDefinitions.{}", i + 1),
+            )
+        });
+    let name_errors: Vec<String> = key_names.chain(defined_names).take(10).collect();
+    if !name_errors.is_empty() {
+        return Err(ve(format!(
+            "{} validation error{} detected: {}",
+            name_errors.len(),
+            if name_errors.len() == 1 { "" } else { "s" },
+            name_errors.join("; ")
+        )));
     }
 
     Ok(())
@@ -1028,14 +1127,11 @@ fn validate_raw_and_build(raw: RawRequest) -> std::result::Result<CreateTableReq
 const MAX_ATTRIBUTE_NAME_LENGTH: usize = 255;
 
 /// The fault for the attribute name of the list member at `member`, such as
-/// `keySchema.1`, when it is over the limit. A 256-character key attribute is
-/// listed once for the key schema and once for its definition (eu-west-2,
-/// 29 November 2026). The length is counted in UTF-16 units, as the table
-/// name's is, which no capture settles: the name sent was 256 ASCII
-/// characters, in a request with no other fault. The fault is collected with
-/// the request's other constraint faults, so it is reported ahead of the
-/// faults checked after them, such as a key with no definition. That order
-/// is an extension of the capture too.
+/// `keySchema.1`, when it is over the limit. The length is counted in UTF-16
+/// units, as the table name's is, which no capture settles: the name sent was
+/// 256 ASCII characters, in a request with no other fault. It is checked after
+/// every other check, so a request with another fault reports that one, as it
+/// did before the length was checked.
 fn attribute_name_length_error(name: &str, member: &str) -> Option<String> {
     (crate::validation::length_in_utf16_units(name) > MAX_ATTRIBUTE_NAME_LENGTH).then(|| {
         format!(
@@ -1098,11 +1194,6 @@ fn collect_ks_elem_errors(elem: &serde_json::Value, idx: usize, errors: &mut Vec
             || obj.get("AttributeName") == Some(&serde_json::Value::Null)
         {
             errors.push(format!("Value null at 'keySchema.{}.member.attributeName' failed to satisfy constraint: Member must not be null", idx));
-        } else if let Some(name) = obj.get("AttributeName").and_then(|v| v.as_str()) {
-            errors.extend(attribute_name_length_error(
-                name,
-                &format!("keySchema.{idx}"),
-            ));
         }
         let kt = obj.get("KeyType");
         if kt.is_none() || kt == Some(&serde_json::Value::Null) {
@@ -1150,12 +1241,6 @@ fn collect_ad_errors(ad_val: &Option<serde_json::Value>, errors: &mut Vec<String
                             || obj.get("AttributeName") == Some(&serde_json::Value::Null)
                         {
                             errors.push(format!("Value null at 'attributeDefinitions.{}.member.attributeName' failed to satisfy constraint: Member must not be null", i + 1));
-                        } else if let Some(name) = obj.get("AttributeName").and_then(|v| v.as_str())
-                        {
-                            errors.extend(attribute_name_length_error(
-                                name,
-                                &format!("attributeDefinitions.{}", i + 1),
-                            ));
                         }
                         let at = obj.get("AttributeType");
                         if at.is_none() || at == Some(&serde_json::Value::Null) {

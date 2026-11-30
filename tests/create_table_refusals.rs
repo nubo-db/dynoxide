@@ -1,10 +1,13 @@
 //! CreateTable requests DynamoDB refuses: a key attribute name longer than
-//! 255 characters, a table class it doesn't have, and a key schema fault in a
-//! request that also lacks its throughput.
+//! 255 characters, a table class it doesn't have, a key schema fault in a
+//! request that also lacks its throughput, a stream view type or an
+//! encryption type it doesn't have or doesn't take, and tags TagResource
+//! would refuse.
 //!
-//! Each answer was observed in eu-west-2 on 29 November 2026 for a request a
-//! client sent, and none of the refused requests left a table behind. A
-//! request built in code is given the same answers.
+//! The name, the class and the key schema fault were observed in eu-west-2 on
+//! 29 November 2026, and the rest in eu-west-2 and us-west-2 on 30 November
+//! 2026, each for a request a client sent. None of the refused requests left
+//! a table behind. A request built in code is given the same answers.
 
 use dynoxide::Database;
 use dynoxide::actions::create_table::CreateTableRequest;
@@ -193,45 +196,76 @@ fn a_key_attribute_names_length_is_counted_in_utf16_units() {
 }
 
 /// Not observed: an over-long name beside a fault of another kind. The
-/// length is listed with the faults of the `validation errors detected` kind,
-/// which Dynoxide reports ahead of the others, so the length is what is
-/// reported where the other fault was before.
+/// length is checked after every other check, so the other fault is
+/// reported, as it was before the length was checked.
 #[test]
-fn an_over_long_name_is_reported_ahead_of_a_fault_checked_later() {
+fn a_fault_of_another_kind_is_reported_ahead_of_an_over_long_name() {
     let db = Database::memory().unwrap();
     let name = "k".repeat(256);
-    let in_the_key_schema = format!(
-        "1 validation error detected: Value '{name}' at 'keySchema.1.member.attributeName' \
-         failed to satisfy constraint: Member must have length less than or equal to 255"
-    );
-    // The key has no definition, which is a fault of its own.
-    assert_eq!(
-        create(
-            &db,
-            json!({
-                "TableName": "TwoFaults",
-                "KeySchema": hash_key(&name),
-                "AttributeDefinitions": string_attribute("pk"),
-                "BillingMode": "PAY_PER_REQUEST"
-            }),
+    let long_key = |extra: Value| {
+        let mut request = json!({
+            "TableName": "TwoFaults",
+            "KeySchema": hash_key(&name),
+            "AttributeDefinitions": string_attribute(&name),
+            "BillingMode": "PAY_PER_REQUEST"
+        });
+        for (member, value) in extra.as_object().unwrap() {
+            request[member] = value.clone();
+        }
+        request
+    };
+    for (case, request, answer) in [
+        (
+            "a key with no definition",
+            long_key(json!({"AttributeDefinitions": string_attribute("pk")})),
+            validation(&format!(
+                "One or more parameter values were invalid: Some index key attributes are not \
+                 defined in AttributeDefinitions. Keys: [{name}], AttributeDefinitions: [pk]"
+            )),
         ),
-        Err(validation(&in_the_key_schema))
-    );
-    // On demand, with a throughput it can't have.
-    assert_eq!(
-        create(
-            &db,
-            json!({
-                "TableName": "TwoFaults",
-                "KeySchema": hash_key(&name),
-                "AttributeDefinitions": string_attribute(&name),
-                "BillingMode": "PAY_PER_REQUEST",
+        (
+            "a KeyType DynamoDB doesn't have",
+            long_key(json!({"KeySchema": [{"AttributeName": name, "KeyType": "PARTITION"}]})),
+            validation(
+                "1 validation error detected: Value 'PARTITION' at 'keySchema.1.member.keyType' \
+                 failed to satisfy constraint: Member must satisfy enum value set: [HASH, RANGE]",
+            ),
+        ),
+        (
+            "an on-demand table with a throughput",
+            long_key(json!({
                 "ProvisionedThroughput": {"ReadCapacityUnits": 5, "WriteCapacityUnits": 5}
-            }),
+            })),
+            validation(THROUGHPUT_NOT_WANTED),
         ),
-        Err(validation(&name_too_long(&name)))
-    );
+        (
+            "a table class DynamoDB doesn't have",
+            long_key(json!({"TableClass": "FREQUENT_ACCESS"})),
+            validation(INVALID_TABLE_CLASS),
+        ),
+        (
+            "a reserved tag key",
+            long_key(json!({"Tags": [{"Key": "aws:reserved", "Value": "x"}]})),
+            validation("Tag Key cannot be prefixed with aws:, Key: aws:reserved"),
+        ),
+    ] {
+        assert_eq!(create(&db, request), Err(answer), "{case}");
+    }
     assert!(!exists(&db, "TwoFaults"));
+
+    // A table of the name that exists is reported too.
+    create(
+        &db,
+        json!({
+            "TableName": "TwoFaults",
+            "KeySchema": hash_key("pk"),
+            "AttributeDefinitions": string_attribute("pk"),
+            "BillingMode": "PAY_PER_REQUEST"
+        }),
+    )
+    .unwrap();
+    let (code, _) = create(&db, long_key(json!({}))).unwrap_err();
+    assert_eq!(code, "ResourceInUseException");
 }
 
 // --- A table class DynamoDB doesn't have -----------------------------------
@@ -403,6 +437,252 @@ fn a_request_in_order_apart_from_its_missing_throughput_is_still_taken() {
     assert!(exists(&db, "NoThroughput"));
 }
 
+// --- A stream view type or an encryption type ----------------------------
+
+const STREAM_VIEW_TYPE_OUTSIDE: &str = "Value 'BOGUS' at 'streamSpecification.streamViewType' \
+     failed to satisfy constraint: Member must satisfy enum value set: [OLD_IMAGE, KEYS_ONLY, \
+     NEW_AND_OLD_IMAGES, NEW_IMAGE]";
+
+const SSE_TYPE_OUTSIDE: &str = "Value 'BOGUS' at 'sSESpecification.sSEType' failed to satisfy \
+     constraint: Member must satisfy enum value set: [AES256, KMS]";
+
+/// An on-demand table keyed on `pk`, with `extra`'s members added.
+fn with(name: &str, extra: Value) -> Value {
+    let mut request = json!({
+        "TableName": name,
+        "KeySchema": hash_key("pk"),
+        "AttributeDefinitions": string_attribute("pk"),
+        "BillingMode": "PAY_PER_REQUEST"
+    });
+    for (member, value) in extra.as_object().unwrap() {
+        request[member] = value.clone();
+    }
+    request
+}
+
+#[test]
+fn a_stream_view_type_outside_the_enum_is_refused_whether_the_stream_is_on_or_off() {
+    let db = Database::memory().unwrap();
+    for enabled in [true, false] {
+        assert_eq!(
+            create(
+                &db,
+                with(
+                    "Streamed",
+                    json!({"StreamSpecification": {"StreamEnabled": enabled, "StreamViewType": "BOGUS"}})
+                )
+            ),
+            Err(validation(&format!(
+                "1 validation error detected: {STREAM_VIEW_TYPE_OUTSIDE}"
+            ))),
+            "StreamEnabled {enabled}"
+        );
+    }
+    assert!(!exists(&db, "Streamed"));
+
+    // A view type it has on a disabled stream keeps its own refusal.
+    assert_eq!(
+        create(
+            &db,
+            with(
+                "Streamed",
+                json!({"StreamSpecification": {"StreamEnabled": false, "StreamViewType": "KEYS_ONLY"}})
+            )
+        ),
+        Err(validation(
+            "One or more parameter values were invalid: Table is being created with a stream \
+             disabled, UpdateViewType should not be specified"
+        ))
+    );
+}
+
+#[test]
+fn an_sse_type_outside_the_enum_is_refused_whatever_enabled_says() {
+    let db = Database::memory().unwrap();
+    for spec in [
+        json!({"Enabled": true, "SSEType": "BOGUS"}),
+        json!({"Enabled": false, "SSEType": "BOGUS"}),
+        json!({"SSEType": "BOGUS"}),
+    ] {
+        assert_eq!(
+            create(&db, with("Encrypted", json!({"SSESpecification": spec}))),
+            Err(validation(&format!(
+                "1 validation error detected: {SSE_TYPE_OUTSIDE}"
+            ))),
+            "{spec}"
+        );
+    }
+    assert!(!exists(&db, "Encrypted"));
+}
+
+/// Both are listed in one message, the encryption type first, and the stream
+/// view type outside the enum is reported ahead of a missing throughput.
+#[test]
+fn both_outside_their_enums_are_listed_together() {
+    let db = Database::memory().unwrap();
+    for enabled in [true, false] {
+        assert_eq!(
+            create(
+                &db,
+                with(
+                    "Both",
+                    json!({
+                        "StreamSpecification": {"StreamEnabled": enabled, "StreamViewType": "BOGUS"},
+                        "SSESpecification": {"Enabled": true, "SSEType": "BOGUS"}
+                    })
+                )
+            ),
+            Err(validation(&format!(
+                "2 validation errors detected: {SSE_TYPE_OUTSIDE}; {STREAM_VIEW_TYPE_OUTSIDE}"
+            ))),
+            "StreamEnabled {enabled}"
+        );
+    }
+
+    let mut request = with(
+        "Both",
+        json!({"StreamSpecification": {"StreamEnabled": true, "StreamViewType": "BOGUS"}}),
+    );
+    request.as_object_mut().unwrap().remove("BillingMode");
+    assert_eq!(
+        create(&db, request),
+        Err(validation(&format!(
+            "1 validation error detected: {STREAM_VIEW_TYPE_OUTSIDE}"
+        )))
+    );
+    assert!(!exists(&db, "Both"));
+}
+
+#[test]
+fn an_sse_type_it_has_but_doesnt_take_is_refused() {
+    let db = Database::memory().unwrap();
+    assert_eq!(
+        create(
+            &db,
+            with(
+                "Encrypted",
+                json!({"SSESpecification": {"Enabled": true, "SSEType": "AES256"}})
+            )
+        ),
+        Err(validation(
+            "One or more parameter values were invalid: SSEType AES256 is not supported"
+        ))
+    );
+    assert_eq!(
+        create(
+            &db,
+            with(
+                "Encrypted",
+                json!({"SSESpecification": {"Enabled": false, "SSEType": "KMS"}})
+            )
+        ),
+        Err(validation(
+            "One or more parameter values were invalid: SSEType can not be specified if \
+             Enabled is false"
+        ))
+    );
+    assert!(!exists(&db, "Encrypted"));
+
+    // KMS with encryption on is taken.
+    assert!(
+        create(
+            &db,
+            with(
+                "Encrypted",
+                json!({"SSESpecification": {"Enabled": true, "SSEType": "KMS"}})
+            )
+        )
+        .is_ok()
+    );
+}
+
+/// Not observed: a request with one of these faults and a fault that was
+/// already reported, here a table of the name that exists. That fault is
+/// still the one reported.
+#[test]
+fn a_table_that_exists_is_reported_ahead_of_these() {
+    let db = Database::memory().unwrap();
+    create(&db, with("Taken", json!({}))).unwrap();
+    for extra in [
+        json!({"StreamSpecification": {"StreamEnabled": true, "StreamViewType": "BOGUS"}}),
+        json!({"SSESpecification": {"Enabled": true, "SSEType": "AES256"}}),
+        json!({"Tags": [{"Key": "aws:reserved", "Value": "x"}]}),
+    ] {
+        let (code, _) = create(&db, with("Taken", extra.clone())).unwrap_err();
+        assert_eq!(code, "ResourceInUseException", "{extra}");
+    }
+}
+
+// --- Tags -------------------------------------------------------------------
+
+#[test]
+fn tags_are_refused_as_tag_resource_refuses_them() {
+    let db = Database::memory().unwrap();
+    let numbered = |count: usize| {
+        (0..count)
+            .map(|n| json!({"Key": format!("k{n}"), "Value": format!("v{n}")}))
+            .collect::<Vec<_>>()
+    };
+    let mut fifty_one_with_a_repeat = numbered(50);
+    fifty_one_with_a_repeat.push(json!({"Key": "k0", "Value": "v0"}));
+    let mut reserved_and_fifty = vec![json!({"Key": "aws:reserved", "Value": "x"})];
+    reserved_and_fifty.extend(numbered(50));
+    for (tags, message) in [
+        (
+            json!([{"Key": "aws:reserved", "Value": "x"}]),
+            "Tag Key cannot be prefixed with aws:, Key: aws:reserved",
+        ),
+        (
+            json!([{"Key": "AWS:reserved", "Value": "x"}]),
+            "Tag Key cannot be prefixed with aws:, Key: AWS:reserved",
+        ),
+        (
+            json!([{"Key": "ok", "Value": "1"}, {"Key": "aws:reserved", "Value": "x"}]),
+            "Tag Key cannot be prefixed with aws:, Key: aws:reserved",
+        ),
+        (
+            json!(numbered(51)),
+            "Number of Tags exceed the current limit for the provided ResourceArn",
+        ),
+        (
+            json!(fifty_one_with_a_repeat),
+            "Duplicate Tag Keys provided as input: Duplicate Tag Key found k0",
+        ),
+        (
+            json!([
+                {"Key": "dup", "Value": "a"},
+                {"Key": "dup", "Value": "b"},
+                {"Key": "aws:reserved", "Value": "x"}
+            ]),
+            "Duplicate Tag Keys provided as input: Duplicate Tag Key found dup",
+        ),
+        (
+            json!(reserved_and_fifty),
+            "Tag Key cannot be prefixed with aws:, Key: aws:reserved",
+        ),
+    ] {
+        assert_eq!(
+            create(&db, with("Tagged", json!({"Tags": tags.clone()}))),
+            Err(validation(message)),
+            "{tags}"
+        );
+        assert!(!exists(&db, "Tagged"));
+    }
+
+    // With no billing mode and no throughput, the tags are reported.
+    let mut request = with("Tagged", json!({"Tags": numbered(51)}));
+    request.as_object_mut().unwrap().remove("BillingMode");
+    assert_eq!(
+        create(&db, request),
+        Err(validation(
+            "Number of Tags exceed the current limit for the provided ResourceArn"
+        ))
+    );
+
+    // Fifty are taken.
+    assert!(create(&db, with("Tagged", json!({"Tags": numbered(50)}))).is_ok());
+}
+
 #[cfg(feature = "http-server")]
 mod over_http {
     use super::*;
@@ -469,6 +749,25 @@ mod over_http {
                     "KeySchema": doubled_hash_key()
                 }),
                 THROUGHPUT_MISSING.to_string(),
+            ),
+            (
+                with(
+                    "Refused",
+                    json!({
+                        "StreamSpecification": {"StreamEnabled": true, "StreamViewType": "BOGUS"},
+                        "SSESpecification": {"Enabled": true, "SSEType": "BOGUS"}
+                    }),
+                ),
+                format!(
+                    "2 validation errors detected: {SSE_TYPE_OUTSIDE}; {STREAM_VIEW_TYPE_OUTSIDE}"
+                ),
+            ),
+            (
+                with(
+                    "Refused",
+                    json!({"Tags": [{"Key": "dup", "Value": "a"}, {"Key": "dup", "Value": "b"}]}),
+                ),
+                "Duplicate Tag Keys provided as input: Duplicate Tag Key found dup".to_string(),
             ),
         ];
         for (body, message) in rows {

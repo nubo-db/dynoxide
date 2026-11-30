@@ -861,6 +861,15 @@ pub(crate) fn parse_transaction_statement(input: &str) -> Result<ParsedStatement
 /// Read `EXISTS ( SELECT ... )` and nothing else, or `None` when the
 /// statement is not that.
 fn parse_exists(input: &str) -> Option<Result<ParsedStatement, ParseFailure>> {
+    // Looked for before the statement is tokenised, so every other statement
+    // is tokenised once, by `parse_statement`.
+    let begins = input
+        .trim_start()
+        .get(.."EXISTS".len())
+        .is_some_and(|word| word.eq_ignore_ascii_case("EXISTS"));
+    if !begins {
+        return None;
+    }
     let mut t = Tokenizer::new(input).ok()?;
     let opens = |t: &mut Tokenizer, expected: &[&str]| {
         expected.iter().all(|word| {

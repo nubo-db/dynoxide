@@ -1113,10 +1113,16 @@ impl Database<RusqliteBackend> {
         // members checked, and a refused member is reported ahead of a
         // mismatch.
         actions::transact_write_items::check_request(&request)?;
+        // Built only for a request that carries a token: nothing else is
+        // matched against the cache, and building it copies every item.
+        let token_material = request
+            .client_request_token
+            .as_ref()
+            .map(|_| actions::transact_write_items::token_material(&request));
         run_idempotent(
             &self.tokens.transact_write,
             request.client_request_token.as_deref(),
-            &actions::transact_write_items::token_material(&request),
+            &token_material,
             || {
                 self.with_storage(|s| {
                     pollster::block_on(actions::transact_write_items::execute_cached(

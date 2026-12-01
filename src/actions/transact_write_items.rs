@@ -862,6 +862,8 @@ async fn execute_within_transaction<S: StorageBackend>(
     let mut failure_outside_refusal = false;
     // The actions held back for a size limit, by position: see `Outcome`.
     let mut held_back: Vec<(usize, DynoxideError, bool)> = Vec::new();
+    // Whether an Update is over the statement limit: see `Outcome`.
+    let mut over_statement_limit = false;
 
     for (position, item) in items.iter().enumerate() {
         let own_refusal = delete_operand_refusal(item);
@@ -873,6 +875,7 @@ async fn execute_within_transaction<S: StorageBackend>(
                     Outcome::HeldBack { refusal, cancels } => {
                         held_back.push((position, refusal, cancels));
                     }
+                    Outcome::OverStatementLimit => over_statement_limit = true,
                 }
                 cancellation_reasons.push(CancellationReason {
                     code: "None".to_string(),
@@ -997,15 +1000,13 @@ async fn execute_within_transaction<S: StorageBackend>(
         ));
     }
 
-    // Each Update is held to the statement limit UpdateItem applies, on its
-    // own, and refused for the whole request in UpdateItem's words. Returning
-    // here rolls back whatever the other actions wrote.
-    if let Some(refusal) = items
-        .iter()
-        .filter_map(|item| item.update.as_ref())
-        .find_map(|update| update_statement_refusal(update).transpose())
-    {
-        return Err(refusal?);
+    // An Update over the statement limit is refused for the whole request,
+    // in UpdateItem's words. Returning here rolls back whatever the other
+    // actions wrote.
+    if over_statement_limit {
+        return Err(DynoxideError::ValidationException(
+            "Item size to update has exceeded the maximum allowed size".to_string(),
+        ));
     }
 
     let metrics = item_collection_metrics(storage, items, return_item_collection_metrics).await?;
@@ -1082,35 +1083,6 @@ async fn item_collection_metrics<S: StorageBackend>(
     Ok((!metrics.is_empty()).then_some(metrics))
 }
 
-/// The refusal an Update gets when what its SET and ADD clauses are given
-/// adds up to more than an item may hold, sized as UpdateItem sizes it (see
-/// `UpdateExpr::statement_size`). `None` when it is within the limit.
-///
-/// DynamoDB was captured holding a transacted Update to this limit, to the
-/// byte and per action, in eu-west-2 and us-west-2 on 30 November and
-/// 1 December 2026: the refusal is a top-level ValidationException, and a
-/// Put beside it is not written. Where it sits among the transaction's other
-/// faults was not captured, so it is judged once every action has run and
-/// nothing else has cancelled the transaction or been held back: a
-/// transaction with another fault as well, in any action, gets the answer it
-/// always got.
-fn update_statement_refusal(update: &TransactUpdate) -> Result<Option<DynoxideError>> {
-    let parsed = crate::expressions::update::parse(&update.update_expression)
-        .map_err(DynoxideError::ValidationException)?;
-    let tracker = crate::expressions::TrackedExpressionAttributes::without_tracking(
-        &update.expression_attribute_names,
-        &update.expression_attribute_values,
-    );
-    let size = parsed
-        .statement_size(&tracker)
-        .map_err(DynoxideError::ValidationException)?;
-    Ok((size > types::MAX_ITEM_SIZE).then(|| {
-        DynoxideError::ValidationException(
-            "Item size to update has exceeded the maximum allowed size".to_string(),
-        )
-    }))
-}
-
 /// What an action came to when nothing a transaction was always refused for
 /// is wrong with it.
 enum Outcome {
@@ -1132,6 +1104,19 @@ enum Outcome {
         /// ValidationException for the whole request as a Put over 400KB is.
         cancels: bool,
     },
+    /// It wrote nothing, because it is an Update whose SET and ADD clauses
+    /// are given more than an item may hold, sized as UpdateItem sizes them
+    /// (see `UpdateExpr::statement_size`).
+    ///
+    /// DynamoDB was captured holding a transacted Update to this limit, to
+    /// the byte and per action, in eu-west-2 and us-west-2 on 30 November and
+    /// 1 December 2026: the refusal is a top-level ValidationException, and a
+    /// Put beside it is not written. Where it sits among the transaction's
+    /// other faults was not captured, so it is reported once every action has
+    /// been tried, and only when nothing else cancelled the transaction or
+    /// was held back: a transaction with another fault as well, in any
+    /// action, gets the answer it always got.
+    OverStatementLimit,
 }
 
 /// Carry out one action.
@@ -1757,8 +1742,7 @@ async fn execute_update<S: StorageBackend>(
 
     // The finished item is measured flat, key included: what eu-west-2
     // applied on 2026-11-21, storing a finished item of exactly 409,600. The
-    // statement limit UpdateItem also applies is judged once every action has
-    // run (see `update_statement_refusal`).
+    // statement limit UpdateItem also applies is checked last, below.
     let flat_size = types::item_size(&item);
     if flat_size > types::MAX_ITEM_SIZE {
         return Err(DynoxideError::ValidationException(
@@ -1792,6 +1776,14 @@ async fn execute_update<S: StorageBackend>(
             refusal,
             cancels: true,
         });
+    }
+    // The statement limit, which needs nothing from the stored item but is
+    // reported only once nothing else is wrong (see `Outcome`).
+    let statement_size = parsed
+        .statement_size(&tracker)
+        .map_err(DynoxideError::ValidationException)?;
+    if statement_size > types::MAX_ITEM_SIZE {
+        return Ok(Outcome::OverStatementLimit);
     }
 
     let vector_defs = super::vector_index::parse_vector_defs(&meta)?;

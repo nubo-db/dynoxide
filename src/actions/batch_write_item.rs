@@ -936,11 +936,14 @@ pub async fn execute<S: StorageBackend>(
             }
         }
     }
-    let item_collection_metrics = if all_item_collection_metrics.is_empty() {
-        None
-    } else {
-        Some(all_item_collection_metrics)
-    };
+    // With SIZE the map is always there, empty when no table in the request
+    // has a local secondary index, and a table without one is left out of it
+    // (captured eu-west-2 and us-west-2, 2026-11-30).
+    let item_collection_metrics = matches!(
+        request.return_item_collection_metrics.as_deref(),
+        Some("SIZE")
+    )
+    .then_some(all_item_collection_metrics);
 
     Ok(BatchWriteItemResponse {
         unprocessed_items: HashMap::new(),

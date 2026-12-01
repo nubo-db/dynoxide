@@ -177,7 +177,7 @@ When `--max-items` caps a `query` or `scan`, the figure is for the capped read, 
 }
 ```
 
-Leaving it out is the same as `NONE`, and any other value is refused with DynamoDB's validation error. The single-item write tools (`put_item`, `update_item` and `delete_item`) don't take it.
+On `batch_write_item` a call with `SIZE` whose tables have no local secondary index gets `"ItemCollectionMetrics": {}`, as DynamoDB answers. Leaving it out is the same as `NONE`, and any other value is refused with DynamoDB's validation error. The single-item write tools (`put_item`, `update_item` and `delete_item`) don't take it.
 
 ## Failed conditions
 

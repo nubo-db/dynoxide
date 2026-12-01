@@ -231,6 +231,13 @@ The crate moves to `dynoxide-rs` 5.0.0: see Breaking (Rust API).
   last answer captured for that shape. No capture shows the form depending on
   the enum, so that split is not a rule DynamoDB is known to follow.
   BatchGetItem's echo is JSON throughout.
+- **BatchWriteItem with `ReturnItemCollectionMetrics: SIZE` always answers
+  with an `ItemCollectionMetrics` map.** A request whose tables have no local
+  secondary index now gets `"ItemCollectionMetrics": {}` where it got no
+  member at all, and a table without one is still left out of the map beside
+  a table that has one, as DynamoDB answered in eu-west-2 and us-west-2 on 30
+  November 2026. `NONE` and no parameter still give no member. In the Rust
+  API the response's `item_collection_metrics` is `Some` of an empty map.
 - **BatchWriteItem echoes the request when one table's list holds more than
   25 requests.** When that is the request's only fault it now answers `Value
   '{<table>=[WriteRequest(putRequest=PutRequest(item={pk=AttributeValue(s=k0,

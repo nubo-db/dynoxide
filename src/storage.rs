@@ -121,7 +121,22 @@ pub fn index_tie_hash(key_strings: &[&str]) -> String {
             context.consume(key_digest_bytes(&value));
         }
     }
-    format!("{:x}", context.compute())
+    lower_hex_digest(context.compute())
+}
+
+/// An MD5 digest as 32 lower-case hex characters, the text
+/// `format!("{:x}", digest)` gives. It is read from a table rather than
+/// formatted, because the formatter goes through `core::fmt` once for each
+/// byte, which costs more than the MD5 itself on a write that works out a
+/// digest for each of its indexes.
+fn lower_hex_digest(digest: md5::Digest) -> String {
+    const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut hex = String::with_capacity(32);
+    for byte in digest.0 {
+        hex.push(char::from(HEX_DIGITS[usize::from(byte >> 4)]));
+        hex.push(char::from(HEX_DIGITS[usize::from(byte & 0x0f)]));
+    }
+    hex
 }
 
 /// Compute the hash bucket (0..4095) from a 6-character hex hash prefix.
@@ -6745,6 +6760,25 @@ mod tests {
             index_tie_hash(&["S:tierow-a"]),
             index_tie_hash(&["S:tie", "S:row-a"])
         );
+    }
+
+    #[test]
+    fn a_digest_is_written_in_hex_as_the_formatter_writes_it() {
+        let mut digests = vec![
+            md5::Digest([0x00; 16]),
+            md5::Digest([0xff; 16]),
+            md5::Digest(std::array::from_fn(|i| i as u8)),
+            md5::Digest(std::array::from_fn(|i| 0xf0 | i as u8)),
+            md5::Digest(std::array::from_fn(|i| (i as u8) << 4)),
+        ];
+        digests.extend((0..=255u8).map(|n| md5::compute([n])));
+        digests.extend(["", "Outliers", "S:row-b", "Outliersrow-b"].map(md5::compute));
+        assert_eq!(digests.len(), 265);
+        for digest in digests {
+            let hex = lower_hex_digest(digest);
+            assert_eq!(hex, format!("{digest:x}"));
+            assert_eq!(hex.len(), 32);
+        }
     }
 
     #[test]

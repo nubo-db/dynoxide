@@ -835,8 +835,9 @@ pub(crate) fn replay_response(
 /// refuses the request in place of the cancellation when it is the only thing
 /// wrong, or when what else failed is that Update's own condition or its
 /// operand against the stored attribute: those are the cases captured. Any
-/// other failure, in that action or another, is reported as it would be
-/// without the refusal, since how DynamoDB orders the two is not captured.
+/// other failure, in that action or another, a condition `operand_fault`
+/// refuses included, is reported as it would be without the refusal, since
+/// how DynamoDB orders the two is not captured.
 /// The refusal is decided after every action has run, so a fault found as an
 /// action runs, such as an empty key value, still comes first.
 ///
@@ -909,8 +910,11 @@ async fn execute_within_transaction<S: StorageBackend>(
         }
     }
 
+    // A condition the operand rules refuse is a fault beside the refusal too,
+    // and is answered below as it would be without it.
     if let Some(refusal) = delete_refusal
         && !failure_outside_refusal
+        && operand_fault.is_none()
     {
         return Err(refusal);
     }

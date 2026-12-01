@@ -252,6 +252,50 @@ fn a_fault_not_captured_against_it_is_answered_as_before() {
     assert_eq!(stored(&db, "k"), None);
 }
 
+/// A condition the operand rules refuse, such as `>` against a BOOL, is a
+/// fault no capture orders against the refusal either, in another action or in
+/// the Update's own condition, so the request gets the answer it gets when the
+/// DELETE operand is a set.
+#[test]
+fn a_condition_the_operand_rules_refuse_is_answered_as_before() {
+    let db = db();
+    let bool_comparison = json!({"ConditionExpression": "b > :t",
+        "ExpressionAttributeValues": {":t": {"BOOL": true}}});
+    let with_operand = |operand: Value, own_condition: bool| {
+        let mut update = json!({
+            "TableName": "Tbl", "Key": {"pk": {"S": "k"}},
+            "UpdateExpression": "DELETE a :operand",
+            "ExpressionAttributeValues": {":operand": operand}
+        });
+        let mut items = vec![];
+        if own_condition {
+            update["ConditionExpression"] = bool_comparison["ConditionExpression"].clone();
+            update["ExpressionAttributeValues"][":t"] = json!({"BOOL": true});
+        } else {
+            items.push(json!({"ConditionCheck": {
+                "TableName": "Tbl", "Key": {"pk": {"S": "other"}},
+                "ConditionExpression": bool_comparison["ConditionExpression"],
+                "ExpressionAttributeValues": bool_comparison["ExpressionAttributeValues"]
+            }}));
+        }
+        items.insert(0, json!({"Update": update}));
+        format!(
+            "{:?}",
+            db.transact_write_items(request(json!({"TransactItems": items})))
+        )
+    };
+    for own_condition in [false, true] {
+        let as_before = with_operand(json!({"SS": ["x"]}), own_condition);
+        assert!(as_before.contains("operand type: BOOL"), "{as_before}");
+        assert_eq!(
+            with_operand(json!({"S": "x"}), own_condition),
+            as_before,
+            "own condition: {own_condition}"
+        );
+    }
+    assert_eq!(stored(&db, "k"), None);
+}
+
 #[cfg(feature = "http-server")]
 #[tokio::test]
 async fn over_http_the_refusal_is_a_top_level_validation_exception() {

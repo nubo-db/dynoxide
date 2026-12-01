@@ -292,9 +292,9 @@ The crate moves to `dynoxide-rs` 5.0.0: see Breaking (Rust API).
   own condition fails. Captured in eu-west-2 and us-west-2 on 30 November
   2026. Where it meets another fault, such as a failing ConditionCheck in
   another action, a key of the wrong type, a key attribute as the DELETE's
-  target, an empty key value, a missing table or two actions on one item,
-  that fault is reported as before; how DynamoDB orders the two is not
-  captured.
+  target, an empty key value, a condition the operand rules refuse, a
+  missing table or two actions on one item, that fault is reported as
+  before; how DynamoDB orders the two is not captured.
 - **`ReturnValues` UPDATED_OLD and UPDATED_NEW return only the list elements
   an update touched.** `SET l[1] = :v` used to return the whole of `l`. It now
   returns a one-element list, and the elements of several clauses come back

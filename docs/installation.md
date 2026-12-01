@@ -111,11 +111,13 @@ new, empty tables for the table that was left listed, and rebuilt indexes
 where two indexes whose names differ only in case shared one SQLite table.
 
 The open takes longer the more index rows the file holds: about a second for
-180,000 and 10 to 18 seconds for 1,200,000 on one laptop. The server prints a
-line to stderr that starts `Dynoxide is upgrading this database` before it
-begins and answers nothing until it is done. The npm and Python launchers
-wait for it instead of giving up at their ready timeout. The copy needs free
-space of about 2.2 times the size of the largest index while it runs. If it is
+180,000 and 10 to 18 seconds for 1,200,000 on one laptop, and two to three
+times as long on a busy machine. The server prints a line to stderr that
+starts `Dynoxide is upgrading this database` before it begins and answers
+nothing until it is done. The npm and Python launchers wait for it instead of
+giving up at their ready timeout. The copy needs free space of about 2.2 times
+the size of the largest index beside the database while it runs, and about 83
+bytes for each row of that index where SQLite keeps temporary files. If it is
 stopped part way, the next open carries on.
 
 A file opened read-only, such as one bundled with an app or kept as a CI

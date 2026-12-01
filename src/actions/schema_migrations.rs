@@ -346,9 +346,12 @@ async fn index_tables_before_tie_order<S: StorageBackend>(
 /// and before the step to version 13: those releases open it, and fail every
 /// write that puts an entry into that index.
 ///
-/// The page cache is made larger for the copy and put back after it, and the write-ahead log, which holds a whole table by
-/// the time its copy commits, is written into the database file and cut back
-/// to nothing, whether the copy finished or failed.
+/// The page cache is made larger for the copy and put back after it. The
+/// write-ahead log, which holds a whole table by the time its copy commits,
+/// is then written into the database file and cut back to nothing, whether
+/// the copy finished or failed. That needs room in the database file, so a
+/// copy that failed for want of space can leave the log as it is, for the
+/// next open to write back.
 async fn rekey_indexes_for_tie_order<S: StorageBackend>(
     storage: &S,
     old: &[OldIndexTable],

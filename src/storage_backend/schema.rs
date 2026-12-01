@@ -297,7 +297,8 @@ pub fn index_metadata_unreadable_line(table_name: &str, error: &str) -> String {
 /// the size of the database file.
 ///
 /// A full disk gets its own words: SQLite says only `database or disk is
-/// full`, which names neither what was running nor how much room it wants.
+/// full`, which names neither what was running, nor how much room it wants,
+/// nor which of the two places it writes to filled.
 pub fn index_copy_failed(
     table_name: &str,
     index_name: &str,
@@ -319,15 +320,26 @@ pub fn index_copy_failed(
         Some(bytes) => format!(" (the database file is {} MB)", bytes.div_ceil(1_000_000)),
         None => String::new(),
     };
+    let temporary = (rows.max(0) as u64 * INDEX_COPY_TEMPORARY_BYTES_PER_ROW).div_ceil(1_000_000);
     format!(
         "{what} The copy ran out of disk space. Each index is copied whole before \
          the old copy is dropped, so the upgrade needs free space of about {} times \
-         the size of the largest index{size}, on the volume that holds the database. \
+         the size of the largest index{size} on the volume that holds the database. \
+         It also needs about {INDEX_COPY_TEMPORARY_BYTES_PER_ROW} bytes for each row \
+         of the index it copies (about {temporary} MB for this one) wherever SQLite \
+         keeps temporary files: the directory SQLITE_TMPDIR or TMPDIR names, or \
+         else the system's temporary directory. Either can be the one that filled. \
          That index and any after it are as they were. Free some space and open the \
          database again; the upgrade carries on from this index.",
         INDEX_COPY_ROOM
     )
 }
+
+/// The temporary space copying an index table takes for each of its rows,
+/// in bytes, wherever SQLite keeps temporary files: two files of about 42
+/// bytes a row each, 33.3 MB between them, measured copying an index of
+/// 400,000 rows.
+pub const INDEX_COPY_TEMPORARY_BYTES_PER_ROW: u64 = 83;
 
 /// The free space copying index tables takes at its peak, as a multiple of
 /// the size of the largest index: the write-ahead log holds the new copy of
@@ -590,19 +602,23 @@ mod tests {
         let message = index_copy_failed(
             "T",
             "g",
-            7,
+            400_000,
             Some(1_051_000_000),
             "backend: database or disk is full",
         );
         assert_eq!(
             message,
-            "upgrading this database stopped while copying index g of table T (7 rows) \
-             into the layout this version reads: backend: database or disk is full. The \
-             copy ran out of disk space. Each index is copied whole before the old copy \
-             is dropped, so the upgrade needs free space of about 2.2 times the size of \
-             the largest index (the database file is 1051 MB), on the volume that holds \
-             the database. That index and any after it are as they were. Free some space \
-             and open the database again; the upgrade carries on from this index."
+            "upgrading this database stopped while copying index g of table T (400000 \
+             rows) into the layout this version reads: backend: database or disk is \
+             full. The copy ran out of disk space. Each index is copied whole before the \
+             old copy is dropped, so the upgrade needs free space of about 2.2 times the \
+             size of the largest index (the database file is 1051 MB) on the volume that \
+             holds the database. It also needs about 83 bytes for each row of the index \
+             it copies (about 34 MB for this one) wherever SQLite keeps temporary files: \
+             the directory SQLITE_TMPDIR or TMPDIR names, or else the system's temporary \
+             directory. Either can be the one that filled. That index and any after it \
+             are as they were. Free some space and open the database again; the upgrade \
+             carries on from this index."
         );
         let other = index_copy_failed("T", "g", 7, None, "backend: no such table: x");
         assert_eq!(

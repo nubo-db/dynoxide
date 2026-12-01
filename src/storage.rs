@@ -5356,9 +5356,10 @@ mod tests {
 
     /// The write-ahead log holds a whole index table by the time its copy
     /// commits. It is written into the database file and cut back to nothing
-    /// once the copy is done, and when the copy fails.
+    /// once the copy is done, and when the copy fails for a reason other than
+    /// a full disk, which can leave no room to write it back.
     #[test]
-    fn the_log_is_cut_back_after_the_index_copy_and_after_one_that_fails() {
+    fn the_log_is_cut_back_after_the_index_copy_and_after_a_failure_with_room_to_spare() {
         use crate::storage_backend::schema::BEFORE_INDEX_TIE_ORDER;
 
         let age = |path: &str| {

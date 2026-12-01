@@ -284,3 +284,31 @@ fn a_projection_does_not_reduce_what_a_scan_costs() {
     let projected = scan(&db, serde_json::json!({"ProjectionExpression": "sk"}));
     assert_eq!(projected, all, "a scan is sized before its projection runs");
 }
+
+#[test]
+fn a_whole_scan_is_charged_by_partition_whichever_way_its_capacity_is_reported() {
+    let db = table();
+    let scan_with = |mode: &str| {
+        db.scan(
+            serde_json::from_value(serde_json::json!({
+                "TableName": TABLE,
+                "ReturnConsumedCapacity": mode
+            }))
+            .unwrap(),
+        )
+        .unwrap()
+        .consumed_capacity
+    };
+
+    let indexes = scan_with("INDEXES").expect("INDEXES mode reports capacity");
+    assert_eq!(indexes.capacity_units, 3.0);
+    assert_eq!(
+        indexes
+            .table
+            .expect("INDEXES mode names the table")
+            .capacity_units,
+        3.0,
+        "the table's own share is the whole charge"
+    );
+    assert!(scan_with("NONE").is_none());
+}

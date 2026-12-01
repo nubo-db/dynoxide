@@ -2593,7 +2593,7 @@ pub struct VectorCapacityDetail {
 /// eu-west-2). The figure follows the formula captured in eu-west-2 and
 /// us-west-2 on 2026-11-30: a fixed part that grows with the index's
 /// dimensions, plus a cost for each result returned, held to the 1KB floor.
-/// The per-result cost is DynamoDB's to the byte. The fixed part is not: real
+/// The per-result cost follows DynamoDB's. The fixed part does not: real
 /// DynamoDB doesn't repeat it between identical calls, and Dynoxide fixes it
 /// at 28 bytes per dimension.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

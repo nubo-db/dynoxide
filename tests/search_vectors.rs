@@ -1781,8 +1781,11 @@ async fn vector_attribute_is_absent_by_default_and_projected_on_request() {
     assert_eq!(ns, ["1.0", "0.0", "0.0"]);
 }
 
+/// A ProjectionExpression naming the vector returns it from a KEYS_ONLY or
+/// INCLUDE index that doesn't project it, as the index's f32 copy (captured
+/// eu-west-2 and us-west-2, 2026-11-30, at 128, 256 and 1,024 dimensions).
 #[tokio::test(flavor = "current_thread")]
-async fn requested_vector_attribute_stays_absent_when_the_index_does_not_project_it() {
+async fn a_projection_naming_the_vector_returns_it_whatever_the_index_projects() {
     let storage = Storage::memory().unwrap();
     create_table(
         &storage,
@@ -1797,7 +1800,10 @@ async fn requested_vector_attribute_stays_absent_when_the_index_does_not_project
                  "Projection": {"ProjectionType": "KEYS_ONLY"}},
                 {"IndexName": "with-vec", "VectorAttribute": {"AttributeName": "embedding"},
                  "Dimensions": 3, "DistanceFunction": "COSINE",
-                 "Projection": {"ProjectionType": "INCLUDE", "NonKeyAttributes": ["embedding"]}}
+                 "Projection": {"ProjectionType": "INCLUDE", "NonKeyAttributes": ["embedding"]}},
+                {"IndexName": "other", "VectorAttribute": {"AttributeName": "embedding"},
+                 "Dimensions": 3, "DistanceFunction": "COSINE",
+                 "Projection": {"ProjectionType": "INCLUDE", "NonKeyAttributes": ["note"]}}
             ]
         }),
     )
@@ -1805,25 +1811,55 @@ async fn requested_vector_attribute_stays_absent_when_the_index_does_not_project
     put_item(
         &storage,
         "VecKeys",
-        json!({"pk": {"S": "a"}, "embedding": {"L": n_vec(&["1", "0", "0"])}}),
+        json!({
+            "pk": {"S": "a"}, "note": {"S": "n"},
+            "embedding": {"L": n_vec(&["1", "0.1", "0"])}
+        }),
     )
     .await;
 
-    // KEYS_ONLY without the vector attribute: requested but not projected,
-    // so it stays absent.
-    let resp = search(
-        &storage,
-        json!({
-            "TableName": "VecKeys", "IndexName": "keysonly",
-            "SearchVector": n_vec(&["1", "0", "0"]), "TopK": 1,
-            "ProjectionExpression": "pk, embedding"
-        }),
-    )
-    .await
-    .unwrap();
-    let item = &resp.search_results[0].item;
-    assert!(item.get("embedding").is_none());
-    assert!(item.get("pk").is_some());
+    // Neither KEYS_ONLY nor an INCLUDE of something else projects the vector,
+    // and both return it when asked.
+    for index in ["keysonly", "other"] {
+        let resp = search(
+            &storage,
+            json!({
+                "TableName": "VecKeys", "IndexName": index,
+                "SearchVector": n_vec(&["1", "0", "0"]), "TopK": 1,
+                "ProjectionExpression": "pk, embedding"
+            }),
+        )
+        .await
+        .unwrap();
+        let item = &resp.search_results[0].item;
+        assert_eq!(item.len(), 2, "{index}: {item:?}");
+        let ns: Vec<&str> = match item.get("embedding") {
+            Some(dynoxide::types::AttributeValue::L(values)) => values
+                .iter()
+                .map(|v| match v {
+                    dynoxide::types::AttributeValue::N(n) => n.as_str(),
+                    other => panic!("{index}: {other:?}"),
+                })
+                .collect(),
+            other => panic!("{index}: {other:?}"),
+        };
+        assert_eq!(ns, ["1.0", "0.1", "0.0"], "{index}");
+
+        // Without the projection it stays out, as on every index.
+        let resp = search(
+            &storage,
+            json!({
+                "TableName": "VecKeys", "IndexName": index,
+                "SearchVector": n_vec(&["1", "0", "0"]), "TopK": 1
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(
+            !resp.search_results[0].item.contains_key("embedding"),
+            "{index}"
+        );
+    }
 
     // INCLUDE naming the vector attribute: requested and projected.
     let resp = search(
@@ -2944,10 +2980,11 @@ async fn search_capacity_counts_the_vector_only_when_a_result_carries_it() {
     }
 }
 
-/// An index that doesn't store the vector can't return it, so naming the
-/// vector in a ProjectionExpression adds nothing there.
+/// A KEYS_ONLY index returns the vector when a ProjectionExpression names it,
+/// and counts it as any index does: 513 at 128 dimensions (captured
+/// eu-west-2 and us-west-2, 2026-11-30).
 #[tokio::test(flavor = "current_thread")]
-async fn search_capacity_adds_no_vector_an_index_does_not_store() {
+async fn search_capacity_counts_the_vector_a_keys_only_index_returns() {
     let storage = Storage::memory().unwrap();
     create_table(
         &storage,
@@ -2987,7 +3024,7 @@ async fn search_capacity_adds_no_vector_an_index_does_not_store() {
         );
     }
     // 28 x 128 for the fixed part, 66 for the result and 6 for `pk`.
-    assert_eq!(figures, [3656.0, 3656.0]);
+    assert_eq!(figures, [3656.0, 3656.0 + 513.0]);
 }
 
 /// A stored value costs its size plus 2, or plus 3 once it is 200 bytes or
@@ -3353,4 +3390,83 @@ async fn a_malformed_search_against_a_creating_index_reports_the_refusal_first()
         err.to_string().contains("dimension"),
         "expected the dimension mismatch, got {err}"
     );
+}
+
+/// What each type of stored value costs a result, against an item with the
+/// key alone, as captured in eu-west-2 and us-west-2 on 2026-11-30: a string,
+/// number or binary its size plus 2, `BOOL` 2, `NULL` 1, a two-member string
+/// set 8, a two-element list 12 and a one-entry map 7.
+#[tokio::test(flavor = "current_thread")]
+async fn search_capacity_counts_each_type_of_stored_value() {
+    let storage = Storage::memory().unwrap();
+    create_table(
+        &storage,
+        json!({
+            "TableName": "VecTypes",
+            "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
+            "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}],
+            "BillingMode": "PAY_PER_REQUEST",
+            "VectorIndexes": [
+                {"IndexName": "vix", "VectorAttribute": {"AttributeName": "embedding"},
+                 "Dimensions": 3, "DistanceFunction": "COSINE",
+                 "Projection": {"ProjectionType": "ALL"}}
+            ]
+        }),
+    )
+    .await;
+    // Every key is four bytes and every item carries a 1,200-byte blob, so one
+    // result clears the floor. Each item is alone in its direction.
+    let cases = [
+        ("kctl", json!(null), ["1", "0", "0"], 0.0),
+        ("ks10", json!({"S": "abcdefghij"}), ["0", "1", "0"], 12.0),
+        ("kn01", json!({"N": "5"}), ["0", "0", "1"], 4.0),
+        (
+            "kn38",
+            json!({"N": "12345678901234567890123456789012345678"}),
+            ["-1", "0", "0"],
+            22.0,
+        ),
+        ("kbin", json!({"B": "AQIDBAUGBwg="}), ["0", "-1", "0"], 10.0),
+        ("kboo", json!({"BOOL": true}), ["0", "0", "-1"], 2.0),
+        ("knul", json!({"NULL": true}), ["1", "1", "0"], 1.0),
+        (
+            "klst",
+            json!({"L": [{"S": "ab"}, {"N": "1"}]}),
+            ["1", "-1", "0"],
+            12.0,
+        ),
+        (
+            "kmap",
+            json!({"M": {"k": {"S": "v"}}}),
+            ["-1", "1", "0"],
+            7.0,
+        ),
+        ("kss2", json!({"SS": ["ab", "cd"]}), ["0", "1", "1"], 8.0),
+    ];
+    for (pk, value, direction, _) in &cases {
+        let mut item = json!({
+            "pk": {"S": pk},
+            "blob": {"S": "b".repeat(1200)},
+            "embedding": {"L": n_vec(direction)}
+        });
+        if !value.is_null() {
+            item["x"] = value.clone();
+        }
+        put_item(&storage, "VecTypes", item).await;
+    }
+    let mut seen = Vec::new();
+    for (pk, _, direction, _) in &cases {
+        let figure = search_bytes(
+            &storage,
+            "VecTypes",
+            "vix",
+            json!({"SearchVector": n_vec(direction), "TopK": 1}),
+        )
+        .await;
+        seen.push((*pk, figure));
+    }
+    let base = seen[0].1;
+    let extra: Vec<(&str, f64)> = seen.iter().map(|(pk, f)| (*pk, f - base)).collect();
+    let want: Vec<(&str, f64)> = cases.iter().map(|(pk, _, _, cost)| (*pk, *cost)).collect();
+    assert_eq!(extra, want);
 }

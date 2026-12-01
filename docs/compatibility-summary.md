@@ -309,16 +309,20 @@ Captures in eu-west-2 and us-west-2 on 30 November 2026 fit one formula: the
 larger of 1,024 and a fixed part plus a cost for each result returned. Each
 result costs 66 bytes, plus each attribute its stored index entry holds at the
 value's size plus 2 (plus 3 for a value of 200 bytes or more), plus `4 x
-Dimensions + 1` when the result carries its vector. The attribute's name costs
-nothing, a `ProjectionExpression` that leaves stored attributes out doesn't
-lower it, and `TopK` beyond the results returned, the number of items in the
-index and the entries a filter rejects add nothing. Dynoxide follows all of
-that to the byte.
+Dimensions + 1` when the result carries its vector, which it does whenever a
+`ProjectionExpression` names it. `BOOL` costs 2 and `NULL` 1, and a set, list
+or map what its members do with a byte or two beside each. The attribute's
+name costs nothing, a `ProjectionExpression` that leaves stored attributes
+out doesn't lower it, and `TopK` beyond the results returned, the number of
+items in the index and the entries a filter rejects add nothing. Dynoxide
+follows all of that. Only one set, list and map was captured, so how a
+deeper or longer one costs is Dynoxide's reading of those.
 
 The fixed part is what AWS doesn't repeat. It grows with the index's
 dimensions, at between 18 and 32 bytes per dimension, and it changed between
 the two regions, between rounds twenty minutes apart on an index nothing had
-written to, and at times between identical searches. Dynoxide fixes it at 28
+written to, between the partitions of an index with a HASH element, and at
+times between identical searches. Dynoxide fixes it at 28
 bytes per dimension.
 
 *What to do:* a search that comes to less than 1,024 bytes reports exactly

@@ -536,9 +536,9 @@ pub struct SearchVectorsResponse {
 //   figure = max(1024, a part that grows with Dimensions + the sum over results)
 //
 // Each result returned costs 66 bytes, plus each attribute its stored index
-// entry holds other than the vector, at the value's size plus 2 (plus 3 for a
-// value of 200 bytes or more), plus `4 x Dimensions + 1` when the result
-// carries the vector. That per-result cost was exact in both regions and on
+// entry holds other than the vector (see `search_value_bytes`), plus
+// `4 x Dimensions + 1` when the result carries the vector. Within one index
+// and one moment that per-result cost was the same in both regions and on
 // every repeat. The attribute's name costs nothing, and a ProjectionExpression
 // that leaves stored attributes out doesn't lower it. TopK beyond the results
 // returned, the search vector's values, the number of items in the index and
@@ -561,6 +561,47 @@ const SEARCH_BYTES_PER_RESULT: usize = 66;
 /// the smallest value seen costing 3.
 const SEARCH_LONG_VALUE_BYTES: usize = 200;
 
+/// `content` bytes of a value with the 2 (or 3) bytes that go beside them.
+fn search_framed_bytes(content: usize) -> usize {
+    content
+        + if content >= SEARCH_LONG_VALUE_BYTES {
+            3
+        } else {
+            2
+        }
+}
+
+/// What one stored value costs a search result. Captured in eu-west-2 and
+/// us-west-2 on 2026-11-30, one value of each type beside a key: a string,
+/// a number or a binary costs its size plus 2, `BOOL` 2, `NULL` 1,
+/// `SS ["ab", "cd"]` 8, `L [S "ab", N "1"]` 12 and `M {k: S "v"}` 7. A set
+/// counts each member as its size plus 1, a list each element as its own
+/// cost plus 1, and a map each entry as its name's length plus 1 plus the
+/// value's cost; with one sample of each, how deeper nesting and longer
+/// members cost is that reading carried on.
+fn search_value_bytes(value: &AttributeValue) -> usize {
+    match value {
+        AttributeValue::BOOL(_) => 2,
+        AttributeValue::NULL(_) => 1,
+        AttributeValue::SS(ss) => search_framed_bytes(ss.iter().map(|s| s.len() + 1).sum()),
+        AttributeValue::NS(ns) => {
+            search_framed_bytes(ns.iter().map(|n| crate::types::number_size(n) + 1).sum())
+        }
+        AttributeValue::BS(bs) => search_framed_bytes(bs.iter().map(|b| b.len() + 1).sum()),
+        AttributeValue::L(list) => {
+            search_framed_bytes(list.iter().map(|v| search_value_bytes(v) + 1).sum())
+        }
+        AttributeValue::M(map) => search_framed_bytes(
+            map.iter()
+                .map(|(name, v)| name.len() + 1 + search_value_bytes(v))
+                .sum(),
+        ),
+        AttributeValue::S(_) | AttributeValue::N(_) | AttributeValue::B(_) => {
+            search_framed_bytes(value.size())
+        }
+    }
+}
+
 /// What one result adds to VectorSearchRequestBytes for the index entry it
 /// was read from, whatever the projection returns of it. The vector is
 /// counted by [`search_returned_vector_bytes`], and only when returned.
@@ -569,14 +610,7 @@ fn search_result_bytes(entry: &Item, vix: &crate::types::VectorIndex) -> usize {
     let stored: usize = entry
         .iter()
         .filter(|(name, _)| name.as_str() != vector_attr)
-        .map(|(_, value)| {
-            let size = value.size();
-            size + if size >= SEARCH_LONG_VALUE_BYTES {
-                3
-            } else {
-                2
-            }
-        })
+        .map(|(_, value)| search_value_bytes(value))
         .sum();
     SEARCH_BYTES_PER_RESULT + stored
 }
@@ -1338,9 +1372,10 @@ pub async fn execute<S: StorageBackend>(
     scored.truncate(request.top_k as usize);
 
     // Build results from the projected item copies. The vector attribute is
-    // excluded by default and returned only when a ProjectionExpression
-    // requests it AND the index projects it (the copy is then the index's
-    // f32 truncation, captured).
+    // excluded by default and returned when a ProjectionExpression names it,
+    // whatever the index projects: a KEYS_ONLY or INCLUDE index hands it back
+    // too (eu-west-2 and us-west-2, 2026-11-30). The copy returned is the
+    // index's f32 truncation (captured).
     let loop_tracker = expressions::TrackedExpressionAttributes::without_tracking(
         &request.expression_attribute_names,
         &request.expression_attribute_values,
@@ -1377,11 +1412,27 @@ pub async fn execute<S: StorageBackend>(
         let Some(item_json) = items.get(&key) else {
             continue;
         };
-        let item: Item = serde_json::from_str(item_json).map_err(|e| {
+        let mut item: Item = serde_json::from_str(item_json).map_err(|e| {
             DynoxideError::InternalServerError(format!("Bad item JSON in storage: {e}"))
         })?;
         results_bytes += search_result_bytes(&item, vix);
         let result_item = if let Some(ref proj) = projection {
+            // An index that doesn't project the vector still holds it to
+            // score against, so a projection naming it gets it from there.
+            if !item.contains_key(&vix.vector_attribute.attribute_name) {
+                let stored_vec: Vec<f32> = serde_json::from_str(&row.vector_json).map_err(|e| {
+                    DynoxideError::InternalServerError(format!("Bad vector JSON in storage: {e}"))
+                })?;
+                item.insert(
+                    vix.vector_attribute.attribute_name.clone(),
+                    AttributeValue::L(
+                        stored_vec
+                            .iter()
+                            .map(|v| AttributeValue::N(crate::types::f32_number_string(*v)))
+                            .collect(),
+                    ),
+                );
+            }
             expressions::projection::apply(&item, proj, &loop_tracker, no_keys)
                 .map_err(DynoxideError::ValidationException)?
         } else {

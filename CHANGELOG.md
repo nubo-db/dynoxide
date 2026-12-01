@@ -320,18 +320,28 @@ The crate moves to `dynoxide-rs` 5.0.0: see Breaking (Rust API).
   small items reported 7462. It's now the larger of 1,024 and a fixed part
   plus a cost for each result returned, the formula captured in eu-west-2 and
   us-west-2 on 30 November 2026. Each result costs 66 bytes, plus each
-  attribute its stored index entry holds at the value's size plus 2 (plus 3
-  for a value of 200 bytes or more), plus `4 x Dimensions + 1` when the result
-  carries its vector. Those terms were exact in both regions and on every
-  repeat, so the difference between two searches of one index matches
-  DynamoDB, a search that comes to less than 1,024 bytes reports exactly 1024,
-  and returning the vector through a `ProjectionExpression` now adds to the
+  attribute its stored index entry holds, plus `4 x Dimensions + 1` when the
+  result carries its vector. A string, number or binary costs its size plus 2
+  (plus 3 for a value of 200 bytes or more), `BOOL` 2 and `NULL` 1; a set, a
+  list and a map cost what their members do, with a byte or two beside each.
+  Within one index those terms held in both regions and on every repeat, so
+  the difference between two searches of one index matches DynamoDB, a
+  search that comes to less than 1,024 bytes reports exactly 1024, and
+  returning the vector through a `ProjectionExpression` now adds to the
   figure. The fixed part grows with the index's dimensions, at between 18 and
   32 bytes per dimension in the captures, and DynamoDB doesn't repeat it
-  between identical searches. Dynoxide fixes it at 28 bytes per dimension, so
-  an absolute figure above the floor is still Dynoxide's own. Where the 3
-  bytes beside a value start is known only to lie between 21 and 200 bytes;
-  Dynoxide starts them at 200.
+  between identical searches, nor between the partitions of an index with a
+  HASH element. Dynoxide fixes it at 28 bytes per dimension, so an absolute
+  figure above the floor is still Dynoxide's own. Two things are readings of
+  too few captures: where the 3 bytes beside a value start, known only to lie
+  between 21 and 200 bytes (Dynoxide starts them at 200), and what a set,
+  list or map costs beyond the one of each captured.
+- **`SearchVectors` returns the vector when a `ProjectionExpression` names it,
+  whatever the index projects.** A `KEYS_ONLY` index, or an `INCLUDE` index
+  whose `NonKeyAttributes` leave the vector out, used to leave it out of the
+  results. DynamoDB returned it from both in eu-west-2 and us-west-2 on 30
+  November 2026, at 128, 256 and 1,024 dimensions, and so does Dynoxide now.
+  It is the index's `f32` copy, as from an index that projects it.
 
 ### Changed
 

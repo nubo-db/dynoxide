@@ -69,8 +69,8 @@ has each of these in full.
 - **Index creation** goes through the same states as on AWS, but not in
   anything like AWS's time.
 - **`VectorSearchRequestBytes`** follows AWS's formula, but one part of it is
-  Dynoxide's own number. What each result adds is AWS's to the byte, and so
-  is the 1,024-byte floor. Every search also carries a part that grows with
+  Dynoxide's own number. What each result adds follows AWS's, and so does
+  the 1,024-byte floor. Every search also carries a part that grows with
   the index's dimensions, which AWS doesn't repeat between identical calls.
   Dynoxide fixes it at 28 bytes per dimension, so an absolute figure above
   the floor won't match AWS's, while the difference between two searches of

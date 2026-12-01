@@ -131,7 +131,7 @@ Two other limits apply while the index is being added:
 
 An index created as part of `create_table` is searchable at once and needs none of this.
 
-The search is exact brute-force KNN over the whole index, so the top-k it returns is the true top-k. That's one of four ways vector search will never match AWS, and each of them can make a test pass here and fail there. `docs/compatibility-summary.md` sets all four out. `COSINE` and `EUCLIDEAN` score as distances, where a self match is 0; `DOT_PRODUCT` scores as a similarity and can be negative. The vector attribute is left out of results unless a projection expression names it and the index projects it. A table carrying a vector index has to be `PAY_PER_REQUEST`.
+The search is exact brute-force KNN over the whole index, so the top-k it returns is the true top-k. That's one of four ways vector search will never match AWS, and each of them can make a test pass here and fail there. `docs/compatibility-summary.md` sets all four out. `COSINE` and `EUCLIDEAN` score as distances, where a self match is 0; `DOT_PRODUCT` scores as a similarity and can be negative. The vector attribute is left out of results unless a projection expression names it, and then it comes back whatever the index projects, as it does on AWS. A table carrying a vector index has to be `PAY_PER_REQUEST`.
 
 The tools are thin wrappers over the same engine the wire surface uses, so an agent sees the same behaviour and the same error text a DynamoDB client would. A tool's arguments arrive already parsed, so the order they were written in, and any name written twice, are lost. Where DynamoDB would report whichever of two faults was written first, a tool may report the other one.
 

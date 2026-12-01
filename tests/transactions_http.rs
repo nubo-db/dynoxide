@@ -264,18 +264,48 @@ async fn a_number_set_respelt_elsewhere_in_the_request_replays_under_one_token()
     );
 }
 
-/// Not captured for TransactWriteItems, and as it was before: a number that
-/// is not a member of a set is matched as it is spelt, so `1` then `1.0` is a
-/// mismatch wherever the number stands. The capture above respelt a set's
-/// member and nothing else.
+/// An Update's ADD operand respelt is the same request: `1` then `1.0`, `1.0`
+/// then `1`, and `1` then `1e0` replay, and `1` then `2` does not, as DynamoDB
+/// answered in eu-west-2 and us-west-2 on 30 November 2026. The counter is
+/// added to once.
+#[tokio::test]
+async fn an_updates_number_value_respelt_replays_under_one_token() {
+    let url = start().await;
+    create_table(&url, "Tok", "S").await;
+    let add = |pk: &str, amount: &str| {
+        format!(
+            r#"{{"Update":{{"TableName":"Tok","Key":{{"pk":{{"S":"{pk}"}}}},"UpdateExpression":"ADD n :amount","ExpressionAttributeValues":{{":amount":{{"N":"{amount}"}}}}}}}}"#
+        )
+    };
+    for (pk, first, second) in [("a", "1", "1.0"), ("b", "1.0", "1"), ("c", "1", "1e0")] {
+        let token = format!("respelt-{pk}");
+        let answer = twice(&url, &token, &add(pk, first), &add(pk, second)).await;
+        assert_replayed(answer, &token);
+        assert_eq!(
+            get(&url, "Tok", json!({"pk": {"S": pk}})).await,
+            Some(json!({"pk": {"S": pk}, "n": {"N": "1"}})),
+            "{token}"
+        );
+    }
+    let answer = twice(&url, "changed", &add("d", "1"), &add("d", "2")).await;
+    assert_mismatch(answer, "1 then 2");
+    assert_eq!(
+        get(&url, "Tok", json!({"pk": {"S": "d"}})).await,
+        Some(json!({"pk": {"S": "d"}, "n": {"N": "1"}}))
+    );
+}
+
+/// Not captured for these places, and as it was before: a number that is not
+/// a member of a set, and not one of an Update's expression values, is
+/// matched as it is spelt, so `1` then `1.0` is a mismatch.
 #[tokio::test]
 async fn a_number_respelt_outside_a_set_is_a_mismatch_under_one_token() {
     let url = start().await;
     create_table(&url, "Tok", "S").await;
     create_table(&url, "Num", "N").await;
-    let update = |one: &str| {
+    let check = |n: &str| {
         format!(
-            r#"{{"Update":{{"TableName":"Tok","Key":{{"pk":{{"S":"counter"}}}},"UpdateExpression":"ADD n :one","ExpressionAttributeValues":{{":one":{{"N":"{one}"}}}}}}}}"#
+            r#"{{"ConditionCheck":{{"TableName":"Tok","Key":{{"pk":{{"S":"a"}}}},"ConditionExpression":"n = :n","ExpressionAttributeValues":{{":n":{{"N":"{n}"}}}}}}}}"#
         )
     };
     let keyed =
@@ -298,17 +328,13 @@ async fn a_number_respelt_outside_a_set_is_a_mismatch_under_one_token() {
             put(r#"{"pk":{"S":"m"},"m":{"M":{"n":{"N":"1"}}}}"#),
             put(r#"{"pk":{"S":"m"},"m":{"M":{"n":{"N":"1.0"}}}}"#),
         ),
-        ("an-expressions-value", update("1"), update("1.0")),
+        ("a-condition-checks-value", check("1"), check("1.0")),
         ("a-puts-key", keyed("1"), keyed("1.0")),
         ("a-deletes-key", delete("2"), delete("2.0")),
     ] {
         assert_mismatch(twice(&url, token, &first, &second).await, token);
     }
     // Nothing was applied a second time.
-    assert_eq!(
-        get(&url, "Tok", json!({"pk": {"S": "counter"}})).await,
-        Some(json!({"pk": {"S": "counter"}, "n": {"N": "1"}}))
-    );
     assert_eq!(
         get(&url, "Tok", json!({"pk": {"S": "a"}})).await,
         Some(json!({"pk": {"S": "a"}, "n": {"N": "1"}}))

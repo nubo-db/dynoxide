@@ -601,13 +601,14 @@ fn build_write_capacity(
 /// What a `ClientRequestToken` is matched on: the actions, and both return
 /// options.
 ///
-/// A replay that changes `ReturnConsumedCapacity`, or adds
-/// `ReturnItemCollectionMetrics`, is a mismatch (run on DynamoDB in
-/// eu-west-2, 2026-11-29, for TOTAL then NONE and for SIZE added). Either
-/// option left out is taken to be `NONE`, which is not captured. That goes
+/// A replay that changes `ReturnConsumedCapacity` or
+/// `ReturnItemCollectionMetrics` is a mismatch, and either option left out is
+/// `NONE`: of the twelve ordered pairs of INDEXES, TOTAL, NONE and left out,
+/// only NONE and left out replay each other, and the same goes for SIZE, NONE
+/// and left out (captured in eu-west-2 and us-west-2, 2026-11-30). That goes
 /// for these two options only: an action's
 /// `ReturnValuesOnConditionCheckFailure` left out, then sent as `NONE`, is a
-/// mismatch as it was before, and that is not captured either.
+/// mismatch as it was before, and that is not captured.
 ///
 /// A set is matched as a set. Under one token, a Put whose item held
 /// `NS ["1","2"]` and then `NS ["1.0","2"]` replayed, and so did a number set
@@ -619,13 +620,19 @@ fn build_write_capacity(
 /// in an expression's values, is matched the same way, which extends the
 /// capture.
 ///
-/// A number outside a set is matched as it is spelt, so `{"N":"1"}` then
-/// `{"N":"1.0"}` is a mismatch, wherever it stands. That is not captured for
-/// this operation and is as it was before. The nearest capture is of a
-/// PartiQL `NextToken` (see `hash_parameters` in the PartiQL executor), which
-/// took a number by value and scale, and only a set's members by value alone.
+/// A number that is one of an Update's `ExpressionAttributeValues` is matched
+/// by value: an ADD operand of `1`, then `1.0` or `1e0`, replayed, and `2` did
+/// not (captured in eu-west-2 and us-west-2, 2026-11-30). Any other number
+/// outside a set, in an item, a key, a list or a map, or among the values of
+/// another action, is matched as it is spelt, as it was before, so `{"N":"1"}`
+/// then `{"N":"1.0"}` there is a mismatch. That is not captured.
 #[cfg(any(feature = "native-sqlite", feature = "_has-encryption"))]
 pub(crate) fn token_material(request: &TransactWriteItemsRequest) -> impl Serialize {
+    fn number_by_value(value: &mut AttributeValue) {
+        if let AttributeValue::N(n) = value {
+            *n = types::normalize_dynamo_number(n);
+        }
+    }
     fn sets_by_value(value: &mut AttributeValue) {
         match value {
             AttributeValue::NS(set) => {
@@ -647,6 +654,13 @@ pub(crate) fn token_material(request: &TransactWriteItemsRequest) -> impl Serial
         // are walked.
         if let Some(put) = &mut item.put {
             all_sets_by_value(&mut put.item);
+        }
+        if let Some(values) = item
+            .update
+            .as_mut()
+            .and_then(|update| update.expression_attribute_values.as_mut())
+        {
+            values.values_mut().for_each(number_by_value);
         }
         let values = [
             item.put

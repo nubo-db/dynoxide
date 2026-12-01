@@ -1398,8 +1398,9 @@ fn test_transact_write_replay_with_changed_return_options_is_a_mismatch() {
         )
         .unwrap_err(),
     );
-    // Any other change of the mode is taken to mismatch the same way, a mode
-    // left out included: only TOTAL to NONE was run.
+    // Any other change of the mode mismatches the same way, a mode left out
+    // included (every ordered pair of INDEXES, TOTAL, NONE and left out, in
+    // eu-west-2 and us-west-2, 2026-11-30).
     assert_token_mismatch(
         request("options", json!({"ReturnConsumedCapacity": "INDEXES"})).unwrap_err(),
     );
@@ -1410,10 +1411,11 @@ fn test_transact_write_replay_with_changed_return_options_is_a_mismatch() {
     assert_eq!(counter(), "2");
 }
 
-/// Either of the request's two return options left out is taken to match one
-/// given as `NONE`. Not captured. It goes for these two options only: an
-/// action's ReturnValuesOnConditionCheckFailure left out, then sent as `NONE`,
-/// is a mismatch (see the HTTP tests).
+/// Either of the request's two return options left out matches one given as
+/// `NONE` (captured in eu-west-2 and us-west-2, 2026-11-30, both ways round
+/// for each option). It goes for these two options only: an action's
+/// ReturnValuesOnConditionCheckFailure left out, then sent as `NONE`, is a
+/// mismatch (see the HTTP tests), which is not captured.
 #[test]
 fn test_transact_write_replay_treats_an_option_left_out_as_none() {
     let db = Database::memory().unwrap();
@@ -1431,6 +1433,41 @@ fn test_transact_write_replay_treats_an_option_left_out_as_none() {
     request(json!({})).unwrap();
     request(json!({"ReturnConsumedCapacity": "NONE"})).unwrap();
     request(json!({"ReturnItemCollectionMetrics": "NONE"})).unwrap();
+}
+
+/// An Update's number value respelt is the same request under one token,
+/// in code as over HTTP (captured in eu-west-2 and us-west-2, 2026-11-30).
+#[test]
+fn test_transact_write_replay_matches_an_updates_number_value_by_value() {
+    let db = Database::memory().unwrap();
+    create_test_table(&db, "Txn");
+    let add = |amount: &str| {
+        db.transact_write_items(
+            serde_json::from_value(json!({
+                "ClientRequestToken": "respelt",
+                "TransactItems": [{"Update": {
+                    "TableName": "Txn",
+                    "Key": {"pk": {"S": "counter"}},
+                    "UpdateExpression": "ADD n :amount",
+                    "ExpressionAttributeValues": {":amount": {"N": amount}}
+                }}]
+            }))
+            .unwrap(),
+        )
+    };
+    add("1").unwrap();
+    add("1.0").unwrap();
+    add("1e0").unwrap();
+    assert_token_mismatch(add("2").unwrap_err());
+    let item = db
+        .get_item(
+            serde_json::from_value(json!({"TableName": "Txn", "Key": {"pk": {"S": "counter"}}}))
+                .unwrap(),
+        )
+        .unwrap()
+        .item
+        .unwrap();
+    assert_eq!(item.get("n"), Some(&AttributeValue::N("1".to_string())));
 }
 
 /// A token whose first use was cancelled is not used up. Run on DynamoDB in

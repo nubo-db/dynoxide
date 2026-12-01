@@ -1,4 +1,4 @@
-use crate::errors::Result;
+use crate::errors::{DynoxideError, Result};
 use crate::storage_backend::StorageBackend;
 use crate::streams;
 use serde::{Deserialize, Serialize};
@@ -38,6 +38,21 @@ pub async fn execute<S: StorageBackend>(
     storage: &S,
     request: ListStreamsRequest,
 ) -> Result<ListStreamsResponse> {
+    // ListStreams filters on a table name and takes no ARN in its place. A
+    // table's ARN, a stream's ARN, and an ARN for a missing table or another
+    // account are each refused with this one sentence, whether or not the
+    // table has a stream (captured eu-west-2 and us-west-2, 2026-11-30). The
+    // ARN breaks the table-name pattern, and any name that breaks the rules
+    // AWS's API reference gives for this TableName (3 to 255 characters from
+    // `[a-zA-Z0-9_.-]`) gets the same answer; only ARNs were captured.
+    if let Some(ref table_name) = request.table_name
+        && !crate::validation::name_meets_the_table_name_rules(table_name)
+    {
+        return Err(DynoxideError::ValidationException(
+            crate::validation::EMPTY_CONTROL_TABLE_NAME_REJECTION.to_string(),
+        ));
+    }
+
     let tables = storage.list_stream_enabled_tables().await?;
 
     let mut summaries: Vec<StreamSummary> = tables

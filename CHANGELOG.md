@@ -549,6 +549,15 @@ The next crate release is `dynoxide-rs` 5.0.0.
   `Requested resource not found`. Any table name outside those rules in a
   statement now gets the same answer (captured for ARNs, in eu-west-2 and
   us-west-2 on 2026-11-29).
+- **ListStreams refuses a table's ARN as its `TableName`.** ListStreams filters
+  on a table name and takes no ARN in its place, so a table's ARN, with or
+  without a stream, a stream's ARN, and an ARN for a missing table or another
+  account are each a `ValidationException` saying `TableName must be at least
+  3 characters long and at most 255 characters long`, as DynamoDB answered in
+  eu-west-2 and us-west-2 on 30 November 2026. Dynoxide matched none of them
+  and listed no streams. Any other name outside the table-name rules, such as
+  `ab`, gets the same answer, which follows the rules AWS's API reference
+  gives for this member and wasn't captured.
 - **An `EXISTS(SELECT ...)` statement works in ExecuteTransaction.** Every one
   was refused with `EXISTS can only be used in ExecuteTransaction write
   requests.` A statement such as `EXISTS(SELECT * FROM "t" WHERE pk = ? AND sk

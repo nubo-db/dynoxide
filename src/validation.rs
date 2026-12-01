@@ -269,7 +269,8 @@ fn data_plane_arn_error(arn: &str, path: &str) -> Option<String> {
 }
 
 /// The bare refusal DescribeTable, DeleteTable, UpdateTable and
-/// DescribeTimeToLive give an empty `TableName`.
+/// DescribeTimeToLive give an empty `TableName`, and ListStreams any
+/// `TableName` it does not take, a table's ARN included.
 pub(crate) const EMPTY_CONTROL_TABLE_NAME_REJECTION: &str =
     "TableName must be at least 3 characters long and at most 255 characters long";
 
@@ -540,6 +541,12 @@ pub(crate) fn member_table_name_is_valid(name: &str) -> bool {
     if crate::table_arn::is_arn(name) {
         return data_plane_arn_error(name, "tableName").is_none();
     }
+    name_meets_the_table_name_rules(name)
+}
+
+/// Whether `name` is 3 to 255 characters from `[a-zA-Z0-9_.-]`, read as a
+/// name and never as an ARN, which breaks the pattern.
+pub(crate) fn name_meets_the_table_name_rules(name: &str) -> bool {
     (3..=255).contains(&length_in_characters(name)) && table_name_pattern_holds(name)
 }
 

@@ -1332,9 +1332,114 @@ async fn a_body_nested_too_deep_is_answered_alike_by_arn_and_by_name() {
     );
 }
 
+const LIST_STREAMS_NAME_RULE: &str =
+    "TableName must be at least 3 characters long and at most 255 characters long";
+
+/// A table with a stream, as CreateTable takes it.
+fn streamed_table(name: &str) -> Value {
+    let mut table = orders_table(name);
+    table["StreamSpecification"] = json!({"StreamEnabled": true, "StreamViewType": "KEYS_ONLY"});
+    table
+}
+
+/// ListStreams over HTTP, under the Streams API's own target.
+async fn list_streams(url: &str, body: Value) -> (u16, Value) {
+    let response = reqwest::Client::new()
+        .post(url)
+        .header("x-amz-target", "DynamoDBStreams_20120810.ListStreams")
+        .header("content-type", "application/x-amz-json-1.0")
+        .header(
+            "authorization",
+            format!(
+                "AWS4-HMAC-SHA256 Credential=fakekey/20260101/{REGION}/dynamodb/aws4_request, \
+                 SignedHeaders=host;x-amz-date;x-amz-target, Signature=fakesig"
+            ),
+        )
+        .header("x-amz-date", "20260101T000000Z")
+        .body(body.to_string())
+        .send()
+        .await
+        .unwrap();
+    let status = response.status().as_u16();
+    (status, response.json().await.unwrap())
+}
+
+/// ListStreams filters on a table name and takes no ARN. A table's ARN, with
+/// or without a stream, a stream's ARN, and an ARN for a missing table or
+/// another account are each refused with one sentence about length (captured
+/// on DynamoDB in eu-west-2 and us-west-2, 2026-11-30). Not captured: a plain
+/// name outside the table-name rules gets the same sentence, as the rules
+/// AWS's API reference gives for this member say it should.
+#[tokio::test]
+async fn list_streams_takes_a_table_name_and_refuses_an_arn() {
+    let (url, _db) = server_with_orders().await;
+    let described = call(&url, "CreateTable", streamed_table("Streamed")).await;
+    let streamed_arn = described["TableDescription"]["TableArn"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let stream_arn = described["TableDescription"]["LatestStreamArn"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let (status, by_name) = list_streams(&url, json!({"TableName": "Streamed"})).await;
+    assert_eq!(status, 200, "{by_name}");
+    assert_eq!(by_name["Streams"][0]["StreamArn"], json!(stream_arn));
+    assert_eq!(by_name["Streams"].as_array().unwrap().len(), 1);
+    let (status, without) = list_streams(&url, json!({"TableName": TABLE})).await;
+    assert_eq!(status, 200, "{without}");
+    assert_eq!(without["Streams"], json!([]));
+
+    for table_name in [
+        streamed_arn.clone(),
+        ARN.to_string(),
+        stream_arn,
+        with_segment(&streamed_arn, 5, "table/Absent"),
+        with_segment(&streamed_arn, 4, "123456789012"),
+        "ab".to_string(),
+        "bad!name".to_string(),
+    ] {
+        let (status, answer) = list_streams(&url, json!({"TableName": table_name})).await;
+        assert_eq!(status, 400, "{table_name}: {answer}");
+        assert!(
+            answer["__type"]
+                .as_str()
+                .unwrap()
+                .ends_with("#ValidationException"),
+            "{table_name}: {answer}"
+        );
+        assert_eq!(
+            answer["message"], LIST_STREAMS_NAME_RULE,
+            "{table_name}: {answer}"
+        );
+    }
+}
+
 // ---------------------------------------------------------------------------
 // The typed API, which checks a request in `execute`
 // ---------------------------------------------------------------------------
+
+/// ListStreams built in code refuses an ARN as one read from a body does.
+#[test]
+fn list_streams_built_in_code_refuses_an_arn() {
+    let db = database_with_orders();
+    db.create_table(request(streamed_table("Streamed")))
+        .unwrap();
+    let streamed_arn = with_segment(LOCAL_ARN, 5, "table/Streamed");
+
+    let listed = db
+        .list_streams(request(json!({"TableName": "Streamed"})))
+        .unwrap();
+    assert_eq!(listed.streams.len(), 1);
+    for table_name in [streamed_arn.as_str(), LOCAL_ARN, "ab"] {
+        assert_eq!(
+            refusal(db.list_streams(request(json!({"TableName": table_name})))),
+            validation(LIST_STREAMS_NAME_RULE),
+            "{table_name}"
+        );
+    }
+}
 
 fn request<T: DeserializeOwned>(body: Value) -> T {
     serde_json::from_value(body).unwrap()

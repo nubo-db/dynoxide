@@ -606,52 +606,146 @@ fn test_execute_transaction_same_token_replays_without_reapplying() {
     );
 }
 
-/// A same-token replay honours the replay request's own ReturnConsumedCapacity
-/// mode, not the first call's. First call INDEXES; a TOTAL replay reports read
-/// capacity in TOTAL shape (no Table breakdown); a no-mode replay reports none.
+const TOKEN_MISMATCH: &str = "Specified idempotent token was used with different request parameters within the idempotency window";
+
+fn assert_token_mismatch<T: std::fmt::Debug>(result: Result<T, DynoxideError>, case: &str) {
+    match result {
+        Err(DynoxideError::IdempotentParameterMismatchException(message)) => {
+            assert_eq!(message, TOKEN_MISMATCH, "{case}")
+        }
+        other => panic!("{case}: expected IdempotentParameterMismatchException, got {other:?}"),
+    }
+}
+
+/// A same-token call whose ReturnConsumedCapacity changes is a mismatch, and
+/// the first request sent again still replays, in the shape it asked for. Left
+/// out and NONE are the same request. Captured in eu-west-2 and us-west-2,
+/// 2026-11-30, for each of these ordered pairs.
 #[test]
-fn test_execute_transaction_replay_honours_replay_mode() {
+fn test_execute_transaction_replay_with_a_changed_capacity_mode_is_a_mismatch() {
+    const REFUSED: &[(Option<&str>, Option<&str>)] = &[
+        (Some("INDEXES"), Some("TOTAL")),
+        (Some("INDEXES"), Some("NONE")),
+        (Some("INDEXES"), None),
+        (Some("TOTAL"), Some("INDEXES")),
+        (Some("TOTAL"), Some("NONE")),
+        (Some("TOTAL"), None),
+        (Some("NONE"), Some("INDEXES")),
+        (Some("NONE"), Some("TOTAL")),
+        (None, Some("INDEXES")),
+        (None, Some("TOTAL")),
+    ];
+    const REPLAYED: &[(Option<&str>, Option<&str>)] = &[(Some("NONE"), None), (None, Some("NONE"))];
+
+    let db = Database::memory().unwrap();
+    create_test_table(&db, "Counters");
+    let call = |pk: &str, token: &str, mode: Option<&str>| {
+        db.execute_transaction(ExecuteTransactionRequest {
+            transact_statements: increment_counter(pk),
+            client_request_token: Some(token.to_string()),
+            return_consumed_capacity: mode.map(str::to_string),
+        })
+    };
+    for (n, (from, to)) in REFUSED.iter().chain(REPLAYED).enumerate() {
+        let (pk, token, case) = (
+            format!("c{n}"),
+            format!("mode-{n}"),
+            format!("{from:?} then {to:?}"),
+        );
+        seed_counter(&db, "Counters", &pk);
+        call(&pk, &token, *from).unwrap();
+        if n < REFUSED.len() {
+            assert_token_mismatch(call(&pk, &token, *to), &case);
+            let again = call(&pk, &token, *from).unwrap();
+            if let Some(entry) = again.consumed_capacity.as_ref().map(|c| &c[0]) {
+                assert_eq!(entry.read_capacity_units, Some(2.0), "{case}");
+                assert_eq!(entry.write_capacity_units, None, "{case}");
+                assert_eq!(entry.table.is_some(), *from == Some("INDEXES"), "{case}");
+            } else {
+                assert!(matches!(from, Some("NONE") | None), "{case}");
+            }
+        } else {
+            let replay = call(&pk, &token, *to).unwrap();
+            assert!(replay.consumed_capacity.is_none(), "{case}");
+        }
+        assert_eq!(counter_value(&db, "Counters", &pk), 1, "{case}");
+    }
+}
+
+/// A number among a statement's parameters, or written in the statement, is
+/// matched by its value: `1`, `1.0`, `1e0` and `1.00` are one number and `2`
+/// is another. Captured in eu-west-2 and us-west-2, 2026-11-30.
+#[test]
+fn test_execute_transaction_token_matches_a_number_by_value() {
+    let db = Database::memory().unwrap();
+    create_test_table(&db, "Counters");
+    let parameter = |pk: &str, amount: &str| ParameterizedStatement {
+        parameters: Some(vec![
+            AttributeValue::N(amount.to_string()),
+            AttributeValue::S(pk.to_string()),
+        ]),
+        ..stmt("UPDATE \"Counters\" SET n = n + ? WHERE pk = ?")
+    };
+    let literal = |pk: &str, amount: &str| {
+        stmt(&format!(
+            "UPDATE \"Counters\" SET n = n + {amount} WHERE pk = '{pk}'"
+        ))
+    };
+    let call = |token: &str, statement: ParameterizedStatement| {
+        db.execute_transaction(ExecuteTransactionRequest {
+            transact_statements: vec![statement],
+            client_request_token: Some(token.to_string()),
+            return_consumed_capacity: None,
+        })
+    };
+    type Build = fn(&str, &str) -> ParameterizedStatement;
+    let forms: [(&str, Build); 2] = [("parameter", parameter), ("literal", literal)];
+    for (form, build) in forms {
+        for (first, second) in [("1", "1.0"), ("1.0", "1"), ("1", "1e0"), ("1", "1.00")] {
+            let pk = format!("{form}-{first}-{second}");
+            seed_counter(&db, "Counters", &pk);
+            call(&pk, build(&pk, first)).unwrap();
+            call(&pk, build(&pk, second)).unwrap_or_else(|e| panic!("{pk}: {e:?}"));
+            assert_eq!(counter_value(&db, "Counters", &pk), 1, "{pk}");
+        }
+        let pk = format!("{form}-changed");
+        seed_counter(&db, "Counters", &pk);
+        call(&pk, build(&pk, "1")).unwrap();
+        assert_token_mismatch(call(&pk, build(&pk, "2")), &pk);
+        assert_eq!(counter_value(&db, "Counters", &pk), 1, "{pk}");
+    }
+}
+
+/// A statement that differs only in spacing or a keyword's case is the same
+/// request (captured in eu-west-2 and us-west-2, 2026-11-30). A name is not a
+/// keyword: `N` is another attribute from `n`, so a statement naming it is
+/// another request, which is not captured.
+#[test]
+fn test_execute_transaction_token_ignores_spacing_and_keyword_case_but_not_a_names_case() {
     let db = Database::memory().unwrap();
     create_test_table(&db, "Counters");
     seed_counter(&db, "Counters", "c1");
-
-    db.execute_transaction(ExecuteTransactionRequest {
-        transact_statements: increment_counter("c1"),
-        client_request_token: Some("mode-token".to_string()),
-        return_consumed_capacity: Some("INDEXES".to_string()),
-    })
-    .unwrap();
-
-    let total = db
-        .execute_transaction(ExecuteTransactionRequest {
-            transact_statements: increment_counter("c1"),
-            client_request_token: Some("mode-token".to_string()),
-            return_consumed_capacity: Some("TOTAL".to_string()),
-        })
-        .unwrap();
-    let entry = &total.consumed_capacity.unwrap()[0];
-    assert_eq!(entry.capacity_units, 2.0);
-    assert_eq!(entry.read_capacity_units, Some(2.0));
-    assert_eq!(entry.write_capacity_units, None);
-    assert!(
-        entry.table.is_none(),
-        "TOTAL mode carries no Table breakdown"
-    );
-
-    let none = db
-        .execute_transaction(ExecuteTransactionRequest {
-            transact_statements: increment_counter("c1"),
-            client_request_token: Some("mode-token".to_string()),
+    let call = |statement: &str| {
+        db.execute_transaction(ExecuteTransactionRequest {
+            transact_statements: vec![stmt(statement)],
+            client_request_token: Some("respelt".to_string()),
             return_consumed_capacity: None,
         })
-        .unwrap();
-    assert!(none.consumed_capacity.is_none());
-
-    assert_eq!(
-        counter_value(&db, "Counters", "c1"),
-        1,
-        "all three same-token calls apply the increment once"
+    };
+    call("UPDATE \"Counters\" SET n = n + 1 WHERE pk = 'c1'").unwrap();
+    call("UPDATE \"Counters\"  SET n = n + 1 WHERE pk = 'c1'").unwrap();
+    call("update \"Counters\" set n = n + 1 where pk = 'c1'").unwrap();
+    call("UPDATE \"Counters\"\n  SET n=n+1\n  WHERE pk='c1'").unwrap();
+    assert_eq!(counter_value(&db, "Counters", "c1"), 1);
+    assert_token_mismatch(
+        call("UPDATE \"Counters\" SET N = N + 1 WHERE pk = 'c1'"),
+        "a name in another case",
     );
+    assert_token_mismatch(
+        call("UPDATE \"Counters\" SET n = n + 1 WHERE pk = 'C1'"),
+        "a string in another case",
+    );
+    assert_eq!(counter_value(&db, "Counters", "c1"), 1);
 }
 
 /// An all-SELECT transaction is a read set: the first call reports transactional
@@ -751,37 +845,6 @@ fn test_execute_transaction_same_token_different_statements_mismatch() {
         ),
         other => panic!("expected IdempotentParameterMismatchException, got: {other:?}"),
     }
-}
-
-/// A same-token call differing only in ReturnConsumedCapacity replays rather
-/// than mismatching (the hash covers the statements and parameters, not the
-/// capacity mode).
-#[test]
-fn test_execute_transaction_same_token_differing_only_in_capacity_mode_replays() {
-    let db = Database::memory().unwrap();
-    create_test_table(&db, "Counters");
-    seed_counter(&db, "Counters", "c1");
-
-    db.execute_transaction(ExecuteTransactionRequest {
-        transact_statements: increment_counter("c1"),
-        client_request_token: Some("mode-only-token".to_string()),
-        return_consumed_capacity: None,
-    })
-    .unwrap();
-
-    // Same statements, same token, different capacity mode: must replay, not error.
-    let replay = db
-        .execute_transaction(ExecuteTransactionRequest {
-            transact_statements: increment_counter("c1"),
-            client_request_token: Some("mode-only-token".to_string()),
-            return_consumed_capacity: Some("INDEXES".to_string()),
-        })
-        .unwrap();
-    assert_eq!(
-        replay.consumed_capacity.unwrap()[0].read_capacity_units,
-        Some(2.0)
-    );
-    assert_eq!(counter_value(&db, "Counters", "c1"), 1);
 }
 
 /// A statement written out through serde and read back keeps a mode that was

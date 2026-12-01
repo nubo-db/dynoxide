@@ -490,11 +490,11 @@ async fn route<S: StorageBackend>(
 
 /// `ExecuteTransaction`, which cannot use the `run!` macro because it needs the
 /// request twice: once as idempotency key material and once to execute. The
-/// statements are cloned rather than borrowed, because the driver takes an
-/// already-built future and executing it consumes the request.
+/// key material is built before the request is moved, because the driver
+/// takes an already-built future and executing it consumes the request.
 ///
-/// Hashes the statements only, never `ReturnConsumedCapacity`, so a same-token
-/// call differing only in the capacity mode replays rather than mismatching.
+/// The material is the statements and `ReturnConsumedCapacity`, as the native
+/// build matches them (see `execute_transaction::token_material`).
 async fn execute_transaction<S: StorageBackend>(
     backend: &S,
     ctx: &DispatchContext<'_>,
@@ -502,19 +502,20 @@ async fn execute_transaction<S: StorageBackend>(
 ) -> crate::Result<String> {
     let request: actions::execute_transaction::ExecuteTransactionRequest =
         crate::serde_errors::deserialize(request_json)?;
-    let statements = request.transact_statements.clone();
     let token = request.client_request_token.clone();
     let capacity_mode = request.return_consumed_capacity.clone();
     // Ahead of the cache, not only inside the work: a replayed token skips the
-    // work entirely, and the token is keyed on the statements alone, so a replay
-    // may carry a capacity mode or token the first call never did. The token,
-    // statements and mode are refused together, listed.
+    // work entirely, so a request the cache would answer still has its members
+    // checked. The token, statements and mode are refused together, listed.
     actions::execute_transaction::check_members(&request)?;
+    let token_material = token
+        .as_ref()
+        .map(|_| actions::execute_transaction::token_material(&request));
 
     let response = crate::run_idempotent_async(
         ctx.tokens.execute_transaction(),
         token.as_deref(),
-        &actions::execute_transaction::token_statements(&statements),
+        &token_material,
         actions::execute_transaction::execute_cached(backend, request),
         |cached| actions::execute_transaction::replay_response(cached, &capacity_mode),
     )
@@ -2284,7 +2285,7 @@ mod tests {
     }
 
     #[test]
-    fn execute_transaction_replays_when_only_the_capacity_mode_differs() {
+    fn execute_transaction_matches_the_capacity_mode_with_left_out_as_none() {
         let backend = Storage::memory().unwrap();
         let engine = EngineState::default();
         run(&backend, "CreateTable", CREATE_MUSIC).unwrap();
@@ -2306,22 +2307,30 @@ mod tests {
             body.to_string()
         };
 
-        let first = run_with(&backend, &engine, "ExecuteTransaction", &with_mode(None)).unwrap();
+        // As the native build matches it: a mode left out and NONE are the
+        // same request, and TOTAL is another.
+        run_with(&backend, &engine, "ExecuteTransaction", &with_mode(None)).unwrap();
         let replay = run_with(
+            &backend,
+            &engine,
+            "ExecuteTransaction",
+            &with_mode(Some("NONE")),
+        )
+        .unwrap();
+        let replay: serde_json::Value = serde_json::from_str(&replay).unwrap();
+        assert!(replay.get("ConsumedCapacity").is_none(), "{replay}");
+        let err = run_with(
             &backend,
             &engine,
             "ExecuteTransaction",
             &with_mode(Some("TOTAL")),
         )
-        .unwrap();
-
+        .unwrap_err();
+        assert!(
+            error_type(&err).contains("IdempotentParameterMismatchException"),
+            "{err}"
+        );
         assert_eq!(plays(&backend, "s1"), Some(1));
-        // Each call honours its own mode: the first asked for nothing and gets
-        // nothing back, the replay asks for TOTAL and gets it.
-        let first: serde_json::Value = serde_json::from_str(&first).unwrap();
-        assert!(first.get("ConsumedCapacity").is_none(), "{first}");
-        let replay: serde_json::Value = serde_json::from_str(&replay).unwrap();
-        assert_eq!(replay["ConsumedCapacity"][0]["TableName"], "Music");
     }
 
     #[test]

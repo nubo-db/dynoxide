@@ -117,34 +117,77 @@ pub struct ParameterizedStatement {
 
 /// One statement as a `ClientRequestToken` match compares it.
 #[derive(Serialize)]
-pub(crate) struct TokenStatement<'a> {
+struct TokenStatement {
     #[serde(rename = "Statement")]
-    statement: &'a str,
+    statement: StatementForm,
     #[serde(rename = "Parameters")]
-    parameters: Option<&'a [AttributeValue]>,
+    parameters: Option<Vec<AttributeValue>>,
     #[serde(rename = "ReturnValuesOnConditionCheckFailure")]
-    mode: &'a str,
+    mode: String,
 }
 
-/// The statements as the idempotency hash sees them: each one's text,
-/// parameters and mode, and not `ReturnConsumedCapacity`, so a same-token call
-/// differing only in that replays rather than mismatches. A mode left out is
-/// `NONE`, so a same-token retry that leaves it out replays a call that sent
-/// `NONE`, and one sending `ALL_OLD` mismatches (captured eu-west-2 and
-/// us-east-1, 2026-10-10). The statements' own `Serialize` writes a left-out
-/// mode as left out.
-pub(crate) fn token_statements(statements: &[ParameterizedStatement]) -> Vec<TokenStatement<'_>> {
-    statements
+/// A statement's text as the match compares it: its tokens when it
+/// tokenises, and otherwise as written.
+#[derive(Serialize)]
+#[serde(untagged)]
+enum StatementForm {
+    Tokens(Vec<String>),
+    Written(String),
+}
+
+/// What a `ClientRequestToken` is matched on: each statement's text,
+/// parameters and mode, and `ReturnConsumedCapacity`.
+///
+/// Captured in eu-west-2 and us-west-2, 2026-11-30, for an UPDATE adding to a
+/// counter:
+///
+/// - a replay that changes `ReturnConsumedCapacity` is a mismatch, but left
+///   out and `NONE` replay each other, both ways round;
+/// - a number parameter is matched by value, so `1` then `1.0`, `1.0` then
+///   `1`, `1` then `1e0` and `1` then `1.00` replay, and `1` then `2` does not;
+/// - so is a number written in the statement, and a statement that differs
+///   only in spacing or a keyword's case replays (see
+///   `parser::token_match_form`).
+///
+/// A statement's mode left out is `NONE`, so a same-token retry that leaves it
+/// out replays a call that sent `NONE`, and one sending `ALL_OLD` mismatches
+/// (captured eu-west-2 and us-east-1, 2026-10-10). A parameter that is a set,
+/// a list or a map is matched as sent, which is not captured.
+///
+/// The NextToken of a PartiQL read is matched differently: there a space, a
+/// keyword's case and `1` against `1.0` all count (see `statement_fingerprint`
+/// in the PartiQL executor).
+pub(crate) fn token_material(request: &ExecuteTransactionRequest) -> impl Serialize + use<> {
+    let statements: Vec<TokenStatement> = request
+        .transact_statements
         .iter()
         .map(|s| TokenStatement {
-            statement: &s.statement,
-            parameters: s.parameters.as_deref(),
+            statement: match crate::partiql::parser::token_match_form(&s.statement) {
+                Some(tokens) => StatementForm::Tokens(tokens),
+                None => StatementForm::Written(s.statement.clone()),
+            },
+            parameters: s.parameters.as_ref().map(|parameters| {
+                parameters
+                    .iter()
+                    .map(|parameter| match parameter {
+                        AttributeValue::N(n) => {
+                            AttributeValue::N(crate::types::normalize_dynamo_number(n))
+                        }
+                        other => other.clone(),
+                    })
+                    .collect()
+            }),
             mode: s
                 .return_values_on_condition_check_failure
-                .as_deref()
-                .unwrap_or("NONE"),
+                .clone()
+                .unwrap_or_else(|| "NONE".to_string()),
         })
-        .collect()
+        .collect();
+    let capacity = request
+        .return_consumed_capacity
+        .clone()
+        .unwrap_or_else(|| "NONE".to_string());
+    (statements, capacity)
 }
 
 // `Clone` so the idempotency cache can store the first-call response and clone
@@ -331,9 +374,8 @@ fn statement_violations(statements: &[ParameterizedStatement]) -> Vec<String> {
 
 /// Refuse a request whose members DynamoDB refuses, every violation listed in
 /// one error. The entry points call this ahead of the idempotency cache,
-/// because a same-token replay never reaches [`execute_cached`] and the token
-/// is keyed on the statements alone, so a replay may carry a mode or token
-/// the first call never did.
+/// because a same-token replay never reaches [`execute_cached`], so a request
+/// the cache would answer is still checked here.
 pub(crate) fn check_members(request: &ExecuteTransactionRequest) -> Result<()> {
     match crate::partiql::member_rejection(&member_violations(request)) {
         Some(e) => Err(e),

@@ -4345,9 +4345,9 @@ fn partiql_surfaces_reject_an_unknown_return_consumed_capacity() {
 /// The same rejection on a replayed `ClientRequestToken`.
 ///
 /// A same-token call replays the stored result instead of running the
-/// statements, and the token is keyed on the statements alone, so a replay can
-/// carry a capacity mode the first call never did. The check therefore has to
-/// sit ahead of the idempotency cache, not only inside the work it skips.
+/// statements, so the check has to sit ahead of the idempotency cache, not
+/// only inside the work it skips. Ahead of the cache, a mode DynamoDB doesn't
+/// have is refused for what it is, not as a changed request.
 #[test]
 fn a_replayed_transaction_still_rejects_an_unknown_return_consumed_capacity() {
     let db = Database::memory().unwrap();

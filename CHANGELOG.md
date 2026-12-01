@@ -185,8 +185,20 @@ The crate moves to `dynoxide-rs` 5.0.0: see Breaking (Rust API).
   every pair on 30 November 2026. An action's
   `ReturnValuesOnConditionCheckFailure` left out and then sent as `NONE` is
   still a mismatch, without a capture, so "left out is `NONE`" goes for the
-  two request-level options only. ExecuteTransaction still leaves
-  `ReturnConsumedCapacity` out of the match.
+  two request-level options only.
+- **An ExecuteTransaction `ClientRequestToken` is matched on
+  `ReturnConsumedCapacity` and on what each statement means, not how it is
+  written.** A replay that changed `ReturnConsumedCapacity` was answered from
+  the first call's result. It is now an `IdempotentParameterMismatchException`,
+  with the mode left out matching `NONE`. A replay whose statement differed
+  only in spacing or a keyword's case, or wrote a number another way (`1`,
+  `1.0`, `1e0`), as a parameter or in the statement, was a mismatch and is now
+  a replay. DynamoDB answered each of these in eu-west-2 and us-west-2 on
+  30 November 2026. A name in another case, such as `N` for `n`, is still
+  another request, and so is a statement in which a keyword's spelling
+  stands as a name, such as `SET select = 1`. A number inside a set, list or
+  map, as a parameter or in the statement, is still matched as written. None
+  of these three is captured.
 - **A TransactWriteItems `ClientRequestToken` matches a number in an Update's
   `ExpressionAttributeValues` by value.** An ADD operand of `1` and then `1.0`
   or `1e0` under one token was a mismatch. It is now a replay, and `1` then

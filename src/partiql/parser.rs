@@ -1141,6 +1141,91 @@ fn read_type_name(t: &mut Tokenizer) -> Result<Option<TypeName>, String> {
     Ok(Some(name))
 }
 
+/// A statement's tokens as a `ExecuteTransaction` `ClientRequestToken` match
+/// compares them: a number by its value, a keyword in upper case, and every
+/// other token as written, so spacing and a keyword's case make no difference
+/// and a name's case does. `None` when the text doesn't tokenise.
+///
+/// Only a number standing on its own is matched by value, as captured. One
+/// inside a set, list or map literal, or a path's index, is kept as written,
+/// as a number set among the parameters is; neither is captured.
+///
+/// A word on the keyword lists can also be a name (`SET select = 1` sets an
+/// attribute called `select`), so the keywords are folded only when the
+/// statement with all of them in upper case parses to the same statement as
+/// the one sent. Otherwise every word is kept as written, and a respelt
+/// keyword is another request. Comments are dropped with the spacing, which
+/// is not captured.
+pub(crate) fn token_match_form(input: &str) -> Option<Vec<String>> {
+    let (tokens, spans) = tokenize(input).ok()?;
+    let is_folded = |tok: &str| is_any(tok, KEYWORDS) || is_any(tok, OPERATOR_WORDS);
+    let fold = keywords_fold_safely(input, &tokens, &spans, is_folded);
+    // How deep in a set, list or map literal, or a path's index, each token
+    // stands. A bag's `<<` and `>>` arrive as two tokens each.
+    let mut depth = 0usize;
+    let mut form = Vec::with_capacity(tokens.len());
+    for (i, tok) in tokens.iter().enumerate() {
+        let next = tokens.get(i + 1).map(String::as_str);
+        let previous = i.checked_sub(1).map(|p| tokens[p].as_str());
+        match tok.as_str() {
+            "[" | "{" => depth += 1,
+            "]" | "}" => depth = depth.saturating_sub(1),
+            "<" if next == Some("<") && previous != Some("<") => depth += 1,
+            ">" if next == Some(">") && previous != Some(">") => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        form.push(if depth == 0 && is_number_token(tok) {
+            crate::types::normalize_dynamo_number(tok)
+        } else if fold && is_folded(tok) {
+            tok.to_ascii_uppercase()
+        } else {
+            tok.clone()
+        });
+    }
+    Some(form)
+}
+
+/// Whether upper-casing every word `is_folded` picks out leaves the statement
+/// meaning what it did: the text parses, and parses to the same statement
+/// with those words in upper case.
+fn keywords_fold_safely(
+    input: &str,
+    tokens: &[String],
+    spans: &[Span],
+    is_folded: impl Fn(&str) -> bool,
+) -> bool {
+    let mut chars: Vec<char> = input.chars().collect();
+    let mut changed = false;
+    for (tok, span) in tokens.iter().zip(spans) {
+        if is_folded(tok) && tok.chars().any(|c| c.is_ascii_lowercase()) {
+            // Every folded word is ASCII, so it fills its span char for char.
+            for (offset, c) in tok.to_ascii_uppercase().chars().enumerate() {
+                chars[span.start + offset] = c;
+            }
+            changed = true;
+        }
+    }
+    if !changed {
+        return true;
+    }
+    // The parsed statements are compared by the characters of their debug
+    // text, sorted: an INSERT's item is a map whose order is not fixed, so the
+    // text itself can differ between two parses of one statement. A folded
+    // word read as a name keeps its case in that text, so folding it changes
+    // the characters; a word read as a keyword does not appear there at all.
+    let meaning = |text: &str| {
+        parse_transaction_statement(text).ok().map(|parsed| {
+            let mut chars: Vec<char> = format!("{:?}", parsed.statement).chars().collect();
+            chars.sort_unstable();
+            chars
+        })
+    };
+    match meaning(input) {
+        Some(sent) => meaning(&chars.into_iter().collect::<String>()) == Some(sent),
+        None => false,
+    }
+}
+
 fn is_keyword(tok: &str, word: &str) -> bool {
     tok.eq_ignore_ascii_case(word)
 }
@@ -5963,6 +6048,110 @@ fn tokenize(input: &str) -> Result<(Vec<String>, Vec<Span>), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `token_match_form` treats two statements as one request when they
+    /// differ only in a folded word's case. A word on the keyword lists can
+    /// stand as a name, where case matters, so two statements it matches
+    /// must parse to the same statement: every keyword in every place a name
+    /// can stand, in three spellings. A keyword read as a keyword still
+    /// folds.
+    #[test]
+    fn statements_the_token_match_treats_as_one_parse_the_same() {
+        let templates = [
+            r#"UPDATE "t" SET {w} = 1 WHERE pk = 'a'"#,
+            r#"UPDATE "t" SET m.{w} = 1 WHERE pk = 'a'"#,
+            r#"UPDATE "t" REMOVE {w} WHERE pk = 'a'"#,
+            r#"SELECT {w} FROM "t" WHERE pk = 'a'"#,
+            r#"SELECT * FROM "t" WHERE {w} = 1"#,
+            r#"SELECT * FROM "t" WHERE m.{w} = 1"#,
+            r#"SELECT * FROM "t" WHERE pk = 'a' AND {w}[0] = 1"#,
+            r#"INSERT INTO "t" VALUE {{'pk': 'a', 'n': {w}}}"#,
+            r#"DELETE FROM "t" WHERE pk = 'a' AND m.{w} IS MISSING"#,
+        ];
+        let words = KEYWORDS.iter().chain(OPERATOR_WORDS);
+        let mut checked = 0;
+        for word in words {
+            let spellings = [
+                word.to_ascii_uppercase(),
+                word.to_ascii_lowercase(),
+                format!("{}{}", &word[..1], word[1..].to_ascii_lowercase()),
+            ];
+            for template in templates {
+                let statements: Vec<String> = spellings
+                    .iter()
+                    .map(|w| {
+                        template
+                            .replace("{w}", w)
+                            .replace("{{", "{")
+                            .replace("}}", "}")
+                    })
+                    .collect();
+                for a in &statements {
+                    for b in &statements {
+                        if token_match_form(a) == token_match_form(b) {
+                            let meaning = |s: &str| match parse(s) {
+                                Ok(statement) => {
+                                    let mut chars: Vec<char> =
+                                        format!("{statement:?}").chars().collect();
+                                    chars.sort_unstable();
+                                    chars.into_iter().collect()
+                                }
+                                Err(_) => "refused".to_string(),
+                            };
+                            assert_eq!(meaning(a), meaning(b), "matched as one: {a} / {b}");
+                        }
+                    }
+                }
+                checked += 1;
+            }
+        }
+        assert_eq!(
+            checked,
+            (KEYWORDS.len() + OPERATOR_WORDS.len()) * templates.len()
+        );
+
+        // A keyword read as a keyword folds.
+        assert_eq!(
+            token_match_form(r#"update "t" set n = n + 1 where pk = 'a'"#),
+            token_match_form(r#"UPDATE "t" SET n = n + 1 WHERE pk = 'a'"#),
+        );
+        // A number standing on its own is matched by value, and one in a
+        // set, list or map literal as written.
+        assert_eq!(
+            token_match_form(r#"UPDATE "t" SET n = n + 1.0 WHERE pk = 'a'"#),
+            token_match_form(r#"UPDATE "t" SET n = n + 1 WHERE pk = 'a'"#),
+        );
+        for (first, second) in [
+            (
+                r#"UPDATE "t" SET s = <<1, 2>> WHERE pk = 'a'"#,
+                r#"UPDATE "t" SET s = <<1.0, 2>> WHERE pk = 'a'"#,
+            ),
+            (
+                r#"UPDATE "t" SET l = [1, 2] WHERE pk = 'a'"#,
+                r#"UPDATE "t" SET l = [1.0, 2] WHERE pk = 'a'"#,
+            ),
+            (
+                r#"UPDATE "t" SET m = {'x': 1} WHERE pk = 'a'"#,
+                r#"UPDATE "t" SET m = {'x': 1.0} WHERE pk = 'a'"#,
+            ),
+        ] {
+            assert_ne!(
+                token_match_form(first),
+                token_match_form(second),
+                "{second}"
+            );
+        }
+        // Past a closed set, a number is matched by value again.
+        assert_eq!(
+            token_match_form(r#"UPDATE "t" SET s = <<1>>, n = n + 1 WHERE pk = 'a'"#),
+            token_match_form(r#"UPDATE "t" SET s = <<1>>, n = n + 1e0 WHERE pk = 'a'"#),
+        );
+        // A name spelt as a keyword does not, nor do the keywords beside it.
+        assert_ne!(
+            token_match_form(r#"UPDATE "t" SET select = 1 WHERE pk = 'a'"#),
+            token_match_form(r#"UPDATE "t" SET SELECT = 1 WHERE pk = 'a'"#),
+        );
+    }
 
     /// A long run of NOTs is read in a loop, so it nests nothing: the WHERE
     /// clause's operator limit refuses it, however long the run.

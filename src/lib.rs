@@ -355,7 +355,7 @@ const TOKEN_MISMATCH_MESSAGE: &str = "Specified idempotent token was used with d
 ///
 /// The input is what each operation matches a token on, which the operation
 /// decides: see `transact_write_items::token_material` and
-/// `execute_transaction::token_statements`. Hashed through
+/// `execute_transaction::token_material`. Hashed through
 /// [`canonical_json`], so the digest does not depend on map iteration order.
 fn request_hash<H: serde::Serialize>(input: &H) -> u64 {
     use std::hash::{Hash, Hasher};
@@ -1285,14 +1285,20 @@ impl Database<RusqliteBackend> {
         request: actions::execute_transaction::ExecuteTransactionRequest,
     ) -> Result<actions::execute_transaction::ExecuteTransactionResponse> {
         // Ahead of the cache, not only inside the work: a replayed token skips
-        // the work entirely, and the token is keyed on the statements alone, so
-        // a replay may carry a capacity mode or token the first call never did.
-        // The token, statements and mode are refused together, listed.
+        // the work entirely, so a request the cache would answer still has its
+        // members checked. The token, statements and mode are refused
+        // together, listed.
         actions::execute_transaction::check_members(&request)?;
+        // Built only for a request that carries a token: nothing else is
+        // matched against the cache.
+        let token_material = request
+            .client_request_token
+            .as_ref()
+            .map(|_| actions::execute_transaction::token_material(&request));
         run_idempotent(
             &self.tokens.execute_transaction,
             request.client_request_token.as_deref(),
-            &actions::execute_transaction::token_statements(&request.transact_statements),
+            &token_material,
             || {
                 self.with_storage(|s| {
                     pollster::block_on(actions::execute_transaction::execute_cached(

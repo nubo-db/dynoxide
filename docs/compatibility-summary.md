@@ -688,15 +688,12 @@ The states are held in memory by the engine that made the change. The HTTP
 server, the MCP tools and an embedded `Database` with its clones all see them.
 A second `Database` opened on the same file, in the same process or another,
 sees every table and index as finished, and so does the same file after a
-restart. A state also applies only to the table and index it began on. Each
-engine keeps its own copy of a table's definition and reads it again only
-after it changes that definition itself, with `UpdateTable` or
-`UpdateTimeToLive` for example (item writes don't count). When another engine
-on the same file
-deletes the table and makes a new one of the same name, or replaces the index
-with one keyed, typed or projected differently, the first engine answers for
-what it last read until that read, and treats the new one as finished from
-then on. A name the first engine holds as `DELETING` is let go when its
+restart. A state also applies only to the table and index it began on. An
+engine reads a table's definition again once another engine has written to
+the same file since its last read. When another engine deletes the table and
+makes a new one of the same name, or replaces the index with one keyed, typed
+or projected differently, the first engine answers for the new one from its
+next request and treats it as finished. A name the first engine holds as `DELETING` is let go when its
 `DeleteTable` finds a table of that name, so a `DeleteTable` of the other
 engine's table is accepted. Tables made at startup
 by `--schema` or by `import` are ready when the server is.

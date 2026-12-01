@@ -33,10 +33,11 @@ The crate moves to `dynoxide-rs` 5.0.0: see Breaking (Rust API).
   releases keep the SQLite names they have, so a large file needs no copying
   on upgrade.
 
-  When several processes share a file, an item read or write made through a
-  table's details from before another process deleted or recreated it can
-  get `ResourceNotFoundException`, and the next request sees the table as it
-  now is. A single-item request that gets it changes nothing, and neither
+  When several processes share a file, each reads a table's details again
+  once another has written to the file. An item read or write whose details
+  another process makes stale between its read of them and its use, by
+  deleting or recreating the table, can get `ResourceNotFoundException`, and
+  the next request sees the table as it now is. A single-item request that gets it changes nothing, and neither
   does the item of a batch that gets it, but a BatchWriteItem may already
   have written its items for other tables in the request. DeleteTable and
   UpdateTable read the table's details again under the write lock instead.
@@ -1249,12 +1250,11 @@ The crate moves to `dynoxide-rs` 5.0.0: see Breaking (Rust API).
   the MCP tools and an embedded `Database` with its clones. A second
   `Database` opened on the same file, in the same process or another, sees
   every table and index as finished. A state applies only to the table and
-  index it began on. When another engine on the file makes a new table or
-  index under the same name, the first engine keeps answering for its own
-  copy of the table's definition until it changes that definition itself
-  (an UpdateTable or UpdateTimeToLive, not an item write) and so reads it
-  again, and treats the new one as finished from then on. A `DeleteTable`
-  of the other engine's table is accepted. Switching strict timing off
+  index it began on. An engine reads a table's definition again once
+  another engine has written to the file, so when another engine makes a
+  new table or index under the same name, the first answers for the new one
+  from its next request and treats it as finished. A `DeleteTable` of the
+  other engine's table is accepted. Switching strict timing off
   on one clone settles every state, even one another clone starts at the
   same moment. Tables made at startup by `--schema` or
   by `import` are ready when the server is. A vector index's lifecycle is
@@ -1729,6 +1729,16 @@ The next crate release is `dynoxide-rs` 5.0.0.
   table was read, and if one has, reads the stream from the file. This covers
   PutItem, UpdateItem, DeleteItem, BatchWriteItem, TransactWriteItems,
   PartiQL writes, TTL deletions and imports that record stream records.
+
+- **A process sharing a file sees a table as another process left it.** A
+  process kept the details of a table it had read until it changed that
+  table itself. After another process changed the table's class or time to
+  live, or deleted it and created it again, it went on answering for the
+  table as it had read it: DescribeTable gave the old class and the old
+  `TableId`, and an UpdateTable asking for the class the table had before
+  was accepted and changed nothing. Each read of a table's details now
+  checks whether another connection has committed to the file since they
+  were read, and if one has, reads them again.
 
 - **A list index in an UpdateExpression may have whitespace inside its
   brackets.** `SET l[ 1 ] = :v` was a syntax error and is now read as

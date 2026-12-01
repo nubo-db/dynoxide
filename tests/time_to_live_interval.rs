@@ -242,8 +242,8 @@ fn the_wait_holds_when_the_database_is_opened_again() {
 
 /// The time of the change is read from the file on every call, so a second
 /// handle on the same file is held off by a change the first one made. The
-/// second handle first reads the table after that change: a handle that read
-/// it before still sees time to live as it was then.
+/// second handle has read the table before that change, and reads it again
+/// once the first has committed.
 #[test]
 fn a_second_handle_on_the_file_is_held_off_by_the_first_ones_change() {
     let dir = tempfile::tempdir().unwrap();
@@ -251,6 +251,7 @@ fn a_second_handle_on_the_file_is_held_off_by_the_first_ones_change() {
     let first = strict(Database::new(path.to_str().unwrap()).unwrap());
     create_table(&first);
     let second = strict(Database::new(path.to_str().unwrap()).unwrap());
+    assert_eq!(described(&second), disabled());
 
     update(&first, true).unwrap();
     assert_eq!(update(&second, false), Err(too_soon()));

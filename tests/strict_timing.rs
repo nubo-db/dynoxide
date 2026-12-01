@@ -666,21 +666,6 @@ fn a_deleted_name_held_by_one_engine_lets_go_of_a_table_another_engine_made() {
     }
 }
 
-/// Switch time to live on for `table`. An engine keeps its own copy of a
-/// table's definition from the first time it reads it until it changes the
-/// table itself, and this is such a change, so the engine sending it reads
-/// whatever another engine has done to the table since.
-fn read_afresh(db: &Database, table: &str) {
-    db.update_time_to_live(
-        serde_json::from_value(json!({
-            "TableName": table,
-            "TimeToLiveSpecification": {"Enabled": true, "AttributeName": "expires"}
-        }))
-        .unwrap(),
-    )
-    .unwrap();
-}
-
 /// Add a global secondary index `by-key` on `attribute`, of `kind`.
 fn add_index(db: &Database, table: &str, attribute: &str, kind: &str) {
     db.update_table(
@@ -717,7 +702,6 @@ fn an_index_one_engine_is_building_is_not_held_once_another_engine_replaces_it()
             )
             .unwrap();
         add_index(&second, table, replaced_key, "N");
-        read_afresh(&first, table);
 
         let described = describe(&first, table).unwrap();
         let index = described["GlobalSecondaryIndexes"]
@@ -780,7 +764,6 @@ fn a_throughput_change_one_engine_is_applying_does_not_hold_a_table_another_engi
     throughput(&first, 3).unwrap();
     delete_table(&second, "Paid").unwrap();
     provisioned(&second);
-    read_afresh(&first, "Paid");
 
     throughput(&first, 5).unwrap();
 }

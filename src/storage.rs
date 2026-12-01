@@ -1052,19 +1052,28 @@ impl Storage {
 
     /// Get metadata for a table. Returns None if the table doesn't exist.
     ///
-    /// Results are cached in memory. The cache is invalidated when metadata
-    /// is modified via `insert_table_metadata`, `delete_table_metadata`,
-    /// `enable_stream`, or `update_ttl_config`.
+    /// Results are cached in memory. This connection drops a row from the
+    /// cache when it changes it, through `insert_table_metadata`,
+    /// `delete_table_metadata`, `enable_stream`, `update_ttl_config` and the
+    /// rest. Another connection's change is seen through the data version: a
+    /// cached row is answered only while no other connection has committed to
+    /// the file since the cache was filled, and otherwise the whole cache is
+    /// dropped and the row read again.
     pub fn get_table_metadata(&self, table_name: &str) -> Result<Option<TableMetadata>> {
-        // Check cache first
-        if let Some(cached) = self.metadata_cache.borrow().get(table_name) {
-            return Ok(Some(cached.clone()));
-        }
-
         // The first row into an empty cache notes the data version first, so
         // a commit by another connection after it is seen as a change.
         let version = match self.metadata_version.get() {
-            Some(version) => version,
+            Some(seen) => {
+                let version = self.data_version()?;
+                if version == seen {
+                    if let Some(cached) = self.metadata_cache.borrow().get(table_name) {
+                        return Ok(Some(cached.clone()));
+                    }
+                } else {
+                    self.forget_metadata();
+                }
+                version
+            }
             None => self.data_version()?,
         };
         let found = self.read_metadata(|columns| {

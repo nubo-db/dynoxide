@@ -418,15 +418,6 @@ fn add_gsi(db: &Database, table: &str, index: &str) -> crate::Result<()> {
     .map(|_| ())
 }
 
-/// Whether `result` is the ResourceInUseException an UpdateTable gets when
-/// the table changed while it was being processed.
-fn is_changed_meanwhile(result: crate::Result<()>) -> bool {
-    matches!(
-        result,
-        Err(crate::DynoxideError::ResourceInUseException(ref m)) if m.contains("changed")
-    )
-}
-
 fn is_not_found(result: crate::Result<()>) -> bool {
     matches!(
         result,
@@ -434,53 +425,40 @@ fn is_not_found(result: crate::Result<()>) -> bool {
     )
 }
 
-/// UpdateTable deleting a GSI through a row cached before another process
-/// recreated the table is refused with ResourceInUseException, as for a table
-/// that changed while the request was processed, and leaves the new table,
-/// its names and its items as they were. The retry reaches the new table.
+/// UpdateTable deleting a GSI after another process recreated the table
+/// reads the table's row again and deletes the new table's index, leaving its
+/// items as they were.
 #[test]
-fn a_stale_update_table_deleting_a_gsi_leaves_the_recreated_table_alone() {
+fn an_update_table_deleting_a_gsi_after_another_process_recreated_the_table_reaches_the_new_one() {
     let (_dir, path) = temp_path();
     write_pre_19_file(&path, 12, &[gsi_table("Users", 3)]);
     let db = Database::new(&path).unwrap();
     assert_eq!(query_g(&db, "Users").len(), 3);
     recreate_in_child(&path, "Users");
-    let before = stored_names(&path, "Users");
 
-    let drop_by_g = || {
-        db.update_table(from(json!({
-            "TableName": "Users",
-            "GlobalSecondaryIndexUpdates": [{"Delete": {"IndexName": "byG"}}]
-        })))
-        .map(|_| ())
-    };
-    assert!(is_changed_meanwhile(drop_by_g()));
-    assert_eq!(stored_names(&path, "Users"), before);
-    let other = Database::new(&path).unwrap();
-    assert_eq!(scan_v(&other, "Users"), ["from the other process"]);
-    assert_eq!(query_g(&other, "Users"), ["from the other process"]);
-
-    drop_by_g().unwrap();
+    db.update_table(from(json!({
+        "TableName": "Users",
+        "GlobalSecondaryIndexUpdates": [{"Delete": {"IndexName": "byG"}}]
+    })))
+    .unwrap();
     assert!(index_tables(&path, "Users").is_empty());
+    let other = Database::new(&path).unwrap();
     assert_eq!(scan_v(&other, "Users"), ["from the other process"]);
     drop(db);
     drop(other);
     assert_eq!(assert_physical_names_hold(&path), 1);
 }
 
-/// UpdateTable adding a GSI through a row cached before another process added
-/// one is refused with ResourceInUseException rather than writing definitions
-/// and names that leave the other index out. The retry keeps both.
+/// UpdateTable adding a GSI after another process added one reads the
+/// table's row again and keeps both.
 #[test]
-fn a_stale_update_table_adding_a_gsi_keeps_the_one_another_process_added() {
+fn an_update_table_adding_a_gsi_keeps_the_one_another_process_added() {
     let (_dir, path) = temp_path();
     write_pre_19_file(&path, 12, &[gsi_table("Users", 3)]);
     let db = Database::new(&path).unwrap();
     assert_eq!(scan_v(&db, "Users").len(), 3);
     in_child(&path, "Users", "add-gsi");
 
-    assert!(is_changed_meanwhile(add_gsi(&db, "Users", "byV2")));
-    assert_eq!(index_tables(&path, "Users").len(), 1);
     add_gsi(&db, "Users", "byV2").unwrap();
 
     let mut indexes: Vec<String> = db
@@ -503,8 +481,36 @@ fn a_stale_update_table_adding_a_gsi_keeps_the_one_another_process_added() {
     assert_eq!(assert_physical_names_hold(&path), 4);
 }
 
-/// DeleteTable through a row cached before another process recreated the
-/// table deletes the table as it now is: every table its current row records
+/// UpdateTable checks the row it read under the write lock against the one
+/// its request was checked against, and refuses the update when another
+/// process has changed the table between the two. A row read before another
+/// process added an index, or recreated the table, is not the same table and
+/// indexes as the row read after.
+#[test]
+fn a_row_read_before_another_process_changed_the_table_is_not_the_same_table() {
+    let (_dir, path) = temp_path();
+    write_pre_19_file(&path, 12, &[gsi_table("Users", 3)]);
+    let storage = crate::storage::Storage::new(&path).unwrap();
+    let before = storage.get_table_metadata("Users").unwrap().unwrap();
+    assert!(crate::actions::helpers::same_table_and_indexes(
+        &before, &before
+    ));
+
+    in_child(&path, "Users", "add-gsi");
+    let indexed = storage.get_table_metadata("Users").unwrap().unwrap();
+    assert!(!crate::actions::helpers::same_table_and_indexes(
+        &before, &indexed
+    ));
+
+    recreate_in_child(&path, "Users");
+    let recreated = storage.get_table_metadata("Users").unwrap().unwrap();
+    assert!(!crate::actions::helpers::same_table_and_indexes(
+        &indexed, &recreated
+    ));
+}
+
+/// DeleteTable from a handle that read the table before another process
+/// recreated it deletes the table as it now is: every table its current row records
 /// is dropped, nothing is left behind, and the name can be created again.
 #[test]
 fn a_stale_delete_table_deletes_the_recreated_table_and_leaves_nothing() {
@@ -548,8 +554,8 @@ fn a_stale_delete_table_deletes_the_recreated_table_and_leaves_nothing() {
     assert_eq!(scan_v(&other, "Users"), ["new"]);
 }
 
-/// DeleteTable through a row cached before another process deleted the table
-/// finds it gone and answers ResourceNotFoundException.
+/// DeleteTable from a handle that read the table before another process
+/// deleted it finds it gone and answers ResourceNotFoundException.
 #[test]
 fn a_stale_delete_table_of_a_table_another_process_deleted_is_not_found() {
     let (_dir, path) = temp_path();
@@ -564,12 +570,12 @@ fn a_stale_delete_table_of_a_table_another_process_deleted_is_not_found() {
 }
 
 /// Another process deletes and recreates pre-1.9 tables this process has
-/// cached, so each new table is stored under an encoded name and the cached
-/// rows name tables that are gone. The next PutItem here is refused and writes
-/// nothing anywhere, and the one after it reaches the new table. A GetItem,
-/// which runs outside a transaction, misses once the same way.
+/// read, so each new table is stored under an encoded name and the rows this
+/// process read name tables that are gone. Its next request reads the row
+/// again: the PutItem reaches the new table, and a GetItem finds the new
+/// table empty.
 #[test]
-fn a_table_recreated_by_another_process_is_missed_once_then_found() {
+fn a_table_recreated_by_another_process_is_found_at_once() {
     let (_dir, path) = temp_path();
     write_pre_19_file(&path, 12, &[gsi_table("Users", 3), gsi_table("Reads", 1)]);
     let db = Database::new(&path).unwrap();
@@ -584,49 +590,73 @@ fn a_table_recreated_by_another_process_is_missed_once_then_found() {
         stored_names(&path, "Users").0,
         Some(encoded_table_name("Users"))
     );
-
-    let error = put(&db, "Users", "k0", "stale").unwrap_err();
-    assert!(
-        matches!(error, crate::DynoxideError::ResourceNotFoundException(_)),
-        "{error:?}"
-    );
-    let other = Database::new(&path).unwrap();
-    let theirs = "from the other process".to_string();
-    assert_eq!(scan_v(&other, "Users"), std::slice::from_ref(&theirs));
     assert!(!sqlite_tables(&path).contains("Users"));
 
     put(&db, "Users", "k0", "fresh").unwrap();
+    let other = Database::new(&path).unwrap();
+    let theirs = "from the other process".to_string();
     assert_eq!(
         scan_v(&other, "Users"),
         ["fresh".to_string(), theirs.clone()]
     );
     assert_eq!(query_g(&other, "Users"), ["fresh".to_string(), theirs]);
 
-    // The miss above forgot every cached row, so read `Reads` into the cache
-    // again before it too is recreated.
-    assert_eq!(
-        get_v(&db, "Reads", "k0").unwrap().as_deref(),
-        Some("Reads 0")
-    );
     recreate_in_child(&path, "Reads");
-    let error = get_v(&db, "Reads", "k0").unwrap_err();
-    assert!(
-        matches!(error, crate::DynoxideError::ResourceNotFoundException(_)),
-        "{error:?}"
-    );
     assert_eq!(get_v(&db, "Reads", "k0").unwrap(), None);
 }
 
-/// Another handle on the same file deletes and recreates a table these
-/// handles have cached, so the cached rows name a table that is gone. The next read or
-/// write through this handle misses, writing nothing, and the one after it
-/// reaches the new table.
+/// A row read before another process recreated the table names SQLite tables
+/// that are gone. A read or write through it, as one whose row went stale
+/// between its read of the row and its use would be, misses with the table
+/// reported missing, writes nothing anywhere, and leaves the next read of
+/// the row to find the new table.
 #[test]
-fn a_stale_cached_row_misses_rather_than_writing_elsewhere() {
+fn a_row_read_before_another_process_recreated_the_table_misses_rather_than_writing_elsewhere() {
+    use crate::storage_backend::{BackendError, StorageBackend};
     let (_dir, path) = temp_path();
     write_pre_19_file(&path, 12, &[gsi_table("Users", 3)]);
-    // One handle to read through and one to write through, since a miss on
-    // either forgets every row the handle has cached.
+    let storage = crate::storage::Storage::new(&path).unwrap();
+    let stale = storage.get_table_metadata("Users").unwrap().unwrap();
+
+    recreate_in_child(&path, "Users");
+
+    let item = r#"{"pk":{"S":"k0"},"g":{"S":"x"},"v":{"S":"stale"}}"#;
+    let written = pollster::block_on(StorageBackend::put_item(
+        &storage,
+        stale.data_table(),
+        "k0",
+        "",
+        item,
+        item.len(),
+    ));
+    assert!(
+        matches!(written, Err(BackendError::MissingTable(_))),
+        "{written:?}"
+    );
+    let read = pollster::block_on(StorageBackend::get_item(
+        &storage,
+        stale.data_table(),
+        "k0",
+        "",
+    ));
+    assert!(
+        matches!(read, Err(BackendError::MissingTable(_))),
+        "{read:?}"
+    );
+
+    let other = Database::new(&path).unwrap();
+    assert_eq!(scan_v(&other, "Users"), ["from the other process"]);
+    let fresh = storage.get_table_metadata("Users").unwrap().unwrap();
+    assert_ne!(fresh.table_id, stale.table_id);
+}
+
+/// Another handle on the same file deletes and recreates a table these
+/// handles have read. The next read or write through each reaches the new
+/// table.
+#[test]
+fn a_handle_reaches_the_table_another_handle_created_again() {
+    let (_dir, path) = temp_path();
+    write_pre_19_file(&path, 12, &[gsi_table("Users", 3)]);
     let reader = Database::new(&path).unwrap();
     let writer = Database::new(&path).unwrap();
     assert_eq!(scan_v(&reader, "Users").len(), 3);
@@ -636,22 +666,14 @@ fn a_stale_cached_row_misses_rather_than_writing_elsewhere() {
     delete(&other, "Users");
     create(&other, "Users");
 
-    let error = get_v(&reader, "Users", "k0").unwrap_err();
-    assert!(
-        matches!(error, crate::DynoxideError::ResourceNotFoundException(_)),
-        "{error:?}"
-    );
     assert_eq!(get_v(&reader, "Users", "k0").unwrap(), None);
-
-    let error = put(&writer, "Users", "k0", "through the writer").unwrap_err();
-    assert!(
-        matches!(error, crate::DynoxideError::ResourceNotFoundException(_)),
-        "{error:?}"
-    );
-    assert!(scan_v(&other, "Users").is_empty());
     put(&writer, "Users", "k0", "through the writer").unwrap();
     assert_eq!(scan_v(&other, "Users"), ["through the writer"]);
     assert_eq!(query_g(&other, "Users"), ["through the writer"]);
+    assert_eq!(
+        get_v(&reader, "Users", "k0").unwrap().as_deref(),
+        Some("through the writer")
+    );
 }
 
 /// A handle opened read-only on a file below schema version 13 selects NULL
@@ -777,8 +799,8 @@ fn a_restored_pre_19_snapshot_is_brought_up_to_date_on_the_copy() {
     );
 }
 
-/// Table statistics and database info, read through a row cached before
-/// another process recreated the table, report the new table rather than
+/// Table statistics and database info, from a handle that read the table
+/// before another process recreated it, report the new table rather than
 /// failing on the old table's name.
 #[test]
 fn table_stats_follow_a_table_another_process_recreated() {
@@ -801,8 +823,9 @@ fn table_stats_follow_a_table_another_process_recreated() {
     assert_eq!(info.tables[0].stats.item_count, 1);
 }
 
-/// DeleteTable through a row cached before another process turned on
-/// deletion protection is refused for the protection, and drops nothing.
+/// DeleteTable from a handle that read the table before another process
+/// turned on deletion protection is refused for the protection, and drops
+/// nothing.
 #[test]
 fn a_stale_delete_table_respects_protection_another_process_turned_on() {
     let (_dir, path) = temp_path();

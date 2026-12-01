@@ -1027,10 +1027,26 @@ impl Storage {
     /// Write the write-ahead log into the database file and cut it back to
     /// nothing (see `StorageBackend::truncate_log`). The pragma answers with
     /// a row on any database, one in another journal mode included.
+    ///
+    /// The cut back waits for every reader of the log to finish, so it runs
+    /// with no busy timeout: with another connection reading, it writes what
+    /// it can and leaves the log as it is, rather than holding the open up
+    /// for the connection's busy timeout. That timeout is put back however
+    /// the pragma ends.
     pub(crate) fn truncate_log(&self) -> Result<()> {
-        Ok(self
+        let timeout_ms: u32 = self
             .conn
-            .query_row(sql_builders::TRUNCATE_LOG, [], |_| Ok(()))?)
+            .query_row("PRAGMA busy_timeout", [], |r| r.get(0))?;
+        self.conn.busy_timeout(std::time::Duration::ZERO)?;
+        let truncated = self
+            .conn
+            .query_row(sql_builders::TRUNCATE_LOG, [], |_| Ok(()));
+        let restored = self
+            .conn
+            .busy_timeout(std::time::Duration::from_millis(timeout_ms.into()));
+        truncated?;
+        restored?;
+        Ok(())
     }
 
     /// The tables `_tables` lists whose data table is there. A table whose
@@ -5401,6 +5417,49 @@ mod tests {
         assert_eq!(storage.page_cache_size().unwrap(), fresh);
         drop(storage);
         drop(other);
+    }
+
+    /// A connection reading the file while the open copies its index tables
+    /// keeps the log from being cut back. The open leaves the log as it is
+    /// rather than wait for that reader, and keeps its busy timeout.
+    #[test]
+    fn a_reader_of_the_log_does_not_hold_the_open_up_after_the_copy() {
+        use crate::storage_backend::schema::BEFORE_INDEX_TIE_ORDER;
+
+        let (_dir, path) = v9_snapshot_path();
+        write_v9_database(&path, 300);
+        drop(Storage::new(&path).unwrap());
+        {
+            let conn = Connection::open(&path).unwrap();
+            for index in ["byKey", "byTwoHash", "bySingle"] {
+                gsi_table_before_tie_order(&conn, index);
+            }
+            conn.execute(
+                "UPDATE _config SET value = ?1 WHERE key = 'schema_version'",
+                [BEFORE_INDEX_TIE_ORDER.to_string()],
+            )
+            .unwrap();
+        }
+        let reader = Connection::open(&path).unwrap();
+        reader.execute_batch("BEGIN").unwrap();
+        let _: i64 = reader
+            .query_row("SELECT COUNT(*) FROM _tables", [], |r| r.get(0))
+            .unwrap();
+
+        let started = std::time::Instant::now();
+        let storage = Storage::new(&path).unwrap();
+        let took = started.elapsed();
+        assert!(
+            took < std::time::Duration::from_secs(10),
+            "the open waited {took:?} for the reader"
+        );
+        assert_eq!(
+            OPENED_WITH_BUSY_TIMEOUT_MS.take(),
+            Some(OPEN_BUSY_TIMEOUT.as_millis() as i64),
+            "the open's busy timeout is put back"
+        );
+        assert_eq!(recorded_version(storage.conn()), SCHEMA_VERSION.to_string());
+        reader.execute_batch("COMMIT").unwrap();
     }
 
     #[test]

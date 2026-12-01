@@ -931,7 +931,8 @@ pub trait StorageBackend: private::Sealed {
 
     /// Write the write-ahead log into the database file and cut the log back
     /// to nothing, giving its disk space back. Does nothing on a database
-    /// with no write-ahead log.
+    /// with no write-ahead log. Doesn't wait for another connection reading
+    /// the log: with one, the log is left as it is.
     #[doc(hidden)]
     async fn truncate_log(&self) -> Result<(), BackendError>;
 

@@ -162,22 +162,33 @@ pub(crate) async fn run_open_migrations<S: StorageBackend>(
     for line in &found.passed_over {
         crate::stderr_line(format_args!("{line}"));
     }
-    let mut copied = (0, 0);
+    let mut copied = None;
     if !found.old.is_empty() {
         upgrading.get_or_insert_with(announce_upgrade);
-        copied = rekey_indexes_for_tie_order(storage, &found.old).await?;
+        copied = Some(rekey_indexes_for_tie_order(storage, &found.old).await?);
     } else if plan.record_index_tie_order {
         // Nothing to copy, so only the version is left to record.
         migrate_step(storage, schema::INDEX_TIE_ORDER, || async { Ok(()) }).await?;
     }
     if let Some(started) = upgrading {
-        let (tables, rows) = copied;
+        let (tables, rows, finished) = match copied {
+            Some(copy) => (copy.tables, copy.rows, copy.finished),
+            None => (0, 0, web_time::Instant::now()),
+        };
         crate::stderr_line(format_args!(
             "{}",
-            schema::upgraded_line(tables, rows, started.elapsed().as_secs_f64())
+            schema::upgraded_line(tables, rows, (finished - started).as_secs_f64())
         ));
     }
     Ok(())
+}
+
+/// What [`rekey_indexes_for_tie_order`] copied.
+struct Copied {
+    tables: usize,
+    rows: i64,
+    /// When the last copy committed, before the log was cut back.
+    finished: web_time::Instant,
 }
 
 /// Say on stderr that the open is upgrading the database, and return when it
@@ -330,7 +341,8 @@ async fn index_tables_before_tie_order<S: StorageBackend>(
 
 /// Give the rows of each index table in `old` the digest that orders rows
 /// sharing an index key, and record [`schema::INDEX_TIE_ORDER`]. Returns how
-/// many tables were copied and how many rows they held.
+/// many tables were copied, how many rows they held, and when the copy was
+/// done.
 ///
 /// Each table is copied in its own write transaction (see
 /// [`rekey_index_table`]), so an open that is stopped loses the work on one
@@ -351,11 +363,12 @@ async fn index_tables_before_tie_order<S: StorageBackend>(
 /// is then written into the database file and cut back to nothing, whether
 /// the copy finished or failed. That needs room in the database file, so a
 /// copy that failed for want of space can leave the log as it is, for the
-/// next open to write back.
+/// next open to write back. The cut back is best effort and doesn't wait for
+/// another connection reading the file (see `StorageBackend::truncate_log`).
 async fn rekey_indexes_for_tie_order<S: StorageBackend>(
     storage: &S,
     old: &[OldIndexTable],
-) -> Result<(usize, i64)> {
+) -> Result<Copied> {
     use crate::storage_backend::sql_builders::COPY_CACHE_SIZE;
 
     let mut counts = Vec::with_capacity(old.len());
@@ -383,12 +396,17 @@ async fn rekey_indexes_for_tie_order<S: StorageBackend>(
         }
     }
     let restored = storage.set_page_cache_size(cache_size).await;
+    let finished = web_time::Instant::now();
     // Best effort: another connection reading the file can hold the log
     // open, and that is no reason to fail an open whose copy is committed.
     let _ = storage.truncate_log().await;
     copied?;
     restored?;
-    Ok((old.len(), rows))
+    Ok(Copied {
+        tables: old.len(),
+        rows,
+        finished,
+    })
 }
 
 /// Copy one index table an earlier build made into a table made as this

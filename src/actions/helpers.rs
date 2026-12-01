@@ -140,10 +140,15 @@ pub fn same_table_and_indexes(a: &TableMetadata, b: &TableMetadata) -> bool {
 /// Like `require_table`, but uses the shorter error message format that DynamoDB
 /// uses for item-level operations (PutItem, GetItem, DeleteItem, UpdateItem,
 /// Query, Scan, BatchGetItem, BatchWriteItem).
+///
+/// A table ARN for another account, which those operations leave in place
+/// until here, is refused with `AccessDeniedException` instead of being looked
+/// up (see `table_arn::refuse_another_account`).
 pub async fn require_table_for_item_op<S: StorageBackend>(
     storage: &S,
     table_name: &str,
 ) -> Result<TableMetadata> {
+    crate::table_arn::refuse_another_account(table_name)?;
     storage
         .get_table_metadata(table_name)
         .await?

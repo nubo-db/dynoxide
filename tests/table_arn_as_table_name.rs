@@ -13,7 +13,10 @@
 //! The ones that were not follow a captured one:
 //!
 //! - Another account's ARN was captured refused on GetItem, PutItem and
-//!   DescribeTable; the other operations follow those.
+//!   DescribeTable; the other operations follow those. Where it falls beside
+//!   a second fault on the item operations, the batch operations and the
+//!   transactions, and ListStreams' refusal of an ARN, were captured on
+//!   2026-11-30.
 //! - Every fault in an ARN tested here was sent to GetItem, PutItem and
 //!   DescribeTable. Five (another region, an unknown resource type, an
 //!   index's ARN, a stream's ARN, an empty vendor) were also sent to the
@@ -22,9 +25,10 @@
 //!   DeleteTable were captured taking a sound ARN (DeleteTable also refusing
 //!   another region's, in us-west-2), and SearchVectors was not captured
 //!   with an ARN at all.
-//! - A batch's `UnprocessedKeys`, `UnprocessedItems` and
-//!   `ItemCollectionMetrics` were only ever captured empty, so nothing shows
-//!   how DynamoDB keys them for a table named by ARN.
+//! - A batch's `UnprocessedKeys` and `UnprocessedItems` were only ever
+//!   captured empty, so nothing shows how DynamoDB keys them for a table
+//!   named by ARN. BatchWriteItem's `ItemCollectionMetrics` was captured
+//!   keyed by the ARN on 2026-11-30.
 //! - A test marked "Not captured" pins what Dynoxide does today.
 //!
 //! The HTTP tests sign for eu-west-2; the typed API has no signature, so its
@@ -1332,6 +1336,328 @@ async fn a_body_nested_too_deep_is_answered_alike_by_arn_and_by_name() {
     );
 }
 
+// ---------------------------------------------------------------------------
+// Another account's ARN beside a second fault. Captured on DynamoDB in
+// eu-west-2 and us-west-2, 2026-11-30, with the same answers for a table
+// name that exists in the caller's account and for one that does not.
+// ---------------------------------------------------------------------------
+
+const DENIED: &str = "The caller is not authorized to access the specified resource.";
+const SINGLE_ACCOUNT: &str =
+    "Invalid request! All tables in the request must be from a single account.";
+const CAPACITY_ENUM: &str = "Value 'BOGUS' at 'returnConsumedCapacity' failed to satisfy \
+     constraint: Member must satisfy enum value set: [INDEXES, TOTAL, NONE]";
+
+fn denied() -> (String, String) {
+    ("AccessDeniedException".to_string(), DENIED.to_string())
+}
+
+/// The table's ARN under another account.
+fn other_account() -> String {
+    with_segment(ARN, 4, "123456789012")
+}
+
+/// The item operations report a fault the request shows by itself (an
+/// expression that does not parse, a value the expression does not define, a
+/// missing key condition, an unknown ReturnConsumedCapacity) ahead of the
+/// account, and never reach a fault that needs the table's key schema.
+#[tokio::test]
+async fn another_accounts_arn_comes_after_a_fault_the_item_request_shows_by_itself() {
+    let (url, _db) = server_with_orders().await;
+    let other = other_account();
+    let values = json!({":v": {"S": "x"}});
+
+    let ahead: Vec<(&str, Value, &str)> = vec![
+        (
+            "GetItem",
+            json!({"TableName": other, "Key": key("k"), "ProjectionExpression": "a,,b"}),
+            r#"Invalid ProjectionExpression: Syntax error; token: ",", near: ",,b""#,
+        ),
+        (
+            "PutItem",
+            json!({"TableName": other, "Item": key("k"), "ConditionExpression": "a = = b"}),
+            r#"Invalid ConditionExpression: Syntax error; token: "=", near: "= = b""#,
+        ),
+        (
+            "UpdateItem",
+            json!({
+                "TableName": other, "Key": key("k"),
+                "UpdateExpression": "SET v = = :v", "ExpressionAttributeValues": values
+            }),
+            r#"Invalid UpdateExpression: Syntax error; token: "=", near: "= = :v""#,
+        ),
+        (
+            "UpdateItem",
+            json!({"TableName": other, "Key": key("k"), "UpdateExpression": "SET v = :missing"}),
+            "Invalid UpdateExpression: An expression attribute value used in expression is \
+             not defined; attribute value: :missing",
+        ),
+        (
+            "Scan",
+            json!({"TableName": other, "FilterExpression": "a = = b"}),
+            r#"Invalid FilterExpression: Syntax error; token: "=", near: "= = b""#,
+        ),
+        (
+            "Query",
+            json!({"TableName": other}),
+            "Either the KeyConditions or KeyConditionExpression parameter must be specified \
+             in the request.",
+        ),
+    ];
+    for (operation, body, message) in ahead {
+        let (name, answer) = refused(&url, operation, body.clone()).await;
+        assert_eq!(name, "ValidationException", "{operation} {body}: {answer}");
+        assert!(answer.ends_with(message), "{operation} {body}: {answer}");
+    }
+    for (operation, mut body) in item_requests(&other) {
+        body["ReturnConsumedCapacity"] = json!("BOGUS");
+        let (name, answer) = refused(&url, operation, body.clone()).await;
+        assert_eq!(name, "ValidationException", "{operation}: {answer}");
+        assert!(answer.ends_with(CAPACITY_ENUM), "{operation}: {answer}");
+    }
+
+    // Each of these is a fault about the key on the caller's own table.
+    let not_reached: Vec<(&str, Value)> = vec![
+        ("GetItem", json!({"TableName": other, "Key": {}})),
+        (
+            "GetItem",
+            json!({"TableName": other, "Key": {"nope": {"S": "x"}}}),
+        ),
+        ("GetItem", json!({"TableName": other, "Key": key("")})),
+        (
+            "PutItem",
+            json!({"TableName": other, "Item": {"nope": {"S": "x"}}}),
+        ),
+        (
+            "UpdateItem",
+            json!({
+                "TableName": other, "Key": {},
+                "UpdateExpression": "SET v = :v", "ExpressionAttributeValues": values
+            }),
+        ),
+        (
+            "UpdateItem",
+            json!({
+                "TableName": other, "Key": key("k"),
+                "UpdateExpression": "SET pk = :v", "ExpressionAttributeValues": values
+            }),
+        ),
+        ("DeleteItem", json!({"TableName": other, "Key": {}})),
+        (
+            "Query",
+            json!({
+                "TableName": other,
+                "KeyConditionExpression": "nope = :v", "ExpressionAttributeValues": values
+            }),
+        ),
+    ];
+    for (operation, body) in not_reached {
+        assert_eq!(
+            refused(&url, operation, body.clone()).await,
+            denied(),
+            "{operation} {body}"
+        );
+    }
+    assert_eq!(read(&url, "k").await, Value::Null);
+
+    // Not captured: a Query with no key condition on a table of the caller's
+    // own that doesn't exist keeps the answer from the lookup.
+    let (name, _) = refused(&url, "Query", json!({"TableName": "Missing"})).await;
+    assert_eq!(name, "ResourceNotFoundException");
+}
+
+/// BatchGetItem reports a fault the request shows by itself ahead of the
+/// account, naming a Keys list by the ARN the request used. BatchWriteItem
+/// refuses the account ahead of every other fault in the request.
+#[tokio::test]
+async fn a_batch_reports_another_accounts_arn_where_the_operation_does() {
+    let (url, _db) = server_with_orders().await;
+    let other = other_account();
+    let keys = |n: usize| -> Vec<Value> { (0..n).map(|i| key(&format!("many-{i}"))).collect() };
+
+    let get_faults: Vec<(Value, String)> = vec![
+        (
+            json!({"RequestItems": {&other: {"Keys": [key("a")]}}, "ReturnConsumedCapacity": "BOGUS"}),
+            format!("1 validation error detected: {CAPACITY_ENUM}"),
+        ),
+        (
+            json!({"RequestItems": {&other: {"Keys": [key("a"), key("a")]}}}),
+            "Provided list of item keys contains duplicates".to_string(),
+        ),
+        (
+            json!({"RequestItems": {&other: {"Keys": [key("a")], "ProjectionExpression": "a,,b"}}}),
+            r#"Invalid ProjectionExpression: Syntax error; token: ",", near: ",,b""#.to_string(),
+        ),
+        (
+            json!({"RequestItems": {&other: {"Keys": keys(101)}}}),
+            format!(
+                "1 validation error detected: Value at 'RequestItems.{other}.member.Keys' failed \
+                 to satisfy constraint: Member must have length less than or equal to 100"
+            ),
+        ),
+        (
+            json!({"RequestItems": {&other: {"Keys": []}}}),
+            format!(
+                "1 validation error detected: Value at 'RequestItems.{other}.member.Keys' failed \
+                 to satisfy constraint: Member must have length greater than or equal to 1"
+            ),
+        ),
+    ];
+    for (body, message) in get_faults {
+        assert_eq!(
+            refused(&url, "BatchGetItem", body.clone()).await,
+            validation(message),
+            "{body}"
+        );
+    }
+    // A key of the wrong type needs the table's schema.
+    assert_eq!(
+        refused(
+            &url,
+            "BatchGetItem",
+            json!({"RequestItems": {&other: {"Keys": [{"pk": {"N": "1"}}]}}})
+        )
+        .await,
+        denied()
+    );
+
+    let put = |pk: &str| json!({"PutRequest": {"Item": key(pk)}});
+    let puts: Vec<Value> = (0..26).map(|i| put(&format!("many-{i}"))).collect();
+    for body in [
+        json!({"RequestItems": {&other: [put("w")]}, "ReturnConsumedCapacity": "BOGUS"}),
+        json!({"RequestItems": {&other: [put("w")]}, "ReturnItemCollectionMetrics": "BOGUS2"}),
+        json!({"RequestItems": {&other: []}}),
+        json!({"RequestItems": {&other: puts}}),
+        json!({"RequestItems": {&other: [put("w"), put("w")]}}),
+        json!({"RequestItems": {&other: [{"PutRequest": {"Item": {"nope": {"S": "x"}}}}]}}),
+    ] {
+        assert_eq!(
+            refused(&url, "BatchWriteItem", body.clone()).await,
+            denied(),
+            "{body}"
+        );
+    }
+    assert_eq!(read(&url, "w").await, Value::Null);
+}
+
+/// A batch or a transaction naming tables of two accounts is refused, the
+/// caller's own table beside another account's and two other accounts alike,
+/// and writes to neither.
+#[tokio::test]
+async fn a_request_naming_tables_of_two_accounts_is_refused() {
+    let (url, _db) = server_with_orders().await;
+    let other = other_account();
+    let another = with_segment(ARN, 4, "210987654321");
+
+    for beside in [TABLE.to_string(), ARN.to_string(), another] {
+        let requests = [
+            (
+                "BatchGetItem",
+                json!({"RequestItems": {&other: {"Keys": [key("mixed")]}, &beside: {"Keys": [key("mixed")]}}}),
+            ),
+            (
+                "BatchWriteItem",
+                json!({"RequestItems": {
+                    &other: [{"PutRequest": {"Item": key("mixed")}}],
+                    &beside: [{"PutRequest": {"Item": key("mixed")}}]
+                }}),
+            ),
+            (
+                "TransactWriteItems",
+                json!({"TransactItems": [
+                    {"Put": {"TableName": beside, "Item": key("mixed")}},
+                    {"Put": {"TableName": other, "Item": key("mixed-2")}}
+                ]}),
+            ),
+            (
+                "TransactGetItems",
+                json!({"TransactItems": [
+                    {"Get": {"TableName": beside, "Key": key("mixed")}},
+                    {"Get": {"TableName": other, "Key": key("mixed")}}
+                ]}),
+            ),
+        ];
+        for (operation, body) in requests {
+            assert_eq!(
+                refused(&url, operation, body).await,
+                validation(SINGLE_ACCOUNT),
+                "{operation} beside {beside}"
+            );
+        }
+    }
+    assert_eq!(read(&url, "mixed").await, Value::Null);
+    assert_eq!(read(&url, "mixed-2").await, Value::Null);
+}
+
+/// The transactions report a fault the request shows by itself ahead of the
+/// account, and never reach a fault about a key.
+#[tokio::test]
+async fn a_transaction_reports_another_accounts_arn_after_a_fault_it_shows_by_itself() {
+    let (url, _db) = server_with_orders().await;
+    let other = other_account();
+
+    assert_eq!(
+        refused(
+            &url,
+            "TransactWriteItems",
+            json!({
+                "TransactItems": [{"Put": {"TableName": other, "Item": key("tx")}}],
+                "ReturnConsumedCapacity": "BOGUS"
+            })
+        )
+        .await,
+        validation(format!("1 validation error detected: {CAPACITY_ENUM}"))
+    );
+    assert_eq!(
+        refused(
+            &url,
+            "TransactGetItems",
+            json!({
+                "TransactItems": [{"Get": {"TableName": other, "Key": key("tx")}}],
+                "ReturnConsumedCapacity": "BOGUS"
+            })
+        )
+        .await,
+        validation(format!("1 validation error detected: {CAPACITY_ENUM}"))
+    );
+    assert_eq!(
+        refused(
+            &url,
+            "TransactWriteItems",
+            json!({"TransactItems": [{"Put": {
+                "TableName": other, "Item": key("tx"), "ConditionExpression": "a = = b"
+            }}]})
+        )
+        .await,
+        validation(r#"Invalid ConditionExpression: Syntax error; token: "=", near: "= = b""#)
+    );
+
+    for (operation, body) in [
+        (
+            "TransactWriteItems",
+            json!({"TransactItems": [{"Put": {"TableName": other, "Item": {"nope": {"S": "x"}}}}]}),
+        ),
+        (
+            "TransactWriteItems",
+            json!({"TransactItems": [
+                {"Put": {"TableName": other, "Item": key("tx")}},
+                {"Delete": {"TableName": other, "Key": key("tx")}}
+            ]}),
+        ),
+        (
+            "TransactGetItems",
+            json!({"TransactItems": [{"Get": {"TableName": other, "Key": {}}}]}),
+        ),
+    ] {
+        assert_eq!(
+            refused(&url, operation, body.clone()).await,
+            denied(),
+            "{body}"
+        );
+    }
+    assert_eq!(read(&url, "tx").await, Value::Null);
+}
+
 const LIST_STREAMS_NAME_RULE: &str =
     "TableName must be at least 3 characters long and at most 255 characters long";
 
@@ -1814,13 +2140,18 @@ fn a_vector_search_built_in_code_takes_the_arn() {
             "Value '{ARN}' at 'tableName' failed to satisfy constraint: Invalid AWS region"
         )),
     );
+    let other = with_segment(LOCAL_ARN, 4, "123456789012");
     assert_eq!(
-        refusal(db.search_vectors(search(&with_segment(LOCAL_ARN, 4, "123456789012")))),
+        refusal(db.search_vectors(search(&other))),
         (
             "AccessDeniedException".to_string(),
             "The caller is not authorized to access the specified resource.".to_string()
         ),
     );
+    // Another account's ARN is refused ahead of the request's other faults.
+    let mut bogus = search(&other);
+    bogus.return_consumed_capacity = Some("BOGUS".to_string());
+    assert_eq!(refusal(db.search_vectors(bogus)).0, "AccessDeniedException");
     assert_eq!(
         refusal(db.search_vectors(search(&with_segment(LOCAL_ARN, 5, "table/Absent")))),
         (
@@ -1956,4 +2287,131 @@ fn batches_and_transactions_built_in_code_take_the_arn() {
         })))),
         validation(STATEMENT_NAME_RULE),
     );
+}
+
+/// Another account's ARN in a request built in code is refused where the
+/// table would be looked up, after a fault the request shows by itself, as it
+/// is in one read from a body. BatchWriteItem refuses it ahead of the rest, and
+/// a request naming tables of two accounts is refused for that.
+#[test]
+fn another_accounts_arn_built_in_code_comes_where_it_does_over_http() {
+    use dynoxide::actions::{
+        batch_get_item, batch_write_item, get_item, query, transact_get_items, transact_write_items,
+    };
+    let db = database_with_orders();
+    let other = with_segment(LOCAL_ARN, 4, "123456789012");
+    let ends_with = |(name, message): (String, String), expected: &str| {
+        assert_eq!(name, "ValidationException", "{message}");
+        assert!(message.ends_with(expected), "{message}");
+    };
+
+    let get = |body: Value| {
+        let mut built: get_item::GetItemRequest = request(body);
+        built.table_name = other.clone();
+        built
+    };
+    ends_with(
+        refusal(db.get_item(get(json!({
+            "TableName": TABLE, "Key": key("k"), "ProjectionExpression": "a,,b"
+        })))),
+        r#"Invalid ProjectionExpression: Syntax error; token: ",", near: ",,b""#,
+    );
+    assert_eq!(
+        refusal(db.get_item(get(json!({"TableName": TABLE, "Key": {}})))),
+        denied()
+    );
+
+    let mut no_condition: query::QueryRequest = request(json!({"TableName": TABLE}));
+    no_condition.table_name = other.clone();
+    assert_eq!(
+        refusal(db.query(no_condition)),
+        validation(
+            "Either the KeyConditions or KeyConditionExpression parameter must be specified in \
+             the request."
+        )
+    );
+
+    let batch_get = |keys: Value| {
+        let mut built: batch_get_item::BatchGetItemRequest =
+            request(json!({"RequestItems": {TABLE: {"Keys": keys}}}));
+        built.request_items = rekeyed(built.request_items, &other);
+        built
+    };
+    assert_eq!(
+        refusal(db.batch_get_item(batch_get(json!([key("a"), key("a")])))),
+        validation("Provided list of item keys contains duplicates")
+    );
+    assert_eq!(
+        refusal(db.batch_get_item(batch_get(json!([{"pk": {"N": "1"}}])))),
+        denied()
+    );
+    let mut repeated: batch_write_item::BatchWriteItemRequest = request(json!({
+        "RequestItems": {TABLE: [
+            {"PutRequest": {"Item": key("w")}}, {"PutRequest": {"Item": key("w")}}
+        ]}
+    }));
+    repeated.request_items = rekeyed(repeated.request_items, &other);
+    assert_eq!(refusal(db.batch_write_item(repeated)), denied());
+
+    let mut transact_get: transact_get_items::TransactGetItemsRequest = request(json!({
+        "TransactItems": [{"Get": {"TableName": TABLE, "Key": key("t")}}]
+    }));
+    transact_get.transact_items[0].get.table_name = other.clone();
+    transact_get.return_consumed_capacity = Some("BOGUS".to_string());
+    ends_with(refusal(db.transact_get_items(transact_get)), CAPACITY_ENUM);
+    let transact_write = |body: Value| {
+        let mut built: transact_write_items::TransactWriteItemsRequest = request(body);
+        for item in &mut built.transact_items {
+            if let Some(put) = item.put.as_mut() {
+                put.table_name = other.clone();
+            }
+            if let Some(delete) = item.delete.as_mut() {
+                delete.table_name = other.clone();
+            }
+        }
+        built
+    };
+    ends_with(
+        refusal(
+            db.transact_write_items(transact_write(json!({"TransactItems": [
+                {"Put": {"TableName": TABLE, "Item": key("t"), "ConditionExpression": "a = = b"}}
+            ]}))),
+        ),
+        r#"Invalid ConditionExpression: Syntax error; token: "=", near: "= = b""#,
+    );
+    assert_eq!(
+        refusal(
+            db.transact_write_items(transact_write(json!({"TransactItems": [
+                {"Put": {"TableName": TABLE, "Item": key("t")}},
+                {"Delete": {"TableName": TABLE, "Key": key("t")}}
+            ]})))
+        ),
+        denied()
+    );
+
+    // The caller's own table beside another account's.
+    let mut mixed: batch_get_item::BatchGetItemRequest =
+        request(json!({"RequestItems": {TABLE: {"Keys": [key("m")]}}}));
+    mixed
+        .request_items
+        .insert(other.clone(), request(json!({"Keys": [key("m")]})));
+    assert_eq!(
+        refusal(db.batch_get_item(mixed)),
+        validation(SINGLE_ACCOUNT)
+    );
+    let mut mixed: transact_write_items::TransactWriteItemsRequest = request(json!({
+        "TransactItems": [
+            {"Put": {"TableName": TABLE, "Item": key("m")}},
+            {"Put": {"TableName": TABLE, "Item": key("m2")}}
+        ]
+    }));
+    mixed.transact_items[1].put.as_mut().unwrap().table_name = other.clone();
+    assert_eq!(
+        refusal(db.transact_write_items(mixed)),
+        validation(SINGLE_ACCOUNT)
+    );
+    let stored = db
+        .get_item(request(json!({"TableName": TABLE, "Key": key("m")})))
+        .unwrap();
+    assert!(stored.item.is_none());
 }

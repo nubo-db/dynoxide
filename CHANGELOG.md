@@ -513,8 +513,27 @@ The next crate release is `dynoxide-rs` 5.0.0.
   Most of this was captured on DynamoDB in eu-west-2 and us-west-2 on
   2026-11-29, and some of it follows from what was:
   - The refusal for another account's ARN was captured on GetItem, PutItem
-    and DescribeTable. The other operations follow those three. Where it
-    falls when the request has a second fault wasn't captured.
+    and DescribeTable. The other operations follow those three.
+  - Where that refusal falls beside a second fault was captured on 30
+    November 2026 for the item operations, the batch operations and the
+    transactions. The item operations, BatchGetItem and the transactions
+    report a fault the request shows by itself first, such as an expression
+    that doesn't parse, a value an expression doesn't define, a missing key
+    condition, a key given twice in a BatchGetItem, a `Keys` list that is
+    empty or over 100, or a `ReturnConsumedCapacity` outside its enum. They
+    refuse the account where the table would be looked up, so a fault about
+    the key, such as one of the wrong type or an update to a key attribute,
+    is never reached. Every other check Dynoxide makes before it looks a
+    table up now comes ahead of the account too, such as an empty attribute
+    name or an unused expression value; those follow from the captured ones
+    and weren't captured themselves. BatchWriteItem refuses the account
+    ahead of every other fault. The control plane and SearchVectors refuse
+    it first too; SearchVectors wasn't captured.
+  - A batch or a transaction naming tables of two accounts, the caller's
+    own beside another's or two others, is refused with `Invalid request!
+    All tables in the request must be from a single account.` and writes
+    nothing (captured 30 November 2026). Where that falls beside a second
+    fault wasn't captured; it comes ahead of the operation's own checks.
   - Every fault but one was sent to GetItem, PutItem and DescribeTable. The
     one is a table name of more than 255 characters, which wasn't captured
     and is worded after the too-short one. Five of the faults (another
@@ -526,10 +545,10 @@ The next crate release is `dynoxide-rs` 5.0.0.
     in us-west-2 only), and word a faulty one as DescribeTable does.
     SearchVectors wasn't captured with an ARN at all, and words a faulty one
     as GetItem does.
-  - `UnprocessedKeys`, `UnprocessedItems` and a batch's
-    `ItemCollectionMetrics` only ever came back empty, so keying them by the
-    request's spelling follows `Responses`, which was captured with items in
-    it. TransactWriteItems keys its `ItemCollectionMetrics` by the request's
+  - `UnprocessedKeys` and `UnprocessedItems` only ever came back empty, so
+    keying them by the request's spelling follows `Responses`, which was
+    captured with items in it. BatchWriteItem's `ItemCollectionMetrics` was
+    captured keyed by the ARN on 30 November 2026. TransactWriteItems keys its `ItemCollectionMetrics` by the request's
     spelling too, which wasn't captured for a table named by ARN.
   - A TransactWriteItems retry that reuses a `ClientRequestToken` and
     switches a table between its ARN and its name is an

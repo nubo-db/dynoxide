@@ -546,6 +546,23 @@ async fn execute_by_name<S: StorageBackend>(
         },
     )?;
 
+    // A request with neither a KeyConditionExpression nor KeyConditions is
+    // refused for that ahead of another account's table ARN (captured
+    // eu-west-2 and us-west-2, 2026-11-30). Where it falls against a table of
+    // the caller's own that doesn't exist wasn't captured, so that still
+    // answers ResourceNotFoundException from the lookup, and the check below
+    // refuses it for a table that does. A KeyConditions map is read against
+    // the table's keys below, and one that comes to nothing is refused there.
+    if request.key_condition_expression.is_none()
+        && request
+            .key_conditions
+            .as_ref()
+            .is_none_or(serde_json::Value::is_null)
+        && crate::table_arn::refuse_another_account(&request.table_name).is_err()
+    {
+        return Err(missing_key_condition());
+    }
+
     let meta = helpers::require_table_for_item_op(storage, &request.table_name).await?;
     let table_key_schema = helpers::parse_key_schema(&meta)?;
 
@@ -644,12 +661,10 @@ async fn execute_by_name<S: StorageBackend>(
     };
 
     // Ensure KeyConditionExpression is present (required)
-    let key_condition_expression = request.key_condition_expression.as_deref().ok_or_else(|| {
-        DynoxideError::ValidationException(
-            "Either the KeyConditions or KeyConditionExpression parameter must be specified in the request."
-                .to_string(),
-        )
-    })?;
+    let key_condition_expression = request
+        .key_condition_expression
+        .as_deref()
+        .ok_or_else(missing_key_condition)?;
     let key_condition_expression = key_condition_expression.to_string();
 
     // Determine effective key schema (GSI, LSI, or base table)
@@ -1342,6 +1357,15 @@ fn reject_vector_index(
 /// error is its `Syntax error; token: ..., near: ...` (or an unknown function
 /// name). Size and redundant-parenthesis errors come first and keep their
 /// wording, as does every failure of the key condition's own rules.
+/// The refusal for a Query with no key condition.
+fn missing_key_condition() -> DynoxideError {
+    DynoxideError::ValidationException(
+        "Either the KeyConditions or KeyConditionExpression parameter must be specified in the \
+         request."
+            .to_string(),
+    )
+}
+
 fn key_condition_error(expr: &str, err: String) -> String {
     if err.contains("Expression size has exceeded") || err.contains("redundant parentheses") {
         return err;

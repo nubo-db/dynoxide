@@ -573,8 +573,13 @@ pub async fn execute<S: StorageBackend>(
     mut request: BatchWriteItemRequest,
 ) -> Result<BatchWriteItemResponse> {
     // Tables keyed by ARN are worked on by their bare names from here, and
-    // the answer keys each table the way the request did.
-    let spellings = crate::table_arn::resolve_keys(&mut request.request_items)?;
+    // the answer keys each table the way the request did. Another account's
+    // ARN is refused here, ahead of every other fault in the request
+    // (captured eu-west-2 and us-west-2, 2026-11-30).
+    let spellings = crate::table_arn::resolve_keys(
+        &mut request.request_items,
+        crate::table_arn::AnotherAccount::RefusedUpFront,
+    )?;
     let mut response = execute_by_name(storage, request, &spellings).await?;
     response.unprocessed_items = spellings.rekey(response.unprocessed_items);
     response.item_collection_metrics = response

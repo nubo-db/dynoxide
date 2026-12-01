@@ -133,6 +133,9 @@ impl Fault {
 pub(crate) struct TableArn<'a> {
     /// The table the ARN names.
     pub(crate) table_name: &'a str,
+    /// The ARN's account: twelve digits on the data plane, anything on the
+    /// control plane.
+    pub(crate) account: &'a str,
     /// Whether the ARN's account is this server's. DynamoDB refuses another
     /// account's ARN as an authorisation failure, not a validation one, so it
     /// is not a [`Fault`].
@@ -208,6 +211,7 @@ pub(crate) fn read(value: &str, plane: Plane) -> std::result::Result<TableArn<'_
 
     Ok(TableArn {
         table_name,
+        account,
         own_account: account == LOCAL_ACCOUNT,
     })
 }
@@ -227,15 +231,24 @@ pub(crate) fn validation_error(value: &str, path: &str, plane: Plane) -> Option<
 /// DescribeTable, in the control plane's, which is also where a malformed
 /// account was captured getting it; the other operations follow those.
 ///
-/// Where DynamoDB places it among a request's other faults is not captured:
-/// no capture has such an ARN beside a second fault. Here it comes from
-/// [`resolve`], at the top of each handler, ahead of the handler's own
-/// checks. For a request built in code those are all the checks there are,
-/// but for TransactWriteItems, which is checked before its token is looked
-/// up and so before its handler runs, and for a batch with another key that
-/// is not usable, which is refused for that key. A request read from a body
-/// has also been through whichever checks that operation's decoder makes as
-/// it reads, and those come first.
+/// Where it falls among a request's other faults depends on the operation
+/// (captured eu-west-2 and us-west-2, 2026-11-30):
+///
+/// - The item operations, BatchGetItem and the transactions report every
+///   fault the request shows by itself first, such as an expression that
+///   does not parse, a missing key condition, a key given twice in a batch,
+///   or a `ReturnConsumedCapacity` outside its enum, and are refused for the
+///   account where the table would be looked up, so a fault that needs the
+///   table's key schema is never reached. [`resolve`] and [`resolve_keys`]
+///   leave such an ARN as it was sent, and [`refuse_another_account`] refuses
+///   it in the table lookup.
+/// - BatchWriteItem refuses it ahead of every other fault in the request,
+///   and so does the control plane. SearchVectors was not captured with an
+///   ARN at all and refuses it ahead of its own checks too.
+///
+/// Not captured: where it falls on an operation other than those, and
+/// against a second ARN with a fault in it. A batch with a key that is not
+/// usable is refused for that key.
 fn other_account(plane: Plane) -> DynoxideError {
     DynoxideError::AccessDeniedException(
         match plane {
@@ -246,17 +259,65 @@ fn other_account(plane: Plane) -> DynoxideError {
     )
 }
 
+/// Refuse `table_name` when it is a sound data-plane ARN for another account.
+/// Called where an item operation, a batch or a transaction looks up its
+/// table, and up front by BatchWriteItem and SearchVectors.
+pub(crate) fn refuse_another_account(table_name: &str) -> Result<()> {
+    if !is_arn(table_name) {
+        return Ok(());
+    }
+    match read(table_name, Plane::Data) {
+        Ok(arn) if !arn.own_account => Err(other_account(Plane::Data)),
+        _ => Ok(()),
+    }
+}
+
+/// The refusal for a batch or a transaction naming tables of more than one
+/// account (captured on BatchGetItem, BatchWriteItem, TransactGetItems and
+/// TransactWriteItems, eu-west-2 and us-west-2, 2026-11-30, for the caller's
+/// own table beside another account's and for two other accounts).
+fn more_than_one_account() -> DynoxideError {
+    DynoxideError::ValidationException(
+        "Invalid request! All tables in the request must be from a single account.".to_string(),
+    )
+}
+
+/// Refuse a request whose tables belong to more than one account: a plain
+/// name is the caller's, and an ARN with a fault in it counts for none.
+///
+/// Where this falls among a request's other faults is not captured. It is
+/// made where another account's ARN used to be refused, ahead of the
+/// operation's own checks.
+fn refuse_more_than_one_account<'a>(table_names: impl Iterator<Item = &'a str>) -> Result<()> {
+    let mut accounts = table_names.filter_map(|name| {
+        if !is_arn(name) {
+            return Some(LOCAL_ACCOUNT);
+        }
+        read(name, Plane::Data).ok().map(|arn| arn.account)
+    });
+    let Some(first) = accounts.next() else {
+        return Ok(());
+    };
+    if accounts.any(|account| account != first) {
+        return Err(more_than_one_account());
+    }
+    Ok(())
+}
+
 /// The bare name of the table `value` addresses, when `value` is a usable
 /// table ARN: `Ok(None)` for a plain name and for an ARN with a fault in it,
 /// which the operation's own validation goes on to refuse in its usual order.
+/// Another account's ARN is refused here on the control plane, and left as it
+/// is on the data plane, for [`refuse_another_account`] (see
+/// [`other_account`]).
 fn bare_name(value: &str, plane: Plane) -> Result<Option<&str>> {
     if !is_arn(value) {
         return Ok(None);
     }
     match read(value, plane) {
         Ok(arn) if arn.own_account => Ok(Some(arn.table_name)),
-        Ok(_) => Err(other_account(plane)),
-        Err(_) => Ok(None),
+        Ok(_) if plane == Plane::Control => Err(other_account(plane)),
+        Ok(_) | Err(_) => Ok(None),
     }
 }
 
@@ -281,7 +342,8 @@ impl Spelling {
 ///
 /// Applied once, where a handler takes its request. A plain name, and an ARN
 /// the operation's validation will refuse, are left as they are. An ARN for
-/// another account is refused here.
+/// another account is refused here on the control plane, and left as it is on
+/// the data plane.
 pub(crate) fn resolve(table_name: &mut String, plane: Plane) -> Result<Spelling> {
     let Some(bare) = bare_name(table_name, plane)?.map(str::to_string) else {
         return Ok(Spelling(None));
@@ -305,6 +367,8 @@ impl Spellings {
     /// TransactGetItems naming a table by ARN, by name and by ARN again got
     /// one ConsumedCapacity entry under the ARN (eu-west-2 and us-west-2,
     /// 2026-11-29). The name coming first is not captured.
+    ///
+    /// A transaction naming tables of more than one account is refused here.
     pub(crate) fn resolve_each<T>(
         actions: &mut [T],
         table_name: impl Fn(&mut T) -> Option<&mut String>,
@@ -317,6 +381,11 @@ impl Spellings {
         if !any_arn {
             return Ok(spellings);
         }
+        let names: Vec<String> = actions
+            .iter_mut()
+            .filter_map(|action| table_name(action).map(|name| name.clone()))
+            .collect();
+        refuse_more_than_one_account(names.iter().map(String::as_str))?;
         for action in actions {
             let Some(name) = table_name(action) else {
                 continue;
@@ -358,11 +427,12 @@ impl Spellings {
 
     /// Key `by_table` the way the request did.
     ///
-    /// Captured for a batch's `Responses`. `UnprocessedKeys`,
-    /// `UnprocessedItems` and BatchWriteItem's `ItemCollectionMetrics` were
-    /// only ever captured empty, and TransactWriteItems' `ItemCollectionMetrics`
-    /// for a table given by name only; they are keyed the same way so one
-    /// answer spells its table one way.
+    /// Captured for a batch's `Responses`, and for BatchWriteItem's
+    /// `ItemCollectionMetrics` (eu-west-2 and us-west-2, 2026-11-30).
+    /// `UnprocessedKeys` and `UnprocessedItems` were only ever captured
+    /// empty, and TransactWriteItems' `ItemCollectionMetrics` for a table
+    /// given by name only; they are keyed the same way so one answer spells
+    /// its table one way.
     pub(crate) fn rekey<V>(
         &self,
         by_table: std::collections::HashMap<String, V>,
@@ -395,6 +465,15 @@ pub(crate) fn request_items_key_constraint<'a>(
     }
 }
 
+/// When a batch refuses another account's ARN among its keys.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AnotherAccount {
+    /// Ahead of every other fault in the request: BatchWriteItem.
+    RefusedUpFront,
+    /// Where the table is looked up: BatchGetItem.
+    RefusedAtLookup,
+}
+
 /// [`resolve`] for the keys of a batch request's `RequestItems`.
 ///
 /// Nothing is resolved unless every key is usable, so a request refused for
@@ -403,8 +482,14 @@ pub(crate) fn request_items_key_constraint<'a>(
 /// word (BatchGetItem and BatchWriteItem, eu-west-2 and us-west-2,
 /// 2026-11-29). Which one it keeps varied between calls with no pattern in
 /// the captures; here the entry given by ARN is the one kept.
+///
+/// A request whose usable keys name tables of more than one account is
+/// refused here. Another account's ARN is refused here too when `another`
+/// says so, as BatchWriteItem refuses it; otherwise it is left as it was sent
+/// (see [`other_account`]).
 pub(crate) fn resolve_keys<V>(
     by_table: &mut std::collections::HashMap<String, V>,
+    another: AnotherAccount,
 ) -> Result<Spellings> {
     let mut spellings = Spellings::default();
     if !by_table.keys().any(|key| is_arn(key)) {
@@ -419,6 +504,12 @@ pub(crate) fn resolve_keys<V>(
     });
     if !all_usable {
         return Ok(spellings);
+    }
+    refuse_more_than_one_account(by_table.keys().map(String::as_str))?;
+    if another == AnotherAccount::RefusedUpFront {
+        for key in by_table.keys() {
+            refuse_another_account(key)?;
+        }
     }
     let arns: Vec<String> = by_table.keys().filter(|key| is_arn(key)).cloned().collect();
     for arn in arns {
@@ -778,9 +869,15 @@ mod tests {
         in_region(|| {
             let denied = |value: &str, plane| {
                 let mut table_name = value.to_string();
-                match resolve(&mut table_name, plane) {
+                let refused = match plane {
+                    // The data plane leaves the ARN for the table lookup.
+                    Plane::Data => resolve(&mut table_name, plane)
+                        .and_then(|_| refuse_another_account(&table_name)),
+                    Plane::Control => resolve(&mut table_name, plane).map(|_| ()),
+                };
+                match refused {
                     Err(DynoxideError::AccessDeniedException(message)) => Some(message),
-                    Ok(_) => None,
+                    Ok(()) => None,
                     Err(other) => panic!("{value}: {other:?}"),
                 }
             };
@@ -793,6 +890,9 @@ mod tests {
                 denied(other, Plane::Control).as_deref(),
                 Some("Access is denied")
             );
+            let mut left = other.to_string();
+            resolve(&mut left, Plane::Data).unwrap();
+            assert_eq!(left, other);
             // The control plane denies a malformed account too, where the data
             // plane's validation refuses it.
             let short = "arn:aws:dynamodb:eu-west-2:12345:table/Orders";
@@ -805,6 +905,27 @@ mod tests {
             let both = "arn:aws:dynamodb:us-east-1:123456789012:table/Orders";
             assert_eq!(denied(both, Plane::Data), None);
             assert_eq!(denied(both, Plane::Control), None);
+        });
+    }
+
+    #[test]
+    fn tables_of_two_accounts_are_refused_together() {
+        in_region(|| {
+            let own = "arn:aws:dynamodb:eu-west-2:000000000000:table/Orders";
+            let other = "arn:aws:dynamodb:eu-west-2:123456789012:table/Orders";
+            let another = "arn:aws:dynamodb:eu-west-2:210987654321:table/Orders";
+            let faulty = "arn:aws:dynamodb:us-east-1:123456789012:table/Orders";
+            let refused = |names: &[&str]| refuse_more_than_one_account(names.iter().copied());
+            for mixed in [&["Orders", other][..], &[other, another], &[own, other]] {
+                assert!(
+                    matches!(refused(mixed), Err(DynoxideError::ValidationException(m))
+                        if m == "Invalid request! All tables in the request must be from a single account."),
+                    "{mixed:?}"
+                );
+            }
+            for single in [&["Orders", own][..], &[other, other], &[other, faulty], &[]] {
+                assert!(refused(single).is_ok(), "{single:?}");
+            }
         });
     }
 
@@ -836,7 +957,8 @@ mod tests {
                     .collect()
             };
             let sorted = |mut by_table: std::collections::HashMap<String, usize>| {
-                let spellings = resolve_keys(&mut by_table).unwrap();
+                let spellings =
+                    resolve_keys(&mut by_table, AnotherAccount::RefusedAtLookup).unwrap();
                 let mut keys: Vec<String> = by_table.keys().cloned().collect();
                 keys.sort();
                 (keys, spellings)
@@ -858,7 +980,7 @@ mod tests {
 
             // Both spellings of one table are one entry, the ARN's.
             let mut by_table = map(&["Orders", arn]);
-            let spellings = resolve_keys(&mut by_table).unwrap();
+            let spellings = resolve_keys(&mut by_table, AnotherAccount::RefusedAtLookup).unwrap();
             assert_eq!(
                 by_table,
                 std::collections::HashMap::from([("Orders".to_string(), 1)])

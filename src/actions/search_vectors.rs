@@ -1272,8 +1272,10 @@ pub async fn execute<S: StorageBackend>(
     lifecycle: &VectorIndexLifecycle,
 ) -> Result<SearchVectorsResponse> {
     // A table named by its ARN is worked on by its bare name from here. The
-    // answer never names the table.
+    // answer never names the table. SearchVectors was not captured with an
+    // ARN, and refuses another account's ahead of its own checks.
     let mut request = request;
+    crate::table_arn::refuse_another_account(&request.table_name)?;
     crate::table_arn::resolve(&mut request.table_name, crate::table_arn::Plane::Data)?;
     // Validate table name format before checking existence, mirroring the
     // Query family.

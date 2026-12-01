@@ -2525,13 +2525,17 @@ async fn execute_select<S: StorageBackend>(
                 .any(|p| !idx.projects(&root_attribute(p), table_key_schema))
     });
 
-    // See `evaluate_window`.
+    // See `evaluate_window`. A list or map can't be the key either, but
+    // nothing captured shows how DynamoDB pages one, and a statement with one
+    // as a parameter is never resumed, so paging it would hand out a token its
+    // next page refuses. It is read in one page, as it was.
     let walk_whole_table = order.is_none()
         && where_clause.is_some_and(|wc| {
             scanned_by_dynamodb(wc, read_pk, read_sk)
                 && pk_in_every_group(wc, read_pk, parameters).is_some_and(|value| {
                     resolve_value(value, parameters).is_ok_and(|value| {
-                        typed_key(&value, read_pk, declared(read_pk).as_ref()).is_err()
+                        !matches!(value, AttributeValue::L(_) | AttributeValue::M(_))
+                            && typed_key(&value, read_pk, declared(read_pk).as_ref()).is_err()
                     })
                 })
         });

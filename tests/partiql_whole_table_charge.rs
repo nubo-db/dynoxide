@@ -376,6 +376,36 @@ fn under_a_limit_an_unusable_partition_key_pages_as_the_whole_table() {
     }
 }
 
+/// Not captured: a list or map as the partition key. A statement with one as
+/// a parameter is never resumed, so it is read in one page, charged as the
+/// whole table, with no `NextToken`, as it was before.
+#[test]
+fn under_a_limit_a_list_or_map_partition_key_is_read_in_one_page() {
+    let three = (1..=3)
+        .map(|n| json!({"pk": {"S": "k"}, "sk": {"S": format!("row-{n}")}}))
+        .collect();
+    let db = table(on_demand(), three);
+    let quoted = format!("\"{TABLE}\"");
+    for parameter in [json!({"L": [{"S": "k"}]}), json!({"M": {"a": {"S": "k"}}})] {
+        let page = db
+            .execute_statement(ExecuteStatementRequest {
+                statement: format!("SELECT * FROM {quoted} WHERE pk = ? AND {}", RANGES[0]),
+                parameters: Some(vec![serde_json::from_value(parameter.clone()).unwrap()]),
+                return_consumed_capacity: Some("TOTAL".into()),
+                limit: Some(1),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(page.items.unwrap(), Vec::new(), "{parameter}");
+        assert_eq!(page.next_token, None, "{parameter}");
+        assert_eq!(
+            page.consumed_capacity.unwrap().capacity_units,
+            2.0,
+            "{parameter}"
+        );
+    }
+}
+
 /// Not captured: a page of a walk that takes more than one is charged on
 /// what it read, as it was before.
 #[test]

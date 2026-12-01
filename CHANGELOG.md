@@ -457,7 +457,10 @@ The crate moves to `dynoxide-rs` 5.0.0: see Breaking (Rust API).
     three rows, Limit 1 takes four pages costing 2, 0.5, 0.5 and 0.5, Limit 2
     or 3 two pages costing 2 and 0.5, and Limit 4 one page costing 2 (captured
     eu-west-2 and us-west-2, 30 November 2026). It used to be one empty page
-    with no `NextToken`. The pairs page the same way beside a partition key
+    with no `NextToken`, and a list or map value still is: nothing captured
+    shows how DynamoDB pages one, and a statement with one as a parameter is
+    never resumed. The same paging on an index, by the index's own
+    partitions, is inferred. The pairs page the same way beside a partition key
     that has rows, the first page charged as described below. A range beside
     a partition key that has rows is still read by key, and a page of it that
     leaves a `NextToken` is still charged on the rows it read: nothing

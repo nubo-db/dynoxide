@@ -492,10 +492,12 @@ table that has grown past the partitions it was created with is not modelled.
 A PartiQL `SELECT` of a table with no WHERE clause is charged the same way.
 Under a `Limit` the first page costs what it read from each partition, rounded
 by itself, and a unit for each partition it read nothing from, and each later
-page what it read: three small rows under
-Limit 1 cost 4, 1, 1 and 1 with `ConsistentRead` (captured eu-west-2 and
-us-west-2, 30 November 2026). A partition key value that can't be the key beside
-a range pages the same way, every page empty. The pairs beside a partition key
+page what it read: three small rows under Limit 1 cost 4, 1, 1 and 1 with
+`ConsistentRead` (captured eu-west-2 and us-west-2, 30 November 2026). That the
+first page is charged by the partitions it read is inferred. A partition key
+value that can't be the key beside a range pages the same way, every page empty;
+on an index that is inferred, and a list or map value is still read in one page,
+since nothing captured shows how DynamoDB pages one. The pairs beside a partition key
 that has rows page the same way too; a range beside one is read by key, and a
 page of it that leaves a `NextToken` is charged on the rows it read.
 

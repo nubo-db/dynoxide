@@ -425,7 +425,7 @@ fn wrap_syntax_error(err: String) -> String {
 pub fn track_references(
     expr: &UpdateExpr,
     tracker: &TrackedExpressionAttributes,
-) -> Result<(), ReferenceRefusal> {
+) -> Result<(), String> {
     for action in &expr.set_actions {
         track_path_refs(&action.path, tracker)?;
         track_set_value_refs(&action.value, tracker)?;
@@ -442,10 +442,7 @@ pub fn track_references(
     for action in &expr.delete_actions {
         track_path_refs(&action.path, tracker)?;
         let val = tracker.resolve_value(&action.value_ref)?;
-        // Validate DELETE operand type statically
-        if !is_delete_operand(val) {
-            return Err(ReferenceRefusal::DeleteOperand(add_operand_type_name(val)));
-        }
+        validate_delete_type(val)?;
     }
 
     // Static type validation for SET value expressions
@@ -453,51 +450,23 @@ pub fn track_references(
         validate_set_value_types(&action.value, tracker)?;
     }
 
-    Ok(check_target_overlaps(expr, tracker)?)
+    check_target_overlaps(expr, tracker)
 }
 
-/// Why [`track_references`] refused an expression.
-#[derive(Debug)]
-pub enum ReferenceRefusal {
-    /// A DELETE operand that is not a set, by the name its refusal gives the
-    /// operand's type.
-    DeleteOperand(&'static str),
-    /// Any other refusal, in its own words.
-    Message(String),
-}
-
-impl From<String> for ReferenceRefusal {
-    fn from(message: String) -> Self {
-        ReferenceRefusal::Message(message)
+/// Refuse a DELETE operand that is not a set, the one type DELETE takes. The
+/// operand is judged from the request alone, so the refusal is the same
+/// whatever the key holds: a set, an item without the attribute, or no item at
+/// all (captured on UpdateItem in eu-west-2 and us-west-2, 2026-11-30, for each
+/// of those and for every operand type).
+fn validate_delete_type(val: &AttributeValue) -> Result<(), String> {
+    if is_delete_operand(val) {
+        return Ok(());
     }
-}
-
-impl ReferenceRefusal {
-    /// Whether the words depend on the key holding an item.
-    pub fn reads_the_item(&self) -> bool {
-        matches!(self, ReferenceRefusal::DeleteOperand(_))
-    }
-
-    /// The refusal's words. A DELETE operand that is not a set has two
-    /// captures, each matched for its own request: a stored item holding the
-    /// set named ADD's type set (eu-west-2, 2026-10-18), and a key holding no
-    /// item named DELETE's own (a string and a number operand, eu-west-2 and
-    /// us-west-2, 2026-11-29). That the item decides between them is inferred
-    /// from the pair. A stored item without the attribute is not captured and
-    /// follows the stored item.
-    pub fn into_message(self, key_holds_an_item: bool) -> String {
-        match self {
-            ReferenceRefusal::Message(message) => message,
-            ReferenceRefusal::DeleteOperand(type_name) => {
-                let type_set = if key_holds_an_item { "ADD" } else { "DELETE" };
-                format!(
-                    "Invalid UpdateExpression: Incorrect operand type for operator or \
-                     function; operator: DELETE, operand type: {type_name}, typeSet: \
-                     ALLOWED_FOR_{type_set}_OPERAND"
-                )
-            }
-        }
-    }
+    Err(format!(
+        "Invalid UpdateExpression: Incorrect operand type for operator or function; \
+         operator: DELETE, operand type: {}, typeSet: ALLOWED_FOR_DELETE_OPERAND",
+        add_operand_type_name(val)
+    ))
 }
 
 /// Refuse an update whose target paths overlap or conflict, as DynamoDB does

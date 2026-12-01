@@ -362,23 +362,35 @@ fn a_delete_whose_operand_is_not_a_set_is_refused_and_creates_nothing() {
 }
 
 #[test]
-fn the_same_delete_names_adds_type_set_once_the_key_holds_an_item() {
-    // Two captures, each matched for its own request: a stored item holding
-    // the set named ADD's type set (eu-west-2, 2026-10-18), and a key with no
-    // item named DELETE's own (above). That the item decides it is inferred
-    // from the pair. Not captured: the `absent` row, a stored item without
-    // the attribute, which follows the stored item here.
+fn the_same_delete_names_its_own_type_set_whatever_the_key_holds() {
+    // The operand is judged from the request alone, so a key holding a string
+    // set, a number set, a string or an item without the attribute gets the
+    // same words as a key with no item (captured in eu-west-2 and us-west-2,
+    // 2026-11-30), and nothing is changed.
     let db = db();
-    db.put_item(request(
-        json!({"TableName": "Tbl", "Item": {"pk": {"S": "k"}, "a": {"SS": ["x"]}}}),
-    ))
-    .unwrap();
-    for target in ["a", "absent"] {
+    let items = [
+        (
+            "string-set",
+            json!({"pk": {"S": "string-set"}, "a": {"SS": ["x"]}}),
+        ),
+        (
+            "number-set",
+            json!({"pk": {"S": "number-set"}, "a": {"NS": ["1"]}}),
+        ),
+        ("string", json!({"pk": {"S": "string"}, "a": {"S": "x"}})),
+        (
+            "absent",
+            json!({"pk": {"S": "absent"}, "other": {"S": "o"}}),
+        ),
+    ];
+    for (name, item) in &items {
+        db.put_item(request(json!({"TableName": "Tbl", "Item": item})))
+            .unwrap();
         let message = update(
             &db,
-            "k",
+            name,
             json!({
-                "UpdateExpression": format!("DELETE {target} :operand"),
+                "UpdateExpression": "DELETE a :operand",
                 "ExpressionAttributeValues": {":operand": {"S": "x"}}
             }),
         )
@@ -387,11 +399,11 @@ fn the_same_delete_names_adds_type_set_once_the_key_holds_an_item() {
             message,
             "1 validation error detected: Invalid UpdateExpression: Incorrect operand type for \
              operator or function; operator: DELETE, operand type: STRING, typeSet: \
-             ALLOWED_FOR_ADD_OPERAND",
-            "{target}"
+             ALLOWED_FOR_DELETE_OPERAND",
+            "{name}"
         );
+        assert_eq!(stored(&db, name).as_ref(), Some(item), "{name}");
     }
-    assert_eq!(stored(&db, "k").unwrap()["a"], json!({"SS": ["x"]}));
 }
 
 #[test]
@@ -602,10 +614,11 @@ fn a_legacy_delete_of_a_key_attribute_is_still_refused() {
 
 #[test]
 fn an_update_that_stores_nothing_is_still_charged_one_write_unit() {
-    // Not captured: DynamoDB's charge for this request was not recorded. One
-    // unit is what Dynoxide charges a DeleteItem that finds no item. The
-    // table's indexes are keyed on its own key, so the key-only item Dynoxide
-    // used to write was charged to each index as well, three units in all.
+    // One unit, with no index line, as DynamoDB charged a REMOVE on a key
+    // with no item in a table with two local and two global secondary
+    // indexes (eu-west-2 and us-west-2, 2026-11-30). The table's indexes are
+    // keyed on its own key, so the key-only item Dynoxide used to write was
+    // charged to each index as well, three units in all.
     let db = keyed_db();
     let (_, capacity) = update_keyed(
         &db,

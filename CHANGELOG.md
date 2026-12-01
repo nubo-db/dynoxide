@@ -179,14 +179,12 @@ The next crate release is `dynoxide-rs` 5.0.0.
   written.** `REMOVE a SET a.b = :v` reported `path one: [a, b], path two:
   [a]`, and now names `[a]` first.
 - **A DELETE clause with an operand that isn't a set names DELETE's own type
-  set when the key holds no item.** The refusal always ended `typeSet:
-  ALLOWED_FOR_ADD_OPERAND`. On a key with no item it now ends `typeSet:
-  ALLOWED_FOR_DELETE_OPERAND`, as DynamoDB's did in eu-west-2 and us-west-2
-  on 29 November 2026. On a stored item it keeps the ADD wording, captured in
-  eu-west-2 on 18 October 2026 for an item that held the set. Each capture is
-  matched for its own request. That the wording depends on the item is
-  inferred from the two, not captured, and a stored item without the
-  attribute follows the stored item.
+  set.** The refusal ended `typeSet: ALLOWED_FOR_ADD_OPERAND`. It now ends
+  `typeSet: ALLOWED_FOR_DELETE_OPERAND` whatever the key holds: a set, a value
+  of another type, an item without the attribute or no item at all, for every
+  operand type. DynamoDB answered that way in eu-west-2 and us-west-2 on
+  30 November 2026. The refusal is made from the request alone, so UpdateItem
+  no longer reads the item to word it.
 - **Three UpdateItem refusals use DynamoDB's words.** All three were refused
   before, in other words:
   - a SET `+` or `-`, or an ADD, whose result needs more than 38 significant

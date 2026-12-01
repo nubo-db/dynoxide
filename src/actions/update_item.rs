@@ -366,30 +366,6 @@ pub async fn execute<S: StorageBackend>(
         .map_err(|e| crate::validation::resolve_for_layer(layer, e))
 }
 
-/// Whether the request's key holds an item, for a refusal raised before the
-/// table is looked up whose words depend on it. That dependence is inferred
-/// from two captures, not captured itself: see `ReferenceRefusal::into_message`.
-/// A table or a key that can't be read counts as holding one, which leaves
-/// the refusal in the words it has for a stored item.
-async fn key_holds_an_item<S: StorageBackend>(storage: &S, request: &UpdateItemRequest) -> bool {
-    let Ok(meta) = helpers::require_table_for_item_op(storage, &request.table_name).await else {
-        return true;
-    };
-    let Ok(key_schema) = helpers::parse_key_schema(&meta) else {
-        return true;
-    };
-    if helpers::validate_key_only(&request.key, &key_schema).is_err() {
-        return true;
-    }
-    let Ok((pk, sk)) = helpers::extract_key_strings(&request.key, &key_schema) else {
-        return true;
-    };
-    !matches!(
-        storage.get_item(meta.data_table(), &pk, &sk).await,
-        Ok(None)
-    )
-}
-
 async fn execute_inner<S: StorageBackend>(
     storage: &S,
     mut request: UpdateItemRequest,
@@ -638,14 +614,8 @@ async fn execute_inner<S: StorageBackend>(
             &request.expression_attribute_names,
             &request.expression_attribute_values,
         );
-        if let Err(refusal) = crate::expressions::update::track_references(&parsed, &tracker) {
-            // Only a refusal whose words depend on the item pays for a read.
-            let key_holds_an_item =
-                !refusal.reads_the_item() || key_holds_an_item(storage, &request).await;
-            return Err(DynoxideError::EnvelopedValidation(
-                wrap_invalid_update_expression(refusal.into_message(key_holds_an_item)),
-            ));
-        }
+        crate::expressions::update::track_references(&parsed, &tracker)
+            .map_err(|e| DynoxideError::EnvelopedValidation(wrap_invalid_update_expression(e)))?;
 
         // Also walk the ConditionExpression to track its attribute usage. One
         // that doesn't parse is reported here, ahead of any unused value

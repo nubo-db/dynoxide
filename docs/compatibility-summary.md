@@ -258,9 +258,8 @@ the ones worth knowing.
 Everything else on this page is either the same as DynamoDB or a bug waiting to
 be fixed. These four are neither. They come from how the two systems are built,
 so no amount of work here will close them, and a conformance test for them would
-have nothing to assert. The one exception sits inside the fourth: how its figure
-follows a projection is a gap that more captures from AWS could close, and that
-section says so.
+have nothing to assert. The fourth is only partly like that: most of its figure
+now follows AWS exactly, and the rest is a number AWS itself doesn't repeat.
 
 Each one can make a test pass locally and fail against AWS.
 
@@ -304,22 +303,27 @@ have one.
 readiness by retrying the search and treating the refusal as "not yet". That
 works against both.
 
-**4. `VectorSearchRequestBytes` is Dynoxide's own number, not AWS's.**
+**4. Part of `VectorSearchRequestBytes` is Dynoxide's own number, not AWS's.**
 
-AWS does not reproduce its own figure between identical calls: five identical
-searches over one unchanged index reported 14214, 13903, 14214, 14214 and
-14518. Dynoxide reports a stable figure sized on the entries the search
-returns, using the same unit AWS uses.
+Captures in eu-west-2 and us-west-2 on 30 November 2026 fit one formula: the
+larger of 1,024 and a fixed part plus a cost for each result returned. Each
+result costs 66 bytes, plus each attribute its stored index entry holds at the
+value's size plus 2 (plus 3 for a value of 200 bytes or more), plus `4 x
+Dimensions + 1` when the result carries its vector. The attribute's name costs
+nothing, a `ProjectionExpression` that leaves stored attributes out doesn't
+lower it, and `TopK` beyond the results returned, the number of items in the
+index and the entries a filter rejects add nothing. Dynoxide follows all of
+that to the byte.
 
-Two things about the figure do match what AWS reported in eu-west-2 on 29
-November 2026. A search for one small entry in an index of 25 reports the
-1,024-byte floor. And 25 results from a 128-dimension index report more than
-one result does: in Dynoxide a larger `TopK` reports more once the entries
-returned pass 1,024 bytes in total.
+The fixed part is what AWS doesn't repeat. It grows with the index's
+dimensions, at between 18 and 32 bytes per dimension, and it changed between
+the two regions, between rounds twenty minutes apart on an index nothing had
+written to, and at times between identical searches. Dynoxide fixes it at 28
+bytes per dimension.
 
-One thing doesn't match. AWS reported more when a `ProjectionExpression`
-returned the vector attribute than when it returned the key alone. Dynoxide's
-figure takes no account of the projection, so it reports the same for both.
+*What to do:* a search that comes to less than 1,024 bytes reports exactly
+1,024 on both. Above the floor, compare two searches of the same index rather
+than an absolute figure: the difference matches AWS, the figure itself won't.
 This part isn't built in. The figures recorded so far don't settle how much AWS
 adds for the projection, and a capture that did would let Dynoxide follow it.
 
@@ -404,13 +408,10 @@ while the base table keeps exactly what was written. And where several entries
 tie on score, Dynoxide breaks the tie deterministically, which is difference 2
 above.
 
-`SearchVectors` reports `VectorSearchRequestBytes`, and that figure differs from
-AWS by design, as difference 4 above describes. Dynoxide reports a
-deterministic figure sized on the entries the search returned, using the same
-measure a write is captured against. So the unit is the captured one, but the
-quantity is still Dynoxide's own and not a figure to compare against AWS. Each
-entry's size is computed once when it is written and stored with it, so asking
-a search for capacity costs nothing extra.
+`SearchVectors` reports `VectorSearchRequestBytes` by AWS's formula, with a
+fixed part of Dynoxide's choosing, as difference 4 above describes. Each
+result's cost is worked out from the index entry the search already reads to
+build the result, so asking a search for capacity costs little extra.
 
 The write side is the captured one. A write's `VectorWriteRequestBytes` is
 `4 * dimensions` plus the vector attribute's name plus the item size of the

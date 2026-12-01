@@ -529,29 +529,72 @@ pub struct SearchVectorsResponse {
     pub consumed_capacity: Option<crate::types::VectorSearchCapacity>,
 }
 
-/// The billable size of a search: the index entries it returned, held to the
-/// 1KB floor.
-///
-/// What is known of DynamoDB's figure (captured eu-west-2, 2026-11-29):
-/// a TopK of 1 over 25 small entries reports exactly 1024.0, so it is not a
-/// sum over the entries an index holds, and on a 128-dimension index a TopK of
-/// 25 reports more than a TopK of 1. This follows both. It was also seen to
-/// report more when a ProjectionExpression returns the vector attribute than
-/// when it returns the key alone, which this does not follow: the size here
-/// is the stored entry's whatever the projection, so the two report the same.
-///
-/// Above the floor the figure is Dynoxide's own. DynamoDB's does not repeat:
-/// five identical searches over one unchanged 512-dimension index reported
-/// 14214, 13903, 14214, 14214 and 14518 (eu-west-2, 2026-08-18). No formula
-/// has been fitted to those, so a figure above the floor is not evidence in a
-/// conformance claim.
-///
-/// The measure is DynamoDB's own item measure over each entry, the same one the
-/// write axis is captured against, summed over the entries returned. Each
-/// entry's size is computed once at write and stored with the row, so this
-/// reads a column rather than rebuilding the entry.
-fn search_returned_bytes(returned_entry_bytes: i64) -> f64 {
-    crate::types::vector_request_bytes(returned_entry_bytes.max(0) as usize)
+// VectorSearchRequestBytes, as captured in eu-west-2 and us-west-2 on
+// 2026-11-30 across TopK, item count, projection, item size, attribute type
+// and dimensions:
+//
+//   figure = max(1024, a part that grows with Dimensions + the sum over results)
+//
+// Each result returned costs 66 bytes, plus each attribute its stored index
+// entry holds other than the vector, at the value's size plus 2 (plus 3 for a
+// value of 200 bytes or more), plus `4 x Dimensions + 1` when the result
+// carries the vector. That per-result cost was exact in both regions and on
+// every repeat. The attribute's name costs nothing, and a ProjectionExpression
+// that leaves stored attributes out doesn't lower it. TopK beyond the results
+// returned, the search vector's values, the number of items in the index and
+// the entries a filter rejects add nothing.
+
+/// The fixed cost of every search per dimension of the index. DynamoDB's own
+/// varies: between 18 and 32 bytes a dimension, between the two regions,
+/// between rounds twenty minutes apart on an unchanged index, and at times
+/// between identical searches. 28 is the figure eu-west-2 gave once settled
+/// on the 3- and 6-dimension indexes, and sits among the levels the larger
+/// indexes kept returning (26.6 to 30.5).
+const SEARCH_BYTES_PER_DIMENSION: usize = 28;
+
+/// The cost of each result before what its entry holds.
+const SEARCH_BYTES_PER_RESULT: usize = 66;
+
+/// A stored value of at least this many bytes costs 3 bytes beside its
+/// value rather than 2. Captured values were all 20 bytes or less, or at
+/// least 200, so the boundary is only known to sit between the two; 200 is
+/// the smallest value seen costing 3.
+const SEARCH_LONG_VALUE_BYTES: usize = 200;
+
+/// What one result adds to VectorSearchRequestBytes for the index entry it
+/// was read from, whatever the projection returns of it. The vector is
+/// counted by [`search_returned_vector_bytes`], and only when returned.
+fn search_result_bytes(entry: &Item, vix: &crate::types::VectorIndex) -> usize {
+    let vector_attr = vix.vector_attribute.attribute_name.as_str();
+    let stored: usize = entry
+        .iter()
+        .filter(|(name, _)| name.as_str() != vector_attr)
+        .map(|(_, value)| {
+            let size = value.size();
+            size + if size >= SEARCH_LONG_VALUE_BYTES {
+                3
+            } else {
+                2
+            }
+        })
+        .sum();
+    SEARCH_BYTES_PER_RESULT + stored
+}
+
+/// What a result carrying its vector adds on top: 13 at 3 dimensions, 513 at
+/// 128, 4097 at 1024.
+fn search_returned_vector_bytes(vix: &crate::types::VectorIndex) -> usize {
+    crate::types::vector_billed_bytes(vix.dimensions) + 1
+}
+
+/// VectorSearchRequestBytes for a search of `vix` whose results come to
+/// `results_bytes`, held to the 1KB floor. Exact at the floor and in every
+/// difference between two searches of one index; an absolute figure above
+/// the floor carries the fixed part, which DynamoDB doesn't repeat.
+fn search_request_bytes(vix: &crate::types::VectorIndex, results_bytes: usize) -> f64 {
+    crate::types::vector_request_bytes(
+        SEARCH_BYTES_PER_DIMENSION * vix.dimensions as usize + results_bytes,
+    )
 }
 
 /// One search hit: the projected item and its score as a JSON double.
@@ -1322,7 +1365,7 @@ pub async fn execute<S: StorageBackend>(
         .collect();
 
     let mut search_results = Vec::with_capacity(scored.len());
-    let mut returned_entry_bytes: i64 = 0;
+    let mut results_bytes: usize = 0;
     for (score, row) in scored {
         let key = (row.table_pk.clone(), row.table_sk.clone());
         // A row that went between the scoring pass and this read is dropped
@@ -1334,10 +1377,10 @@ pub async fn execute<S: StorageBackend>(
         let Some(item_json) = items.get(&key) else {
             continue;
         };
-        returned_entry_bytes += row.entry_bytes;
         let item: Item = serde_json::from_str(item_json).map_err(|e| {
             DynoxideError::InternalServerError(format!("Bad item JSON in storage: {e}"))
         })?;
+        results_bytes += search_result_bytes(&item, vix);
         let result_item = if let Some(ref proj) = projection {
             expressions::projection::apply(&item, proj, &loop_tracker, no_keys)
                 .map_err(DynoxideError::ValidationException)?
@@ -1346,6 +1389,9 @@ pub async fn execute<S: StorageBackend>(
             item.remove(&vix.vector_attribute.attribute_name);
             item
         };
+        if result_item.contains_key(&vix.vector_attribute.attribute_name) {
+            results_bytes += search_returned_vector_bytes(vix);
+        }
         search_results.push(SearchResult {
             item: result_item,
             score,
@@ -1356,7 +1402,7 @@ pub async fn execute<S: StorageBackend>(
     let consumed_capacity =
         crate::types::capacity_wanted(request.return_consumed_capacity.as_deref()).then(|| {
             crate::types::VectorSearchCapacity {
-                vector_search_request_bytes: search_returned_bytes(returned_entry_bytes),
+                vector_search_request_bytes: search_request_bytes(vix, results_bytes),
             }
         });
 

@@ -2717,12 +2717,10 @@ async fn consumed_capacity_is_absent_under_none_and_when_unasked() {
     }
 }
 
-/// A one-index table whose entries are 531 bytes each by the captured write
-/// measure: 4 * 3 dimensions, plus 9 for the vector attribute's name, plus the
-/// item size of the rest of the entry (6 for pk, 504 for the blob). Two of
-/// them clear the 1KB floor, so a capacity assertion over two or more results
-/// can tell one sizing model from another. `entries` is how many the index
-/// holds.
+/// A one-index table whose entries each add 575 bytes to a search's figure:
+/// 66 for the result, 6 for `pk` and 503 for the 500-byte blob. Two of them
+/// clear the 1KB floor, so a capacity assertion over two or more results can
+/// tell one sizing model from another. `entries` is how many the index holds.
 async fn create_above_floor_fixture(storage: &Storage, table: &str, entries: usize) {
     create_table(
         storage,
@@ -2774,9 +2772,7 @@ fn wide_vec(second: &str) -> serde_json::Value {
 }
 
 /// 25 items, `v0` to `v24`, each holding a 4-dimension vector indexed by
-/// `idx-small` and a 128-dimension one indexed by `idx-big`. An entry of
-/// `idx-big` is 544 bytes by the captured write measure, or 545 where the key
-/// has two digits, so one is under the 1KB floor and all 25 come to 13615.
+/// `idx-small` and a 128-dimension one indexed by `idx-big`.
 async fn create_two_width_fixture(storage: &Storage, table: &str) {
     create_table(
         storage,
@@ -2820,9 +2816,8 @@ async fn create_two_width_fixture(storage: &Storage, table: &str) {
 /// - On the 128-dimension index a TopK of 25 reports more than a TopK of 1.
 ///
 /// DynamoDB also reported more for a ProjectionExpression that returns the
-/// vector attribute than for one that does not, at a TopK of 1. Dynoxide does
-/// not reproduce that: `search_capacity_does_not_yet_follow_the_projection`
-/// pins what it does instead.
+/// vector attribute than for one that does not, at a TopK of 1:
+/// `search_capacity_counts_the_vector_only_when_a_result_carries_it` pins that.
 #[tokio::test(flavor = "current_thread")]
 async fn search_capacity_sits_on_the_floor_for_one_small_result_and_grows_with_top_k() {
     let storage = Storage::memory().unwrap();
@@ -2868,13 +2863,15 @@ async fn search_capacity_sits_on_the_floor_for_one_small_result_and_grows_with_t
     );
 }
 
-/// Above the floor the figure is Dynoxide's own, since DynamoDB's does not
-/// repeat: five identical searches over one unchanged index reported 14214,
-/// 13903, 14214, 14214 and 14518 in eu-west-2 on 2026-08-18. Dynoxide sums the
-/// captured write measure over the entries the search returns, read from the
-/// column each write stores.
+/// Each result adds 66 bytes and its stored entry: here `pk` (4 bytes, plus 2)
+/// and `blob` (500 bytes, plus 3), 575 in all. The terms are DynamoDB's,
+/// captured exactly in eu-west-2 and us-west-2 on 2026-11-30. The absolute
+/// figures also carry the fixed part, 28 bytes per dimension, which is
+/// Dynoxide's choice: DynamoDB's moves between 18 and 32 bytes per dimension
+/// from one search to the next. One result plus 84 is under the floor; a TopK
+/// past the three entries held returns, and counts, three.
 #[tokio::test(flavor = "current_thread")]
-async fn search_capacity_sizes_on_the_entries_returned() {
+async fn search_capacity_adds_each_results_stored_entry() {
     let storage = Storage::memory().unwrap();
     create_above_floor_fixture(&storage, "VecAbove", 3).await;
 
@@ -2890,14 +2887,14 @@ async fn search_capacity_sizes_on_the_entries_returned() {
             .await,
         );
     }
-    // One entry of 531 bytes is under the floor. Two and three are over it,
-    // and a TopK past the three entries held returns, and sizes, three.
-    assert_eq!(seen, [1024.0, 1062.0, 1593.0, 1593.0]);
+    assert_eq!(seen, [1024.0, 1234.0, 1809.0, 1809.0]);
+    assert_eq!(seen[2] - seen[1], 66.0 + 6.0 + 503.0);
 }
 
-/// The figure does not move with how many entries the index holds. Two
-/// results are asked for so the figure clears the floor: on the floor the
-/// assertion would hold for any model.
+/// The figure does not move with how many entries the index holds: 5 to 100
+/// items added nothing in the 2026-11-30 captures. Two results are asked for
+/// so the figure clears the floor: on the floor the assertion would hold for
+/// any model.
 #[tokio::test(flavor = "current_thread")]
 async fn search_capacity_does_not_grow_with_the_number_of_entries_held() {
     let storage = Storage::memory().unwrap();
@@ -2916,26 +2913,20 @@ async fn search_capacity_does_not_grow_with_the_number_of_entries_held() {
             .await,
         );
     }
-    assert_eq!(figures, [1062.0, 1062.0]);
+    assert_eq!(figures, [1234.0, 1234.0]);
 }
 
-/// The difference from DynamoDB that is still open. DynamoDB's figure follows
-/// the projection: in eu-west-2 on 2026-11-29, a TopK of 1 on the
-/// 128-dimension index reported more for a ProjectionExpression returning the
-/// vector attribute than for one returning the key alone. Dynoxide's doesn't
-/// yet: it sizes the stored entry whatever the search returns of it, so the
-/// two report the same. The recorded figures don't settle what DynamoDB adds
-/// for the projection.
-///
-/// This pins what Dynoxide does today, so that closing the difference shows up
-/// here. One result sits on the floor, where equal figures would prove little,
-/// so 25 results, well above it, are compared too.
+/// A ProjectionExpression that leaves stored attributes out doesn't lower the
+/// figure, and one that returns the vector adds `4 x Dimensions + 1` for each
+/// result carrying it: 513 at 128 dimensions (captured eu-west-2 and
+/// us-west-2, 2026-11-30, and the direction in eu-west-2 on 2026-11-29). With
+/// no ProjectionExpression the vector is neither returned nor counted.
 #[tokio::test(flavor = "current_thread")]
-async fn search_capacity_does_not_yet_follow_the_projection() {
+async fn search_capacity_counts_the_vector_only_when_a_result_carries_it() {
     let storage = Storage::memory().unwrap();
     create_two_width_fixture(&storage, "VecProjected").await;
 
-    for (top_k, expected) in [(1, 1024.0), (25, 13615.0)] {
+    for top_k in [1, 25] {
         let mut figures = Vec::new();
         for projection in [None, Some("pk"), Some("pk, emb_big")] {
             let mut req = json!({"SearchVector": wide_vec("0.0"), "TopK": top_k});
@@ -2944,15 +2935,133 @@ async fn search_capacity_does_not_yet_follow_the_projection() {
             }
             figures.push(search_bytes(&storage, "VecProjected", "idx-big", req).await);
         }
-        assert_eq!(figures, [expected; 3], "TopK {top_k}");
+        assert_eq!(figures[0], figures[1], "TopK {top_k}");
+        assert_eq!(
+            figures[2] - figures[1],
+            513.0 * f64::from(top_k),
+            "TopK {top_k}"
+        );
     }
 }
 
-/// A search that returns nothing reports the floor, 1024.0, the figure
-/// captured for one small result (eu-west-2, 2026-11-29). DynamoDB's figure
-/// for an empty result is not captured. Dynoxide answered this way before the
-/// figure was resized on the entries returned, so this guards behaviour that
-/// change must not move.
+/// An index that doesn't store the vector can't return it, so naming the
+/// vector in a ProjectionExpression adds nothing there.
+#[tokio::test(flavor = "current_thread")]
+async fn search_capacity_adds_no_vector_an_index_does_not_store() {
+    let storage = Storage::memory().unwrap();
+    create_table(
+        &storage,
+        json!({
+            "TableName": "VecKeysOnly",
+            "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
+            "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}],
+            "BillingMode": "PAY_PER_REQUEST",
+            "VectorIndexes": [
+                {"IndexName": "keys", "VectorAttribute": {"AttributeName": "embedding"},
+                 "Dimensions": 128, "DistanceFunction": "COSINE",
+                 "Projection": {"ProjectionType": "KEYS_ONLY"}}
+            ]
+        }),
+    )
+    .await;
+    put_item(
+        &storage,
+        "VecKeysOnly",
+        json!({"pk": {"S": "only"}, "embedding": {"L": wide_vec("0.0")}}),
+    )
+    .await;
+
+    let mut figures = Vec::new();
+    for projection in ["pk", "pk, embedding"] {
+        figures.push(
+            search_bytes(
+                &storage,
+                "VecKeysOnly",
+                "keys",
+                json!({
+                    "SearchVector": wide_vec("0.0"), "TopK": 1,
+                    "ProjectionExpression": projection
+                }),
+            )
+            .await,
+        );
+    }
+    // 28 x 128 for the fixed part, 66 for the result and 6 for `pk`.
+    assert_eq!(figures, [3656.0, 3656.0]);
+}
+
+/// A stored value costs its size plus 2, or plus 3 once it is 200 bytes or
+/// more, whatever the attribute is called (captured eu-west-2 and us-west-2,
+/// 2026-11-30, for names of 1 to 100 characters and values of 1, 200, 300,
+/// 1,000 and 1,200 bytes). The fixed part is the same for every search of
+/// one index, so two searches differ by what their results hold.
+#[tokio::test(flavor = "current_thread")]
+async fn search_capacity_counts_a_stored_value_by_its_size_not_its_name() {
+    let storage = Storage::memory().unwrap();
+    create_table(
+        &storage,
+        json!({
+            "TableName": "VecValues",
+            "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
+            "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}],
+            "BillingMode": "PAY_PER_REQUEST",
+            "VectorIndexes": [
+                {"IndexName": "vix", "VectorAttribute": {"AttributeName": "embedding"},
+                 "Dimensions": 3, "DistanceFunction": "COSINE",
+                 "Projection": {"ProjectionType": "ALL"}}
+            ]
+        }),
+    )
+    .await;
+    // Each item is alone in its direction and carries a 1,000-byte blob, so
+    // one result clears the floor and the figure is a measured one. The keys
+    // are all four bytes long.
+    let cases = [
+        ("kctl", json!({}), ["1", "0", "0"]),
+        ("kone", json!({"x": {"S": "a"}}), ["0", "1", "0"]),
+        (
+            "klng",
+            json!({"a_much_longer_attribute_name": {"S": "a"}}),
+            ["0", "0", "1"],
+        ),
+        (
+            "k200",
+            json!({"y": {"S": "y".repeat(200)}}),
+            ["-1", "0", "0"],
+        ),
+    ];
+    for (pk, extra, direction) in &cases {
+        let mut item = json!({
+            "pk": {"S": pk},
+            "blob": {"S": "b".repeat(1000)},
+            "embedding": {"L": n_vec(direction)}
+        });
+        for (name, value) in extra.as_object().unwrap() {
+            item[name] = value.clone();
+        }
+        put_item(&storage, "VecValues", item).await;
+    }
+    let mut extra = Vec::new();
+    for (_, _, direction) in &cases {
+        let figure = search_bytes(
+            &storage,
+            "VecValues",
+            "vix",
+            json!({"SearchVector": n_vec(direction), "TopK": 1}),
+        )
+        .await;
+        extra.push(figure);
+    }
+    let base = extra[0];
+    assert_eq!(base, 84.0 + 66.0 + 6.0 + 1003.0);
+    let extra: Vec<f64> = extra.iter().map(|figure| figure - base).collect();
+    assert_eq!(extra, [0.0, 3.0, 3.0, 203.0]);
+}
+
+/// A search that returns nothing reports the fixed part alone, which on a
+/// 3-dimension index is under the floor, so 1024.0. DynamoDB reported 1024 for
+/// a filtered search of a 3-dimension index that returned nothing (eu-west-2
+/// and us-west-2, 2026-11-30).
 #[tokio::test(flavor = "current_thread")]
 async fn search_capacity_is_the_floor_when_nothing_is_returned() {
     let storage = Storage::memory().unwrap();

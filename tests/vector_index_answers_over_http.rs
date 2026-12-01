@@ -366,7 +366,8 @@ async fn scan_and_query_refuse_a_vector_index_with_a_full_stop() {
 
 /// 25 items, each with a 4-dimension and a 128-dimension vector. One result
 /// from the small index reports the 1024.0 floor and nothing else, under TOTAL
-/// and INDEXES, and the large index reports more for 25 results than for one.
+/// and INDEXES, the large index reports more for 25 results than for one, and
+/// more for a result that carries its vector than for one that doesn't.
 #[tokio::test]
 async fn search_capacity_is_floored_and_grows_with_top_k() {
     let url = start().await;
@@ -445,4 +446,25 @@ async fn search_capacity_is_floored_and_grows_with_top_k() {
         figures[1],
         figures[0]
     );
+
+    // A result carrying its vector adds 4 x 128 + 1 bytes.
+    let mut projected = Vec::new();
+    for projection in ["pk", "pk, emb_big"] {
+        let found = ok(
+            &url,
+            "SearchVectors",
+            json!({
+                "TableName": "Scale", "IndexName": "idx-big", "TopK": 1,
+                "SearchVector": big(0.0), "ReturnConsumedCapacity": "TOTAL",
+                "ProjectionExpression": projection
+            }),
+        )
+        .await;
+        projected.push(
+            found["ConsumedCapacity"]["VectorSearchRequestBytes"]
+                .as_f64()
+                .unwrap(),
+        );
+    }
+    assert_eq!(projected[1] - projected[0], 513.0);
 }

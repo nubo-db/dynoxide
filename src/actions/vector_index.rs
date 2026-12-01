@@ -447,9 +447,9 @@ pub(crate) fn derive_vector_row(
         .map_err(|e| DynoxideError::InternalServerError(e.to_string()))?;
 
     // Measured here, where the projected entry is already in hand, and stored
-    // with the row. A search then sums a column over the entries it returns
-    // instead of rebuilding each one, and the figure is the captured write
-    // measure rather than a stand-in for it.
+    // with the row, so the index's IndexSizeBytes sums a column instead of
+    // rebuilding each entry. A search's figure uses its own measure of the
+    // entries it returns (see `search_vectors`).
     let entry_bytes = vector_entry_bytes(&projected, vix) as i64;
 
     Ok(Some(DerivedVectorRow {

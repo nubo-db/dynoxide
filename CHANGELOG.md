@@ -314,18 +314,24 @@ The crate moves to `dynoxide-rs` 5.0.0: see Breaking (Rust API).
   one condition per attribute`, captured in August and October 2026, though
   on 30 November DynamoDB accepted them on an INLINE_FILTER attribute and gave
   a different message on the HASH attribute.
-- **`VectorSearchRequestBytes` is sized on the entries a search returns.** It
-  used to be the size of every entry the search scanned, so it grew with the
-  number of items in the index and took no account of `TopK`: a `TopK` of 1
-  over 25 small items reported 7462. It's now the size of the entries
-  returned, with the same 1,024-byte floor. That search reports 1024, and a
-  larger `TopK` reports more once the entries returned pass 1,024 bytes in
-  total. In eu-west-2 on 29 November 2026 DynamoDB reported 1024 for that
-  search, and more for a `TopK` of 25 than for a `TopK` of 1 on a
-  128-dimension index. Above the floor the figure is still Dynoxide's own.
-  DynamoDB also reported more when a `ProjectionExpression` returned the
-  vector attribute than when it returned the key alone. Dynoxide's figure
-  doesn't follow the projection, so it reports the same for both.
+- **`VectorSearchRequestBytes` follows DynamoDB's formula.** It used to be
+  the size of every entry the search scanned, so it grew with the number of
+  items in the index and took no account of `TopK`: a `TopK` of 1 over 25
+  small items reported 7462. It's now the larger of 1,024 and a fixed part
+  plus a cost for each result returned, the formula captured in eu-west-2 and
+  us-west-2 on 30 November 2026. Each result costs 66 bytes, plus each
+  attribute its stored index entry holds at the value's size plus 2 (plus 3
+  for a value of 200 bytes or more), plus `4 x Dimensions + 1` when the result
+  carries its vector. Those terms were exact in both regions and on every
+  repeat, so the difference between two searches of one index matches
+  DynamoDB, a search that comes to less than 1,024 bytes reports exactly 1024,
+  and returning the vector through a `ProjectionExpression` now adds to the
+  figure. The fixed part grows with the index's dimensions, at between 18 and
+  32 bytes per dimension in the captures, and DynamoDB doesn't repeat it
+  between identical searches. Dynoxide fixes it at 28 bytes per dimension, so
+  an absolute figure above the floor is still Dynoxide's own. Where the 3
+  bytes beside a value start is known only to lie between 21 and 200 bytes;
+  Dynoxide starts them at 200.
 
 ### Changed
 

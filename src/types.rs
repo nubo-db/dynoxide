@@ -2590,14 +2590,12 @@ pub struct VectorCapacityDetail {
 ///
 /// The shape has no `CapacityUnits` and no `TableName`, reads identically under
 /// `TOTAL` and `INDEXES`, and is absent under `NONE` (captured 2026-08-11,
-/// eu-west-2). Three things about the figure were captured on 2026-11-29 in
-/// eu-west-2. A search returning one small entry reported 1,024, the floor. A
-/// `TopK` of 25 reported more than a `TopK` of 1 on a 128-dimension index. And
-/// a `ProjectionExpression` returning the vector attribute reported more than
-/// one returning the key alone. Dynoxide follows the first two and not yet
-/// the third: it reports the size of the entries a search returns, whatever
-/// the projection. Above the floor real DynamoDB does not reproduce its
-/// figure between identical calls.
+/// eu-west-2). The figure follows the formula captured in eu-west-2 and
+/// us-west-2 on 2026-11-30: a fixed part that grows with the index's
+/// dimensions, plus a cost for each result returned, held to the 1KB floor.
+/// The per-result cost is DynamoDB's to the byte. The fixed part is not: real
+/// DynamoDB doesn't repeat it between identical calls, and Dynoxide fixes it
+/// at 28 bytes per dimension.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct VectorSearchCapacity {
     #[serde(rename = "VectorSearchRequestBytes")]
@@ -2614,13 +2612,11 @@ pub struct VectorSearchCapacity {
 /// is captured byte-exact (eu-west-2, 2026-08-18): five fixtures from 3 to 512
 /// dimensions fit `4 * dimensions + vector attribute name + item size of the
 /// rest of the projected entry` with no residual, and the tests fail on a
-/// one-byte error. The search figure is captured at the floor, in the
-/// direction it moves with `TopK`, and in the direction it moves when the
-/// vector attribute is projected (eu-west-2, 2026-11-29). Dynoxide follows the
-/// first two and does not yet follow the projection. No exact figure above
-/// the floor is captured, because real DynamoDB does not reproduce its own
-/// there, so what Dynoxide reports is its own, sized on the entries a search
-/// returns.
+/// one-byte error. The search figure's cost for each result is captured
+/// byte-exact too (eu-west-2 and us-west-2, 2026-11-30), but every search also
+/// carries a part that grows with the index's dimensions and that real
+/// DynamoDB doesn't reproduce between identical calls, so an absolute search
+/// figure above the floor is Dynoxide's own.
 pub const MIN_VECTOR_REQUEST_BYTES: f64 = 1024.0;
 
 /// The billable byte figure for a vector request measuring `bytes`.

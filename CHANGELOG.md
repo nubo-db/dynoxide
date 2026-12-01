@@ -134,6 +134,20 @@ The crate moves to `dynoxide-rs` 5.0.0: see Breaking (Rust API).
   write, doubled for the transaction, with no index line, and
   `ItemCollectionMetrics` still names its item collection. DynamoDB answered
   each of these in eu-west-2 and us-west-2 on 30 November 2026.
+- **A transacted Update whose DELETE operand isn't a set refuses the whole
+  request.** `DELETE a :v` with `:v` a string, a number or any other type that
+  isn't a set was accepted: it cancelled the transaction on a stored set, and
+  on a key with no item it stored an item holding just the key. It is now a
+  top-level `ValidationException`, `Invalid UpdateExpression: Incorrect
+  operand type for operator or function; operator: DELETE, operand type:
+  STRING, typeSet: ALLOWED_FOR_DELETE_OPERAND`, and no action in the
+  transaction is applied, whatever the key holds and although the Update's
+  own condition fails. Captured in eu-west-2 and us-west-2 on 30 November
+  2026. Where it meets another fault, such as a failing ConditionCheck in
+  another action, a key of the wrong type, a key attribute as the DELETE's
+  target, an empty key value, a missing table or two actions on one item,
+  that fault is reported as before; how DynamoDB orders the two is not
+  captured.
 - **`ReturnValues` UPDATED_OLD and UPDATED_NEW return only the list elements
   an update touched.** `SET l[1] = :v` used to return the whole of `l`. It now
   returns a one-element list, and the elements of several clauses come back

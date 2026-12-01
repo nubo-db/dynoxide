@@ -470,6 +470,21 @@ pub(crate) fn resolve_takeaway_references(
     Ok(())
 }
 
+/// Refuse an expression whose DELETE clause has an operand that is not a set,
+/// on its own, for a caller that does not run [`track_references`]. A value
+/// the request does not define is left for the caller's own reference checks.
+pub(crate) fn validate_delete_operands(
+    expr: &UpdateExpr,
+    values: Option<&HashMap<String, AttributeValue>>,
+) -> Result<(), String> {
+    for action in &expr.delete_actions {
+        if let Some(val) = values.and_then(|values| values.get(&action.value_ref)) {
+            validate_delete_type(val)?;
+        }
+    }
+    Ok(())
+}
+
 /// Refuse a DELETE operand that is not a set, the one type DELETE takes. The
 /// operand is judged from the request alone, so the refusal is the same
 /// whatever the key holds: a set, an item without the attribute, or no item at

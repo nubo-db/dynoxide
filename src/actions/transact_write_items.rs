@@ -533,6 +533,27 @@ pub(crate) async fn execute_cached<S: StorageBackend>(
     })
 }
 
+/// The refusal of an Update whose DELETE clause has an operand that is not a
+/// set, judged from the request alone. `None` for any other action.
+///
+/// It refuses the whole request with a top-level `ValidationException`, not a
+/// cancellation reason, worded as UpdateItem words it but without the
+/// `1 validation error detected: ` lead, and no action is applied, whatever
+/// the key holds and although the Update's own condition fails (captured in
+/// eu-west-2 and us-west-2, 2026-11-30). A set of the wrong member type is a
+/// valid operand and still cancels the transaction as the action runs.
+fn delete_operand_refusal(item: &TransactWriteItem) -> Option<DynoxideError> {
+    let update = item.update.as_ref()?;
+    // Every UpdateExpression parsed in `check_actions`.
+    let parsed = crate::expressions::update::parse(&update.update_expression).ok()?;
+    crate::expressions::update::validate_delete_operands(
+        &parsed,
+        update.expression_attribute_values.as_ref(),
+    )
+    .err()
+    .map(DynoxideError::ValidationException)
+}
+
 /// The image size each action was charged on, kept for a same-token replay.
 ///
 /// The write is sized on the larger of the two images, and a capture shows the
@@ -694,6 +715,15 @@ pub(crate) fn replay_response(cached: &CachedWrite, mode: &Option<String>) -> Ca
 /// one whose own condition fails or whose update is refused included, before
 /// it or after it (run on DynamoDB in eu-west-2, 2026-11-29, for a Delete key
 /// of the wrong type beside a failing ConditionCheck and a refused Update).
+///
+/// An Update whose DELETE operand is not a set (see [`delete_operand_refusal`])
+/// refuses the request in place of the cancellation when it is the only thing
+/// wrong, or when what else failed is that Update's own condition or its
+/// operand against the stored attribute: those are the cases captured. Any
+/// other failure, in that action or another, is reported as it would be
+/// without the refusal, since how DynamoDB orders the two is not captured.
+/// The refusal is decided after every action has run, so a fault found as an
+/// action runs, such as an empty key value, still comes first.
 async fn execute_within_transaction<S: StorageBackend>(
     storage: &S,
     items: &[TransactWriteItem],
@@ -703,8 +733,11 @@ async fn execute_within_transaction<S: StorageBackend>(
     let mut cancellation_reasons: Vec<CancellationReason> = Vec::with_capacity(items.len());
     let mut capacity: Vec<WriteCapacity> = Vec::with_capacity(items.len());
     let mut has_failure = false;
+    let mut delete_refusal: Option<DynoxideError> = None;
+    let mut failure_outside_refusal = false;
 
     for item in items {
+        let own_refusal = delete_operand_refusal(item);
         let reason = execute_single_action(storage, item, capacity_mode).await;
         match reason {
             Ok(action_capacity) => {
@@ -722,6 +755,15 @@ async fn execute_within_transaction<S: StorageBackend>(
                 if matches!(e, DynoxideError::KeyEmptyValueValidation(_)) {
                     return Err(e);
                 }
+                let explained_by_refusal = own_refusal.is_some()
+                    && match &e {
+                        DynoxideError::ConditionalCheckFailedException(..) => true,
+                        DynoxideError::ValidationException(message) => {
+                            message == crate::expressions::OPERAND_TYPE
+                        }
+                        _ => false,
+                    };
+                failure_outside_refusal |= !explained_by_refusal;
                 let message = Some(e.to_string());
                 let (code, item) = match e {
                     DynoxideError::ConditionalCheckFailedException(_, item) => {
@@ -738,6 +780,15 @@ async fn execute_within_transaction<S: StorageBackend>(
                 });
             }
         }
+        if delete_refusal.is_none() {
+            delete_refusal = own_refusal;
+        }
+    }
+
+    if let Some(refusal) = delete_refusal
+        && !failure_outside_refusal
+    {
+        return Err(refusal);
     }
 
     if has_failure {

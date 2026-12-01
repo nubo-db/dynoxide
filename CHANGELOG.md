@@ -513,15 +513,16 @@ The crate moves to `dynoxide-rs` 5.0.0: see Breaking (Rust API).
     `ConsistentRead`, whether or not it finds a row, and a range what it
     finds: four keys in four partitions cost 2, and a range in each of two
     partitions 1. A partition read with no sort-key condition costs what it
-    holds, rounded once, which is inferred.
+    holds, rounded once, and a partition read from its start costs at least
+    half a unit, or one with `ConsistentRead`; both are inferred.
   - **Paging.** `Limit` counts the rows found, so two keys that find nothing
     are one empty page with no `NextToken` even under Limit 1. A page that
     fills hands back a `NextToken` while a row or a partition is left, and a
     missing key in a later partition keeps it for one empty page costing half
     a unit. Three keys under Limit 1 take a page each.
-  - **Not changed.** A table with no sort key is still scanned, since nothing
-    captured shows how DynamoDB reads one this way. `ORDER BY` the sort key
-    across partitions is refused, as it was.
+  - **Not changed.** A table with no sort key is still scanned. That is
+    inferred: nothing captured shows how DynamoDB reads one this way.
+    `ORDER BY` the sort key across partitions is refused, as it was.
 
 - **A PartiQL read of a global index reads the other OR branches before
   refusing one filtered on an attribute it doesn't project.** With
@@ -532,7 +533,8 @@ The crate moves to `dynoxide-rs` 5.0.0: see Breaking (Rust API).
   empty page first. When every branch filters on such an attribute, the
   statement is refused at once. It used to be read as a scan of the index,
   returning what the filters matched and refusing nothing (captured
-  eu-west-2 and us-west-2, 30 November 2026).
+  eu-west-2 and us-west-2, 30 November 2026, on a KEYS_ONLY index). That an
+  INCLUDE index refuses the same way is inferred.
 
 - **BatchWriteItem with an empty `RequestItems` is refused as a missing one
   again.** `{"RequestItems": {}}` answers `The requestItems parameter is

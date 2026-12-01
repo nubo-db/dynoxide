@@ -282,38 +282,55 @@ The crate moves to `dynoxide-rs` 5.0.0: see Breaking (Rust API).
   - Any operator other than `=` on the SearchSchema's HASH attribute, written
     either way round and even beside an `=` on it, answers
     `SearchConditionExpression must use = on the HASH attribute, not inside
-    OR or NOT; HASH attribute: tenant`.
+    OR or NOT; HASH attribute: tenant`. So does the HASH attribute inside OR,
+    NOT, IN or BETWEEN.
   - An expression with no `=` on the HASH attribute answers
     `SearchConditionExpression must have all HASH attributes in configured
     SearchSchema`, whatever else it compares. It used to answer
     `SearchConditionExpression must be provided when SearchSchema has a HASH
     key`, which is still the answer when there is no expression at all.
-  - A range operator (`<`, `<=`, `>`, `>=`) on an INLINE_FILTER attribute
+  - A range (`<`, `<=`, `>`, `>=` or BETWEEN) on an INLINE_FILTER attribute
     that isn't declared as a number answers `SearchConditionExpression allows
     this operator only on Number (N) attributes; operator: <, attribute:
     category, attribute type: S`, naming the first such operator in the
     expression as it is written.
-  - Range operators on a Number INLINE_FILTER attribute, `<>` on any
-    INLINE_FILTER attribute, a comparison written value first (`:lo <
-    price`) and `=` beside a range operator on one Number attribute are
-    accepted, and every comparison is applied.
+  - Range operators and BETWEEN on a Number INLINE_FILTER attribute, `<>`,
+    IN and `attribute_exists` on any INLINE_FILTER attribute, OR and NOT
+    around them, a comparison written value first (`:lo < price`) and `=`
+    beside a range operator on one Number attribute are accepted, and every
+    condition is applied as stated. An item without the attribute fails a
+    comparison joined to the rest by AND, whatever the operator; inside OR or
+    NOT the condition is evaluated as a FilterExpression would be, so `NOT
+    category = :c` keeps it. No capture covers an item missing the attribute.
   - A value whose type isn't the attribute's declared one is refused on an
     INLINE_FILTER attribute too, with `Type of 'price' attribute in
     SearchConditionExpression (S) does not match type in search schema (N)`.
     It used to be accepted and match nothing.
 
+  Some shapes are refused before the table is looked up, as the generic
+  message was. `begins_with` answers `Invalid SearchConditionExpression: The
+  function is not allowed in a search condition; function: begins_with`. A
+  comparison between two values answers `Invalid SearchConditionExpression:
+  Invalid condition in SearchConditionExpression: No attribute names used in a
+  condition`, and one between two attributes ends `Multiple attribute names
+  used in one condition` instead. The shapes no capture covers keep the
+  generic message: the other functions, `size`, a BETWEEN or IN against an
+  attribute, and a range on a nested path.
+
   Faults found before the table is looked up are still reported first: a
   syntax error, an undefined name or value, an unused one, a nested path, a
-  second `=` on one attribute and a faulty `ProjectionExpression`. OR, NOT,
-  BETWEEN, IN, functions and a comparison between two attributes keep the
-  generic message, refused before the table is looked up, although DynamoDB
-  answered several of them differently on 30 November: it accepted OR, NOT,
-  IN and BETWEEN on Number INLINE_FILTER attributes and `attribute_exists` on
-  a String one, and refused `begins_with` with a message of its own.
-  Two `=` on one attribute keep `SearchConditionExpression must only contain
-  one condition per attribute`, captured in August and October 2026, though
-  on 30 November DynamoDB accepted them on an INLINE_FILTER attribute and gave
-  a different message on the HASH attribute.
+  second `=` on one attribute and a faulty `ProjectionExpression`. Where a
+  request has two faults and no capture says which DynamoDB reports first,
+  the index's rules come after all of these and after a missing table or
+  index, the order Dynoxide already used for an attribute outside the
+  SearchSchema and a HASH value of the wrong type. The 30 November captures
+  retire the generic message those requests used to get, so there is no
+  older answer to keep. Two `=` on one attribute keep
+  `SearchConditionExpression must only contain one condition per attribute`,
+  on the HASH attribute and on an INLINE_FILTER attribute alike. DynamoDB gave
+  that answer in August and October 2026. On 30 November it accepted two on
+  an INLINE_FILTER attribute and gave two on the HASH attribute a message of
+  their own, and with the captures split the earlier answer stays.
 - **`VectorSearchRequestBytes` follows DynamoDB's formula.** It used to be
   the size of every entry the search scanned, so it grew with the number of
   items in the index and took no account of `TopK`: a `TopK` of 1 over 25

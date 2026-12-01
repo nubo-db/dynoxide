@@ -416,7 +416,7 @@ pub struct SearchVectorsParams {
     pub top_k: serde_json::Value,
 
     #[schemars(
-        description = "Optional conditions over the index's SearchSchema attributes joined by AND, e.g. \"tenant = :t AND price < :p\". The HASH attribute takes = only, once, and is mandatory when the schema declares a HASH element. An INLINE_FILTER attribute takes =, <> and, on a Number attribute, <, <=, > and >=."
+        description = "Optional conditions over the index's SearchSchema attributes, e.g. \"tenant = :t AND price < :p\". The HASH attribute takes a single = joined to the rest by AND, never inside OR, NOT, IN or BETWEEN, and is mandatory when the schema declares a HASH element. An INLINE_FILTER attribute takes =, <>, IN and attribute_exists, combined with OR, NOT and parentheses, and on a Number attribute also <, <=, >, >= and BETWEEN. A comparison sets one attribute against one value. begins_with and the other functions are refused."
     )]
     pub search_condition_expression: Option<String>,
 

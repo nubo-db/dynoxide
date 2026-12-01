@@ -1012,42 +1012,185 @@ async fn the_number_wording_extends_to_the_other_range_operators_and_declared_ty
     }
 }
 
-/// Shapes that are not comparisons between one attribute and one value joined
-/// by AND keep the generic message, refused before the table is looked up:
-/// OR, NOT, BETWEEN, IN, a function, and a comparison between two attributes.
-/// DynamoDB answered several of these differently on 30 November 2026 (it
-/// accepted OR, NOT, IN and BETWEEN on a Number filter attribute); they are
-/// left as they were until that is taken up on its own.
+/// Shapes no capture reaches keep the generic message, refused before the
+/// table is looked up: the functions other than `begins_with` and
+/// `attribute_exists`, `size`, a BETWEEN or IN against an attribute, and a
+/// range on a nested path. The shape is refused whole, ahead of an undefined
+/// value inside it.
 #[tokio::test(flavor = "current_thread")]
-async fn shapes_other_than_attribute_value_comparisons_keep_the_generic_message() {
+async fn shapes_no_capture_reaches_keep_the_generic_message() {
     let storage = Storage::memory().unwrap();
-    create_number_filter_fixture(&storage, "VecCompRest").await;
+    create_filters_fixture(&storage, "VecCompRest").await;
 
     let cases = [
-        ("VecCompRest", "tenant = :t AND category < tenant"),
+        ("VecCompRest", "tenant = :t AND contains(category, :c)"),
         (
             "VecCompRest",
-            "tenant = :t AND (price = :p OR category = :c)",
+            "tenant = :t AND attribute_not_exists(category)",
         ),
-        ("VecCompRest", "tenant = :t AND NOT price = :p"),
-        ("VecCompRest", "tenant = :t AND price BETWEEN :p AND :p"),
-        ("VecCompRest", "tenant = :t AND price IN (:p)"),
-        ("VecCompRest", "tenant = :t AND begins_with(category, :c)"),
-        ("NoSuchTable", "tenant = :t OR category < :c"),
-        // The undefined value inside is not reached: the shape is refused
-        // whole.
         (
             "VecCompRest",
-            "tenant < :t AND category = :undefined AND NOT price = :p",
+            "tenant = :t AND attribute_type(category, :c)",
+        ),
+        ("VecCompRest", "tenant = :t AND size(category) > :p"),
+        (
+            "VecCompRest",
+            "tenant = :t AND price BETWEEN rating AND :hi",
+        ),
+        ("VecCompRest", "tenant = :t AND price IN (rating, :p)"),
+        ("VecCompRest", "tenant = :t AND category.deep < :c"),
+        ("VecCompRest", "tenant = :t AND NOT contains(category, :c)"),
+        ("NoSuchTable", "tenant = :t AND contains(category, :c)"),
+        (
+            "VecCompRest",
+            "tenant = :t AND category = :undefined AND contains(category, :c)",
         ),
     ];
     for (table, expression) in cases {
         assert_eq!(
-            comparator_refusal(&storage, table, "schema", expression, &json!({})).await,
+            filtered_refusal(&storage, table, "filters", expression).await,
             GENERIC_COMPARATOR,
             "{expression} on {table}"
         );
     }
+}
+
+/// A comparison needs exactly one attribute: two values, or two attributes,
+/// each have their own message.
+#[tokio::test(flavor = "current_thread")]
+async fn a_comparison_without_exactly_one_attribute_names_what_is_wrong() {
+    let storage = Storage::memory().unwrap();
+    create_filters_fixture(&storage, "VecOneAttr").await;
+
+    let cases = [
+        (
+            ":p < :lo",
+            "Invalid SearchConditionExpression: Invalid condition in \
+             SearchConditionExpression: No attribute names used in a condition",
+        ),
+        (
+            "price < rating AND category = :c",
+            "Invalid SearchConditionExpression: Invalid condition in \
+             SearchConditionExpression: Multiple attribute names used in one condition",
+        ),
+    ];
+    for (expression, message) in cases {
+        assert_eq!(
+            filtered_refusal(&storage, "VecOneAttr", "nohash", expression).await,
+            message,
+            "{expression}"
+        );
+    }
+}
+
+/// `begins_with` is refused by name.
+#[tokio::test(flavor = "current_thread")]
+async fn begins_with_is_refused_by_name() {
+    let storage = Storage::memory().unwrap();
+    create_filters_fixture(&storage, "VecBeginsWith").await;
+
+    assert_eq!(
+        filtered_refusal(
+            &storage,
+            "VecBeginsWith",
+            "filters",
+            "tenant = :t AND begins_with(category, :c)"
+        )
+        .await,
+        "Invalid SearchConditionExpression: The function is not allowed in a search \
+         condition; function: begins_with"
+    );
+}
+
+/// OR, NOT, IN, BETWEEN and `attribute_exists` are allowed on filter
+/// attributes beside the HASH equality, and on an index without one, and are
+/// applied as stated.
+#[tokio::test(flavor = "current_thread")]
+async fn other_conditions_on_filter_attributes_are_applied() {
+    let storage = Storage::memory().unwrap();
+    create_filters_fixture(&storage, "VecFilterTerms").await;
+
+    let cases: [(&str, &str, &[&str]); 8] = [
+        (
+            "filters",
+            "tenant = :t AND price BETWEEN :lo AND :hi",
+            &["p2", "p3"],
+        ),
+        (
+            "filters",
+            "tenant = :t AND (price > :lo OR rating < :r)",
+            &["p1", "p2", "p3", "p4"],
+        ),
+        (
+            "filters",
+            "tenant = :t AND (price < :lo OR category = :c)",
+            &["p1", "p3", "p4"],
+        ),
+        ("filters", "tenant = :t AND NOT price > :lo", &["p1"]),
+        (
+            "filters",
+            "tenant = :t AND price IN (:p, :q)",
+            &["p2", "p3"],
+        ),
+        (
+            "filters",
+            "tenant = :t AND attribute_exists(category)",
+            &["p1", "p2", "p3", "p4"],
+        ),
+        (
+            "filters",
+            "price BETWEEN :lo AND :hi AND tenant = :t AND NOT category = :c",
+            &["p2"],
+        ),
+        ("nohash", "price BETWEEN :lo AND :hi", &["p2", "p3", "p5"]),
+    ];
+    for (index, expression, expected) in cases {
+        assert_eq!(
+            filtered_keys(&storage, "VecFilterTerms", index, expression).await,
+            expected,
+            "{expression} on {index}"
+        );
+    }
+}
+
+/// An item without a filter attribute is excluded by a comparison joined to
+/// the rest by AND, whatever the operator, but inside NOT or OR the condition
+/// is evaluated as a FilterExpression would be, so `NOT category = :c` keeps
+/// it. The captures hold every attribute on every item, so neither reading is
+/// captured.
+#[tokio::test(flavor = "current_thread")]
+async fn an_item_without_a_filter_attribute_meets_each_condition_as_written() {
+    let storage = Storage::memory().unwrap();
+    create_schema_fixture(&storage, "VecAbsent").await;
+
+    let keys = |expression: &'static str| {
+        let storage = &storage;
+        async move {
+            let resp = search(
+                storage,
+                json!({
+                    "TableName": "VecAbsent", "IndexName": "schema",
+                    "SearchVector": n_vec(&["1", "0", "0"]), "TopK": 10,
+                    "SearchConditionExpression": expression,
+                    "ExpressionAttributeValues": {":t": {"S": "t1"}, ":c": {"S": "c1"}}
+                }),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("{expression}: {e}"));
+            let mut pks: Vec<String> = scores(&resp).into_iter().map(|(pk, _)| pk).collect();
+            pks.sort();
+            pks
+        }
+    };
+    assert_eq!(keys("tenant = :t AND category <> :c").await, ["p2"]);
+    assert_eq!(
+        keys("tenant = :t AND NOT category = :c").await,
+        ["p2", "p4"]
+    );
+    assert_eq!(
+        keys("tenant = :t AND (attribute_exists(category) OR category = :c)").await,
+        ["p1", "p2"]
+    );
 }
 
 const HASH_MISSING: &str =
@@ -1124,6 +1267,7 @@ fn filtered_search(table: &str, index: &str, expression: &str) -> serde_json::Va
         (":d", json!({"S": "c0"})),
         (":e", json!({"S": "c9"})),
         (":p", json!({"N": "20"})),
+        (":q", json!({"N": "30"})),
         (":lo", json!({"N": "15"})),
         (":hi", json!({"N": "35"})),
         (":r", json!({"N": "4"})),
@@ -1167,8 +1311,8 @@ async fn filtered_keys(
 }
 
 /// The HASH attribute takes `=` and nothing else, written either way round,
-/// beside an equality on it, and ahead of a String filter attribute's range in
-/// either order.
+/// beside an equality on it, ahead of a String filter attribute's range in
+/// either order, and inside OR, NOT, IN or BETWEEN.
 #[tokio::test(flavor = "current_thread")]
 async fn the_hash_attribute_refuses_any_other_operator_however_it_is_written() {
     let storage = Storage::memory().unwrap();
@@ -1181,6 +1325,10 @@ async fn the_hash_attribute_refuses_any_other_operator_however_it_is_written() {
         "tenant < :t AND category < :c",
         "category < :c AND tenant < :t",
         "price > :lo AND tenant <> :t",
+        "tenant = :t OR tenant = :u",
+        "NOT tenant = :t",
+        "tenant IN (:t, :u)",
+        "tenant BETWEEN :t AND :u",
     ] {
         assert_eq!(
             filtered_refusal(&storage, "VecHashOnly", "filters", expression).await,
@@ -1216,7 +1364,8 @@ async fn a_condition_without_the_hash_equality_is_refused_whatever_else_it_compa
 /// A range operator on a String filter attribute is refused naming the first
 /// such operator in the order written, as written, beside an equality on it
 /// and beside a Number attribute's range, in either order. On an index with
-/// no HASH element the same message applies. `<>` is allowed.
+/// no HASH element the same message applies. BETWEEN is a range too. `<>` is
+/// allowed.
 #[tokio::test(flavor = "current_thread")]
 async fn a_range_on_a_string_filter_attribute_names_the_first_operator_as_written() {
     let storage = Storage::memory().unwrap();
@@ -1269,6 +1418,16 @@ async fn a_range_on_a_string_filter_attribute_names_the_first_operator_as_writte
         ("nohash", "category < :c AND price > :lo", "<"),
         ("nohash", "price > :lo AND category < :c", "<"),
         ("nohash", ":c < category", "<"),
+        (
+            "filters",
+            "tenant = :t AND category BETWEEN :d AND :c",
+            "BETWEEN",
+        ),
+        (
+            "filters",
+            "tenant = :t AND price > :lo AND category BETWEEN :d AND :c",
+            "BETWEEN",
+        ),
     ];
     for (index, expression, operator) in cases {
         assert_eq!(
@@ -1417,6 +1576,10 @@ async fn a_missing_table_or_index_is_reported_before_the_condition() {
         "tenant = :t AND category < :c",
         ":c < category",
         "tenant = :t AND nosuch < :c",
+        // No capture pairs these with a missing table or index. The index
+        // answers them, so they follow the captured shapes above.
+        "tenant = :t OR tenant = :u",
+        "tenant = :t AND category BETWEEN :d AND :c",
     ];
     for expression in broken {
         assert_eq!(
@@ -1428,6 +1591,18 @@ async fn a_missing_table_or_index_is_reported_before_the_condition() {
             filtered_refusal(&storage, "VecMissing", "no-such-index", expression).await,
             "The table does not have the specified index: no-such-index",
             "{expression}"
+        );
+    }
+
+    // Two `=` on one attribute are refused before the table is looked up
+    // (captured on a missing table, 23 October 2026).
+    let one_per_attribute = "Invalid SearchConditionExpression: SearchConditionExpression must \
+                             only contain one condition per attribute";
+    for (table, index) in [("NoSuchTable", "filters"), ("VecMissing", "no-such-index")] {
+        assert_eq!(
+            filtered_refusal(&storage, table, index, "tenant = :t AND tenant = :u").await,
+            one_per_attribute,
+            "{table} {index}"
         );
     }
 
@@ -2149,7 +2324,9 @@ async fn contradictory_hash_equalities_are_refused_as_duplicate_conditions() {
 
     // Two equalities on one attribute are refused whatever their values, so
     // this never reaches the scoped load. Matching nothing was the earlier
-    // reading and the 2026-08-19 capture retired it.
+    // reading and the 2026-08-19 capture retired it. The 2026-11-30 capture
+    // gave the HASH attribute a message of its own; with the captures split
+    // the earlier answer stays.
     let err = search(
         &storage,
         json!({
@@ -2661,7 +2838,9 @@ async fn two_conditions_on_one_attribute_are_rejected_however_they_are_ordered()
     // attribute: two that contradict, two that agree, and two with a type error
     // among them all give the same message, and reordering does not change it.
     // So an engine that tries to reconcile two scope values is modelling
-    // something the wire never accepts.
+    // something the wire never accepts. On 2026-11-30 DynamoDB gave the HASH
+    // attribute a message of its own and accepted two on a filter attribute;
+    // with the captures split this earlier answer stays for both.
     let storage = Storage::memory().unwrap();
     create_schema_fixture(&storage, "VecDup").await;
 
@@ -2689,6 +2868,30 @@ async fn two_conditions_on_one_attribute_are_rejected_however_they_are_ordered()
                 "SearchConditionExpression": expr,
                 "ExpressionAttributeNames": {"#t": "tenant"},
                 "ExpressionAttributeValues": values
+            }),
+        )
+        .await
+        .expect_err("one condition per attribute");
+        assert_eq!(
+            err.to_string(),
+            "Invalid SearchConditionExpression: SearchConditionExpression must only contain \
+             one condition per attribute",
+            "expression: {expr}"
+        );
+    }
+
+    for expr in [
+        "#t = :a AND category = :b AND category = :b",
+        "category = :a AND #t = :a AND category = :b",
+    ] {
+        let err = search(
+            &storage,
+            json!({
+                "TableName": "VecDup", "IndexName": "schema",
+                "SearchVector": n_vec(&["1", "0", "0"]), "TopK": 5,
+                "SearchConditionExpression": expr,
+                "ExpressionAttributeNames": {"#t": "tenant"},
+                "ExpressionAttributeValues": {":a": {"S": "t1"}, ":b": {"S": "c1"}}
             }),
         )
         .await

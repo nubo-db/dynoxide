@@ -974,7 +974,16 @@ async fn execute_by_name<S: StorageBackend>(
     // or 1 MB cuts, a parallel Scan and one resumed from an
     // `ExclusiveStartKey` are charged on what they read, rounded once, as
     // before: nothing captured shows what those cost.
-    let mut table_tally = (request.index_name.is_none()
+    //
+    // The partition tallies feed only the `ConsumedCapacity` the response
+    // carries, so a Scan that doesn't ask for one skips them: placing every
+    // item in its partition hashes its key again.
+    let charge_reported = matches!(
+        request.return_consumed_capacity.as_deref(),
+        Some("TOTAL" | "INDEXES")
+    );
+    let mut table_tally = (charge_reported
+        && request.index_name.is_none()
         && exclusive_start_key.is_none()
         && request.segment.is_none())
     .then(|| {
@@ -996,10 +1005,13 @@ async fn execute_by_name<S: StorageBackend>(
     let consistent = request.consistent_read.unwrap_or(false);
     let mut base_table_units = 0f64;
     let mut index_cumulative_size = 0usize;
-    let mut lsi_tally = (is_lsi && exclusive_start_key.is_none() && request.segment.is_none())
-        .then(|| {
-            super::partitions::PartitionTally::new(super::partitions::partition_count(&meta, None))
-        });
+    let mut lsi_tally = (charge_reported
+        && is_lsi
+        && exclusive_start_key.is_none()
+        && request.segment.is_none())
+    .then(|| {
+        super::partitions::PartitionTally::new(super::partitions::partition_count(&meta, None))
+    });
 
     for (_pk, _sk, item_json) in &rows {
         // The page ends on the item that took the data read to 1MB, as

@@ -128,8 +128,13 @@ The crate moves to `dynoxide-rs` 5.0.0: see Breaking (Rust API).
   now refused with `Invalid function name; function: Size`. Captured for
   `Size` and `SIZE` on the left of a comparison in a Scan `FilterExpression`,
   in eu-west-2 on 2026-11-29. The other functions, the other operations and a
-  `KeyConditionExpression` are inferred from it. `UpdateExpression` still
-  reads `LIST_APPEND` in any case, where DynamoDB refuses it.
+  `KeyConditionExpression` are inferred from it. Which fault DynamoDB
+  reports when a condition has a wrongly cased name and another fault was
+  not captured, so the name is looked at only once everything checked before
+  this rule has passed: `BEGINS_WITH(sk, :n)` with a number in a key
+  condition is still refused for the number's type. `UpdateExpression` still
+  reads `LIST_APPEND` in any case, where DynamoDB refuses it, and so does a
+  SearchVectors `SearchConditionExpression` read every function name.
 - **A condition or filter is held to 300 operators and an `IN` to 100
   operands.** One with more used to run. It is now refused with `The
   expression contains too many operators; operator count: 301` or `The IN
@@ -144,8 +149,8 @@ The crate moves to `dynoxide-rs` 5.0.0: see Breaking (Rust API).
   documentation gives the 300 for an `UpdateExpression` too, and Dynoxide
   does not apply it to one. PartiQL's limits are unchanged. A SearchVectors
   `SearchConditionExpression` and an import rule's `match` are read by the
-  same parser, so both limits and the function names above apply to them
-  too, and an import rule's `match` gets the operand checks. Nothing was
+  same parser, so both limits apply to them too, and an import rule's
+  `match` gets the operand checks and the function names above. Nothing was
   captured for SearchVectors. An import rule whose `match` has `BETWEEN`
   bounds it refuses no longer puts `Invalid ConditionExpression: ` in front
   of the reason.
@@ -162,8 +167,22 @@ The crate moves to `dynoxide-rs` 5.0.0: see Breaking (Rust API).
   length greater than or equal to 1`. Captured on a Query of a global
   secondary index through `KeyConditions`, in eu-west-2 on 2026-11-29, in a
   request with nothing else wrong. A Query of the table is inferred. Where it
-  comes among a request's other faults was not captured: it is reported
-  where `Limit: 0` is, and with it when a request has both.
+  comes among a request's other faults was not captured, so the list is
+  checked only once the request has passed every check it had before, and a
+  request with another fault besides is answered for that fault, as it was.
+- **A transaction's Delete or ConditionCheck with a condition over 4,096
+  bytes is answered by how deep its key nests.** To 31 levels it is refused
+  for the condition's size, with no figure, as before. From 32 to 60 levels
+  it is refused for the key's depth (`Nesting Levels have exceeded supported
+  limits: ...`), where Dynoxide reported the size. From 61 levels it is
+  refused with the size and its figure, `... size; expression size: 4097`,
+  where Dynoxide left the figure out. Captured in eu-west-2 and us-west-2 on
+  2026-12-01, with the same answers in both, for a table that doesn't exist
+  and a key holding a string inside N maps: on a Delete at N = 0, 1, 31 to
+  34, 40, 50, 55 to 65, 70, 80, 90, 99 and 100, and on a ConditionCheck at
+  0, 1, 31, 32, 33 and 100. The switch at 61 levels is DynamoDB's; a
+  ConditionCheck between 34 and 99 levels is inferred to switch at the same
+  level. DeleteItem already gave the answers captured for it.
 - **A Query whose key condition gives a table key an empty string is
   refused.** `pk = :v` with `:v` an empty string used to return no items. It
   is now `One or more parameter values are not valid. The AttributeValue for a
@@ -196,8 +215,9 @@ The crate moves to `dynoxide-rs` 5.0.0: see Breaking (Rust API).
   A request with several bad keys could name a different one from run to
   run. It now names the same one each time, taking the keys in byte order.
   Which key DynamoDB names was not captured. Nor was what it reports when a
-  bad key sits beside a fault in a value, where Dynoxide reports what it did
-  before.
+  bad key sits beside a fault in a value, or in a request with an expression
+  over 4,096 bytes (which a long key the expression uses can make it), where
+  Dynoxide reports what it did before.
 - **A parallel Scan refuses an `ExclusiveStartKey` from another segment.**
   Dynoxide used to return the rest of the named segment from the key's place.
   It now answers `The provided starting key is invalid: Invalid
@@ -747,14 +767,17 @@ The next crate release is `dynoxide-rs` 5.0.0.
   is reported, as it was before these wordings changed. An operand in
   parentheses, such as `pk = (:v)`, is still the syntax error it was.
   DynamoDB was not asked about either.
-- **An operand in parentheses is read as an operand.** `(size(a)) = :n` was a
+- **`size()` in parentheses is read as an operand.** `(size(a)) = :n` was a
   syntax error and now runs. Captured for `(size(a)) = :n` in a Scan
-  `FilterExpression`, in eu-west-2 on 2026-11-29. Every other operand in
+  `FilterExpression`, in eu-west-2 on 2026-11-29. The other side of a
+  comparison, `BETWEEN` and `IN`, and every other operation that takes a
+  condition or filter, are inferred from it. Any other operand in
   parentheses, such as `a = (:n)`, `(a) = :n`, `a IN ((:n), :n2)` and
-  `contains((s), :v)`, and every other operation that takes a condition or
-  filter, is inferred from it, and each used to be a syntax error.
-  `attribute_exists((` reports `Syntax error; token: "<EOF>", near: "("`,
-  captured on PutItem and on a transaction's Put.
+  `contains((s), :v)`, is still the syntax error it was, at the same token:
+  nothing captured says DynamoDB reads it. `attribute_exists((` reports
+  `Syntax error; token: "<EOF>", near: "("`, captured on PutItem and on a
+  transaction's Put; the same text after any other function is still the
+  syntax error at the second `(`.
 - **A placeholder key without its `#` or `:` is reported inside the
   `1 validation error detected: ` envelope on PutItem, UpdateItem and
   DeleteItem.** It was sent bare, as GetItem still sends it. Captured on all
@@ -765,7 +788,9 @@ The next crate release is `dynoxide-rs` 5.0.0.
   then and again on 2026-11-29, as every other expression does, and Dynoxide
   now follows it. The 2026-11-29 capture was a Scan of a table, and a
   transaction's ConditionCheck, Delete and Put. A Scan of an index and the
-  condition of a transaction's Update are inferred.
+  condition of a transaction's Update are inferred. A Delete or
+  ConditionCheck whose key nests 61 levels or more still gets the figure:
+  see Behaviour changes.
 - **An `EXISTS(SELECT ...)` statement works in ExecuteTransaction.** Every one
   was refused with `EXISTS can only be used in ExecuteTransaction write
   requests.` A statement such as `EXISTS(SELECT * FROM "t" WHERE pk = ? AND sk

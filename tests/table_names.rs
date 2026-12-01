@@ -823,7 +823,9 @@ fn two_gsi_creates_in_one_call_are_answered_alike_whatever_the_case() {
                 "GlobalSecondaryIndexUpdates": [gsi("byG"), gsi(second)]
             }),
         );
-        let entries = query_index(&db, "Users", second, "g", "x").map(|items| items.len());
+        let entries = query_index(&db, "Users", second, "g", "x")
+            .map(|items| items.len())
+            .map_err(|e| e.replace(second, "<second>"));
         (result.map_err(|e| e.replace(second, "<second>")), entries)
     };
     let (distinct, distinct_entries) = run("byH");

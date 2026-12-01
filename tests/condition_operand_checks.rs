@@ -742,24 +742,22 @@ fn size_in_parentheses_runs_in_a_scan_filter_as_captured() {
 }
 
 /// Inferred from the capture above, which is of `(size(x)) = :n` in a Scan's
-/// FilterExpression only: a path or a value in parentheses, an operand of
-/// BETWEEN, IN or a function in them, and the same on every other operation
-/// that takes a condition.
+/// FilterExpression only: `size()` in parentheses on either side of a
+/// comparison and as BETWEEN's or IN's first operand.
 #[test]
-fn an_operand_may_stand_in_parentheses() {
+fn size_may_stand_in_parentheses() {
     let db = db();
     for (expr, values) in [
         ("(size(tag)) = :n", json!({":n": {"N": "1"}})),
-        ("(score) > :n", json!({":n": {"N": "10"}})),
+        (":n = (size(tag))", json!({":n": {"N": "1"}})),
         (
-            "score BETWEEN (:lo) AND (:hi)",
-            json!({":lo": {"N": "10"}, ":hi": {"N": "20"}}),
+            "(size(tag)) BETWEEN :lo AND :hi",
+            json!({":lo": {"N": "1"}, ":hi": {"N": "2"}}),
         ),
         (
-            "(tag) IN ((:a), :b)",
-            json!({":a": {"S": "t"}, ":b": {"S": "u"}}),
+            "(size(tag)) IN (:n, :m)",
+            json!({":n": {"N": "1"}, ":m": {"N": "5"}}),
         ),
-        ("begins_with((tag), (:p))", json!({":p": {"S": "t"}})),
         (
             "(score > :n) AND ((size(tag)) < (size(info)) OR tag = :t)",
             json!({":n": {"N": "10"}, ":t": {"S": "t"}}),
@@ -781,6 +779,66 @@ fn an_operand_may_stand_in_parentheses() {
         })))
         .unwrap();
     assert_eq!(scan.count, 0);
+}
+
+/// Nothing captured says DynamoDB reads any other operand in parentheses, so
+/// each of these is the syntax error at the `(` or `)` it always was.
+#[test]
+fn no_other_operand_may_stand_in_parentheses() {
+    let db = db();
+    for (expr, values, at) in [
+        (
+            "(score) > :n",
+            json!({":n": {"N": "10"}}),
+            r#"token: ")", near: "score) >""#,
+        ),
+        (
+            "score BETWEEN (:lo) AND :hi",
+            json!({":lo": {"N": "10"}, ":hi": {"N": "20"}}),
+            r#"token: "(", near: "BETWEEN (:lo""#,
+        ),
+        (
+            "tag IN ((:a), :b)",
+            json!({":a": {"S": "t"}, ":b": {"S": "u"}}),
+            r#"token: "(", near: "((:a""#,
+        ),
+        (
+            "begins_with((tag), :p)",
+            json!({":p": {"S": "t"}}),
+            r#"token: "(", near: "((tag""#,
+        ),
+        (
+            "contains(tag, (:p))",
+            json!({":p": {"S": "t"}}),
+            r#"token: "(", near: ", (:p""#,
+        ),
+        ("a = ((", json!(null), r#"token: "(", near: "= ((""#),
+        ("a = (", json!(null), r#"token: "(", near: "= (""#),
+    ] {
+        assert_refused_everywhere(
+            &db,
+            expr,
+            &json!(null),
+            &values,
+            &format!("Syntax error; {at}"),
+        );
+    }
+}
+
+/// Only `attribute_exists((` was captured; every other function's path
+/// argument that opens with `(` is the syntax error at that `(`.
+#[test]
+fn another_function_argument_left_open_is_a_syntax_error_at_the_parenthesis() {
+    let db = db();
+    for expr in ["attribute_not_exists((", "attribute_type((", "size(("] {
+        assert_refused_everywhere(
+            &db,
+            expr,
+            &json!(null),
+            &json!(null),
+            r#"Syntax error; token: "(", near: "((""#,
+        );
+    }
 }
 
 #[test]

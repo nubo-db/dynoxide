@@ -686,7 +686,11 @@ fn parse_comparison_or_function(stream: &mut TokenStream) -> Result<ConditionExp
                 "attribute_exists" => {
                     stream.next();
                     stream.expect(&Token::LParen)?;
-                    let path = parse_path_argument(stream)?;
+                    let path = if name_owned == "attribute_exists" {
+                        parse_attribute_exists_argument(stream)?
+                    } else {
+                        parse_path_argument(stream)?
+                    };
                     expect_function_close(stream)?;
                     return Ok(ConditionExpr::AttributeExists(path));
                 }
@@ -839,29 +843,46 @@ fn expect_function_close(stream: &mut TokenStream) -> Result<(), String> {
     stream.expect(&Token::RParen)
 }
 
-/// A function's path argument. DynamoDB reads every argument as an operand,
-/// which may stand in parentheses, so `attribute_exists((` runs out of input
+/// The path argument of `attribute_exists`. A run of `(` that ends the text is
+/// read as opening the argument, so `attribute_exists((` runs out of input
 /// inside the second parenthesis: `token: "<EOF>", near: "("` (captured in a
 /// ConditionExpression on PutItem and on a transaction's Put, on DynamoDB in
-/// eu-west-2, 2026-11-29).
-fn parse_path_argument(stream: &mut TokenStream) -> Result<Vec<PathElement>, String> {
-    let parens = skip_open_parens(stream);
+/// eu-west-2, 2026-11-29). Any other `(` there is the syntax error at that `(`
+/// it always was, as it is in every other function's path argument (see
+/// [`parse_path_argument`]): nothing else of the kind was captured.
+fn parse_attribute_exists_argument(stream: &mut TokenStream) -> Result<Vec<PathElement>, String> {
+    let parens = skip_open_parens(stream, |after| after[0].is_none());
     let path = parse_raw_path(stream)?;
     expect_close_parens(stream, parens)?;
     Ok(path)
 }
 
-/// Step over a run of `(` and say how many there were. An operand's
-/// parentheses are counted here and closed by [`expect_close_parens`], so a
-/// long run of them costs no stack.
-fn skip_open_parens(stream: &mut TokenStream) -> usize {
+/// A function's path argument, which may not stand in parentheses: a `(`
+/// there is a syntax error at that `(`.
+fn parse_path_argument(stream: &mut TokenStream) -> Result<Vec<PathElement>, String> {
+    parse_raw_path(stream)
+}
+
+/// Step over a run of `(` and say how many there were, when `opens_operand`
+/// accepts the two tokens after the run; otherwise step over nothing, leaving
+/// the stream on the first `(`. An operand's parentheses are counted here and
+/// closed by [`expect_close_parens`], so a long run of them costs no stack.
+fn skip_open_parens(
+    stream: &mut TokenStream,
+    opens_operand: impl Fn([Option<&Token>; 2]) -> bool,
+) -> usize {
     if !stream.takes_parenthesised_operands() {
         return 0;
     }
     let mut parens = 0;
-    while matches!(stream.peek(), Some(Token::LParen)) {
-        stream.next();
+    while matches!(stream.peek_at(parens), Some(Token::LParen)) {
         parens += 1;
+    }
+    if parens == 0 || !opens_operand([stream.peek_at(parens), stream.peek_at(parens + 1)]) {
+        return 0;
+    }
+    for _ in 0..parens {
+        stream.next();
     }
     parens
 }
@@ -873,10 +894,16 @@ fn expect_close_parens(stream: &mut TokenStream, parens: usize) -> Result<(), St
     Ok(())
 }
 
-/// Parse an operand: a path, a value ref, the size function, or any of them
-/// in parentheses, as in `(size(a)) = :n`.
+/// Parse an operand: a path, a value ref or the size function, the last of
+/// them also in parentheses, as in `(size(a)) = :n`, which DynamoDB runs
+/// (captured in a Scan FilterExpression on DynamoDB in eu-west-2,
+/// 2026-11-29). A path or a value in parentheses, `(a) = :v`, is the syntax
+/// error it always was: nothing captured says DynamoDB reads it.
 fn parse_operand(stream: &mut TokenStream) -> Result<Operand, String> {
-    let parens = skip_open_parens(stream);
+    let parens = skip_open_parens(
+        stream,
+        |after| matches!(after, [Some(Token::Identifier(name)), Some(Token::LParen)] if name == "size"),
+    );
     let operand = parse_bare_operand(stream)?;
     expect_close_parens(stream, parens)?;
     Ok(operand)

@@ -405,22 +405,24 @@ fn a_condition_of_more_than_300_operators_is_refused_however_it_nests() {
     assert_eq!(checked, 9 * 8 - 2 * 3);
 }
 
-/// Text that opens more than it closes is a syntax error at its end, whatever
-/// it opens with and however much of it there is, on every route that reads
-/// a condition.
+/// Text that opens more than it closes is a syntax error, at its end or at
+/// the first `(` the grammar has no place for, however much of it there is,
+/// on every route that reads a condition.
 #[test]
 fn text_that_never_closes_is_a_syntax_error_at_any_length() {
     let checked = on_a_small_stack(|| {
         let db = db();
         let shapes: Vec<(String, &str)> = vec![
             ("(".repeat(4096), "token: \"<EOF>\", near: \"(\""),
+            // An operand may not open with `(` unless `size(` follows, so
+            // these stop at the first `(` where an operand belongs.
             (
                 format!("a = {}", "(".repeat(4092)),
-                "token: \"<EOF>\", near: \"(\"",
+                "token: \"(\", near: \"= ((\"",
             ),
             (
                 format!("a IN ({}", "(".repeat(4090)),
-                "token: \"<EOF>\", near: \"(\"",
+                "token: \"(\", near: \"(((\"",
             ),
             (
                 format!("attribute_exists({}", "(".repeat(4079)),
@@ -428,7 +430,7 @@ fn text_that_never_closes_is_a_syntax_error_at_any_length() {
             ),
             (
                 format!("contains(a, {}", "(".repeat(4084)),
-                "token: \"<EOF>\", near: \"(\"",
+                "token: \"(\", near: \", ((\"",
             ),
             ("NOT ".repeat(1024), "token: \"<EOF>\", near: \"NOT\""),
             ("(NOT ".repeat(819), "token: \"<EOF>\", near: \"NOT\""),

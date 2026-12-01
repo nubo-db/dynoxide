@@ -886,7 +886,10 @@ async fn index_reads_charge_the_number_rule_and_base_reads_the_billed_size() {
     let cc = scan(json!({"TableName": "VidxRead", "IndexName": "lAll",
         "ConsistentRead": true, "ReturnConsumedCapacity": "TOTAL"}))
     .await;
-    assert_eq!(cc["CapacityUnits"].as_f64(), Some(2.0), "LSI scan: {cc}");
+    // A whole Scan of a local index is charged by partition: 2 by the numbers
+    // in the one partition holding entries, 1 if billed, and a unit for each
+    // of the three empty ones.
+    assert_eq!(cc["CapacityUnits"].as_f64(), Some(5.0), "LSI scan: {cc}");
 
     // PartiQL: a GSI read charges the numbers; a KEYS_ONLY LSI read naming an
     // unprojected attribute reaches back, and the reach-back is billed.

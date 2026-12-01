@@ -704,11 +704,18 @@ fn a_local_index_query_refuses_a_filter_on_an_attribute_it_does_not_hold() {
 // A Scan of a local secondary index
 // ---------------------------------------------------------------------------
 //
-// None of this was captured for Scan. DynamoDB's API reference says, under
-// `Select`, that a Query or Scan of a local secondary index asked for an
-// attribute the index does not hold fetches it from the table. What the fetch
-// costs the table follows the rule captured for Query: each item rounded up to
-// 4 KB on its own. Dynoxide used to answer these Scans from the entry alone.
+// DynamoDB's API reference says, under `Select`, that a Query or Scan of a
+// local secondary index asked for an attribute the index does not hold fetches
+// it from the table. Captured for Scan in eu-west-2 and us-west-2 on 30
+// November 2026, on a KEYS_ONLY index of three entries whose items were 1, 2
+// and 3 units: each item fetched costs the table its own bytes rounded up to
+// 4 KB, the filter reads the fetched item, and a Scan from the start that
+// reaches the end charges the index as a read of each of its partitions, a
+// unit for each that holds nothing, with the table charged the fetches and a
+// unit for each of those empty partitions. That last unit is inferred from the
+// table's 9 there. The sized table is on demand, in four partitions, with all
+// its entries in one: a whole Scan costs the index 1 + 3, and the table 7 + 3
+// when it fetches the four items.
 
 /// The sized table with one more item in the sized partition. It has no `lsk`,
 /// so no local index holds it.
@@ -851,11 +858,13 @@ fn a_local_index_scan_charges_the_table_for_each_item_it_fetches() {
         ("lsi-inc", json!({"Select": "ALL_ATTRIBUTES"})),
     ] {
         // The sized items are 1 + 2 + 3 blocks and the small one is 1, each
-        // rounded up on its own. The four entries are a block between them.
+        // rounded up on its own, and the three partitions holding no entry
+        // are a unit each. The four entries are a block between them, and
+        // the empty partitions a unit each.
         let strong = scan(&db, scan_of_local(index, request.clone()));
         assert_eq!(
             strong["ConsumedCapacity"],
-            scan_charged(index, 7.0, 1.0),
+            scan_charged(index, 10.0, 4.0),
             "{index}: {request}"
         );
 
@@ -865,7 +874,7 @@ fn a_local_index_scan_charges_the_table_for_each_item_it_fetches() {
         let eventual = scan(&db, scan_of_local(index, eventual));
         assert_eq!(
             eventual["ConsumedCapacity"],
-            scan_charged(index, 3.5, 0.5),
+            scan_charged(index, 5.0, 2.0),
             "{index}: {request}"
         );
 
@@ -873,7 +882,7 @@ fn a_local_index_scan_charges_the_table_for_each_item_it_fetches() {
         let total = scan(&db, scan_of_local(index, total));
         assert_eq!(
             total["ConsumedCapacity"],
-            json!({"TableName": SIZED, "CapacityUnits": 8.0}),
+            json!({"TableName": SIZED, "CapacityUnits": 14.0}),
             "{index}: {request}"
         );
 
@@ -885,12 +894,11 @@ fn a_local_index_scan_charges_the_table_for_each_item_it_fetches() {
 }
 
 #[test]
-fn a_local_index_scan_filters_on_the_entry_and_fetches_for_the_projection() {
-    // The fetch serves the projection. The filter still reads the entry, so
-    // one on an attribute the index does not hold matches nothing, as it does
-    // when nothing is fetched and as it was captured doing on a global index.
-    // An unkeyed PartiQL read of the index answers the same way. A Query
-    // differs: its filter reads the item it fetched.
+fn a_local_index_scan_filters_on_the_item_it_fetched() {
+    // The filter reads what the Scan read: the fetched item, so one on an
+    // attribute the index does not hold sees its value. Without a fetch it
+    // reads the entry, where the attribute is absent. A Query refuses such a
+    // filter instead.
     let db = scanned();
     let on_unheld = scan(
         &db,
@@ -903,15 +911,34 @@ fn a_local_index_scan_filters_on_the_entry_and_fetches_for_the_projection() {
             }),
         ),
     );
-    assert_eq!(on_unheld["Items"], json!([]));
+    assert_eq!(
+        on_unheld["Items"],
+        json!([{"dropped": {"S": "dropped-value"}}])
+    );
     assert_eq!(
         (&on_unheld["Count"], &on_unheld["ScannedCount"]),
-        (&json!(0), &json!(4))
+        (&json!(1), &json!(4))
     );
     // Every entry walked is fetched and charged, whatever the filter keeps.
     assert_eq!(
         on_unheld["ConsumedCapacity"],
-        scan_charged("lsi-inc", 7.0, 1.0)
+        scan_charged("lsi-inc", 10.0, 4.0)
+    );
+
+    // With nothing fetched the attribute is absent from every entry.
+    let unfetched = scan(
+        &db,
+        scan_of_local(
+            "lsi-inc",
+            json!({
+                "FilterExpression": "dropped = :d",
+                "ExpressionAttributeValues": {":d": {"S": "dropped-value"}}
+            }),
+        ),
+    );
+    assert_eq!(
+        (&unfetched["Count"], &unfetched["ScannedCount"]),
+        (&json!(0), &json!(4))
     );
 
     let on_held = scan(
@@ -934,15 +961,19 @@ fn a_local_index_scan_filters_on_the_entry_and_fetches_for_the_projection() {
         (&json!(1), &json!(4))
     );
 
+    // Not captured: the unkeyed PartiQL read of the index still filters on
+    // the entry, so it matches nothing where the Scan matches the item.
     let statement = json!({
         "Statement": "SELECT dropped FROM \"sized\".\"lsi-inc\" WHERE dropped = 'dropped-value'",
         "ConsistentRead": true, "ReturnConsumedCapacity": "INDEXES"
     });
     let selected = serde_json::to_value(db.execute_statement(request(statement)).unwrap()).unwrap();
-    assert_eq!(selected["Items"], on_unheld["Items"]);
-    assert_eq!(selected["ConsumedCapacity"], on_unheld["ConsumedCapacity"]);
+    assert_eq!(selected["Items"], json!([]));
 }
 
+/// The rows agree. What each is charged no longer does: a whole Scan is
+/// charged by partition, and the PartiQL read, not captured, is still charged
+/// on the entries it read rounded once and on what it fetched.
 #[test]
 fn a_local_index_scan_returns_what_an_unkeyed_partiql_read_of_it_does() {
     let db = scanned();
@@ -967,10 +998,6 @@ fn a_local_index_scan_returns_what_an_unkeyed_partiql_read_of_it_does() {
             );
             assert_eq!(
                 scanned["Items"], selected["Items"],
-                "{index} {columns} {consistent}"
-            );
-            assert_eq!(
-                scanned["ConsumedCapacity"], selected["ConsumedCapacity"],
                 "{index} {columns} {consistent}"
             );
         }
@@ -1003,7 +1030,7 @@ fn a_local_index_scan_fetches_only_the_items_the_index_holds() {
     );
     assert_eq!(
         fetched["ConsumedCapacity"],
-        scan_charged("lsi-keys", 7.0, 1.0)
+        scan_charged("lsi-keys", 10.0, 4.0)
     );
 }
 
@@ -1145,41 +1172,51 @@ fn a_local_index_scan_page_is_cut_on_the_bytes_of_the_items_it_fetched() {
 }
 
 #[test]
-fn a_local_index_scan_that_fetches_nothing_is_charged_as_it_was() {
-    // Not captured, and not moved: a Scan of a local index that reads the
-    // index alone reports its entries' bytes as a `Table` figure, with no
-    // `LocalSecondaryIndexes` arm. A Query of the same index reports them on
-    // the index's arm with the table at zero, which is what DynamoDB was
-    // captured doing for a Query.
+fn a_local_index_scan_that_fetches_nothing_is_charged_to_the_index() {
+    // A Scan of a local index that reads the index alone is charged on the
+    // index's arm, with the table at zero, as a Query of it is. It used to
+    // report its entries as a `Table` figure. Whole, it is charged by
+    // partition: the entries' blocks and three empty partitions.
     let db = scanned();
-    let table_figure = |units: f64| json!({"TableName": SIZED, "CapacityUnits": units, "Table": {"CapacityUnits": units}});
+    let index_figure = |index: &str, units: f64| {
+        json!({
+            "TableName": SIZED, "CapacityUnits": units, "Table": {"CapacityUnits": 0.0},
+            "LocalSecondaryIndexes": {index: {"CapacityUnits": units}}
+        })
+    };
     for (index, request, units) in [
-        ("lsi-keys", json!({}), 1.0),
+        ("lsi-keys", json!({}), 4.0),
         (
             "lsi-keys",
             json!({"ProjectionExpression": "pk, sk, lsk"}),
-            1.0,
+            4.0,
         ),
-        ("lsi-keys", json!({"Select": "COUNT"}), 1.0),
+        ("lsi-keys", json!({"Select": "COUNT"}), 4.0),
         (
             "lsi-keys",
             json!({"Select": "ALL_PROJECTED_ATTRIBUTES"}),
-            1.0,
+            4.0,
         ),
-        ("lsi-inc", json!({"ProjectionExpression": "kept"}), 1.0),
+        ("lsi-inc", json!({"ProjectionExpression": "kept"}), 4.0),
         // An index holding everything has nothing to fetch: 15,360 bytes and
         // the small item are four blocks.
-        ("lsi-all", json!({"Select": "ALL_ATTRIBUTES"}), 4.0),
-        ("lsi-all", json!({"ProjectionExpression": "payload"}), 4.0),
+        ("lsi-all", json!({"Select": "ALL_ATTRIBUTES"}), 7.0),
+        ("lsi-all", json!({"ProjectionExpression": "payload"}), 7.0),
     ] {
         let scanned = scan(&db, scan_of_local(index, request.clone()));
         assert_eq!(scanned["Count"], json!(4), "{index}: {request}");
         assert_eq!(
             scanned["ConsumedCapacity"],
-            table_figure(units),
+            index_figure(index, units),
             "{index}: {request}"
         );
     }
+
+    // A page a Limit cuts adds up its entries and rounds them once, with
+    // nothing for the partitions it didn't reach: the three it read here are
+    // four blocks.
+    let cut = scan(&db, scan_of_local("lsi-all", json!({"Limit": 3})));
+    assert_eq!(cut["ConsumedCapacity"], index_figure("lsi-all", 4.0));
 }
 
 // ---------------------------------------------------------------------------
@@ -1269,17 +1306,12 @@ fn a_legacy_query_filter_reads_whatever_the_query_read() {
 }
 
 #[test]
-fn a_local_index_query_that_fetches_filters_on_the_item_it_fetched() {
-    // Not captured. Nothing captured covers a Query of a local index that
-    // both selects and filters on an attribute the index does not hold, and
-    // Dynoxide's answer to the filter depends on what the Query projects:
-    //
-    //   - fetching, by Select ALL_ATTRIBUTES or by name, the filter reads the
-    //     fetched item and matches;
-    //   - projecting only what the index holds, or nothing, it is refused,
-    //     which is the captured answer for that request;
-    //   - the PartiQL statement that selects and filters on the attribute is
-    //     refused as well, so Query and PartiQL disagree.
+fn a_local_index_query_refuses_a_filter_on_what_it_fetches() {
+    // A Query of a local index filters on what the index holds, and doesn't
+    // fetch an attribute to filter on it, even when the same request fetches
+    // that attribute to return it (captured eu-west-2 and us-west-2, 30
+    // November 2026, for a ProjectionExpression naming it, Select
+    // ALL_ATTRIBUTES and Select COUNT). The PartiQL statement agrees.
     let db = sized();
     let filter = json!({
         "FilterExpression": "dropped = :d",
@@ -1287,24 +1319,18 @@ fn a_local_index_query_that_fetches_filters_on_the_item_it_fetched() {
     });
     let asking = |extra: Value| of_including_local(with(filter.clone(), extra));
 
-    // As before the fixes: Select ALL_ATTRIBUTES always fetched.
-    let whole = query(&db, asking(json!({"Select": "ALL_ATTRIBUTES"})));
-    assert_eq!(whole["Items"], json!([included_item()]));
-
-    // New with the fetch by name: these used to read the entry and match
-    // nothing. The second names an attribute the item does not have.
-    let by_name = query(&db, asking(json!({"ProjectionExpression": "dropped"})));
-    assert_eq!(
-        by_name["Items"],
-        json!([{"dropped": {"S": "dropped-value"}}])
-    );
-    let by_another_name = query(&db, asking(json!({"ProjectionExpression": "payload"})));
-    assert_eq!(
-        (&by_another_name["Count"], &by_another_name["Items"]),
-        (&json!(1), &json!([{}]))
-    );
-
     let refused = (VALIDATION, LOCAL_FILTER_NOT_PROJECTED.to_string());
+    for fetching in [
+        json!({"Select": "ALL_ATTRIBUTES"}),
+        json!({"ProjectionExpression": "dropped"}),
+        json!({"ProjectionExpression": "payload"}),
+    ] {
+        assert_eq!(
+            query_refusal(&db, asking(fetching.clone())),
+            refused,
+            "{fetching}"
+        );
+    }
     assert_eq!(query_refusal(&db, asking(json!({}))), refused);
     assert_eq!(
         query_refusal(&db, asking(json!({"ProjectionExpression": "kept"}))),
@@ -1737,13 +1763,14 @@ mod over_http {
         let (status, fetched) = send(&url, "Scan", &scan_of_local("lsi-keys", projection)).await;
         assert_eq!(status, 200, "{fetched}");
         assert_eq!(fetched["Items"], payloads());
-        assert_eq!(fetched["ConsumedCapacity"], charged(6.0, 1.0));
+        // Whole, so charged by partition: see the Scan section above.
+        assert_eq!(fetched["ConsumedCapacity"], charged(9.0, 4.0));
 
         let all = json!({"Select": "ALL_ATTRIBUTES"});
         let (status, selected) = send(&url, "Scan", &scan_of_local("lsi-keys", all)).await;
         assert_eq!(status, 200, "{selected}");
         assert_eq!(selected["Items"], Value::from(sized_items()));
-        assert_eq!(selected["ConsumedCapacity"], charged(6.0, 1.0));
+        assert_eq!(selected["ConsumedCapacity"], charged(9.0, 4.0));
     }
 }
 

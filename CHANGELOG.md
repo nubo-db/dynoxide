@@ -757,19 +757,14 @@ The crate moves to `dynoxide-rs` 5.0.0: see Breaking (Rust API).
   hold.** `FilterExpression: dropped = :d` used to match nothing. On a global
   or a local secondary index it is now `One or more parameter values were
   invalid: Secondary index gsi1 does not project one or more filter
-  attributes: [dropped]`. A Scan of the index still accepts the filter and
-  matches nothing, as DynamoDB's does. Captured in eu-west-2 on 2026-11-29.
-  These were not captured:
-  - A Query of a local secondary index that reads its items from the table
-    (next entry) and filters on an attribute the index doesn't hold. The
-    filter is let through and reads the item, as it did under
-    `Select: ALL_ATTRIBUTES`. So what the Query projects decides whether the
-    filter is refused: `dropped = :d` is refused beside
-    `ProjectionExpression: kept`, and beside `ProjectionExpression: dropped`
-    it returns the matching item, where it used to match nothing. The PartiQL
-    statement that selects `dropped` and filters on it is refused, so Query
-    and PartiQL disagree. Nothing captured covers a request that both selects
-    and filters on such an attribute.
+  attributes: [dropped]`. A Scan of the index still accepts the filter, as
+  DynamoDB's does. Captured in eu-west-2 on 2026-11-29. The filter is refused
+  on a local secondary index even when the Query reads its items from the
+  table (next entry), because a `ProjectionExpression` names the attribute
+  or `Select` is `ALL_ATTRIBUTES`: the filter runs on what the index holds
+  (captured eu-west-2 and us-west-2, 30 November 2026). Under
+  `Select: ALL_ATTRIBUTES` such a filter used to read the item and could
+  match. These were not captured:
   - A legacy `QueryFilter` naming such an attribute. It is never refused, and
     reads what the Query read. On a global secondary index, and on a local
     one that reads the index alone, it matches nothing, as before. Where
@@ -811,23 +806,43 @@ The crate moves to `dynoxide-rs` 5.0.0: see Breaking (Rust API).
   that a Query or Scan of a local secondary index fetches such attributes from
   the table, and the Query capture above for what the fetch costs:
   - Each item read is charged to the `Table` arm of `ConsumedCapacity`,
-    rounded up to 4 KB on its own, and the entries are added up and rounded
-    once on the index's arm. Every entry the Scan walks is fetched and
+    rounded up to 4 KB on its own. Every entry the Scan walks is fetched and
     charged, whatever a filter goes on to keep.
-  - A filter still reads the index entry, so one on an attribute the index
-    doesn't hold matches nothing whatever the Scan projects. A Query differs:
-    see the filter entry above.
   - A page is cut at 1 MB on the bytes of the items read from the table.
     Eight items of 300,000 bytes come back four to a page, where their
     entries fit on one.
-  - An unkeyed PartiQL `SELECT` from the index already returned these items
-    and reported this capacity, and the two now agree on a read that fits
-    one page. They differ on the page: the PartiQL read is not cut at 1 MB,
-    so it returns the eight large items at once.
+  - An unkeyed PartiQL `SELECT` from the index already returned these items.
+    It differs on the page: the PartiQL read is not cut at 1 MB, so it
+    returns the eight large items at once.
 
-  A Scan that reads the index alone is charged as it was: its entries are
-  reported as a `Table` figure with no `LocalSecondaryIndexes` arm, where a
-  Query reports them on the index's arm. That has not been captured either.
+  Captured since for a Scan, in eu-west-2 and us-west-2 on 30 November 2026,
+  on a KEYS_ONLY index of three entries whose items are 1, 2 and 3 units:
+  - **The filter reads the item fetched.** A filter on an attribute the index
+    doesn't hold sees the fetched value when the Scan fetches, and the
+    attribute is absent when it doesn't. It used to read the entry, and match
+    nothing, either way. A filter that keeps nothing doesn't move where a
+    page is cut at 1 MB.
+  - **The index's arm.** A Scan of a local secondary index is charged on the
+    index's arm whether or not it fetches, with the `Table` arm at 0 when it
+    fetches nothing. One that reads the index alone used to report its
+    entries as a `Table` figure with no `LocalSecondaryIndexes` arm.
+  - **A whole Scan is charged by partition.** A Scan from the start that
+    reaches the end, not a parallel one, charges the index each partition's
+    entries rounded up to 4 KB by itself and a unit for each partition that
+    holds none: 4 on that index, 2 when not strongly consistent. When it
+    fetches, the table is charged the items and a unit for each of those
+    empty partitions: 9, so 13 in all, or 6.5 when not strongly consistent.
+    That the table's 9 is the items' 6 and a unit for each of the three
+    empty partitions is inferred. A page a `Limit` cuts is charged its
+    entries rounded once and the items it fetched: Limit 1 costs 1 and 1,
+    Limit 2 costs 1 and 3, and Limit 3 costs 1 and 6, or 1 and 0 with
+    nothing to fetch.
+  - **Not changed.** An unkeyed PartiQL `SELECT` from the index still filters
+    on the entry, and is still charged on the entries it read rounded once
+    and on what it fetched, so on a whole read of a local index it no longer
+    matches the Scan's figure. A parallel Scan of a local index, and a Scan
+    resumed from an `ExclusiveStartKey`, are charged on the entries rounded
+    once.
 
 ### Changed
 

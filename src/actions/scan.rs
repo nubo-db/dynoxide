@@ -965,15 +965,25 @@ async fn execute_by_name<S: StorageBackend>(
     let vector_defs = super::vector_index::parse_vector_defs(&meta)?;
     let mut billed_cumulative_size = 0usize;
 
-    // A local index Scan that fetches from the table is charged on two arms.
-    // Each item fetched costs the table its own bytes rounded up to 4KB, at
-    // the request's consistency, which is the rule captured for a Query
-    // (eu-west-2, 2026-11-29). The entries are added up and rounded once on
-    // the index's arm. Neither figure was captured for a Scan. An unkeyed
-    // PartiQL read of the index is charged the same way.
+    // A local index Scan is charged on the index's arm, and what it fetches
+    // from the table on the table's: each item fetched costs its own bytes
+    // rounded up to 4KB, at the request's consistency. A page cut by a Limit
+    // adds up the entries it read and rounds them once on the index's arm. A
+    // Scan from the start that reaches the end is charged as a read of every
+    // partition of the index: each one's entries rounded up by itself, and a
+    // unit for each that holds none. Captured eu-west-2 and us-west-2, 30
+    // November 2026, on a KEYS_ONLY index of three entries: 4 on the index,
+    // 9 on the table when it fetched items of 1, 2 and 3 units, 0 when it
+    // fetched nothing, and 1 on the index for Limit 3. That the table's 9 is
+    // the fetches and a unit for each partition the index held nothing in is
+    // an inference.
     let consistent = request.consistent_read.unwrap_or(false);
     let mut base_table_units = 0f64;
     let mut index_cumulative_size = 0usize;
+    let mut lsi_tally = (is_lsi && exclusive_start_key.is_none() && request.segment.is_none())
+        .then(|| {
+            super::partitions::PartitionTally::new(super::partitions::partition_count(&meta, None))
+        });
 
     for (_pk, _sk, item_json) in &rows {
         // The page ends on the item that took the data read to 1MB, as
@@ -995,8 +1005,14 @@ async fn execute_by_name<S: StorageBackend>(
         // the entry holds. Every entry walked is fetched and charged, whatever
         // the filter goes on to keep. An entry whose item is gone answers for
         // itself.
+        if is_lsi {
+            let bytes = crate::types::item_size(&item);
+            index_cumulative_size += bytes;
+            if let Some(tally) = lsi_tally.as_mut() {
+                tally.add(item.get(&table_key_schema.partition_key), bytes);
+            }
+        }
         let fetched: Option<Item> = if fetch_from_base_table {
-            index_cumulative_size += crate::types::item_size(&item);
             let base_pk = item
                 .get(&table_key_schema.partition_key)
                 .and_then(|v| v.to_key_string())
@@ -1036,14 +1052,13 @@ async fn execute_by_name<S: StorageBackend>(
             billed_cumulative_size += crate::types::billed_item_size(&item, &vector_defs);
         }
 
-        // Apply filter. It reads the entry even when the item was fetched: the
-        // fetch serves the projection. A filter on an attribute the index
-        // does not hold therefore matches nothing on a Scan whatever it
-        // projects, as captured on a global index, and as an unkeyed PartiQL
-        // read of a local one answers. A Query differs: it refuses the filter,
-        // or reads the fetched item when it fetches.
+        // Apply filter. It reads what the Scan read: the item when one was
+        // fetched, so a filter on an attribute the index doesn't hold sees the
+        // fetched value, and the entry otherwise, where that attribute is
+        // absent (captured eu-west-2 and us-west-2, 30 November 2026).
         if let Some(ref filter) = filter_expr {
-            let passes = expressions::condition::evaluate(filter, &item, &loop_tracker)
+            let read = fetched.as_ref().unwrap_or(&item);
+            let passes = expressions::condition::evaluate(filter, read, &loop_tracker)
                 .map_err(DynoxideError::ValidationException)?;
             if !passes {
                 last_evaluated_item = Some(item);
@@ -1137,24 +1152,36 @@ async fn execute_by_name<S: StorageBackend>(
             &gsi_units,
             &request.return_consumed_capacity,
         )
-    } else if fetch_from_base_table {
+    } else if is_lsi {
+        let (index_units, table_units) = match lsi_tally.filter(|_| !has_more) {
+            Some(tally) => {
+                let scale = if consistent { 1.0 } else { 0.5 };
+                let empty = if fetch_from_base_table {
+                    f64::from(tally.untouched()) * scale
+                } else {
+                    0.0
+                };
+                (tally.units() * scale, base_table_units + empty)
+            }
+            None => (
+                crate::types::read_capacity_units_with_consistency(
+                    index_cumulative_size,
+                    consistent,
+                ),
+                base_table_units,
+            ),
+        };
         let mut lsi_units = std::collections::HashMap::new();
-        lsi_units.insert(
-            request.index_name.clone().unwrap_or_default(),
-            crate::types::read_capacity_units_with_consistency(index_cumulative_size, consistent),
-        );
+        lsi_units.insert(request.index_name.clone().unwrap_or_default(), index_units);
         crate::types::consumed_capacity_with_secondary_indexes(
             &request.table_name,
-            base_table_units,
+            table_units,
             &std::collections::HashMap::new(),
             &lsi_units,
             &request.return_consumed_capacity,
         )
     } else {
-        // A table Scan, and a local index Scan that fetched nothing. The
-        // second reports its entries as a `Table` figure with no index arm,
-        // where a Query reports them on the index's arm. Nothing was captured
-        // for a Scan of a local index, so that is left as it was.
+        // A table Scan.
         crate::types::consumed_capacity(
             &request.table_name,
             crate::types::read_capacity_units_with_consistency(

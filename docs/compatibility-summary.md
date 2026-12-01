@@ -245,7 +245,7 @@ the ones worth knowing.
 | **LSI projection ALL / KEYS_ONLY / INCLUDE** | Supported |
 | **LSI Query routing** | Supported |
 | **LSI Scan routing** | Supported |
-| **Per-LSI ConsumedCapacity (INDEXES mode)** | Supported on writes, `Query` and PartiQL reads. A `Scan` reports the index's arm only when it fetches from the table; one that reads the index alone reports a `Table` figure |
+| **Per-LSI ConsumedCapacity (INDEXES mode)** | Supported on writes, `Query`, `Scan` and PartiQL reads. A `Scan` that reads the index alone reports the `Table` arm at 0 |
 | **Vector index on CreateTable** | Supported |
 | **Vector index add/remove via UpdateTable** | Supported (with backfill) |
 | **Vector index projection ALL / KEYS_ONLY / INCLUDE** | Supported |
@@ -462,12 +462,18 @@ charged on the image it read. A same-token replay is charged against those same
 images at 4KB read granularity.
 
 A PartiQL `SELECT` served from an index is charged against that index's arm with
-the table arm at zero, matching `Query` of either kind of index and `Scan` of a
-GSI. A `Scan` of an LSI that reads the index alone does not match: it reports the
-entries it read as a `Table` figure, with no `LocalSecondaryIndexes` arm. What
-DynamoDB reports for that `Scan` has not been captured. A `Scan` of an LSI that
-fetches from the table, because it names an attribute the index does not carry or
-asks for `Select: ALL_ATTRIBUTES`, reports both arms as the PartiQL read does.
+the table arm at zero, matching `Query` and `Scan` of either kind of index. A
+`Scan` of an LSI that fetches from the table, because it names an attribute the
+index does not carry or asks for `Select: ALL_ATTRIBUTES`, charges each item to
+the table arm rounded up to 4 KB by itself, and its filter reads the fetched
+item. A `Scan` of an LSI from the start that reaches the end is charged as a
+read of every partition of the index: each partition's entries rounded up by
+itself and a unit for each that holds none, and, when it fetches, a unit on the
+table arm for each of those empty partitions too (captured eu-west-2 and
+us-west-2, 30 November 2026; the table's unit for an empty partition is
+inferred). A page a `Limit` cuts is charged its entries rounded once. An unkeyed
+PartiQL read of an LSI is still charged on its entries rounded once, and still
+filters on the entry.
 
 Two PartiQL `SELECT` shapes pin the partition key and are still answered by
 DynamoDB with a scan of the whole table: a sort-key range written as two

@@ -976,20 +976,14 @@ async fn execute_by_name<S: StorageBackend>(
     //   - A ProjectionExpression or AttributesToGet naming such an attribute
     //     is refused on a global secondary index. A local one reads each item
     //     from the table instead.
-    //   - A FilterExpression naming one is refused on either kind. A Scan
-    //     accepts the same filter and matches nothing.
+    //   - A FilterExpression naming one is refused on either kind, even when
+    //     a local index Query fetches that attribute from the table, because
+    //     a ProjectionExpression names it or Select is ALL_ATTRIBUTES: the
+    //     filter runs on what the index holds (captured eu-west-2 and
+    //     us-west-2, 30 November 2026). A Scan accepts the same filter.
     //
     // Not captured, and answered as follows until it is:
     //
-    //   - A Query of a local index that both fetches and filters on an
-    //     attribute the index does not hold. The filter is let through and
-    //     reads the fetched item, as it already did under Select
-    //     ALL_ATTRIBUTES. So whether that filter is refused depends on what
-    //     the Query projects: `dropped = :d` is refused beside a projection
-    //     of what the index holds, and matches beside a projection of
-    //     `dropped`, where it used to read the entry and match nothing. The
-    //     PartiQL statement that selects and filters on the attribute is
-    //     refused, so the two disagree.
     //   - A legacy QueryFilter naming such an attribute. It is never refused
     //     and reads what the Query read: the entry, matching nothing, when
     //     the index answers alone, and the fetched item when an
@@ -1022,7 +1016,7 @@ async fn execute_by_name<S: StorageBackend>(
             fetch_from_base_table = true;
         }
         let missing = index.unprojected(&filter_attrs, table_pk, table_sk);
-        if !missing.is_empty() && !fetch_from_base_table {
+        if !missing.is_empty() {
             // "Secondary index", with no Global or Local in front of it, on
             // both kinds.
             return Err(DynoxideError::ValidationException(format!(

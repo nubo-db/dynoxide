@@ -292,8 +292,8 @@ is reported as `contact`.
 - **An item** is at most 400 KB (409,600 bytes), counting its entries in the
   table's local secondary indexes, and a secondary index key value is held to
   the size of a table key, as a PutItem is. An item over either limit fails
-  the import with PutItem's message, or, under `--continue-on-error`, drops
-  the batch of up to 10,000 items that holds it.
+  the import with PutItem's message, or, under `--continue-on-error`, is left
+  out as any other refused item is (see Options).
 
 ### Scoping a rule to tables
 
@@ -552,9 +552,7 @@ from.
 # Overwrite an existing output file
 dynoxide import --source ./export/ --schema schema.json --output snapshot.db --force
 
-# Continue importing when a batch fails instead of aborting. A batch is up to
-# 10,000 items of one table: one refused item drops its whole batch, and the
-# summary reports it
+# Leave out an item the import refuses instead of aborting, and import the rest
 dynoxide import --source ./export/ --schema schema.json --output snapshot.db --continue-on-error
 
 # Compress output with zstd

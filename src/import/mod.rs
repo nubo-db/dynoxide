@@ -22,7 +22,7 @@ pub(crate) mod notice;
 pub(crate) mod parser;
 pub(crate) mod schema;
 
-use crate::{Database, ImportOptions};
+use crate::Database;
 use consistency::ConsistencyMap;
 use indicatif::{ProgressBar, ProgressStyle};
 use std::collections::HashSet;
@@ -79,9 +79,11 @@ pub struct ImportCommand {
     pub compress: bool,
     /// Overwrite existing output file without prompting.
     pub force: bool,
-    /// Continue importing when a batch fails (default: fail-fast).
-    /// When true, batch errors are recorded as warnings and import continues.
-    /// When false (default), the first batch error aborts the import.
+    /// Continue importing past an item the import refuses (default:
+    /// fail-fast). When true, a refused item is left out and named in a
+    /// notice, and the rest of its batch is imported; a batch that fails for
+    /// any other reason is recorded as a warning and the import continues.
+    /// When false (default), the first error aborts the import.
     pub continue_on_error: bool,
 }
 
@@ -96,6 +98,10 @@ pub struct ImportSummary {
     pub total_bytes: usize,
     /// Total lines skipped due to parse errors.
     pub total_skipped: usize,
+    /// Items the import refused and, under `--continue-on-error`, left out,
+    /// across all tables. Each is named in a notice. Without the flag a
+    /// refused item fails the run instead.
+    pub total_refused: usize,
     /// Every message the import raised, each with its concern.
     pub notices: Vec<Notice>,
     /// The messages of `notices`, in order. Kept for readers that want text.
@@ -134,6 +140,8 @@ pub struct TableImportResult {
     pub items_imported: usize,
     pub bytes_imported: usize,
     pub lines_skipped: usize,
+    /// Items the import refused and, under `--continue-on-error`, left out.
+    pub items_refused: usize,
 }
 
 /// Scaffold empty tables from a DynamoDB DescribeTable JSON schema file.
@@ -295,6 +303,7 @@ pub fn run_into(db: &Database, cmd: ImportCommand) -> Result<ImportSummary, Impo
         total_items: 0,
         total_bytes: 0,
         total_skipped: 0,
+        total_refused: 0,
         notices: Vec::new(),
         warnings: Vec::new(),
         exposures: Vec::new(),
@@ -503,7 +512,13 @@ impl TableImport<'_> {
             mask_passthroughs: std::collections::HashMap::new(),
             items: 0,
             bytes: 0,
+            refused: 0,
         };
+        // Under --continue-on-error a batch can land without some of its
+        // items, so what the rules saw is kept item by item to leave theirs
+        // out. Without rules nothing is seen; without the flag a batch lands
+        // whole or the run fails.
+        let per_item = self.continue_on_error && !rules.is_empty();
 
         let file_count = files.len();
         crate::stderr_line(format_args!(
@@ -525,7 +540,7 @@ impl TableImport<'_> {
         const BATCH_SIZE: usize = 10_000;
 
         for file_path in files {
-            let mut pending = Pending::with_capacity(BATCH_SIZE, rules.len());
+            let mut pending = Pending::with_capacity(BATCH_SIZE, rules.len(), per_item);
 
             let stats = parser::parse_export_file_streaming(file_path, |mut item| {
                 // Skip processing if we've already hit a fatal batch error
@@ -536,11 +551,12 @@ impl TableImport<'_> {
                 // Apply anonymisation rules, then rebuild any key the data
                 // model says is built from the attributes just rewritten
                 if !rules.is_empty() {
+                    let seen = pending.seen_for_next_item(rules.len());
                     let mut warnings = Vec::new();
                     let plan = landed
                         .key_deriver
                         .as_ref()
-                        .and_then(|d| d.plan(&item, &mut pending.observed, &mut warnings));
+                        .and_then(|d| d.plan(&item, &mut seen.observed, &mut warnings));
                     let (rule_warnings, rewritten) = anonymise::apply_rules(
                         &mut item,
                         table_name,
@@ -549,8 +565,8 @@ impl TableImport<'_> {
                         self.consistency_fields,
                         &key_attrs,
                         &mut anonymise::RuleTally {
-                            mask_passthroughs: &mut pending.mask_passthroughs,
-                            rule_work: &mut pending.rule_work,
+                            mask_passthroughs: &mut seen.mask_passthroughs,
+                            rule_work: &mut seen.rule_work,
                         },
                     );
                     warnings.extend(rule_warnings);
@@ -560,7 +576,7 @@ impl TableImport<'_> {
                                 &plan,
                                 &rewritten,
                                 &mut item,
-                                &mut pending.observed,
+                                &mut seen.observed,
                                 &mut warnings,
                             );
                         }
@@ -569,7 +585,7 @@ impl TableImport<'_> {
                         // lost like any other. Record it so the overwrite is
                         // counted rather than invisible.
                         (Some(deriver), None) => {
-                            deriver.note_primary_key(&item, &mut pending.observed)
+                            deriver.note_primary_key(&item, &mut seen.observed)
                         }
                         (None, _) => {}
                     }
@@ -578,7 +594,7 @@ impl TableImport<'_> {
                         // where it came from and so the cross-table dedupe
                         // cannot swallow table B's copy of a notice table A
                         // already raised.
-                        pending.raise(notice.for_table(table_name), &self.seen_warnings);
+                        seen.raise(notice.for_table(table_name), &self.seen_warnings);
                     }
                 }
                 pending.items.push(item);
@@ -587,9 +603,10 @@ impl TableImport<'_> {
                 if pending.items.len() >= BATCH_SIZE {
                     let full = std::mem::replace(
                         &mut pending,
-                        Pending::with_capacity(BATCH_SIZE, rules.len()),
+                        Pending::with_capacity(BATCH_SIZE, rules.len(), per_item),
                     );
-                    if let Err(msg) = self.land(table_name, full, &mut landed, summary) {
+                    if let Err(msg) = self.land(table_name, &key_attrs, full, &mut landed, summary)
+                    {
                         if self.continue_on_error {
                             summary.notice(Notice::caution(msg));
                         } else {
@@ -619,7 +636,7 @@ impl TableImport<'_> {
             // treated as the others were: the flag covered every full batch
             // and then the last partial one failed the run anyway.
             if !pending.items.is_empty() {
-                if let Err(msg) = self.land(table_name, pending, &mut landed, summary) {
+                if let Err(msg) = self.land(table_name, &key_attrs, pending, &mut landed, summary) {
                     if self.continue_on_error {
                         summary.notice(Notice::caution(msg));
                     } else {
@@ -678,12 +695,17 @@ impl TableImport<'_> {
         }
 
         pb.finish_with_message(format!(
-            "{}: {} items, {} bytes{}",
+            "{}: {} items, {} bytes{}{}",
             table_name,
             landed.items,
             format_bytes(landed.bytes),
             if table_skipped > 0 {
                 format!(", {} skipped", table_skipped)
+            } else {
+                String::new()
+            },
+            if landed.refused > 0 {
+                format!(", {} refused", landed.refused)
             } else {
                 String::new()
             }
@@ -694,42 +716,92 @@ impl TableImport<'_> {
             items_imported: landed.items,
             bytes_imported: landed.bytes,
             lines_skipped: table_skipped,
+            items_refused: landed.refused,
         });
         summary.total_items += landed.items;
         summary.total_bytes += landed.bytes;
         summary.total_skipped += table_skipped;
+        summary.total_refused += landed.refused;
         Ok(())
     }
 
-    /// Insert one batch and, if it landed, keep what was seen of it.
+    /// Insert one batch and keep what was seen of the items that landed.
     ///
     /// The insert is one transaction, so a failure means none of the
-    /// batch's rows reached the output. What they said about exposures,
-    /// collisions and joins is dropped with them, and a caution first raised
-    /// for one of them is raised again by the next row that earns it. The
-    /// error is the message the run reports; whether the run goes on is the
-    /// caller's decision.
+    /// batch's rows reached the output. Under --continue-on-error a batch
+    /// that failed for an item the import refuses is sent again, as one
+    /// transaction that leaves out every item the import refuses, and each
+    /// item left out is named in a notice with the table and its key. A
+    /// clean batch is sent once. What the items left out said about
+    /// exposures, collisions and joins is dropped with them, and a caution
+    /// first raised for one of them is raised again by the next row that
+    /// earns it. The error is the message the run reports; whether the run
+    /// goes on is the caller's decision.
     fn land(
         &mut self,
         table_name: &str,
+        key_attrs: &[String],
         pending: Pending,
         landed: &mut Landed,
         summary: &mut ImportSummary,
     ) -> Result<(), String> {
-        let result = insert_items(self.db, self.rebuilds_keys, table_name, pending.items)
-            .map_err(|e| format!("Batch import error for '{}': {e}", table_name))?;
+        let Pending {
+            mut items,
+            mut seen,
+            each,
+        } = pending;
+        let fresh = !self.rebuilds_keys;
+        let (result, refused) = match self.db.import_batch(table_name, &mut items, fresh, false) {
+            Ok(landed_whole) => landed_whole,
+            // Only an item's refusal is worth sending the batch again for.
+            // Any other failure is the batch's, and is answered as it was.
+            Err(failure) if self.continue_on_error && failure.item.is_some() => self
+                .db
+                .import_batch(table_name, &mut items, fresh, true)
+                .map_err(|again| {
+                    format!("Batch import error for '{table_name}': {}", again.error)
+                })?,
+            Err(failure) => {
+                let which = failure
+                    .item
+                    .and_then(|idx| items.get(idx))
+                    .map(|item| format!(" ({})", describe_item_key(item, key_attrs)))
+                    .unwrap_or_default();
+                return Err(format!(
+                    "Batch import error for '{table_name}': {}{which}",
+                    failure.error
+                ));
+            }
+        };
         landed.items += result.items_imported;
         landed.bytes += result.bytes_imported;
-        if let Some(deriver) = landed.key_deriver.as_mut() {
-            deriver.commit(pending.observed);
+        landed.refused += refused.len();
+
+        if let Some(each) = each {
+            let mut left_out = refused.iter().map(|(idx, _)| *idx).peekable();
+            for (idx, item_seen) in each.into_iter().enumerate() {
+                if left_out.next_if_eq(&idx).is_none() {
+                    seen.absorb(item_seen);
+                }
+            }
         }
-        for (path, count) in pending.mask_passthroughs {
+        for (idx, error) in refused {
+            summary.notice(Notice::caution(format!(
+                "table '{table_name}': skipped {}, which the import refused: {error}",
+                describe_item_key(&items[idx], key_attrs)
+            )));
+        }
+
+        if let Some(deriver) = landed.key_deriver.as_mut() {
+            deriver.commit(seen.observed);
+        }
+        for (path, count) in seen.mask_passthroughs {
             *landed.mask_passthroughs.entry(path).or_insert(0) += count;
         }
-        for (total, seen) in self.rule_work.iter_mut().zip(pending.rule_work) {
-            total.add(seen);
+        for (total, work) in self.rule_work.iter_mut().zip(seen.rule_work) {
+            total.add(work);
         }
-        for notice in pending.notices {
+        for notice in seen.notices {
             if self.seen_warnings.insert(notice.message.clone()) {
                 summary.notice(notice);
             }
@@ -738,15 +810,36 @@ impl TableImport<'_> {
     }
 }
 
-/// One batch of items on its way to the output, with everything the run
-/// observed about them held back until the batch is known to have landed.
+/// An item by its key, for a message: `the item with key {"pk":{"S":"a"}}`,
+/// the key attributes the item holds in the table's order, as it would have
+/// been written. An item holding none of them is `an item with no key`.
+fn describe_item_key(item: &crate::types::Item, key_attrs: &[String]) -> String {
+    let parts: Vec<String> = key_attrs
+        .iter()
+        .filter_map(|name| {
+            let value = item.get(name)?;
+            Some(format!(
+                "{}:{}",
+                serde_json::Value::String(name.clone()),
+                serde_json::to_string(value).unwrap_or_default()
+            ))
+        })
+        .collect();
+    if parts.is_empty() {
+        "an item with no key".to_string()
+    } else {
+        format!("the item with key {{{}}}", parts.join(","))
+    }
+}
+
+/// What the run saw of some items on their way to the output, held back
+/// until they are known to have landed.
 ///
 /// The insert is one transaction, and a failure rolls all of it back. A
 /// notice about a row that never reached the output would be false, and a
 /// key remembered from such a row would be compared against rows that did
 /// land. So nothing a batch says is believed until its insert returns.
-struct Pending {
-    items: Vec<crate::types::Item>,
+struct Seen {
     /// What the key deriver saw, for it to fold in once the batch lands.
     observed: keys::Batch,
     /// Notices the items raised, in the order they were raised, each once.
@@ -756,16 +849,15 @@ struct Pending {
     raised: HashSet<String>,
     /// Values a mask rule left whole, by the rule's path.
     mask_passthroughs: std::collections::HashMap<String, usize>,
-    /// What each rule did to the batch's items, one entry per rule. A rule
-    /// that only ever rewrote rows that rolled back has anonymised nothing
-    /// in the output, and the run has to be able to say so.
+    /// What each rule did to the items, one entry per rule. A rule that only
+    /// ever rewrote rows that rolled back has anonymised nothing in the
+    /// output, and the run has to be able to say so.
     rule_work: Vec<anonymise::RuleWork>,
 }
 
-impl Pending {
-    fn with_capacity(items: usize, rules: usize) -> Self {
-        Pending {
-            items: Vec::with_capacity(items),
+impl Seen {
+    fn new(rules: usize) -> Self {
+        Seen {
             observed: keys::Batch::default(),
             notices: Vec::new(),
             raised: HashSet::new(),
@@ -774,14 +866,65 @@ impl Pending {
         }
     }
 
-    /// Hold a notice for the batch, unless a batch that landed already
-    /// raised it or this one has.
+    /// Hold a notice, unless a batch that landed already raised it or this
+    /// one has.
     fn raise(&mut self, notice: Notice, already_raised: &HashSet<String>) {
         if already_raised.contains(&notice.message) {
             return;
         }
         if self.raised.insert(notice.message.clone()) {
             self.notices.push(notice);
+        }
+    }
+
+    /// Fold in what `other` saw of later items, as if one pass had seen
+    /// them all.
+    fn absorb(&mut self, other: Seen) {
+        self.observed.absorb(other.observed);
+        for notice in other.notices {
+            if self.raised.insert(notice.message.clone()) {
+                self.notices.push(notice);
+            }
+        }
+        for (path, count) in other.mask_passthroughs {
+            *self.mask_passthroughs.entry(path).or_insert(0) += count;
+        }
+        for (total, work) in self.rule_work.iter_mut().zip(other.rule_work) {
+            total.add(work);
+        }
+    }
+}
+
+/// One batch of items on its way to the output, with everything the run
+/// observed about them held back until the batch is known to have landed.
+struct Pending {
+    items: Vec<crate::types::Item>,
+    /// What the batch's items said, together.
+    seen: Seen,
+    /// What each item said, in item order, when a batch can land without
+    /// some of its items (under --continue-on-error, with rules). `seen`
+    /// gathers only the items that landed then.
+    each: Option<Vec<Seen>>,
+}
+
+impl Pending {
+    fn with_capacity(items: usize, rules: usize, per_item: bool) -> Self {
+        Pending {
+            items: Vec::with_capacity(items),
+            seen: Seen::new(rules),
+            each: per_item.then(|| Vec::with_capacity(items)),
+        }
+    }
+
+    /// Where what the rules see of the next item goes: its own record when
+    /// items are kept apart, the batch's otherwise.
+    fn seen_for_next_item(&mut self, rules: usize) -> &mut Seen {
+        match self.each.as_mut() {
+            Some(each) => {
+                each.push(Seen::new(rules));
+                each.last_mut().expect("just pushed")
+            }
+            None => &mut self.seen,
         }
     }
 }
@@ -794,25 +937,8 @@ struct Landed {
     mask_passthroughs: std::collections::HashMap<String, usize>,
     items: usize,
     bytes: usize,
-}
-
-/// Insert a batch on the write path the run chose.
-///
-/// A run whose keys can move takes the path that deletes an overwritten
-/// row's index entries first. One whose keys come from the export unchanged
-/// cannot collide, and keeps the faster path that assumes every key is
-/// unique.
-fn insert_items(
-    db: &Database,
-    rebuilds_keys: bool,
-    table: &str,
-    batch: Vec<crate::types::Item>,
-) -> crate::Result<crate::ImportResult> {
-    if rebuilds_keys {
-        db.import_items(table, batch, ImportOptions::default())
-    } else {
-        db.import_items_fresh(table, batch, ImportOptions::default())
-    }
+    /// Items refused and left out under --continue-on-error.
+    refused: usize,
 }
 
 /// Report each rule that did nothing in the whole run.
@@ -1277,6 +1403,7 @@ mod tests {
             total_items: 0,
             total_bytes: 0,
             total_skipped: 0,
+            total_refused: 0,
             notices: Vec::new(),
             warnings: vec!["stale".to_string()],
             exposures: vec!["stale".to_string()],

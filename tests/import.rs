@@ -2732,20 +2732,23 @@ action = { type = "redact" }
             lenient
                 .warnings
                 .iter()
-                .any(|w| w.contains("Batch import error")),
-            "and the failure is reported rather than lost: {:?}",
+                .any(|w| w.starts_with("table 'Users': skipped an item with no key")),
+            "and the item left out is reported rather than lost: {:?}",
             lenient.warnings
         );
+        assert_eq!(lenient.total_items, 1, "the sound item lands");
+        assert_eq!(lenient.total_refused, 1);
     }
 
     #[test]
-    fn a_batch_that_rolled_back_has_no_join_for_a_later_batch_to_break() {
-        // The customer has no sort key, so its batch fails validation and
-        // rolls back: it never reaches the output. The order in the next
-        // file shares the customer's original partition. What the deriver
-        // saw of the customer's rebuilt key used to outlive the rollback, so
-        // the order was compared against a row that was never written and
-        // the run failed as a broken join.
+    fn an_item_left_out_has_no_join_for_a_later_batch_to_break() {
+        // The customer has no sort key, so the import refuses it and, under
+        // --continue-on-error, leaves it out: it never reaches the output.
+        // The order in the next file shares the customer's original
+        // partition. What the deriver saw of the customer's rebuilt key used
+        // to outlive the rollback of its batch, so the order was compared
+        // against a row that was never written and the run failed as a
+        // broken join.
         let tmp = tempfile::tempdir().unwrap();
         let source = tmp.path().join("export");
         let output = tmp.path().join("output.db");
@@ -2781,8 +2784,8 @@ action = { type = "redact" }
             summary
                 .warnings
                 .iter()
-                .any(|w| w.contains("Batch import error")),
-            "the rollback is still reported: {:?}",
+                .any(|w| w.starts_with("table 'App': skipped the item with key {\"pk\":")),
+            "the item left out is still reported: {:?}",
             summary.warnings
         );
 
@@ -2793,12 +2796,15 @@ action = { type = "redact" }
     }
 
     #[test]
-    fn a_batch_that_rolled_back_has_no_masked_value_to_expose() {
+    fn an_item_left_out_has_no_masked_value_to_expose() {
         // The short nickname is no longer than the characters the mask
-        // keeps, so the mask hands it back whole. The batch it sits in also
-        // holds a row with no keys, so the whole batch rolls back and neither
-        // row reaches the output. The run used to end as an exposure all the
-        // same, over a value in a row it never wrote.
+        // keeps, so the mask hands it back whole. It sits in a row with no
+        // keys, which the import refuses and, under --continue-on-error,
+        // leaves out, so it never reaches the output. The row beside it
+        // lands, its longer nickname masked. Before the import left out
+        // only the refused row, the whole batch rolled back, and the run
+        // used to end as an exposure all the same, over a value in a row it
+        // never wrote.
         let tmp = tempfile::tempdir().unwrap();
         let source = tmp.path().join("export");
         let output = tmp.path().join("output.db");
@@ -2809,8 +2815,8 @@ action = { type = "redact" }
             &source,
             "Users",
             &[
-                r#"{"Item": {"pk": {"S": "USER#1"}, "sk": {"S": "PROFILE"}, "nick": {"S": "Bob"}}}"#,
-                r#"{"Item": {"nick": {"S": "no keys at all"}}}"#,
+                r#"{"Item": {"pk": {"S": "USER#1"}, "sk": {"S": "PROFILE"}, "nick": {"S": "Roberta"}}}"#,
+                r#"{"Item": {"nick": {"S": "Bob"}}}"#,
             ],
         );
         create_schema_file(&schema_file, &[simple_table_schema("Users")]);
@@ -2836,46 +2842,37 @@ action = { type = "mask", keep_last = 4 }
             continue_on_error: true,
             data_model: None,
         })
-        .expect("the flag carries the run past the bad batch");
+        .expect("the flag carries the run past the refused item");
         assert!(
             summary
                 .warnings
                 .iter()
-                .any(|w| w.contains("Batch import error")),
+                .any(|w| w.starts_with("table 'Users': skipped an item with no key")),
             "{:?}",
             summary.warnings
         );
-        assert_eq!(summary.total_items, 0, "the whole batch rolled back");
+        assert_eq!(summary.total_items, 1, "only the refused row is left out");
         assert!(
-            !summary
-                .exposures
-                .iter()
-                .any(|e| e.contains("kept 'nick' as it arrived")),
-            "no row was written, so no original reached the output: {:?}",
-            summary.exposures
-        );
-        // The rule matched nothing that landed, and that is reported as it
-        // would be for any rule that anonymised nothing in the output.
-        assert!(
-            summary
-                .exposures
-                .iter()
-                .any(|e| e.contains("matched no item")),
-            "{:?}",
+            summary.exposures.is_empty(),
+            "the short nickname was not written, so no original reached the output: {:?}",
             summary.exposures
         );
         let db = dynoxide::Database::new(output.to_str().unwrap()).unwrap();
-        assert!(scan_all(&db, "Users").is_empty());
+        let items = scan_all(&db, "Users");
+        assert_eq!(items.len(), 1);
+        assert_ne!(string_attr(&items[0], "nick"), "Roberta");
     }
 
     #[test]
-    fn a_batch_that_rolled_back_has_no_work_for_a_rule_to_count() {
+    fn an_item_left_out_has_no_work_for_a_rule_to_count() {
         // Each file is flushed as its own batch. The first holds a row the
         // rule does not match. The second holds the only row it does match,
-        // beside a row with no keys, so that batch rolls back and neither
-        // row reaches the output. The rule's tally used to count the row it
-        // rewrote there all the same, so a rule that anonymised nothing in
-        // the output passed for one that had done its job.
+        // which has no keys, beside a sound row the rule does not match. The
+        // import refuses the row with no keys and, under
+        // --continue-on-error, leaves it out, so the rule rewrote nothing
+        // that reached the output. Counting the row it rewrote there would
+        // let a rule that anonymised nothing in the output pass for one that
+        // had done its job.
         let tmp = tempfile::tempdir().unwrap();
         let source = tmp.path().join("export");
         let output = tmp.path().join("output.db");
@@ -2890,7 +2887,7 @@ action = { type = "mask", keep_last = 4 }
         std::fs::write(
             source.join("Users").join("data").join("00000001.json"),
             concat!(
-                r#"{"Item": {"pk": {"S": "USER#2"}, "sk": {"S": "PROFILE"}, "nick": {"S": "Roberta"}}}"#,
+                r#"{"Item": {"pk": {"S": "USER#2"}, "sk": {"S": "PROFILE"}}}"#,
                 "\n",
                 r#"{"Item": {"nick": {"S": "no keys at all"}}}"#,
                 "\n",
@@ -2920,16 +2917,19 @@ action = { type = "redact" }
             continue_on_error: true,
             data_model: None,
         })
-        .expect("the flag carries the run past the bad batch");
+        .expect("the flag carries the run past the refused item");
         assert!(
             summary
                 .warnings
                 .iter()
-                .any(|w| w.contains("Batch import error")),
+                .any(|w| w.starts_with("table 'Users': skipped an item with no key")),
             "{:?}",
             summary.warnings
         );
-        assert_eq!(summary.total_items, 1, "only the first batch landed");
+        assert_eq!(
+            summary.total_items, 2,
+            "every row but the refused one landed"
+        );
         assert!(
             summary
                 .exposures
@@ -2939,7 +2939,7 @@ action = { type = "redact" }
             summary.exposures
         );
         let db = dynoxide::Database::new(output.to_str().unwrap()).unwrap();
-        assert_eq!(scan_all(&db, "Users").len(), 1);
+        assert_eq!(scan_all(&db, "Users").len(), 2);
     }
 
     #[test]
@@ -3483,34 +3483,243 @@ action = { type = "fake", generator = "safe_email" }
     fn an_item_over_400kb_fails_the_import() {
         let err =
             import_with_an_oversized_item(false).expect_err("an item over 400KB fails the run");
-        assert!(
-            err.to_string().contains(
-                "Batch import error for 'Big': Item size has exceeded the maximum allowed size"
-            ),
-            "{err}"
+        assert_eq!(
+            err.to_string(),
+            "Batch import error for 'Big': Item size has exceeded the maximum allowed size \
+             (the item with key {\"pk\":{\"S\":\"big\"},\"sk\":{\"S\":\"1\"}})"
         );
     }
 
     #[test]
-    fn continue_on_error_drops_the_batch_that_holds_an_item_over_400kb() {
-        // The flag works by the batch of up to 10,000 items, for this refusal
-        // as for any other: the batch holding the oversized item is dropped
-        // whole, sound items with it, and reported, and the import goes on.
+    fn continue_on_error_leaves_out_only_an_item_over_400kb() {
+        // The item over the limit is left out and named, the sound item
+        // beside it is imported, and the import goes on.
         let summary = import_with_an_oversized_item(true).unwrap();
-        let imported = |table: &str| {
+        let table = |name: &str| {
             summary
                 .tables
                 .iter()
-                .find(|t| t.table_name == table)
-                .map(|t| t.items_imported)
+                .find(|t| t.table_name == name)
+                .map(|t| (t.items_imported, t.items_refused))
         };
-        assert_eq!(imported("Small"), Some(1));
-        assert_eq!(imported("Big"), Some(0));
+        assert_eq!(table("Small"), Some((1, 0)));
+        assert_eq!(table("Big"), Some((1, 1)));
+        assert_eq!(summary.total_refused, 1);
         assert!(
             summary.warnings.iter().any(|w| w
-                == "Batch import error for 'Big': Item size has exceeded the maximum allowed size"),
+                == "table 'Big': skipped the item with key {\"pk\":{\"S\":\"big\"},\"sk\":{\"S\":\"1\"}}, \
+                    which the import refused: Item size has exceeded the maximum allowed size"),
             "{:?}",
             summary.warnings
         );
+    }
+
+    /// The ways the import refuses one item that the tests below put in the
+    /// middle of 31: `(what, the refused item's extra attribute, the words
+    /// of the refusal)`. The table has a global index on the string `gk`.
+    const ONE_REFUSED_ITEM: &[(&str, &str, &str)] = &[
+        (
+            "an item over 400KB",
+            "\"data\": {\"S\": \"<pad>\"}",
+            "Item size has exceeded the maximum allowed size",
+        ),
+        (
+            "an index key of the wrong type",
+            "\"gk\": {\"N\": \"1\"}",
+            "Type mismatch for Index Key gk",
+        ),
+    ];
+
+    /// Import 31 items into a table with a global index, the 16th refused
+    /// for `extra`, into `output`.
+    fn import_31_with_one_refused(
+        tmp: &std::path::Path,
+        extra: &str,
+        continue_on_error: bool,
+    ) -> Result<import::ImportSummary, import::ImportError> {
+        let source = tmp.join("export");
+        let schema_file = tmp.join("schema.json");
+        let lines: Vec<String> = (0..31)
+            .map(|n| {
+                if n == 15 {
+                    let extra = extra.replace("<pad>", &"x".repeat(409_600));
+                    format!(r#"{{"Item": {{"pk": {{"S": "item-{n:02}"}}, "sk": {{"S": "1"}}, {extra}}}}}"#)
+                } else {
+                    format!(
+                        r#"{{"Item": {{"pk": {{"S": "item-{n:02}"}}, "sk": {{"S": "1"}}, "gk": {{"S": "g"}}}}}}"#
+                    )
+                }
+            })
+            .collect();
+        let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+        setup_export_dir(&source, "Indexed", &lines);
+        create_schema_file(
+            &schema_file,
+            &[serde_json::json!({
+                "Table": {
+                    "TableName": "Indexed",
+                    "KeySchema": [
+                        {"AttributeName": "pk", "KeyType": "HASH"},
+                        {"AttributeName": "sk", "KeyType": "RANGE"}
+                    ],
+                    "AttributeDefinitions": [
+                        {"AttributeName": "pk", "AttributeType": "S"},
+                        {"AttributeName": "sk", "AttributeType": "S"},
+                        {"AttributeName": "gk", "AttributeType": "S"}
+                    ],
+                    "GlobalSecondaryIndexes": [{
+                        "IndexName": "byG",
+                        "KeySchema": [{"AttributeName": "gk", "KeyType": "HASH"}],
+                        "Projection": {"ProjectionType": "ALL"}
+                    }]
+                }
+            })],
+        );
+        import::run(ImportCommand {
+            source,
+            output: Some(tmp.join("output.db")),
+            schema: schema_file,
+            rules: None,
+            tables: None,
+            compress: false,
+            force: false,
+            continue_on_error,
+            data_model: None,
+        })
+    }
+
+    const REFUSED_KEY: &str = r#"the item with key {"pk":{"S":"item-15"},"sk":{"S":"1"}}"#;
+
+    #[test]
+    fn continue_on_error_imports_every_item_but_the_one_refused_and_names_it() {
+        for (what, extra, words) in ONE_REFUSED_ITEM {
+            let tmp = tempfile::tempdir().unwrap();
+            let summary = import_31_with_one_refused(tmp.path(), extra, true)
+                .unwrap_or_else(|e| panic!("{what}: the run goes on: {e}"));
+            assert_eq!(summary.total_items, 30, "{what}");
+            assert_eq!(summary.total_refused, 1, "{what}");
+            assert_eq!(summary.tables[0].items_refused, 1, "{what}");
+            let named: Vec<&String> = summary
+                .warnings
+                .iter()
+                .filter(|w| w.starts_with("table 'Indexed': skipped "))
+                .collect();
+            assert_eq!(named.len(), 1, "{what}: {:?}", summary.warnings);
+            assert!(
+                named[0].contains(REFUSED_KEY) && named[0].contains(words),
+                "{what}: {}",
+                named[0]
+            );
+
+            let db =
+                dynoxide::Database::new(tmp.path().join("output.db").to_str().unwrap()).unwrap();
+            let items = scan_all(&db, "Indexed");
+            assert_eq!(items.len(), 30, "{what}");
+            assert!(
+                !items.iter().any(|i| string_attr(i, "pk") == "item-15"),
+                "{what}"
+            );
+            let indexed = db
+                .scan(dynoxide::actions::scan::ScanRequest {
+                    table_name: "Indexed".to_string(),
+                    index_name: Some("byG".to_string()),
+                    ..Default::default()
+                })
+                .unwrap()
+                .items
+                .unwrap();
+            assert_eq!(
+                indexed.len(),
+                30,
+                "{what}: every item imported is in the index"
+            );
+        }
+    }
+
+    #[test]
+    fn without_continue_on_error_one_refused_item_fails_the_import_and_is_named() {
+        for (what, extra, words) in ONE_REFUSED_ITEM {
+            let tmp = tempfile::tempdir().unwrap();
+            let err = import_31_with_one_refused(tmp.path(), extra, false)
+                .expect_err("the import fails whole");
+            let err = err.to_string();
+            assert!(
+                err.starts_with("Batch import error for 'Indexed': ")
+                    && err.contains(words)
+                    && err.ends_with(&format!("({REFUSED_KEY})")),
+                "{what}: {err}"
+            );
+            assert!(
+                !tmp.path().join("output.db").exists(),
+                "{what}: nothing is written"
+            );
+        }
+    }
+
+    #[test]
+    fn an_item_whose_key_a_refused_item_repeats_keeps_its_index_entry() {
+        // A plain import writes only the last item under a key to the
+        // indexes. When that last item is refused and left out, the earlier
+        // one is the item stored, and it has to be in the index too.
+        let tmp = tempfile::tempdir().unwrap();
+        let source = tmp.path().join("export");
+        let schema_file = tmp.path().join("schema.json");
+        let output = tmp.path().join("output.db");
+        setup_export_dir(
+            &source,
+            "Indexed",
+            &[
+                r#"{"Item": {"pk": {"S": "a"}, "sk": {"S": "1"}, "gk": {"S": "g"}}}"#,
+                r#"{"Item": {"pk": {"S": "a"}, "sk": {"S": "1"}, "gk": {"N": "1"}}}"#,
+            ],
+        );
+        create_schema_file(
+            &schema_file,
+            &[serde_json::json!({
+                "Table": {
+                    "TableName": "Indexed",
+                    "KeySchema": [
+                        {"AttributeName": "pk", "KeyType": "HASH"},
+                        {"AttributeName": "sk", "KeyType": "RANGE"}
+                    ],
+                    "AttributeDefinitions": [
+                        {"AttributeName": "pk", "AttributeType": "S"},
+                        {"AttributeName": "sk", "AttributeType": "S"},
+                        {"AttributeName": "gk", "AttributeType": "S"}
+                    ],
+                    "GlobalSecondaryIndexes": [{
+                        "IndexName": "byG",
+                        "KeySchema": [{"AttributeName": "gk", "KeyType": "HASH"}],
+                        "Projection": {"ProjectionType": "ALL"}
+                    }]
+                }
+            })],
+        );
+        let summary = import::run(ImportCommand {
+            source,
+            output: Some(output.clone()),
+            schema: schema_file,
+            rules: None,
+            tables: None,
+            compress: false,
+            force: false,
+            continue_on_error: true,
+            data_model: None,
+        })
+        .unwrap();
+        assert_eq!(summary.total_refused, 1);
+
+        let db = dynoxide::Database::new(output.to_str().unwrap()).unwrap();
+        assert_eq!(scan_all(&db, "Indexed").len(), 1);
+        let indexed = db
+            .scan(dynoxide::actions::scan::ScanRequest {
+                table_name: "Indexed".to_string(),
+                index_name: Some("byG".to_string()),
+                ..Default::default()
+            })
+            .unwrap()
+            .items
+            .unwrap();
+        assert_eq!(indexed.len(), 1, "the item stored is in the index");
     }
 }

@@ -944,12 +944,36 @@ The crate moves to `dynoxide-rs` 5.0.0: see Breaking (Rust API).
   exceeded the maximum allowed size`, PutItem's words, as it already refuses
   an item over the limit with its local secondary index entries, and fails
   whole. An import has no DynamoDB counterpart, so none of this was captured.
-  `--continue-on-error` does not skip just the refused item: the flag works by
-  the batch of up to 10,000 items of one table, for this refusal as for any
-  other, so the batch holding the item is dropped whole, sound items with it,
-  and the summary reports `Batch import error for '<table>': Item size has
-  exceeded the maximum allowed size`. A small import can therefore finish with
-  an empty table and exit 0.
+  Under `--continue-on-error` the item is left out and the rest imported (see
+  the next entry).
+- **`import --continue-on-error` leaves out only the items it refuses.** The
+  flag worked by the batch of up to 10,000 items of one table: one refused
+  item dropped its whole batch, sound items with it, with one warning such as
+  `Batch import error for 'Users': Item size has exceeded the maximum allowed
+  size`, and the run exited 0, so a small import could finish with an empty
+  table. Now a batch that fails for an item the import refuses is sent again
+  without that item, and the rest of it is imported. That covers every item
+  the import refuses: a missing key or one of the wrong type, an index key of
+  the wrong type, an invalid value, an item over 400 KB and an index key over
+  its size limit. Each item left out is named in a warning with its table and
+  its key, as it would have been written:
+
+  ```
+  table 'Users': skipped the item with key {"pk":{"S":"USER#16"},"sk":{"S":"PROFILE"}}, which the import refused: Item size has exceeded the maximum allowed size
+  ```
+
+  An item holding no key is `an item with no key`. The summary adds a
+  `Refused:` line with the count, and `ImportSummary` and `TableImportResult`
+  carry it (see Breaking (Rust API)). What the rules saw of an item left out
+  counts for nothing, as for a batch that rolled back: a value it kept, a
+  rule that only matched it, or its key. A batch with nothing refused is sent
+  once, and each batch is still written in one transaction. A batch that
+  fails for any other reason, such as a storage error, is dropped whole and
+  reported as before. Without the flag the import still fails whole, and its
+  error now names the item, for example `Batch import error for 'Users': Item
+  size has exceeded the maximum allowed size (the item with key
+  {"pk":{"S":"USER#16"},"sk":{"S":"PROFILE"}})`. `Database::import_items` and
+  the MCP `bulk_put_items` tool have no such flag and still fail whole.
 - **`if_not_exists` can no longer fall back to a `list_append`.**
   `SET c = if_not_exists(c, list_append(:a, :b))` was accepted. It is now
   refused with `1 validation error detected: Invalid UpdateExpression: The
@@ -991,6 +1015,10 @@ The next crate release is `dynoxide-rs` 5.0.0.
 - `BackendError` gains `MissingTable`, returned when a data or index table a
   request was about to use isn't there. `BackendError` is
   `#[non_exhaustive]`, so this alone breaks nothing.
+- `import::ImportSummary` gains `total_refused` and `import::TableImportResult`
+  gains `items_refused`, the items an import refused and left out under
+  `--continue-on-error`. Code that builds either struct literally must set
+  the new field.
 
 ### Fixed
 

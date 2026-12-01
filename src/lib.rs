@@ -1004,10 +1004,13 @@ impl Database<RusqliteBackend> {
         self.with_storage(|s| pollster::block_on(actions::batch_write_item::execute(s, request)))
     }
 
-    /// Import items in bulk, bypassing per-item size validation.
+    /// Import items in bulk.
     ///
     /// All items are inserted in a single transaction. If any item fails,
-    /// the entire import is rolled back. Items with duplicate keys within
+    /// the entire import is rolled back: an item missing a key or with a key
+    /// of the wrong type, an index key of the wrong type, an invalid value,
+    /// or an item over the limits a PutItem is held to, 400 KB and the size
+    /// of an index key. Items with duplicate keys within
     /// the batch are resolved by last-write-wins (later items in the vec
     /// overwrite earlier items with the same primary key).
     ///
@@ -1031,23 +1034,34 @@ impl Database<RusqliteBackend> {
         })
     }
 
-    /// Import items in bulk, skipping GSI DELETE-before-INSERT.
+    /// Import one batch of the `import` command, keeping the items so that a
+    /// batch that failed can be sent again.
     ///
-    /// Same as `import_items` but assumes the database is fresh (no
-    /// pre-existing rows), so GSI cleanup deletes are skipped entirely.
-    /// This eliminates the dominant bottleneck for large imports.
+    /// `fresh` assumes the database has no rows the batch could replace, so
+    /// GSI cleanup deletes are skipped, the dominant cost of a large import.
+    /// `skip_refused` leaves out an item the import refuses rather than
+    /// failing the batch, and returns each with its position. See
+    /// `actions::import_items::execute_batch`.
     #[cfg(feature = "import")]
-    pub(crate) fn import_items_fresh(
+    pub(crate) fn import_batch(
         &self,
         table_name: &str,
-        items: Vec<Item>,
-        options: ImportOptions,
-    ) -> Result<ImportResult> {
+        items: &mut [Item],
+        fresh: bool,
+        skip_refused: bool,
+    ) -> std::result::Result<
+        (ImportResult, Vec<(usize, DynoxideError)>),
+        actions::import_items::Failure,
+    > {
         self.with_storage(|s| {
-            pollster::block_on(actions::import_items::execute_skip_gsi_deletes(
-                s, table_name, items, &options,
-            ))
-        })
+            Ok(pollster::block_on(actions::import_items::execute_batch(
+                s,
+                table_name,
+                items,
+                fresh,
+                skip_refused,
+            )))
+        })?
     }
 
     // -------------------------------------------------------------------

@@ -365,7 +365,7 @@ struct ImportArgs {
     #[arg(long)]
     force: bool,
 
-    /// Continue importing when a batch fails instead of aborting
+    /// Leave out an item the import refuses, naming it, instead of aborting
     #[arg(long)]
     continue_on_error: bool,
 
@@ -1362,6 +1362,12 @@ fn print_import_summary(summary: &dynoxide::import::ImportSummary) {
     dynoxide::stderr_line(format_args!("  Items:  {}", summary.total_items));
     if summary.total_skipped > 0 {
         dynoxide::stderr_line(format_args!("  Skipped: {}", summary.total_skipped));
+    }
+    if summary.total_refused > 0 {
+        dynoxide::stderr_line(format_args!(
+            "  Refused: {} (left out under --continue-on-error; each is named below)",
+            summary.total_refused
+        ));
     }
     if let Some(ref path) = summary.output_path {
         dynoxide::stderr_line(format_args!("  Output: {}", path.display()));

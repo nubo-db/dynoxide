@@ -15,10 +15,16 @@ use web_time::SystemTime;
 pub async fn execute<S: StorageBackend>(
     storage: &S,
     table_name: &str,
-    items: Vec<crate::types::Item>,
+    mut items: Vec<crate::types::Item>,
     options: &ImportOptions,
 ) -> Result<ImportResult> {
-    execute_inner(storage, table_name, items, options, false).await
+    let mode = Mode::Whole {
+        skip_gsi_deletes: false,
+    };
+    execute_inner(storage, table_name, &mut items, options, mode)
+        .await
+        .map(|(result, _)| result)
+        .map_err(|failure| failure.error)
 }
 
 /// Bulk import with option to skip GSI deletes.
@@ -29,19 +35,132 @@ pub async fn execute<S: StorageBackend>(
 pub async fn execute_skip_gsi_deletes<S: StorageBackend>(
     storage: &S,
     table_name: &str,
-    items: Vec<crate::types::Item>,
+    mut items: Vec<crate::types::Item>,
     options: &ImportOptions,
 ) -> Result<ImportResult> {
-    execute_inner(storage, table_name, items, options, true).await
+    let mode = Mode::Whole {
+        skip_gsi_deletes: true,
+    };
+    execute_inner(storage, table_name, &mut items, options, mode)
+        .await
+        .map(|(result, _)| result)
+        .map_err(|failure| failure.error)
+}
+
+/// A batch of the `import` command, which keeps the items so that a batch
+/// that failed can be sent again.
+///
+/// With `skip_refused` false the batch is imported whole or not at all, as
+/// [`execute`] imports it (with the GSI deletes skipped when `fresh`). With
+/// it true, an item the import refuses is left out and the rest are
+/// imported, in one transaction, with the GSI deletes made whatever `fresh`
+/// says: an earlier item under the key of a refused one then keeps its index
+/// entries. The refused items come back with their positions, in order.
+#[cfg(feature = "import")]
+pub(crate) async fn execute_batch<S: StorageBackend>(
+    storage: &S,
+    table_name: &str,
+    items: &mut [crate::types::Item],
+    fresh: bool,
+    skip_refused: bool,
+) -> std::result::Result<(ImportResult, Vec<(usize, DynoxideError)>), Failure> {
+    let mode = if skip_refused {
+        Mode::SkipRefused
+    } else {
+        Mode::Whole {
+            skip_gsi_deletes: fresh,
+        }
+    };
+    execute_inner(storage, table_name, items, &ImportOptions::default(), mode).await
+}
+
+/// An import that failed, with the position of the item it refused when the
+/// failure was an item's.
+#[derive(Debug)]
+pub(crate) struct Failure {
+    #[cfg_attr(not(feature = "import"), allow(dead_code))]
+    pub(crate) item: Option<usize>,
+    pub(crate) error: DynoxideError,
+}
+
+impl From<DynoxideError> for Failure {
+    fn from(error: DynoxideError) -> Self {
+        Failure { item: None, error }
+    }
+}
+
+/// How an import answers an item it refuses.
+#[derive(Clone, Copy)]
+enum Mode {
+    /// The import fails whole.
+    Whole { skip_gsi_deletes: bool },
+    /// The item is left out and the rest are imported.
+    #[cfg_attr(not(feature = "import"), allow(dead_code))]
+    SkipRefused,
+}
+
+/// Why an import refuses an item.
+enum Refusal {
+    /// The item is not a valid item of the table: a key missing or of the
+    /// wrong type, an index key of the wrong type, or an invalid value.
+    Invalid(DynoxideError),
+    /// The item is over one of the limits a live write holds it to.
+    OverALimit(DynoxideError),
+}
+
+/// The import's refusal of `item`, if it has one.
+///
+/// The limits are those a live write holds an item to, in PutItem's words:
+/// 400KB for the item, with its entries in the table's local secondary
+/// indexes counted towards it, and the size of a key for a secondary index
+/// key value. DynamoDB was captured holding the last two in eu-west-2 on
+/// 2026-11-29. An import has no DynamoDB counterpart to capture; it holds an
+/// item to them so that it stores nothing a live write could not have stored.
+fn refusal(
+    item: &crate::types::Item,
+    key_schema: &helpers::KeySchema,
+    meta: &crate::storage::TableMetadata,
+) -> Result<Option<Refusal>> {
+    // The import variant keeps the classic key checks but skips the vector
+    // write validation: like the UpdateTable backfill, an import
+    // sparse-skips exactly the vector shapes a live write rejects, importing
+    // the base item with no shadow row.
+    if let Err(e) = helpers::validate_item_keys_for_import(item, key_schema, meta) {
+        return Ok(Some(Refusal::Invalid(e)));
+    }
+    if let Err(e) = crate::validation::validate_item_attribute_values(item) {
+        return Ok(Some(Refusal::Invalid(e)));
+    }
+    let item_size = crate::types::item_size(item);
+    if item_size > crate::types::MAX_ITEM_SIZE
+        || (meta.lsi_definitions.is_some()
+            && helpers::over_limit_with_local_index_entries(item, item_size, meta, key_schema)?)
+    {
+        return Ok(Some(Refusal::OverALimit(
+            DynoxideError::ValidationException(
+                "Item size has exceeded the maximum allowed size".to_string(),
+            ),
+        )));
+    }
+    if let Err(refusal) = helpers::refuse_oversized_index_keys(item, meta, key_schema, None) {
+        return Ok(Some(Refusal::OverALimit(refusal)));
+    }
+    Ok(None)
 }
 
 async fn execute_inner<S: StorageBackend>(
     storage: &S,
     table_name: &str,
-    items: Vec<crate::types::Item>,
+    items: &mut [crate::types::Item],
     options: &ImportOptions,
-    skip_gsi_deletes: bool,
-) -> Result<ImportResult> {
+    mode: Mode,
+) -> std::result::Result<(ImportResult, Vec<(usize, DynoxideError)>), Failure> {
+    let skip_gsi_deletes = matches!(
+        mode,
+        Mode::Whole {
+            skip_gsi_deletes: true
+        }
+    );
     // 1. Require table exists
     let meta = helpers::require_table(storage, table_name).await?;
     let key_schema = helpers::parse_key_schema(&meta)?;
@@ -49,10 +168,13 @@ async fn execute_inner<S: StorageBackend>(
     // 2. Empty vec: no-op
     let item_count = items.len();
     if items.is_empty() {
-        return Ok(ImportResult {
-            items_imported: 0,
-            bytes_imported: 0,
-        });
+        return Ok((
+            ImportResult {
+                items_imported: 0,
+                bytes_imported: 0,
+            },
+            Vec::new(),
+        ));
     }
 
     // 3. Parse GSI, LSI, and vector index definitions once (outside the loop)
@@ -105,8 +227,13 @@ async fn execute_inner<S: StorageBackend>(
         std::collections::HashMap::new()
     };
 
+    // The items refused under `Mode::SkipRefused`, and under `Mode::Whole`
+    // the position of the item that failed the import.
+    let mut refused: Vec<(usize, DynoxideError)> = Vec::new();
+    let mut failed_at: Option<usize> = None;
+
     // The whole import is one transaction: any failure rolls everything back.
-    helpers::with_write_transaction(storage, async {
+    let outcome = helpers::with_write_transaction(storage, async {
         // Pre-fetch the next stream sequence number once (fix: O(n) → O(1))
         let mut next_seq = if options.record_streams && meta.stream_enabled {
             storage.next_stream_sequence_number(table_name).await?
@@ -123,69 +250,46 @@ async fn execute_inner<S: StorageBackend>(
         let mut imported: std::collections::HashMap<(String, String), crate::types::Item> =
             std::collections::HashMap::new();
 
-        // The first item refused for one of the limits below. Nothing
-        // after it is written, the rest are still validated, and the import
-        // fails with this once they have all passed.
-        let mut over_a_limit: Option<DynoxideError> = None;
+        // The first item refused for one of the limits, when the import fails
+        // whole. Nothing after it is written, the rest are still validated,
+        // and the import fails with this once they have all passed: an item
+        // with another fault, anywhere in the import, is still reported for
+        // that fault. So data an earlier release stored past a limit cannot be
+        // imported as it is.
+        let mut over_a_limit: Option<(usize, DynoxideError)> = None;
 
-        for (idx, mut item) in items.into_iter().enumerate() {
-            // 5. Validate required keys and extract pk/sk. The import variant
-            // keeps the classic key checks but skips the vector write
-            // validation: like the UpdateTable backfill, an import
-            // sparse-skips exactly the vector shapes a live write rejects,
-            // importing the base item with no shadow row.
-            helpers::validate_item_keys_for_import(&item, &key_schema, &meta)?;
-            crate::validation::validate_item_attribute_values(&item)?;
-
-            // The limits a live write holds an item to, in PutItem's words:
-            // 400KB for the item, with its entries in the table's local
-            // secondary indexes counted towards it, and the size of a key
-            // for a secondary index key value. DynamoDB was captured holding
-            // the last two in eu-west-2 on 2026-11-29. An import has no
-            // DynamoDB counterpart to capture; it holds an item to them so
-            // that it stores nothing a live write could not have stored.
-            // It fails whole, as for any other invalid item, so data
-            // an earlier release stored past a limit cannot be imported as it
-            // is. An item with another fault, anywhere in the import, is
-            // still reported for that fault.
-            if over_a_limit.is_some() {
-                continue;
-            }
-            let item_size = crate::types::item_size(&item);
-            if item_size > crate::types::MAX_ITEM_SIZE
-                || (meta.lsi_definitions.is_some()
-                    && helpers::over_limit_with_local_index_entries(
-                        &item,
-                        item_size,
-                        &meta,
-                        &key_schema,
-                    )?)
-            {
-                over_a_limit = Some(DynoxideError::ValidationException(
-                    "Item size has exceeded the maximum allowed size".to_string(),
-                ));
-                continue;
-            }
-            if let Err(refusal) =
-                helpers::refuse_oversized_index_keys(&item, &meta, &key_schema, None)
-            {
-                over_a_limit = Some(refusal);
-                continue;
+        for (idx, item) in items.iter_mut().enumerate() {
+            // 5. Validate the item.
+            match (refusal(item, &key_schema, &meta)?, mode) {
+                (Some(Refusal::Invalid(e) | Refusal::OverALimit(e)), Mode::SkipRefused) => {
+                    refused.push((idx, e));
+                    continue;
+                }
+                (Some(Refusal::Invalid(e)), Mode::Whole { .. }) => {
+                    failed_at = Some(idx);
+                    return Err(e);
+                }
+                (Some(Refusal::OverALimit(e)), Mode::Whole { .. }) => {
+                    over_a_limit.get_or_insert((idx, e));
+                    continue;
+                }
+                (None, _) if over_a_limit.is_some() => continue,
+                (None, _) => {}
             }
 
             // Deduplicate sets (in-place, no clone needed)
-            crate::validation::normalize_item_sets(&mut item);
+            crate::validation::normalize_item_sets(item);
 
             // TODO: validation must precede this call -- if reaching this line, caller has already validated keys.
-            let (pk, sk) = helpers::extract_key_strings(&item, &key_schema)?;
+            let (pk, sk) = helpers::extract_key_strings(item, &key_schema)?;
 
             // 6. Serialize and calculate size: the billed size, which
             // TableSizeBytes sums, with a vector attribute at 4 bytes per
             // dimension.
-            let item_json = serde_json::to_string(&item).map_err(|e| {
+            let item_json = serde_json::to_string(&*item).map_err(|e| {
                 DynoxideError::InternalServerError(format!("JSON serialization failed: {e}"))
             })?;
-            let size = billed_item_size(&item, &vector_defs);
+            let size = billed_item_size(item, &vector_defs);
             total_bytes += size;
 
             // Compute hash prefix for parallel scan ordering
@@ -210,7 +314,7 @@ async fn execute_inner<S: StorageBackend>(
                 }
 
                 // Insert only when the item belongs in this index (sparse).
-                if let Some((gsi_pk, gsi_sk)) = gsi_def.index_key_strings(&item) {
+                if let Some((gsi_pk, gsi_sk)) = gsi_def.index_key_strings(item) {
                     // For ALL projection, reuse the base table JSON directly
                     // (avoids cloning the item HashMap and re-serializing)
                     let projected_json =
@@ -218,7 +322,7 @@ async fn execute_inner<S: StorageBackend>(
                             item_json.clone()
                         } else {
                             let projected = gsi::build_index_item(
-                                &item,
+                                item,
                                 gsi_def,
                                 &key_schema.partition_key,
                                 key_schema.sort_key.as_deref(),
@@ -244,14 +348,14 @@ async fn execute_inner<S: StorageBackend>(
                 }
 
                 // Insert only when the item belongs in this index (sparse).
-                if let Some((lsi_pk, lsi_sk)) = lsi_def.index_key_strings(&item) {
+                if let Some((lsi_pk, lsi_sk)) = lsi_def.index_key_strings(item) {
                     // For ALL projection, reuse the base table JSON directly
                     let projected_json =
                         if lsi_def.projection_type == crate::types::ProjectionType::ALL {
                             item_json.clone()
                         } else {
                             let projected = gsi::build_index_item(
-                                &item,
+                                item,
                                 lsi_def,
                                 &key_schema.partition_key,
                                 key_schema.sort_key.as_deref(),
@@ -291,7 +395,7 @@ async fn execute_inner<S: StorageBackend>(
                     &vector_defs,
                     &attr_defs,
                     &target,
-                    &item,
+                    item,
                     skip_gsi_deletes,
                 )
                 .await?;
@@ -332,7 +436,7 @@ async fn execute_inner<S: StorageBackend>(
                     serde_json::to_string(&keys).unwrap_or_default()
                 };
                 let (new_image, old_image) =
-                    crate::streams::stream_images(&meta, old_item.as_ref(), Some(&item));
+                    crate::streams::stream_images(&meta, old_item.as_ref(), Some(&*item));
                 let event_name = if old_item.is_some() {
                     "MODIFY"
                 } else {
@@ -354,7 +458,7 @@ async fn execute_inner<S: StorageBackend>(
                         now_epoch,
                     )
                     .await?;
-                imported.insert((pk.clone(), sk.clone()), item);
+                imported.insert((pk.clone(), sk.clone()), item.clone());
             }
 
             // Collect the base row; base inserts flush in batches here (and a
@@ -374,7 +478,8 @@ async fn execute_inner<S: StorageBackend>(
         }
         // Every item has been validated; failing here rolls back what the
         // items ahead of the refused one wrote.
-        if let Some(refusal) = over_a_limit {
+        if let Some((idx, refusal)) = over_a_limit {
+            failed_at = Some(idx);
             return Err(refusal);
         }
         if !base_rows.is_empty() {
@@ -382,12 +487,21 @@ async fn execute_inner<S: StorageBackend>(
         }
         Ok(())
     })
-    .await?;
+    .await;
+    if let Err(error) = outcome {
+        return Err(Failure {
+            item: failed_at,
+            error,
+        });
+    }
 
-    Ok(ImportResult {
-        items_imported: item_count,
-        bytes_imported: total_bytes,
-    })
+    Ok((
+        ImportResult {
+            items_imported: item_count - refused.len(),
+            bytes_imported: total_bytes,
+        },
+        refused,
+    ))
 }
 
 #[cfg(test)]

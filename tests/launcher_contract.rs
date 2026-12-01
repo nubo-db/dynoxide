@@ -1690,6 +1690,28 @@ fn the_steps_before_the_index_copy_are_said_on_stderr_too() {
     assert!(!stderr.contains("upgrading"), "{stderr}");
 }
 
+/// A start with no index table to copy reads no table's metadata, so one it
+/// couldn't read goes unmentioned and the server still gets to the ready
+/// line.
+#[test]
+fn a_start_with_nothing_to_copy_reads_no_table_metadata() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("current.db");
+    let path = path.to_str().unwrap();
+    ties_file(path);
+    rusqlite::Connection::open(path)
+        .unwrap()
+        .execute(
+            "UPDATE _tables SET key_schema = 'x' WHERE table_name = 'Ties'",
+            [],
+        )
+        .unwrap();
+
+    let stderr = serve_once(path, None);
+    assert!(!stderr.contains("could not read"), "{stderr}");
+    assert!(!stderr.contains(UPGRADING), "{stderr}");
+}
+
 /// A table whose metadata can't be read is named on stderr by a start that
 /// upgrades the file, which leaves that table's indexes as they are and
 /// still gets to the ready line.

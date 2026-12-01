@@ -1834,3 +1834,33 @@ fn an_expression_fault_is_reported_ahead_of_what_the_index_does_not_hold() {
         assert_eq!(refusal, (VALIDATION, message.to_string()), "{case}");
     }
 }
+
+/// A key condition function in the wrong case is judged once every older
+/// check of a Query has passed, and what an index does not hold is one of
+/// those checks, so a filter the index cannot serve is refused first. Nothing
+/// captured orders the two.
+#[test]
+fn a_wrongly_cased_key_condition_function_is_reported_after_what_the_index_does_not_hold() {
+    let db = sized();
+    let body = |filtered_on: &str| {
+        of_including_local(json!({
+            "KeyConditionExpression": "pk = :p AND Begins_With(lsk, :l)",
+            "FilterExpression": format!("{filtered_on} = :v"),
+            "ExpressionAttributeValues": {
+                ":p": {"S": "inc"}, ":l": {"S": "0"}, ":v": {"S": "value"}
+            }
+        }))
+    };
+    assert_eq!(
+        query_refusal(&db, body("dropped")),
+        (VALIDATION, LOCAL_FILTER_NOT_PROJECTED.to_string())
+    );
+    let (kind, message) = query_refusal(&db, body("kept"));
+    assert_eq!(kind, VALIDATION);
+    assert!(
+        message.ends_with(
+            "Invalid KeyConditionExpression: Invalid function name; function: Begins_With"
+        ),
+        "{message}"
+    );
+}

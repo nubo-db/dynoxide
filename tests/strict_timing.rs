@@ -487,17 +487,38 @@ fn a_table_being_deleted_has_no_data_and_takes_no_requests() {
     }
 }
 
-// Not captured: DynamoDB was not asked to create a table under a name that
-// was still being deleted, and its reference has no sentence for it. The
-// create is accepted, as it is with the setting off, and the new table starts
-// its own life.
+// CreateTable of a name whose table is still being deleted is refused as a
+// table that already exists, and the old table stays DELETING (eu-west-2 and
+// us-west-2, 30 November 2026). Once the name is let go, a create starts a
+// new, empty table with its own life.
 #[test]
-fn creating_a_table_under_a_name_being_deleted_starts_a_new_table() {
+fn creating_a_table_under_a_name_being_deleted_waits_for_the_name() {
     let db = strict();
     create(&db, "Again");
     wait_until_active(&db, "Again");
     put(&db, "Again", "old").unwrap();
     delete_table(&db, "Again").unwrap();
+
+    let refused = db
+        .create_table(
+            serde_json::from_value(json!({
+                "TableName": "Again",
+                "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}],
+                "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
+                "BillingMode": "PAY_PER_REQUEST"
+            }))
+            .unwrap(),
+        )
+        .unwrap_err();
+    assert_eq!(
+        refusal(refused),
+        (
+            "ResourceInUseException".to_string(),
+            "Table already exists: Again".to_string()
+        )
+    );
+    assert_eq!(describe(&db, "Again").unwrap()["TableStatus"], "DELETING");
+    assert!(describe(&db, "Again").is_err());
 
     assert_eq!(create(&db, "Again")["TableStatus"], "CREATING");
     assert_eq!(delete_table(&db, "Again"), Err(being_created("Again")));

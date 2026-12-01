@@ -174,7 +174,13 @@ pub async fn execute<S: StorageBackend>(
         }
     }
 
-    if storage.table_exists(&request.table_name).await? {
+    // With strict timing on, a name whose table is still DELETING is taken:
+    // DynamoDB refuses the create in the same words, and the old table goes
+    // on being DELETING (eu-west-2 and us-west-2, 30 November 2026). Asking
+    // doesn't count against the deleted table.
+    if storage.table_exists(&request.table_name).await?
+        || crate::actions::pending_changes::table_is_deleting(&request.table_name)
+    {
         return Err(table_already_exists(&request.table_name));
     }
 

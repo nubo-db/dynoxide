@@ -408,6 +408,49 @@ fn a_deleted_table_described_once_still_refuses_a_second_delete() {
     assert_eq!(describe(&db, "Gone"), Err(table_not_found("Gone")));
 }
 
+fn try_create(db: &Database, table: &str) -> Result<Value, Refusal> {
+    answer(
+        db.create_table(
+            serde_json::from_value(json!({
+                "TableName": table,
+                "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}],
+                "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
+                "BillingMode": "PAY_PER_REQUEST"
+            }))
+            .unwrap(),
+        ),
+    )
+}
+
+// CreateTable of a name whose table is DELETING is refused, makes no table,
+// and leaves the old one DELETING.
+#[test]
+fn a_create_of_a_deleted_tables_name_is_refused_while_it_is_deleting() {
+    let db = strict();
+    create_active(&db, "Gone");
+    delete_table(&db, "Gone").unwrap();
+
+    assert_eq!(
+        try_create(&db, "Gone"),
+        Err(in_use("Table already exists: Gone".to_string()))
+    );
+    assert_eq!(status(&db, "Gone"), "DELETING");
+    assert_eq!(describe(&db, "Gone"), Err(table_not_found("Gone")));
+    assert_eq!(
+        try_create(&db, "Gone").unwrap()["TableDescription"]["TableStatus"],
+        "CREATING"
+    );
+}
+
+#[test]
+fn with_strict_timing_off_a_deleted_tables_name_can_be_used_at_once() {
+    let db = Database::memory().unwrap();
+    create(&db, "Gone");
+    delete_table(&db, "Gone").unwrap();
+    assert!(try_create(&db, "Gone").is_ok());
+    assert_eq!(status(&db, "Gone"), "ACTIVE");
+}
+
 // ── An index being built ───────────────────────────────────────────────
 
 const INDEX: &str = "by-gk";
@@ -611,17 +654,57 @@ fn a_throughput_change_polled_with_update_table_takes_the_eighth_change() {
     );
 }
 
-// A throughput change still being applied when its table is deleted goes with
-// the table. A new table of the same name, once it is served as ready, takes a
-// throughput change at once.
+fn being_updated(table: &str) -> Refusal {
+    in_use(format!(
+        "Attempt to change a resource which is still in use: Table: {table} is in the process \
+         of being updated."
+    ))
+}
+
+// DeleteTable while a 1/1 table is being changed to 2/2 is refused, and the
+// table is still there to describe.
 #[test]
-fn a_throughput_change_goes_with_its_table_and_does_not_hold_a_new_one() {
+fn a_delete_while_a_throughput_change_is_applied_is_refused() {
+    let db = strict();
+    create_paid(&db);
+    describe(&db, "Paid").unwrap();
+    assert_eq!(status(&db, "Paid"), "ACTIVE");
+    assert_eq!(
+        throughput(&db, 2).unwrap()["TableDescription"]["TableStatus"],
+        "UPDATING"
+    );
+    assert_eq!(delete_table(&db, "Paid"), Err(being_updated("Paid")));
+    assert_eq!(status(&db, "Paid"), "ACTIVE");
+    assert_eq!(
+        delete_table(&db, "Paid").unwrap()["TableDescription"]["TableStatus"],
+        "DELETING"
+    );
+}
+
+#[test]
+fn with_strict_timing_off_a_delete_after_a_throughput_change_is_accepted() {
+    let db = Database::memory().unwrap();
+    create_paid(&db);
+    throughput(&db, 2).unwrap();
+    assert!(delete_table(&db, "Paid").is_ok());
+}
+
+// A delete sent again while a throughput change is applied gets through at
+// the eighth, and a new table of the same name, once it is served as ready,
+// takes a throughput change at once.
+#[test]
+fn a_throughput_change_holds_a_delete_off_until_the_eighth_and_not_a_new_table() {
     let db = strict();
     create_paid(&db);
     describe(&db, "Paid").unwrap();
     assert_eq!(status(&db, "Paid"), "ACTIVE");
     throughput(&db, 6).unwrap();
+    for answer in polled(SEEN_BY, || delete_table(&db, "Paid")) {
+        assert_eq!(answer, Err(being_updated("Paid")));
+    }
     delete_table(&db, "Paid").unwrap();
+    describe(&db, "Paid").unwrap();
+    assert_eq!(describe(&db, "Paid"), Err(table_not_found("Paid")));
 
     let arn = create_paid(&db)["TableArn"].as_str().unwrap().to_string();
     db.tag_resource(

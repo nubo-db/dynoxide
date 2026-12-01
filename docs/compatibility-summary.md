@@ -697,15 +697,13 @@ it, and the second gets `ResourceNotFoundException`. Until the state ends:
 | `DeleteTable` again | `ResourceInUseException`, `Attempt to change a resource which is still in use: Table is being deleted: <table>` | eu-west-2, 29 November 2026, after a describe that reported `DELETING` |
 | Item operations, `UpdateTable`, the stream, tag and time to live operations | as for a table that isn't there, and the state ends: a `DescribeTable` after it gets `ResourceNotFoundException` | not captured |
 | `ListTables` | doesn't list the table, and the state ends | not captured |
-| `CreateTable` of the same name | accepted, and starts a new table that is `CREATING` | not captured |
+| `CreateTable` of the same name | `ResourceInUseException`, `Table already exists: <table>`. No table is made, and the old one stays `DELETING`: the refused create doesn't count against it | eu-west-2 and us-west-2, 30 November 2026 |
 
 AWS's API reference says a `DeleteTable` of a table in the `DELETING` state
 returns no error, and that DynamoDB "might continue to accept data read and
 write operations" on such a table. The first disagrees with what eu-west-2
 did, and Dynoxide follows the capture. For the second there is nothing left
-to read here, since the data is already gone. What AWS answers to a
-`CreateTable` of a name that is still being deleted wasn't captured and isn't
-in the reference, so Dynoxide accepts it, as it does with the setting off.
+to read here, since the data is already gone.
 
 ### An index being created
 
@@ -753,7 +751,7 @@ it. One describe is enough here. Until then:
 | Another change of the table's throughput | `ResourceInUseException`, `Attempt to change a resource which is still in use: Table IOPS are currently being updated. Table: <table>` | eu-west-2, 29 November 2026 |
 | A request for the throughput the table already has | told the throughput will not change, ahead of the refusal above | not captured |
 | A throughput Update for one index, a switch to `PAY_PER_REQUEST`, an `UpdateTable` that changes no throughput | accepted | not captured |
-| `DeleteTable` | accepted. AWS's API reference says a table in the `UPDATING` state refuses it, without giving the message | not captured |
+| `DeleteTable` | `ResourceInUseException`, `Attempt to change a resource which is still in use: Table: <table> is in the process of being updated.` The table stays `UPDATING`, and a delete sent again counts towards the eighth request | eu-west-2 and us-west-2, 30 November 2026, for a 1/1 table changed to 2/2 |
 
 ### What strict timing doesn't do
 

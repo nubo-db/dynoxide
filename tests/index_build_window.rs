@@ -812,6 +812,13 @@ fn deleting_the_table_is_refused_until_the_index_is_active() {
     assert_eq!(table["TableStatus"], "ACTIVE");
     assert_eq!(index_of(&table, INDEX)["IndexStatus"], "ACTIVE");
     delete_table(&db).unwrap();
+    // The name is held while the deleted table is DELETING, and a create of
+    // it is refused until a describe finds the table gone.
+    assert_eq!(describe(&db)["TableStatus"], "DELETING");
+    assert!(
+        db.describe_table(serde_json::from_value(json!({"TableName": TABLE})).unwrap())
+            .is_err()
+    );
 
     // A table made again under the name, with the index made with it, has
     // no index being created once the table itself is active.

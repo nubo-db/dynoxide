@@ -1791,7 +1791,10 @@ mod tests {
 
     // What is pending on a table goes with it. Left behind, an entry would
     // apply to nothing, since a new table of the name has an id of its own,
-    // but every write to every table would go on asking the registry.
+    // but every write to every table would go on asking the registry. The
+    // one entry a delete can find is for an index the table no longer
+    // defines (dropped by something that doesn't come through the registry),
+    // since every other change refuses the delete.
     #[test]
     fn deleting_a_table_forgets_what_was_pending_on_it() {
         let db = Database::memory().unwrap().with_strict_timing(true);
@@ -1809,11 +1812,16 @@ mod tests {
             .unwrap();
         db.describe_table(request(serde_json::json!({"TableName": "Paid"})))
             .unwrap();
-        db.update_table(request(serde_json::json!({
-            "TableName": "Paid",
-            "ProvisionedThroughput": {"ReadCapacityUnits": 6, "WriteCapacityUnits": 6}
-        })))
-        .unwrap();
+        let meta = db
+            .with_storage(|s| s.get_table_metadata("Paid"))
+            .unwrap()
+            .unwrap();
+        db.pending_changes.arm(
+            &meta,
+            actions::pending_changes::Subject::Index("dropped".to_string()),
+            2,
+            0,
+        );
         assert!(!db.pending_changes.holds_nothing());
 
         db.delete_table(request(serde_json::json!({"TableName": "Paid"})))

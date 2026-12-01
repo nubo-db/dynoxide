@@ -1291,10 +1291,12 @@ The crate moves to `dynoxide-rs` 5.0.0: see Breaking (Rust API).
     eu-west-2 on 29 November 2026, which is why the state lasts for two
     describes. Its API reference says a DeleteTable of a table in the
     `DELETING` state returns no error. The capture is what Dynoxide follows.
-    Nothing else was captured, so the rest is as with the setting off: item
-    operations and UpdateTable answer as for a table that isn't there,
-    ListTables doesn't list it, and a CreateTable of the name is accepted and
-    starts a new table.
+    A CreateTable of the name gets `ResourceInUseException` with `Table
+    already exists: <table>`, makes no table and leaves the old one
+    `DELETING`, as DynamoDB answered in eu-west-2 and us-west-2 on 30
+    November 2026. Nothing else was captured, so the rest is as with the
+    setting off: item operations and UpdateTable answer as for a table that
+    isn't there, and ListTables doesn't list it.
   - **A global secondary index added by UpdateTable is `CREATING` until the
     table has been described twice.** UpdateTable answers with the table
     `UPDATING` and the index `CREATING`, with `Backfilling` false and an
@@ -1366,9 +1368,13 @@ The crate moves to `dynoxide-rs` 5.0.0: see Breaking (Rust API).
     Dynoxide's own reading: any accepted request carrying
     `ProvisionedThroughput` starts the wait, a switch to `PROVISIONED`
     included; a throughput Update for one index, a switch to
-    `PAY_PER_REQUEST`, a DeleteTable and an UpdateTable that changes no
-    throughput are accepted meanwhile; and a request for the values the table
-    already has is told they will not change, ahead of this refusal.
+    `PAY_PER_REQUEST` and an UpdateTable that changes no throughput are
+    accepted meanwhile; and a request for the values the table already has
+    is told they will not change, ahead of this refusal. A DeleteTable
+    meanwhile gets `ResourceInUseException` with `Attempt to change a
+    resource which is still in use: Table: <table> is in the process of being
+    updated.`, and the table stays `UPDATING`, as DynamoDB answered for a 1/1
+    table changed to 2/2 in eu-west-2 and us-west-2 on 30 November 2026.
 
   Not built yet: real delays in seconds, a time limit that ends a state
   nobody asks about, and index reads that lag behind writes.

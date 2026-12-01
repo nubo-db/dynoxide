@@ -426,8 +426,8 @@ impl PendingChanges {
         self.armed.load(Ordering::Acquire) == 0
     }
 
-    /// Whether this table has been deleted and its name is still held.
-    #[cfg(test)]
+    /// Whether this table has been deleted and its name is still held,
+    /// without counting anything against it.
     fn is_deleting(&self, table_name: &str) -> bool {
         if self.nothing_armed() {
             return false;
@@ -725,9 +725,9 @@ pub(crate) fn hold_deleted_table(table_name: &str, description: &TableDescriptio
     }
 }
 
-/// Whether the table has been deleted and its name is still held.
-#[cfg(test)]
-fn table_is_deleting(table_name: &str) -> bool {
+/// Whether the table has been deleted and its name is still held. Asking
+/// counts nothing against it, so the name stays held.
+pub(crate) fn table_is_deleting(table_name: &str) -> bool {
     in_force(|registry| registry.is_deleting(table_name)).unwrap_or(false)
 }
 

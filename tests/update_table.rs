@@ -1264,7 +1264,7 @@ fn a_second_throughput_change_is_accepted_at_once_by_default() {
 }
 
 #[test]
-fn a_throughput_change_being_applied_holds_off_only_another_throughput_change() {
+fn a_throughput_change_being_applied_holds_off_another_throughput_change_and_a_delete() {
     let db = make_strict_db();
     create_provisioned_table(&db, "TestTable", 1, 1);
     create_provisioned_table(&db, "Other", 1, 1);
@@ -1297,11 +1297,17 @@ fn a_throughput_change_being_applied_holds_off_only_another_throughput_change() 
     assert_eq!(resp.table_description.table_status, "UPDATING");
     assert!(set_throughput(&db, "TestTable", 5, 5).is_err());
 
-    // The table can still be deleted. Not captured: DynamoDB's reference says
-    // a table in the UPDATING state refuses a delete, without giving the
-    // message, so this is left as it is with strict timing off.
-    db.delete_table(serde_json::from_value(json!({"TableName": "TestTable"})).unwrap())
-        .unwrap();
+    // A delete is refused too, and the table stays UPDATING (eu-west-2 and
+    // us-west-2, 30 November 2026).
+    let err = db
+        .delete_table(serde_json::from_value(json!({"TableName": "TestTable"})).unwrap())
+        .unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "Attempt to change a resource which is still in use: Table: TestTable is in the \
+         process of being updated."
+    );
+    assert!(set_throughput(&db, "TestTable", 5, 5).is_err());
 }
 
 #[test]

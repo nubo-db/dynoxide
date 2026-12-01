@@ -133,6 +133,17 @@ pub async fn execute<S: StorageBackend>(
                 table_is_being_created(&request.table_name),
             ));
         }
+        // So is a table whose provisioned throughput is still being changed,
+        // and the table stays UPDATING (eu-west-2 and us-west-2, 30 November
+        // 2026). The delete counted against the change above, so one sent
+        // again gets through in the end.
+        if pending.table() {
+            return Err(DynoxideError::ResourceInUseException(format!(
+                "Attempt to change a resource which is still in use: Table: {} is in the \
+                 process of being updated.",
+                request.table_name
+            )));
+        }
         let vector_indexes: Vec<crate::types::VectorIndex> = current
             .vector_index_definitions
             .as_ref()
@@ -173,10 +184,9 @@ pub async fn execute<S: StorageBackend>(
         // and any of the drops can fail and return early. Left until the end,
         // a half-finished delete would leak an entry per attempt.
         lifecycle.forget_table(&request.table_name);
-        // What is still pending on the table, a throughput change or an entry
-        // for an index that has since gone, goes with it for the same reason:
-        // a later table of this name starts with nothing pending even if a
-        // drop below fails.
+        // What is still pending on the table, an entry for an index that has
+        // since gone, goes with it for the same reason: a later table of this
+        // name starts with nothing pending even if a drop below fails.
         super::pending_changes::forget_table(&request.table_name);
 
         // Drop every table the row records, then the row. Each drop allows

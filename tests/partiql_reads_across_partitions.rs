@@ -77,6 +77,29 @@ fn text(value: Option<&AttributeValue>) -> &str {
     }
 }
 
+/// The rows a Query of `g-keys` returns for `g`, as `pk/sk`, in the order it
+/// returns them. The index's key names neither table key, so rows sharing a
+/// `g` come back in the order the tie rule gives them, which a PartiQL read
+/// of the index follows too.
+fn index_rows(db: &Database, g: &str) -> Vec<String> {
+    let response = db
+        .query(
+            serde_json::from_value(json!({
+                "TableName": "Keys", "IndexName": "g-keys",
+                "KeyConditionExpression": "g = :g",
+                "ExpressionAttributeValues": {":g": {"S": g}}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    response
+        .items
+        .unwrap_or_default()
+        .iter()
+        .map(|item| row(text(item.get("pk")), text(item.get("sk"))))
+        .collect()
+}
+
 /// Follow `statement` to its end, or to its refusal.
 fn walk(
     db: &Database,
@@ -301,24 +324,28 @@ fn order_by_the_sort_key_across_partitions_is_refused() {
 /// On a global index, a branch filtered on an attribute the index doesn't
 /// project is refused once the other branches have been read: the page that
 /// finishes them hands back a token, and the request that uses it is refused.
+/// The rows those branches read are the ones a Query of the index returns for
+/// the same key, in the same order.
 #[test]
 fn an_unprojected_filter_in_one_branch_is_refused_after_the_other_branches() {
     let db = setup();
     let refusal = "One or more parameter values were invalid: Secondary index g-keys \
                    does not project one or more filter attributes: [np]";
-    let lower_row = |n: usize| row(LOWER, &format!("row-{n}"));
+    // The Query reads every row of each key, so an empty answer can't pass.
+    assert_eq!(index_rows(&db, "y").len(), 3);
+    assert_eq!(index_rows(&db, "y2"), vec![row(LOWER, "row-4")]);
     for (clause, expected) in [
         (
             "(g = 'y' AND np = 'np1') OR (g = 'y2')".to_string(),
-            vec![lower_row(4)],
+            index_rows(&db, "y2"),
         ),
         (
             "(g = 'y2') OR (g = 'y' AND np = 'np1')".to_string(),
-            vec![lower_row(4)],
+            index_rows(&db, "y2"),
         ),
         (
             "(g = 'y') OR (g = 'y2' AND np = 'np4')".to_string(),
-            vec![lower_row(1), lower_row(2), lower_row(3)],
+            index_rows(&db, "y"),
         ),
         (
             "(g = 'y' AND np = 'np1') OR (g = 'y2' AND np = 'np4') OR (g = 'none')".to_string(),
@@ -353,6 +380,7 @@ fn an_unprojected_filter_in_one_branch_is_refused_after_the_other_branches() {
     let (walked, error) = walk(&db, statement, None, false);
     assert!(error.is_none(), "{error:?}");
     let rows: Vec<String> = walked.into_iter().flat_map(|p| p.0).collect();
+    let lower_row = |n: usize| row(LOWER, &format!("row-{n}"));
     assert_eq!(rows, vec![lower_row(1), lower_row(4)]);
 }
 

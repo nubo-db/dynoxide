@@ -1843,6 +1843,42 @@ fn list_streams_built_in_code_refuses_an_arn() {
     }
 }
 
+/// A table whose stream was disabled and enabled again has two streams in its
+/// history, and ListStreams by its name lists both, while its ARN is still
+/// refused. Beside a Limit over 100 the ARN is the fault reported; nothing
+/// captured orders the two.
+#[test]
+fn list_streams_refuses_an_arn_for_a_table_with_more_than_one_stream() {
+    let db = database_with_orders();
+    db.create_table(request(streamed_table("Streamed")))
+        .unwrap();
+    for enabled in [false, true] {
+        let specification = if enabled {
+            json!({"StreamEnabled": true, "StreamViewType": "NEW_AND_OLD_IMAGES"})
+        } else {
+            json!({"StreamEnabled": false})
+        };
+        db.update_table(request(json!({
+            "TableName": "Streamed", "StreamSpecification": specification
+        })))
+        .unwrap();
+    }
+    let streamed_arn = with_segment(LOCAL_ARN, 5, "table/Streamed");
+
+    let listed = db
+        .list_streams(request(json!({"TableName": "Streamed"})))
+        .unwrap();
+    assert_eq!(listed.streams.len(), 2);
+    assert_eq!(
+        refusal(db.list_streams(request(json!({"TableName": streamed_arn})))),
+        validation(LIST_STREAMS_NAME_RULE)
+    );
+    assert_eq!(
+        refusal(db.list_streams(request(json!({"TableName": streamed_arn, "Limit": 101})))),
+        validation(LIST_STREAMS_NAME_RULE)
+    );
+}
+
 fn request<T: DeserializeOwned>(body: Value) -> T {
     serde_json::from_value(body).unwrap()
 }

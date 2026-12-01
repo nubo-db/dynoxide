@@ -308,6 +308,11 @@ fn a_table_created_again_under_the_name_can_be_changed_at_once() {
 
     db.delete_table(serde_json::from_value(json!({"TableName": TABLE})).unwrap())
         .unwrap();
+    // With strict timing on the name is held as DELETING until its second
+    // describe, which no longer finds the table.
+    for _ in 0..2 {
+        let _ = db.describe_table(serde_json::from_value(json!({"TableName": TABLE})).unwrap());
+    }
     create_table(&db);
     assert_eq!(described(&db), disabled());
     assert!(update(&db, true).is_ok());

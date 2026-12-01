@@ -73,6 +73,54 @@ fn list_append_in_another_case_is_an_unknown_function_and_changes_nothing() {
     assert_eq!(list(&db), json!({"L": [{"S": "a"}, {"S": "b"}]}));
 }
 
+fn update_with(db: &Database, update: &str, condition: &str) -> Result<(), DynoxideError> {
+    let mut body = json!({
+        "TableName": "Tbl", "Key": {"pk": {"S": "x"}},
+        "UpdateExpression": update,
+        "ConditionExpression": condition,
+        "ExpressionAttributeValues": {":v": {"L": [{"S": "b"}]}}
+    });
+    if update.contains("#l") {
+        body["ExpressionAttributeNames"] = json!({"#l": "l"});
+    }
+    db.update_item(request(body)).map(|_| ())
+}
+
+/// The UpdateExpression's own rule for `list_append` and the condition's rule
+/// for a wrongly cased function each hold in their own expression. The
+/// UpdateExpression refuses `LIST_APPEND` as it reads it, ahead of a condition
+/// function in the wrong case, which is judged only once every older check has
+/// passed; a condition function in the wrong case is still refused beside a
+/// `list_append` written as it should be; and `IF_NOT_EXISTS` in an
+/// UpdateExpression is read as the function with a condition beside it. No
+/// pairing of the two was captured.
+#[test]
+fn the_update_and_condition_function_case_rules_each_hold_in_their_own_expression() {
+    let db = db();
+    let refused = |update: &str, condition: &str| match update_with(&db, update, condition) {
+        Err(e @ DynoxideError::ValidationException(_)) => e.to_string(),
+        other => panic!("{update} / {condition}: expected a ValidationException, got {other:?}"),
+    };
+
+    let message = refused("SET #l = LIST_APPEND(#l, :v)", "Attribute_Exists(pk)");
+    assert!(
+        message.ends_with("Invalid UpdateExpression: Invalid function name; function: LIST_APPEND"),
+        "{message}"
+    );
+    let message = refused("SET #l = list_append(#l, :v)", "Attribute_Exists(pk)");
+    assert!(
+        message.ends_with(
+            "Invalid ConditionExpression: Invalid function name; function: Attribute_Exists"
+        ),
+        "{message}"
+    );
+    assert_eq!(list(&db), json!({"L": [{"S": "a"}]}));
+
+    update_with(&db, "SET n = IF_NOT_EXISTS(n, :v)", "attribute_exists(pk)").unwrap();
+    update_with(&db, "SET #l = list_append(#l, :v)", "attribute_exists(pk)").unwrap();
+    assert_eq!(list(&db), json!({"L": [{"S": "a"}, {"S": "b"}]}));
+}
+
 /// Not captured, and as it was before.
 #[test]
 fn if_not_exists_in_another_case_is_still_the_function() {

@@ -37,15 +37,15 @@ The crate moves to `dynoxide-rs` 5.0.0: see Breaking (Rust API).
   once another has written to the file. An item read or write whose details
   another process makes stale between its read of them and its use, by
   deleting or recreating the table, can get `ResourceNotFoundException`, and
-  the next request sees the table as it now is. A single-item request that gets it changes nothing, and neither
-  does the item of a batch that gets it, but a BatchWriteItem may already
-  have written its items for other tables in the request. DeleteTable and
-  UpdateTable read the table's details again under the write lock instead.
-  DeleteTable deletes the table as it now is, after checking deletion
-  protection and vector indexes still being created against those details.
-  UpdateTable goes ahead only if the table's id, keys, attribute
-  definitions, indexes and stored names are unchanged, and otherwise gets
-  `ResourceInUseException`, which the SDKs retry. Both get
+  the next request sees the table as it now is. A single-item request that
+  gets it changes nothing, and neither does the item of a batch that gets it,
+  but a BatchWriteItem may already have written its items for other tables in
+  the request. DeleteTable and UpdateTable read the table's details again
+  under the write lock. DeleteTable deletes the table as it now is, after
+  checking deletion protection and vector indexes still being created
+  against those details. UpdateTable goes ahead only if the table's id, keys,
+  attribute definitions, indexes and stored names are unchanged, and
+  otherwise gets `ResourceInUseException`, which the SDKs retry. Both get
   `ResourceNotFoundException` only when the table has gone.
 
 - **Database files move to schema version 14 on their first writable open.**

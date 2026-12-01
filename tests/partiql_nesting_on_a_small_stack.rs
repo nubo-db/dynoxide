@@ -290,6 +290,15 @@ fn answer_in_a_transaction(db: &Database, statement: &str) -> Result<(), Dynoxid
     db.execute_transaction(request).map(|_| ())
 }
 
+fn answer_under_a_token(db: &Database, statement: &str, token: &str) -> Result<(), DynoxideError> {
+    let request: ExecuteTransactionRequest = serde_json::from_value(json!({
+        "TransactStatements": [{"Statement": statement}],
+        "ClientRequestToken": token
+    }))
+    .unwrap();
+    db.execute_transaction(request).map(|_| ())
+}
+
 fn too_deep(answer: &Result<(), DynoxideError>) -> bool {
     matches!(answer, Err(DynoxideError::ValidationException(message)) if message.contains(TOO_DEEP))
 }
@@ -315,6 +324,40 @@ fn a_statement_nested_to_the_parsers_limit_runs_on_a_small_stack() {
         checked
     });
     assert_eq!(checked, 2 * shapes().len());
+}
+
+/// A transaction that carries a ClientRequestToken reads its statement once
+/// more for the token, with its keywords in upper case, to tell whether the
+/// case of a keyword changes what it means. That read runs on a small stack
+/// too, and a replay whose only change is the case of its first keyword is
+/// answered as the first call was.
+#[test]
+fn a_statement_nested_to_the_parsers_limit_runs_on_a_small_stack_under_a_token() {
+    let checked = on_a_small_stack(|| {
+        let db = db();
+        let mut checked = 0;
+        for (n, (what, shape, deepest)) in shapes().into_iter().enumerate() {
+            let statement = shape(deepest);
+            let first_word = statement
+                .split(|c: char| !c.is_ascii_alphabetic())
+                .next()
+                .unwrap_or_default()
+                .to_string();
+            let lowered = statement.replacen(&first_word, &first_word.to_lowercase(), 1);
+            let token = format!("nested-{n}");
+            let first = answer_under_a_token(&db, &lowered, &token);
+            assert!(!too_deep(&first), "{what}: {first:?}");
+            let replay = answer_under_a_token(&db, &statement, &token);
+            assert_eq!(
+                format!("{replay:?}"),
+                format!("{first:?}"),
+                "{what}: a replay in another case"
+            );
+            checked += 1;
+        }
+        checked
+    });
+    assert_eq!(checked, shapes().len());
 }
 
 #[test]

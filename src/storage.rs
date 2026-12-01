@@ -288,6 +288,10 @@ pub struct Storage {
     /// connection commits, so while it still reads this value every cached
     /// row is as `_tables` holds it: this connection drops a row it changes.
     metadata_version: Cell<Option<i64>>,
+    /// Whether no other connection can reach this database: one in memory or
+    /// a private temporary one, opened by [`Storage::memory`] or for a staged
+    /// upgrade. `PRAGMA data_version` can't change for it, so it isn't asked.
+    no_other_connection: bool,
     /// Whether `_tables` has the `physical_name` and `index_tables` columns,
     /// which a database recorded before schema version 13 lacks until the
     /// open's step adds them. Decides the column list metadata reads select.
@@ -350,6 +354,7 @@ impl Storage {
             conn,
             metadata_cache: RefCell::new(HashMap::new()),
             metadata_version: Cell::new(None),
+            no_other_connection: false,
             physical_name_columns: Cell::new(false),
             columns_added_in_transaction: Cell::new(false),
             #[cfg(test)]
@@ -474,6 +479,7 @@ impl Storage {
             conn,
             metadata_cache: RefCell::new(HashMap::new()),
             metadata_version: Cell::new(None),
+            no_other_connection: false,
             physical_name_columns: Cell::new(false),
             columns_added_in_transaction: Cell::new(false),
             #[cfg(test)]
@@ -499,6 +505,7 @@ impl Storage {
             conn: Connection::open(path)?,
             metadata_cache: RefCell::new(HashMap::new()),
             metadata_version: Cell::new(None),
+            no_other_connection: false,
             physical_name_columns: Cell::new(false),
             columns_added_in_transaction: Cell::new(false),
             gsi_insert_fault: RefCell::new(None),
@@ -518,6 +525,7 @@ impl Storage {
             conn,
             metadata_cache: RefCell::new(HashMap::new()),
             metadata_version: Cell::new(None),
+            no_other_connection: true,
             physical_name_columns: Cell::new(false),
             columns_added_in_transaction: Cell::new(false),
             #[cfg(test)]
@@ -1080,7 +1088,13 @@ impl Storage {
     /// `PRAGMA data_version`: a number that changes when another connection,
     /// in this process or another, commits to the file, and not when this one
     /// does.
+    ///
+    /// A database no other connection can reach is not asked: its version
+    /// stays at 0.
     fn data_version(&self) -> Result<i64> {
+        if self.no_other_connection {
+            return Ok(0);
+        }
         Ok(self
             .conn
             .prepare_cached(sql_builders::DATA_VERSION)?
@@ -2182,6 +2196,7 @@ impl Storage {
             conn: Connection::open("")?,
             metadata_cache: RefCell::new(HashMap::new()),
             metadata_version: Cell::new(None),
+            no_other_connection: true,
             physical_name_columns: Cell::new(false),
             columns_added_in_transaction: Cell::new(false),
             // A countdown armed on this database fires in the migration that
@@ -3690,6 +3705,7 @@ mod tests {
             conn,
             metadata_cache: RefCell::new(HashMap::new()),
             metadata_version: Cell::new(None),
+            no_other_connection: false,
             physical_name_columns: Cell::new(false),
             columns_added_in_transaction: Cell::new(false),
             gsi_insert_fault: RefCell::new(None),
@@ -4704,6 +4720,7 @@ mod tests {
             conn: Connection::open(path)?,
             metadata_cache: RefCell::new(HashMap::new()),
             metadata_version: Cell::new(None),
+            no_other_connection: false,
             physical_name_columns: Cell::new(false),
             columns_added_in_transaction: Cell::new(false),
             gsi_insert_fault: RefCell::new(gsi_insert),
@@ -4727,6 +4744,7 @@ mod tests {
             conn: Connection::open(path)?,
             metadata_cache: RefCell::new(HashMap::new()),
             metadata_version: Cell::new(None),
+            no_other_connection: false,
             physical_name_columns: Cell::new(false),
             columns_added_in_transaction: Cell::new(false),
             gsi_insert_fault: RefCell::new(None),

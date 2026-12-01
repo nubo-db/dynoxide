@@ -141,9 +141,11 @@ pub(crate) async fn run_open_migrations<S: StorageBackend>(
     }
     // As for the hash prefixes: with no index table to change a read-only
     // file is left as it is, and with one the open is refused, naming the
-    // tables whose indexes need the copy.
+    // tables whose indexes need the copy. An index table a writable open
+    // would pass over is no reason to refuse, since opening the file
+    // writable would not change it.
     if plan.read_only {
-        if !old_tables.is_empty() {
+        if !found.old.is_empty() {
             let mut tables: Vec<String> = Vec::new();
             for old in &found.old {
                 if !tables.contains(&old.table_name) {
@@ -2329,6 +2331,32 @@ mod tests {
             .unwrap();
         drop(Database::new(&path).unwrap());
         assert_eq!(tables_with_tie_digest(&path), TIE_INDEXES.len());
+    }
+
+    /// A read-only open refuses a file only for an index a writable open
+    /// would copy: one whose table's metadata can't be read is left as it is
+    /// by both, so the file opens.
+    #[cfg(unix)]
+    #[test]
+    fn a_read_only_file_whose_only_old_index_would_be_passed_over_opens() {
+        let (_tmp, path, _) = fresh_tie_fixture(Some(schema::INDEX_TIE_ORDER));
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch(&sql_builders::index_table_before_tie_order(
+                &tie_index_table(&path, "Flat", "by-g", IndexKind::Gsi),
+                IndexKind::Gsi,
+            ))
+            .unwrap();
+        damage_key_schema(&path, "Flat");
+        set_mode(&path, 0o444);
+        let before = std::fs::read(&path).unwrap();
+
+        {
+            let db = Database::new(&path).unwrap();
+            assert_recorded_order(&db);
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        tidy_read_only(&path);
     }
 
     #[cfg(unix)]

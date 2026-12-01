@@ -560,7 +560,7 @@ dynoxide import --source ./export/ --schema schema.json --output snapshot.db --c
 # Produces snapshot.db.zst
 ```
 
-Without `--continue-on-error`, the first item the import refuses fails the
+Without `--continue-on-error`, an item the import refuses fails the
 whole import, and the error names the table and the item's key:
 
 ```text

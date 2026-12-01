@@ -1385,6 +1385,25 @@ The next crate release is `dynoxide-rs` 5.0.0.
   gains `items_refused`, the items an import refused and left out under
   `--continue-on-error`. Code that builds either struct literally must set
   the new field.
+- `actions::update_table::CreateGsiAction` gains a public
+  `provisioned_throughput` field, so code that builds one with a struct
+  literal needs to set it or add `..Default::default()`.
+- `actions::GlobalSecondaryIndexDescription` gains a public `backfilling`
+  field, `Some(false)` while the index is being created, which only happens
+  with strict timing on, and `None` otherwise. Code that builds one with a
+  struct literal needs to set it or add `..Default::default()`.
+- Not breaking, but new: `Database::with_strict_timing(bool)` switches strict
+  timing on or off and hands the database back, and
+  `Database::strict_timing()` reads it. Both are there for every backend, the
+  wasm one included.
+- Not breaking, but new: `actions::pending_changes::PendingChanges` holds what
+  strict timing keeps in a transient state, and `wasm_api::DispatchContext`
+  takes one through `with_pending_changes`. A dispatch context built without
+  it, or with one whose strict timing is off, finishes every change inside the
+  request, as before.
+- Not breaking, but new: the MCP `describe_table` summary gives each entry
+  in `gsis` an `index_status`.
+
 ### Fixed
 
 - **A deeply nested PartiQL statement is read on a small stack.** Brackets,
@@ -1994,27 +2013,6 @@ The next crate release is `dynoxide-rs` 5.0.0.
 - **GetRecords words an unreadable iterator as DynamoDB does.** The
   `ValidationException` said `Invalid shard iterator`. It now says `Invalid
   ShardIterator` (eu-west-2, 2026-11-29).
-
-#### Breaking (Rust API)
-
-- `actions::update_table::CreateGsiAction` gains a public
-  `provisioned_throughput` field, so code that builds one with a struct
-  literal needs to set it or add `..Default::default()`.
-- `actions::GlobalSecondaryIndexDescription` gains a public `backfilling`
-  field, `Some(false)` while the index is being created, which only happens
-  with strict timing on, and `None` otherwise. Code that builds one with a
-  struct literal needs to set it or add `..Default::default()`.
-- Not breaking, but new: `Database::with_strict_timing(bool)` switches strict
-  timing on or off and hands the database back, and
-  `Database::strict_timing()` reads it. Both are there for every backend, the
-  wasm one included.
-- Not breaking, but new: `actions::pending_changes::PendingChanges` holds what
-  strict timing keeps in a transient state, and `wasm_api::DispatchContext`
-  takes one through `with_pending_changes`. A dispatch context built without
-  it, or with one whose strict timing is off, finishes every change inside the
-  request, as before.
-- Not breaking, but new: the MCP `describe_table` summary gives each entry
-  in `gsis` an `index_status`.
 
 ## [1.8.2] - 2026-12-03
 

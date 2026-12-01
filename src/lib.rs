@@ -1144,10 +1144,7 @@ impl Database<RusqliteBackend> {
                 // diverging from that call's 1KB-granular write above 1KB) and
                 // carries over its item collection metrics. Its return options
                 // are the first call's: a change of either is a mismatch.
-                actions::transact_write_items::replay_response(
-                    cached,
-                    &request.return_consumed_capacity,
-                )
+                actions::transact_write_items::replay_response(cached, &request)
             },
         )
         .map(|cached| cached.response)

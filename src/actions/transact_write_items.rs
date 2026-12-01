@@ -477,39 +477,36 @@ pub(crate) async fn execute_cached<S: StorageBackend>(
     // operations on one item. The answer's ConsumedCapacity names each table
     // the way the request did, and so does a same-token replay's, which is
     // billed from the sizes kept here. ItemCollectionMetrics is keyed the same
-    // way, as BatchWriteItem's is, and a replay returns it as it is kept
-    // here. Not captured: DynamoDB's metrics for a transaction were captured
-    // for a table given by name only.
+    // way, as BatchWriteItem's is. Not captured: DynamoDB's metrics for a
+    // transaction were captured for a table given by name only.
     //
-    // The token is keyed on the items as sent, before any of this, so a
-    // retry of one token that switches a table between its ARN and its name
-    // is a different request and gets IdempotentParameterMismatchException.
-    // What DynamoDB does with that retry is not captured.
+    // The sizes kept for a same-token replay stay under the bare name, as
+    // the replay names each table the way it spells it (see
+    // [`replay_response`]).
     let spellings =
-        crate::table_arn::Spellings::resolve_each(&mut request.transact_items, |item| {
-            if let Some(put) = item.put.as_mut() {
-                Some(&mut put.table_name)
-            } else if let Some(update) = item.update.as_mut() {
-                Some(&mut update.table_name)
-            } else if let Some(delete) = item.delete.as_mut() {
-                Some(&mut delete.table_name)
-            } else {
-                item.condition_check
-                    .as_mut()
-                    .map(|check| &mut check.table_name)
-            }
-        })?;
+        crate::table_arn::Spellings::resolve_each(&mut request.transact_items, action_table_name)?;
     let mut cached = execute_cached_by_name(storage, request).await?;
     spellings.echo(&mut cached.response.consumed_capacity);
     cached.response.item_collection_metrics = cached
         .response
         .item_collection_metrics
         .map(|metrics| spellings.rekey(metrics));
-    #[cfg(any(feature = "native-sqlite", feature = "_has-encryption"))]
-    for (table_name, _) in &mut cached.replay_sizes {
-        spellings.respell(table_name);
-    }
     Ok(cached)
+}
+
+/// The table name an action carries.
+fn action_table_name(item: &mut TransactWriteItem) -> Option<&mut String> {
+    if let Some(put) = item.put.as_mut() {
+        Some(&mut put.table_name)
+    } else if let Some(update) = item.update.as_mut() {
+        Some(&mut update.table_name)
+    } else if let Some(delete) = item.delete.as_mut() {
+        Some(&mut delete.table_name)
+    } else {
+        item.condition_check
+            .as_mut()
+            .map(|check| &mut check.table_name)
+    }
 }
 
 async fn execute_cached_by_name<S: StorageBackend>(
@@ -694,6 +691,15 @@ pub(crate) fn token_material(request: &TransactWriteItemsRequest) -> impl Serial
     }
     let mut items = request.transact_items.clone();
     for item in &mut items {
+        // A table is matched as the table it is, so a replay that names it by
+        // its ARN where the first request gave its name, or the other way
+        // round, is the same request (captured eu-west-2 and us-west-2,
+        // 2026-11-30, for an Update replayed each way round). An ARN the
+        // request is refused for is left as sent: the work refuses it, and a
+        // refusal is never kept against the token.
+        if let Some(table_name) = action_table_name(item) {
+            let _ = crate::table_arn::resolve(table_name, crate::table_arn::Plane::Data);
+        }
         // A key cannot hold a set, so only an item and an expression's values
         // are walked.
         if let Some(put) = &mut item.put {
@@ -739,17 +745,48 @@ pub(crate) fn token_material(request: &TransactWriteItemsRequest) -> impl Serial
 /// request's `ReturnConsumedCapacity` mode. The read cost is computed at 4KB
 /// read granularity, which diverges from the first-call write magnitude above
 /// 1KB. `cached` is what the first call stored: its response, and the image
-/// sizes to bill against.
+/// sizes to bill against, under each table's bare name.
+///
+/// The replay's `ConsumedCapacity` names each table the way the replay did,
+/// not the way the first request did (captured eu-west-2 and us-west-2,
+/// 2026-11-30). Its `ItemCollectionMetrics` is keyed the same way, so one
+/// answer spells its table one way; that is not captured.
 #[cfg(any(feature = "native-sqlite", feature = "_has-encryption"))]
-pub(crate) fn replay_response(cached: &CachedWrite, mode: &Option<String>) -> CachedWrite {
+pub(crate) fn replay_response(
+    cached: &CachedWrite,
+    request: &TransactWriteItemsRequest,
+) -> CachedWrite {
+    // The replay matched a request that went through, so its tables resolve.
+    let mut items = request.transact_items.clone();
+    let spellings = crate::table_arn::Spellings::resolve_each(&mut items, action_table_name)
+        .unwrap_or_default();
+    let mut consumed_capacity = crate::types::build_transactional_capacity(
+        &crate::actions::index_capacity::transactional_read_units(&cached.replay_sizes),
+        &request.return_consumed_capacity,
+        crate::types::transactional_read_capacity,
+    );
+    spellings.echo(&mut consumed_capacity);
+    // The first call's metrics are keyed as it spelt each table.
+    let item_collection_metrics = cached
+        .response
+        .item_collection_metrics
+        .clone()
+        .map(|metrics| {
+            spellings.rekey(
+                metrics
+                    .into_iter()
+                    .map(|(mut table, metrics)| {
+                        let _ =
+                            crate::table_arn::resolve(&mut table, crate::table_arn::Plane::Data);
+                        (table, metrics)
+                    })
+                    .collect(),
+            )
+        });
     CachedWrite {
         response: TransactWriteItemsResponse {
-            consumed_capacity: crate::types::build_transactional_capacity(
-                &crate::actions::index_capacity::transactional_read_units(&cached.replay_sizes),
-                mode,
-                crate::types::transactional_read_capacity,
-            ),
-            item_collection_metrics: cached.response.item_collection_metrics.clone(),
+            consumed_capacity,
+            item_collection_metrics,
         },
         replay_sizes: cached.replay_sizes.clone(),
     }

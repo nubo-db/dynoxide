@@ -551,9 +551,11 @@ The next crate release is `dynoxide-rs` 5.0.0.
     captured keyed by the ARN on 30 November 2026. TransactWriteItems keys its `ItemCollectionMetrics` by the request's
     spelling too, which wasn't captured for a table named by ARN.
   - A TransactWriteItems retry that reuses a `ClientRequestToken` and
-    switches a table between its ARN and its name is an
-    `IdempotentParameterMismatchException`, because the request is compared
-    as sent. DynamoDB's answer to that retry wasn't captured.
+    switches a table between its ARN and its name is the same request, so it
+    is answered as a replay in read units rather than refused with
+    `IdempotentParameterMismatchException`. The replay's `ConsumedCapacity`
+    names the table the way the retry did (captured 30 November 2026). Its
+    `ItemCollectionMetrics` is keyed the same way, which wasn't captured.
 
   In the Rust API, `validation::validate_table_name` and
   `validation::table_name_constraint_errors` now pass a usable table ARN and

@@ -1029,10 +1029,24 @@ async fn a_transaction_keys_its_item_collection_metrics_by_the_spelling_it_was_g
 
         // The same request again, answered from the token, keys the metrics
         // the same way.
-        let replayed = call(&url, "TransactWriteItems", request).await;
+        let replayed = call(&url, "TransactWriteItems", request.clone()).await;
         assert_eq!(
             replayed["ItemCollectionMetrics"],
             json!({table: collection(pk)}),
+            "{table}"
+        );
+
+        // Respelt, it is still a replay, and keys the metrics the way the
+        // replay named the table, as its ConsumedCapacity does. Only the
+        // ConsumedCapacity was captured.
+        let respelt = if table == arn { "Ledger" } else { arn };
+        let mut request = request;
+        request["TransactItems"][0]["Put"]["TableName"] = json!(respelt);
+        let replayed = call(&url, "TransactWriteItems", request).await;
+        assert_eq!(replayed["ConsumedCapacity"][0]["TableName"], respelt);
+        assert_eq!(
+            replayed["ItemCollectionMetrics"],
+            json!({respelt: collection(pk)}),
             "{table}"
         );
     }
@@ -1059,28 +1073,42 @@ async fn a_transaction_keys_its_item_collection_metrics_by_the_spelling_it_was_g
 }
 
 #[tokio::test]
-async fn a_retried_transaction_that_respells_its_table_is_a_different_request() {
-    // Not captured. A ClientRequestToken is checked against the request as
-    // it was sent, so a retry that names the table by its ARN where the
-    // first try gave its name, or the other way round, does not match the
-    // first try. This pins what Dynoxide does today; what DynamoDB does with
-    // such a retry is not known.
+async fn a_retried_transaction_that_respells_its_table_is_the_same_request() {
+    // A ClientRequestToken matches the table, not how the request spelt it,
+    // so a retry that names the table by its ARN where the first try gave
+    // its name, or the other way round, is a replay. The replay is billed in
+    // read units and names the table the way the retry did (captured
+    // eu-west-2 and us-west-2, 2026-11-30, for an ADD each way round).
     let (url, _db) = server_with_orders().await;
 
     for (n, (first, retry)) in [(ARN, TABLE), (TABLE, ARN)].into_iter().enumerate() {
         let pk = format!("retried-{n}");
         let transaction = |table: &str| {
             json!({
-                "TransactItems": [{"Put": {"TableName": table, "Item": item(&pk, "first")}}],
+                "TransactItems": [{"Update": {
+                    "TableName": table, "Key": key(&pk),
+                    "UpdateExpression": "ADD n :one",
+                    "ExpressionAttributeValues": {":one": {"N": "1"}}
+                }}],
+                "ReturnConsumedCapacity": "TOTAL",
                 "ClientRequestToken": format!("respelled-{n}")
             })
         };
-        call(&url, "TransactWriteItems", transaction(first)).await;
-        // The first spelling again is the same request, and is not refused.
-        call(&url, "TransactWriteItems", transaction(first)).await;
-        let (name, _) = refused(&url, "TransactWriteItems", transaction(retry)).await;
-        assert_eq!(name, "IdempotentParameterMismatchException", "{first}");
-        assert_eq!(read(&url, &pk).await, item(&pk, "first"));
+        let written = call(&url, "TransactWriteItems", transaction(first)).await;
+        assert_eq!(written["ConsumedCapacity"][0]["TableName"], first);
+        assert!(written["ConsumedCapacity"][0]["WriteCapacityUnits"].is_number());
+
+        let replayed = call(&url, "TransactWriteItems", transaction(retry)).await;
+        assert_eq!(
+            replayed["ConsumedCapacity"][0]["TableName"], retry,
+            "{first}"
+        );
+        assert!(
+            replayed["ConsumedCapacity"][0]["ReadCapacityUnits"].is_number(),
+            "{first}: {replayed}"
+        );
+        // Applied once.
+        assert_eq!(read(&url, &pk).await["n"], json!({"N": "1"}), "{first}");
     }
 }
 

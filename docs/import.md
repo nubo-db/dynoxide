@@ -560,6 +560,37 @@ dynoxide import --source ./export/ --schema schema.json --output snapshot.db --c
 # Produces snapshot.db.zst
 ```
 
+Without `--continue-on-error`, the first item the import refuses fails the
+whole import, and the error names the table and the item's key:
+
+```text
+error: Batch import error for 'Users': Item size has exceeded the maximum allowed size (the item with key {"pk":{"S":"USER#15"},"sk":{"S":"PROFILE"}})
+```
+
+With it, the import leaves out each item it refuses, writes the rest of that
+item's batch, and exits 0. That covers every reason an item is refused: an
+item over 400 KB, a missing or wrongly typed key, an index key of the wrong
+type or over its size limit, and an attribute value a write would refuse,
+such as an empty set. The summary counts the items left out, and a
+warning names each one by its table and key:
+
+```text
+Import complete:
+  Tables: 1
+  Items:  30
+  Refused: 1 (left out under --continue-on-error; each is named below)
+  Output: snapshot.db
+Warnings:
+  - table 'Users': skipped the item with key {"pk":{"S":"USER#15"},"sk":{"S":"PROFILE"}}, which the import refused: Item size has exceeded the maximum allowed size
+```
+
+The key is printed as the import wrote it, so a rule that rewrites a key
+attribute shows the rewritten value. An item with no usable key is named as
+"an item with no key". A failure that isn't one item's, such as the database
+itself refusing a write, still leaves out that whole batch and is reported as
+a warning. Each table's batches are written in transactions either way, so a
+batch is written whole or, under the flag, whole less the items it refused.
+
 ## Serve mode
 
 Import straight into memory and serve it, with no file written. Useful for a

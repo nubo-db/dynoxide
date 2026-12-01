@@ -2386,6 +2386,75 @@ action = { type = "redact" }
         assert_eq!(scan_all(&db, "App").len(), 1, "one row survived");
     }
 
+    #[test]
+    fn continue_on_error_with_nothing_refused_reports_and_stores_what_a_strict_import_does() {
+        // Under the flag, an import with rules keeps what each item's rules
+        // saw apart, so a refused item's can be dropped. With nothing refused,
+        // the notices and rows have to come out as they do without the flag.
+        let run = |continue_on_error: bool| {
+            let tmp = tempfile::tempdir().unwrap();
+            let source = tmp.path().join("export");
+            let output = tmp.path().join("output.db");
+            let schema_file = tmp.path().join("schema.json");
+            let rules_file = tmp.path().join("rules.toml");
+            setup_export_dir(
+                &source,
+                "App",
+                &[
+                    r#"{"Item": {"pk": {"S": "account#acc1"}, "sk": {"S": "user#[REDACTED]"}, "note": {"S": "no type, no address"}}}"#,
+                    r#"{"Item": {"_type": {"S": "User"}, "pk": {"S": "account#acc1"}, "sk": {"S": "user#alice@example.com"}, "accountId": {"S": "acc1"}, "email": {"S": "alice@example.com"}}}"#,
+                    r#"{"Item": {"_type": {"S": "User"}, "pk": {"S": "account#acc1"}, "sk": {"S": "user#bob@example.com"}, "accountId": {"S": "acc1"}, "email": {"S": "bob@example.com"}}}"#,
+                ],
+            );
+            create_schema_file(&schema_file, &[single_table_schema("App")]);
+            std::fs::write(
+                &rules_file,
+                r#"
+[[rules]]
+match = "attribute_exists(email)"
+path = "email"
+action = { type = "redact" }
+"#,
+            )
+            .unwrap();
+            let summary = import::run(ImportCommand {
+                source,
+                output: Some(output.clone()),
+                schema: schema_file,
+                rules: Some(rules_file),
+                tables: None,
+                compress: false,
+                force: false,
+                continue_on_error,
+                data_model: Some(onetable_fixture()),
+            })
+            .unwrap();
+            let db = dynoxide::Database::new(output.to_str().unwrap()).unwrap();
+            let mut rows: Vec<String> = scan_all(&db, "App")
+                .iter()
+                .map(|row| {
+                    let mut fields: Vec<String> =
+                        row.iter().map(|(k, v)| format!("{k}={v:?}")).collect();
+                    fields.sort();
+                    fields.join(",")
+                })
+                .collect();
+            rows.sort();
+            (
+                summary.warnings,
+                summary.total_items,
+                summary.total_refused,
+                rows,
+            )
+        };
+        let strict = run(false);
+        let lenient = run(true);
+        assert!(!strict.0.is_empty(), "the fixture raises notices");
+        assert_eq!(strict.3.len(), 1, "all three land on one redacted key");
+        assert_eq!(lenient.2, 0, "nothing refused");
+        assert_eq!(strict, lenient);
+    }
+
     fn mixed_rule_import(tmp: &std::path::Path, rules_toml: &str) -> import::ImportSummary {
         let source = tmp.join("export");
         let schema_file = tmp.join("schema.json");

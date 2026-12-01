@@ -435,8 +435,9 @@ fn a_transacted_update_is_held_to_the_statement_limit_to_the_byte() {
 
 #[test]
 fn a_transacted_update_over_the_statement_limit_writes_nothing() {
-    // Measured in eu-west-2 and us-west-2 on 1 December 2026: the refusal
-    // stops the whole transaction, so a Put beside it is not written.
+    // Measured in eu-west-2 and us-west-2 on 30 November and 1 December 2026:
+    // the refusal stops the whole transaction, so a Put beside it is not
+    // written.
     let db = make_db();
     seed(
         &db,
@@ -482,9 +483,9 @@ fn a_transacted_update_over_the_statement_limit_writes_nothing() {
 
 #[test]
 fn a_transaction_holds_each_update_to_the_statement_limit_on_its_own() {
-    // Measured in eu-west-2 and us-west-2 on 1 December 2026: two Updates of
-    // about 205,800 bytes each are accepted together, though their statements
-    // add up to more than 409,600.
+    // Measured in eu-west-2 and us-west-2 on 30 November and 1 December 2026:
+    // two Updates of about 205,800 bytes each are accepted together, though
+    // their statements add up to more than 409,600.
     let db = make_db();
     let half = MAX_ITEM_SIZE / 2 + 1_000;
     for pk in ["first", "second"] {

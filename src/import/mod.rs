@@ -312,8 +312,9 @@ pub fn run_into(db: &Database, cmd: ImportCommand) -> Result<ImportSummary, Impo
 
     // Keys can move two ways: rebuilt from a template, or rewritten by a rule
     // that names a key attribute. Either can land two source items on one
-    // primary key, which is exactly the assumption `import_items_fresh`
-    // trades away: it skips the GSI delete-before-insert, so an overwritten
+    // primary key, which is exactly the assumption a fresh import (the
+    // `fresh` of `Database::import_batch`) trades away: it skips the GSI
+    // delete-before-insert, so an overwritten
     // base row would leave its old index entry behind and index queries
     // would answer from a row that no longer exists. Neither happens without
     // rules, so a plain import keeps the fast path that assumes every key is

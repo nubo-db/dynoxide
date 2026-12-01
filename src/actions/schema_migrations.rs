@@ -24,6 +24,13 @@ use crate::storage_backend::{DataTable, IndexTable, StorageBackend};
 /// as the last finished step left it, and the next open carries on from
 /// there. The last step commits once for each index table (see
 /// [`rekey_indexes_for_tie_order`]).
+///
+/// An open that has something to change in a database with tables in it
+/// says so on stderr before it starts, and again once it is done: the steps
+/// can take minutes on a large database, and until then the database
+/// answers nothing. The first line comes before any step runs and before the
+/// index rows are counted, so a launcher waiting for the ready line learns
+/// of the upgrade as soon as it can.
 pub(crate) async fn run_open_migrations<S: StorageBackend>(
     storage: &S,
     plan: OpenMigrations,
@@ -34,6 +41,18 @@ pub(crate) async fn run_open_migrations<S: StorageBackend>(
         return Err(DynoxideError::InternalServerError(
             schema::newer_than_this_build(version),
         ));
+    }
+    // When the upgrade began, once it has been said on stderr.
+    let mut upgrading = None;
+    let steps_before_the_copy = plan.rebuild_multi_attribute_gsis
+        || plan.recompute_vector_sizes
+        || plan.fill_hash_prefixes
+        || plan.record_physical_names
+        || plan.record_stream_history;
+    // A new database, which the wasm open records no version for, has no
+    // tables and nothing to upgrade.
+    if !plan.read_only && steps_before_the_copy && !storage.list_table_names().await?.is_empty() {
+        upgrading = Some(announce_upgrade());
     }
     if plan.rebuild_multi_attribute_gsis {
         migrate_step(storage, schema::MULTI_ATTRIBUTE_KEYS, || async {
@@ -126,21 +145,39 @@ pub(crate) async fn run_open_migrations<S: StorageBackend>(
             crate::stderr_line(format_args!("{line}"));
         }
     }
+    // As for the hash prefixes: with no index table to change a read-only
+    // file is left as it is, and with one the open is refused.
     if plan.read_only {
-        // As for the hash prefixes: with no index table to change the file
-        // is left as it is, and with one the open is refused.
         if !old_tables.is_empty() {
             return Err(DynoxideError::InternalServerError(
                 schema::read_only_needs_index_tie_order(),
             ));
         }
-    } else if !found.old.is_empty() {
-        rekey_indexes_for_tie_order(storage, &found.old).await?;
+        return Ok(());
+    }
+    let mut copied = (0, 0);
+    if !found.old.is_empty() {
+        upgrading.get_or_insert_with(announce_upgrade);
+        copied = rekey_indexes_for_tie_order(storage, &found.old).await?;
     } else if plan.record_index_tie_order {
         // Nothing to copy, so only the version is left to record.
         migrate_step(storage, schema::INDEX_TIE_ORDER, || async { Ok(()) }).await?;
     }
+    if let Some(started) = upgrading {
+        let (tables, rows) = copied;
+        crate::stderr_line(format_args!(
+            "{}",
+            schema::upgraded_line(tables, rows, started.elapsed().as_secs_f64())
+        ));
+    }
     Ok(())
+}
+
+/// Say on stderr that the open is upgrading the database, and return when it
+/// began.
+fn announce_upgrade() -> web_time::Instant {
+    crate::stderr_line(format_args!("{}", schema::upgrading_line()));
+    web_time::Instant::now()
 }
 
 /// An index table an earlier build made, with what working out its rows'
@@ -285,7 +322,8 @@ async fn index_tables_before_tie_order<S: StorageBackend>(
 }
 
 /// Give the rows of each index table in `old` the digest that orders rows
-/// sharing an index key, and record [`schema::INDEX_TIE_ORDER`].
+/// sharing an index key, and record [`schema::INDEX_TIE_ORDER`]. Returns how
+/// many tables were copied and how many rows they held.
 ///
 /// Each table is copied in its own write transaction (see
 /// [`rekey_index_table`]), so an open that is stopped loses the work on one
@@ -301,16 +339,13 @@ async fn index_tables_before_tie_order<S: StorageBackend>(
 /// and before the step to version 13: those releases open it, and fail every
 /// write that puts an entry into that index.
 ///
-/// A line on stderr says what is about to be copied and another that it is
-/// done: the copy can take minutes on a large database, and until then the
-/// database answers nothing. The page cache is made larger for the copy and
-/// put back after it, and the write-ahead log, which holds a whole table by
+/// The page cache is made larger for the copy and put back after it, and the write-ahead log, which holds a whole table by
 /// the time its copy commits, is written into the database file and cut back
 /// to nothing, whether the copy finished or failed.
 async fn rekey_indexes_for_tie_order<S: StorageBackend>(
     storage: &S,
     old: &[OldIndexTable],
-) -> Result<()> {
+) -> Result<(usize, i64)> {
     use crate::storage_backend::sql_builders::COPY_CACHE_SIZE;
 
     let mut counts = Vec::with_capacity(old.len());
@@ -318,8 +353,6 @@ async fn rekey_indexes_for_tie_order<S: StorageBackend>(
         counts.push(storage.count_index_rows(&table.index_table).await?);
     }
     let rows: i64 = counts.iter().sum();
-    crate::stderr_line(format_args!("{}", schema::upgrading_line(old.len(), rows)));
-    let started = web_time::Instant::now();
 
     let cache_size = storage.page_cache_size().await?;
     storage.set_page_cache_size(COPY_CACHE_SIZE).await?;
@@ -345,18 +378,14 @@ async fn rekey_indexes_for_tie_order<S: StorageBackend>(
     let _ = storage.truncate_log().await;
     copied?;
     restored?;
-    crate::stderr_line(format_args!(
-        "{}",
-        schema::upgraded_line(old.len(), rows, started.elapsed().as_secs_f64())
-    ));
-    Ok(())
+    Ok((old.len(), rows))
 }
 
 /// Copy one index table an earlier build made into a table made as this
 /// build makes one, each row with the digest a write of its item stores now,
 /// and drop the old table, in one write transaction. A failure anywhere
-/// leaves the old table as it was, under its own name, so at no point the
-/// database can be left at are the rows in neither table.
+/// leaves the old table as it was, under its own name, so at no point are
+/// the rows in neither table.
 ///
 /// Only a row's key columns leave SQLite, to have the digest worked out, a
 /// page at a time; the digests go into a temporary table, and one statement

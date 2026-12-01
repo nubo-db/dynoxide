@@ -1487,16 +1487,13 @@ fn a_database_an_earlier_release_wrote_is_upgraded_and_says_so_on_stderr() {
     let endpoint = first.ready_line()["endpoint"].as_str().unwrap().to_owned();
     let started = first.wait_for_stderr(UPGRADING);
     assert!(
-        started.starts_with(&format!(
-            "{UPGRADING}: copying 2 secondary index tables (12 rows)"
-        )),
+        started.starts_with(&format!("{UPGRADING} into the layout")),
         "{started}"
     );
     let finished = first.wait_for_stderr("Dynoxide finished upgrading this database");
     assert!(
-        finished.starts_with(
-            "Dynoxide finished upgrading this database: 2 secondary index tables (12 rows) in "
-        ),
+        finished.starts_with("Dynoxide finished upgrading this database in ")
+            && finished.ends_with(", having copied 2 secondary index tables (12 rows)."),
         "{finished}"
     );
 
@@ -1652,6 +1649,45 @@ fn an_index_with_no_table_in_the_file_is_named_on_stderr_by_the_upgrade() {
         !stderr.contains("Dynoxide found") && !stderr.contains(UPGRADING),
         "nothing to upgrade: {stderr}"
     );
+}
+
+/// A start that has steps to run before any index copy says it is upgrading
+/// before it runs them, and that it has finished once it has, even with no
+/// index table to copy.
+#[test]
+fn the_steps_before_the_index_copy_are_said_on_stderr_too() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("steps.db");
+    let path = path.to_str().unwrap();
+    ties_file(path);
+    // The stream history step, the one before the index copy, is still to
+    // run; every index table is already in this build's layout.
+    let changed = rusqlite::Connection::open(path)
+        .unwrap()
+        .execute(
+            "UPDATE _config SET value = CAST(value AS INTEGER) - 2 WHERE key = 'schema_version'",
+            [],
+        )
+        .unwrap();
+    assert_eq!(changed, 1);
+
+    let stderr = serve_once(path, Some(6));
+    let lines: Vec<&str> = stderr.lines().collect();
+    let started = lines.iter().position(|line| line.starts_with(UPGRADING));
+    let finished = lines
+        .iter()
+        .position(|line| line.starts_with("Dynoxide finished upgrading this database in "));
+    assert!(
+        matches!((started, finished), (Some(s), Some(f)) if s < f),
+        "{stderr}"
+    );
+    assert!(
+        lines[finished.unwrap()].ends_with("s."),
+        "nothing was copied: {stderr}"
+    );
+
+    let stderr = serve_once(path, Some(6));
+    assert!(!stderr.contains("upgrading"), "{stderr}");
 }
 
 /// A table whose metadata can't be read is named on stderr by a start that

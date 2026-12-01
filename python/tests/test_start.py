@@ -110,7 +110,7 @@ def test_no_ready_line_times_out_and_stops_the_server(start_fake: StartFake, tmp
 # What the engine writes to stderr before it upgrades a database an older
 # Dynoxide wrote (src/storage_backend/schema.rs, `upgrading_line`).
 UPGRADING = (
-    "Dynoxide is upgrading this database: copying 3 secondary index tables (1200000 rows) into the layout this "
+    "Dynoxide is upgrading this database into the layout this "
     "version reads. A large database can take a while, and nothing else can use it until this is done."
 )
 

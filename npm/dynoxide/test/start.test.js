@@ -180,7 +180,7 @@ test("no ready line within the timeout fails, with stderr, and the child is stop
 // What the engine writes to stderr before it upgrades a database an older
 // Dynoxide wrote (src/storage_backend/schema.rs, `upgrading_line`).
 const UPGRADING =
-  "Dynoxide is upgrading this database: copying 3 secondary index tables (1200000 rows) into the layout this " +
+  "Dynoxide is upgrading this database into the layout this " +
   "version reads. A large database can take a while, and nothing else can use it until this is done.";
 
 test("a server that says it is upgrading its database is waited for past the timeout", async () => {

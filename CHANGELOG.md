@@ -78,8 +78,9 @@ you upgrade. See the second entry under Behaviour changes. The crate moves to
     180,000 index rows in a 157 MB file, and 10 to 18 seconds for 1,200,000
     in a 1,051 MB one. The server answers nothing until it is done. It prints
     a line to stderr that starts `Dynoxide is upgrading this database` before
-    it begins, with the number of index tables and rows, and one that starts
-    `Dynoxide finished upgrading this database` at the end.
+    any of the upgrade's steps, and one that starts `Dynoxide finished
+    upgrading this database` at the end, with the time taken and the number
+    of index tables and rows it copied.
   - **The npm and Python launchers wait for it.** `start()` stops counting
     `readyTimeoutMs` (`ready_timeout` in Python) when it sees the first of
     those lines, and waits for the server to be ready or to exit. A launcher

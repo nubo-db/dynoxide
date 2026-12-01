@@ -220,28 +220,31 @@ pub fn read_only_needs_index_tie_order() -> String {
         .to_string()
 }
 
-/// How the line an open writes to stderr starts when it is about to copy
-/// index tables an earlier build made, which can take minutes on a large
+/// How the line an open writes to stderr starts when it is about to upgrade
+/// a database an earlier build wrote, which can take minutes on a large
 /// database. A launcher waiting for the server's ready line looks for a line
 /// starting this way and stops counting its timeout: `docs/launcher.md`
 /// gives it as part of the launcher contract, so it is not to be reworded.
 pub const UPGRADING_LINE_START: &str = "Dynoxide is upgrading this database";
 
-/// The line an open writes to stderr before it copies `tables` index tables
-/// holding `rows` rows between them.
-pub fn upgrading_line(tables: usize, rows: i64) -> String {
+/// The line an open writes to stderr before it upgrades a database, ahead of
+/// every step, the count of the index rows to copy included.
+pub fn upgrading_line() -> String {
     format!(
-        "{UPGRADING_LINE_START}: copying {} ({rows} rows) into the layout this \
-         version reads. A large database can take a while, and nothing else \
-         can use it until this is done.",
-        index_tables(tables)
+        "{UPGRADING_LINE_START} into the layout this version reads. A large \
+         database can take a while, and nothing else can use it until this is done."
     )
 }
 
-/// The line an open writes to stderr once those index tables are copied.
+/// The line an open writes to stderr once the upgrade is done, having copied
+/// `tables` index tables holding `rows` rows between them.
 pub fn upgraded_line(tables: usize, rows: i64, seconds: f64) -> String {
+    if tables == 0 {
+        return format!("Dynoxide finished upgrading this database in {seconds:.1}s.");
+    }
     format!(
-        "Dynoxide finished upgrading this database: {} ({rows} rows) in {seconds:.1}s.",
+        "Dynoxide finished upgrading this database in {seconds:.1}s, having copied {} \
+         ({rows} rows).",
         index_tables(tables)
     )
 }
@@ -513,15 +516,25 @@ mod tests {
     #[test]
     fn the_upgrade_lines_say_what_is_copied() {
         assert_eq!(
-            upgrading_line(3, 1_200_000),
-            "Dynoxide is upgrading this database: copying 3 secondary index tables \
-             (1200000 rows) into the layout this version reads. A large database can \
-             take a while, and nothing else can use it until this is done."
+            upgrading_line(),
+            "Dynoxide is upgrading this database into the layout this version reads. \
+             A large database can take a while, and nothing else can use it until \
+             this is done."
         );
-        assert!(upgrading_line(1, 2).starts_with(UPGRADING_LINE_START));
+        assert!(upgrading_line().starts_with(UPGRADING_LINE_START));
         assert_eq!(
             upgraded_line(1, 2, 0.04),
-            "Dynoxide finished upgrading this database: 1 secondary index table (2 rows) in 0.0s."
+            "Dynoxide finished upgrading this database in 0.0s, having copied 1 \
+             secondary index table (2 rows)."
+        );
+        assert_eq!(
+            upgraded_line(3, 1_200_000, 12.25),
+            "Dynoxide finished upgrading this database in 12.2s, having copied 3 \
+             secondary index tables (1200000 rows)."
+        );
+        assert_eq!(
+            upgraded_line(0, 0, 0.31),
+            "Dynoxide finished upgrading this database in 0.3s."
         );
         // The finishing line must not read as the starting one to a launcher.
         assert!(!upgraded_line(1, 2, 0.04).starts_with(UPGRADING_LINE_START));

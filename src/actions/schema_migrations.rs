@@ -244,12 +244,15 @@ async fn index_tables_before_tie_order<S: StorageBackend>(storage: &S) -> Result
 /// [`rekey_index_table`]), so an open that is stopped loses the work on one
 /// table at most, and the next open copies the tables that are left. The
 /// version is recorded in the first of those transactions and not after the
-/// last. The release before this one has no column for the digest in the
-/// rows it writes, so on a file with even one table copied its writes to that
-/// index would fail; recording the version with the first copy makes that
-/// release refuse the file from then on, as it refuses any file a newer
-/// build wrote. Until the first copy commits the file is as that release left
-/// it, and it can still open it.
+/// last. Dynoxide 1.3.0 to 1.8.x have no column for the digest in the rows
+/// they write, so on a file with even one table copied their writes to that
+/// index would fail; recording the version with the first copy keeps that
+/// file from them, as they refuse any file a newer build wrote. The steps to
+/// versions 13 and 14 have been recorded before this runs, so they refuse the
+/// file before the first copy too. The one gap is a file stopped after the
+/// step to version 10, which remakes a multi-attribute GSI in this layout,
+/// and before the step to version 13: those releases open it, and fail every
+/// write that puts an entry into that index.
 ///
 /// A line on stderr says what is about to be copied and another that it is
 /// done: the copy can take minutes on a large database, and until then the

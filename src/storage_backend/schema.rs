@@ -48,8 +48,8 @@ pub const STREAM_HISTORY: u32 = 14;
 pub const INDEX_TIE_ORDER: u32 = 15;
 
 /// The version a database is at when only the index tie digests are left to
-/// add: the one tests, and the wasm harness, record to stand for a file the
-/// release before wrote.
+/// add: the one tests, and the wasm harness, record to stand for a file
+/// whose only step left is the index copy.
 #[cfg(any(test, feature = "wasm-harness"))]
 pub(crate) const BEFORE_INDEX_TIE_ORDER: u32 = INDEX_TIE_ORDER - 1;
 

@@ -4935,6 +4935,13 @@ mod tests {
     }
 
     /// Every column of every row of a GSI table, in base key order.
+    fn table_has_column(conn: &Connection, table: &str, column: &str) -> bool {
+        conn.query_row(sql_builders::TABLE_HAS_COLUMN, [table, column], |r| {
+            r.get(0)
+        })
+        .unwrap()
+    }
+
     fn gsi_rows(conn: &Connection, index: &str) -> Vec<[String; 5]> {
         let mut stmt = conn
             .prepare(&format!(
@@ -5422,6 +5429,17 @@ mod tests {
                 .iter()
                 .any(|[_, gsi_sk, _, _, _]| *gsi_sk == composite),
             "the rebuilt index is kept"
+        );
+        // The rebuild makes the index as this build makes one, digest column
+        // and all, while the file stays at a version Dynoxide 1.3.0 to 1.8.x
+        // read: their writes to that index fail until an open finishes it.
+        assert!(
+            table_has_column(&conn, "Legacy::gsi::byKey", "tie_hash"),
+            "the rebuilt index has the digest column"
+        );
+        assert!(
+            !table_has_column(&conn, "Legacy::gsi::bySingle", "tie_hash"),
+            "an index the rebuild leaves alone is still in the old layout"
         );
         drop(conn);
 

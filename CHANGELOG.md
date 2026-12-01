@@ -70,9 +70,9 @@ you upgrade. See the second entry under Behaviour changes. The crate moves to
   steps.
   - **Stop every other process using the file first.** An earlier release
     still running on the file once this one has opened it fails every write
-    to a table with a secondary index, with a raw SQLite error. An index it
-    creates there is in the old layout, and this release can't read it until
-    its next start, which copies it.
+    that puts an entry into a secondary index, with a raw SQLite error. An
+    index it creates there is in the old layout, and this release can't read
+    it until its next start, which copies it.
   - **The first open can take a while.** Each index is copied in a
     transaction of its own. On one laptop that took about a second for
     180,000 index rows in a 157 MB file, and 10 to 18 seconds for 1,200,000
@@ -101,10 +101,15 @@ you upgrade. See the second entry under Behaviour changes. The crate moves to
     the index it was copying and the room the copy needs.
   - **It is one way.** Dynoxide 1.3.0 to 1.8.x read no further than version
     12 and refuse the file afterwards, so copy it first if you might go back.
-    The open records version 13 before it copies any index, so they refuse a
-    file whose upgrade was stopped part way too. Releases before 1.3.0 don't
-    check the version: they open the file, and then fail every write to a
-    table with a secondary index, so they must not open it.
+    The open records versions 13 and 14 before it copies any index, so they
+    refuse a file whose upgrade was stopped part way too, with one exception:
+    a file recorded below version 10 that has a GSI keyed on more than one
+    attribute. The step to version 10 remakes that index in this release's
+    layout, so if the open stops before it records version 13, those
+    releases open the file and fail every write that puts an entry into that
+    index, until this release opens it again. Releases before 1.3.0 don't
+    check the version: they open the file, and then fail every write that
+    puts an entry into a secondary index, so they must not open it.
   - **A read-only database needs one writable open.** A read-only open of a
     healthy file with no stream and no secondary index an earlier release
     made reads it as it is. A read-only open of a damaged one, or of one with

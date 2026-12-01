@@ -97,8 +97,8 @@ Before upgrading:
    running in another terminal or a test run's background process. The check
    that refuses a newer file runs only when a process opens it, so a process
    that already has it open would carry on writing to it in the old way, and
-   its writes to a table with a secondary index fail once the index has been
-   copied.
+   its writes that put an entry into a secondary index fail once that index
+   has been copied.
 2. Copy the file (and its `-wal` file, if there is one) if you might need to
    go back to an older release.
 

@@ -268,6 +268,52 @@ The crate moves to `dynoxide-rs` 5.0.0: see Breaking (Rust API).
   be accepted, and DescribeTable gave the projection back as `INCLUDE` with no
   attributes. Captured against eu-west-2 on 29 November 2026. Adding a vector
   index through UpdateTable hasn't been captured and is unchanged.
+- **SearchVectors answers a comparison in `SearchConditionExpression` by
+  DynamoDB's current rules.** Any comparator other than `=` used to be refused
+  with `Invalid SearchConditionExpression: Invalid comparator used in
+  SearchConditionExpression`, before the table was looked up. That was
+  DynamoDB's answer until November 2026. In eu-west-2 and us-west-2 on 30
+  November 2026 it answered by the rules below, identically in both regions
+  and on every repeat, and Dynoxide now does the same. A missing table
+  answers `Requested resource not found` and a missing index `The table does
+  not have the specified index: <name>` before any of them, and an index
+  still being built and a search vector of the wrong dimension come first
+  too. With the index in hand:
+  - Any operator other than `=` on the SearchSchema's HASH attribute, written
+    either way round and even beside an `=` on it, answers
+    `SearchConditionExpression must use = on the HASH attribute, not inside
+    OR or NOT; HASH attribute: tenant`.
+  - An expression with no `=` on the HASH attribute answers
+    `SearchConditionExpression must have all HASH attributes in configured
+    SearchSchema`, whatever else it compares. It used to answer
+    `SearchConditionExpression must be provided when SearchSchema has a HASH
+    key`, which is still the answer when there is no expression at all.
+  - A range operator (`<`, `<=`, `>`, `>=`) on an INLINE_FILTER attribute
+    that isn't declared as a number answers `SearchConditionExpression allows
+    this operator only on Number (N) attributes; operator: <, attribute:
+    category, attribute type: S`, naming the first such operator in the
+    expression as it is written.
+  - Range operators on a Number INLINE_FILTER attribute, `<>` on any
+    INLINE_FILTER attribute, a comparison written value first (`:lo <
+    price`) and `=` beside a range operator on one Number attribute are
+    accepted, and every comparison is applied.
+  - A value whose type isn't the attribute's declared one is refused on an
+    INLINE_FILTER attribute too, with `Type of 'price' attribute in
+    SearchConditionExpression (S) does not match type in search schema (N)`.
+    It used to be accepted and match nothing.
+
+  Faults found before the table is looked up are still reported first: a
+  syntax error, an undefined name or value, an unused one, a nested path, a
+  second `=` on one attribute and a faulty `ProjectionExpression`. OR, NOT,
+  BETWEEN, IN, functions and a comparison between two attributes keep the
+  generic message, refused before the table is looked up, although DynamoDB
+  answered several of them differently on 30 November: it accepted OR, NOT,
+  IN and BETWEEN on Number INLINE_FILTER attributes and `attribute_exists` on
+  a String one, and refused `begins_with` with a message of its own.
+  Two `=` on one attribute keep `SearchConditionExpression must only contain
+  one condition per attribute`, captured in August and October 2026, though
+  on 30 November DynamoDB accepted them on an INLINE_FILTER attribute and gave
+  a different message on the HASH attribute.
 - **`VectorSearchRequestBytes` is sized on the entries a search returns.** It
   used to be the size of every entry the search scanned, so it grew with the
   number of items in the index and took no account of `TopK`: a `TopK` of 1
@@ -362,53 +408,6 @@ The next crate release is `dynoxide-rs` 5.0.0.
     values ADD can't add to, a string, a BOOL, a NULL and a map, get the same
     lead from the same code.
 
-- **SearchVectors gives DynamoDB's two newer messages for a `<` comparison.**
-  `tenant < :t`, where `tenant` is the SearchSchema's HASH attribute, now
-  answers `SearchConditionExpression must use = on the HASH attribute, not
-  inside OR or NOT; HASH attribute: tenant`. `tenant = :t AND category < :c`,
-  where `category` is an INLINE_FILTER attribute declared as a string and
-  `:c` is a string, answers `SearchConditionExpression allows this operator
-  only on Number (N) attributes; operator: <, attribute: category, attribute
-  type: S`. Both used to get `Invalid SearchConditionExpression: Invalid
-  comparator used in SearchConditionExpression`, which was DynamoDB's answer
-  until November 2026. Those two requests were captured on 21 November 2026
-  in every region that answered.
-- **The two messages are extended to nearby comparisons that weren't
-  captured.** The HASH message also covers `<=`, `>`, `>=` and `<>`, and a
-  HASH attribute declared as a number. The Number message also covers the
-  other range operators, an attribute declared as binary, and a value that
-  isn't a string. `category < :c` gets the Number message with no `=` on the
-  HASH attribute beside it too. Either comparison keeps its message when it's
-  written through a `#name`, inside brackets, or beside further `=`
-  conditions. When several comparisons would each get one of the messages,
-  one on the HASH attribute is reported first. Failing that it's the first
-  written, so swapping two that both get the Number message changes which one
-  is named. All of this is inferred from the two captured requests. Everything
-  else keeps the old message: a range operator on a Number INLINE_FILTER
-  attribute, `<>` on an INLINE_FILTER attribute, a comparison on an attribute
-  outside the SearchSchema, any of those three beside a comparison that would
-  get one of the new messages, one written value first (`:t < tenant`), `=`
-  and a second operator on the same attribute, and any comparison in a search
-  whose table or index doesn't exist.
-- **A SearchVectors comparison that gets one of those two messages is
-  reported after the index is resolved.** Both messages name something only
-  the index holds, so a search that would get one now reports another fault
-  first if it has one: an index still being built, a search vector of the
-  wrong dimension, an unused expression name or value, a nested or repeated
-  `=` condition, an undefined value in an `=` condition written after the
-  comparison, or a faulty `ProjectionExpression`. Each of those used to lose
-  to the generic comparator message. An undefined `#name` in the condition,
-  and an undefined value in an `=` condition written before the comparison,
-  were already reported first and still are. This order is inferred from what
-  the messages need, not captured: no capture pairs one of these comparisons
-  with a second fault. Against the SearchSchema checks that come after it, one
-  thing was captured: the HASH message is reported ahead of
-  `SearchConditionExpression must be provided when SearchSchema has a HASH
-  key`. That the Number message comes ahead of that one too, and that both
-  come ahead of an `=` on an attribute outside the SearchSchema and a HASH
-  value that is empty or of the wrong type, is inferred. A comparison that
-  keeps the generic message is refused where it always was, ahead of all of
-  these.
 - **Scan's refusal of a vector index ends with a full stop.** It's now `Scan
   operation not supported on this index type.`, as Query's already was and as
   DynamoDB answered in eu-west-2 on 29 November 2026. It had no full stop when

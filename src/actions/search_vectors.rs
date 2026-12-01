@@ -577,21 +577,16 @@ fn invalid_search_vector() -> DynoxideError {
     )
 }
 
-/// The rejection for a SearchConditionExpression that is not a pure AND of
-/// `=` comparisons. DynamoDB gave it for a non-equality comparator on a HASH
-/// or an INLINE_FILTER element when first captured (eu-west-2, 2026-08-11) and
-/// has since replaced it for the two cases [`specific_comparison_error`]
-/// words. The remaining disallowed shapes are uncaptured and keep this
-/// rejection:
-///
-/// - OR, NOT, BETWEEN, IN and functions;
-/// - operand pairings other than an attribute followed by a value;
-/// - `<>` away from the HASH element, and a range operator on a Number
-///   INLINE_FILTER element or on an attribute outside the SearchSchema;
-/// - any of those beside a comparison that would earn a specific message;
-/// - `=` and a second operator on one attribute;
-/// - any comparison that is not `=` in a search whose table or index doesn't
-///   exist.
+/// The rejection for a SearchConditionExpression that is not comparisons
+/// joined by AND, each between one attribute and one value. DynamoDB gave it
+/// for any comparator other than `=` when first captured (eu-west-2,
+/// 2026-08-11). The November 2026 captures (eu-west-2 and us-west-2,
+/// 2026-11-30) answer every such comparison by the rules in
+/// [`condition_rule_error`] instead, so this now covers only the shapes
+/// [`collect_conjuncts`] does not read: OR, NOT, BETWEEN, IN, functions, a
+/// comparison between two attributes or two values, and a comparison other
+/// than `=` on a nested path. Those are refused before the table is looked up,
+/// as they always were.
 fn invalid_comparator() -> DynoxideError {
     DynoxideError::ValidationException(
         "Invalid SearchConditionExpression: Invalid comparator used in SearchConditionExpression"
@@ -599,119 +594,48 @@ fn invalid_comparator() -> DynoxideError {
     )
 }
 
-/// One `attribute <op> :value` conjunct of a SearchConditionExpression whose
-/// operator is not `=`. Whether it gets one of DynamoDB's two specific
-/// rejections depends on the attribute's place in the index's SearchSchema.
-struct OtherComparison {
+/// One conjunct of a SearchConditionExpression: an attribute compared with a
+/// value, in either order.
+struct Conjunct {
     /// Resolved top-level attribute name.
     attr: String,
+    /// Whether the path descends below the top level. Only an `=` conjunct
+    /// can have one here, and it is refused once every conjunct is read.
+    nested: bool,
+    /// The operator as written.
     op: CompOp,
+    /// Whether the value is written first (`:lo < price`).
+    value_first: bool,
+    /// The resolved comparison operand.
+    value: AttributeValue,
 }
 
-/// `left <op> right` as an [`OtherComparison`]: the operator is not `=`, the
-/// left side is a top-level attribute and the right a value, and both
-/// resolve. `None` for every other comparison, one written value first
-/// (`:t < tenant`) included: both captures had the attribute on the left, and
-/// nothing says how DynamoDB words the operator of one written the other way.
-fn other_comparison(
-    left: &Operand,
-    op: &CompOp,
-    right: &Operand,
-    tracker: &expressions::TrackedExpressionAttributes,
-) -> Option<OtherComparison> {
-    if *op == CompOp::Eq {
-        return None;
-    }
-    let (Operand::Path(path), Operand::ValueRef(value_ref)) = (left, right) else {
-        return None;
-    };
-    let [PathElement::Attribute(name)] = path.as_slice() else {
-        return None;
-    };
-    let attr = tracker.resolve_name(name).ok()?;
-    tracker.resolve_value(value_ref).ok()?;
-    Some(OtherComparison {
-        attr,
-        op: op.clone(),
-    })
-}
-
-/// What a SearchConditionExpression's comparisons are, read before any of
-/// them is refused, to decide whether those that are not `=` can be held for
-/// the index. See [`ComparisonSurvey::may_hold`].
-struct ComparisonSurvey {
-    /// The comparisons that are not `=`, in the order they are written.
-    others: Vec<OtherComparison>,
-    /// The top-level attribute of every `=` comparison that names one, with
-    /// its operands either way round and whatever the path below it.
-    equality_attrs: Vec<String>,
-    /// Whether the expression is comparisons joined by AND and nothing else,
-    /// each one that is not `=` being an [`OtherComparison`].
-    plain: bool,
-}
-
-impl ComparisonSurvey {
-    fn of(expr: &ConditionExpr, tracker: &expressions::TrackedExpressionAttributes) -> Self {
-        let mut survey = Self {
-            others: Vec::new(),
-            equality_attrs: Vec::new(),
-            plain: true,
+impl Conjunct {
+    /// Whether a stored value passes this comparison. A comparison written
+    /// value first is applied as the comparison it states: `:lo < price`
+    /// keeps a price above `:lo` (captured eu-west-2 and us-west-2,
+    /// 2026-11-30).
+    fn passes(&self, stored: &AttributeValue) -> bool {
+        let op = if self.value_first {
+            match self.op {
+                CompOp::Lt => CompOp::Gt,
+                CompOp::Le => CompOp::Ge,
+                CompOp::Gt => CompOp::Lt,
+                CompOp::Ge => CompOp::Le,
+                ref same => same.clone(),
+            }
+        } else {
+            self.op.clone()
         };
-        survey.read(expr, tracker);
-        survey
+        expressions::condition::compare_values(stored, &op, &self.value)
     }
 
-    fn read(&mut self, expr: &ConditionExpr, tracker: &expressions::TrackedExpressionAttributes) {
-        match expr {
-            ConditionExpr::And(left, right) => {
-                self.read(left, tracker);
-                self.read(right, tracker);
-            }
-            ConditionExpr::Comparison {
-                left,
-                op: CompOp::Eq,
-                right,
-            } => {
-                for operand in [left, right] {
-                    if let Operand::Path(path) = operand
-                        && let Some(PathElement::Attribute(name)) = path.first()
-                        && let Ok(attr) = tracker.resolve_name(name)
-                    {
-                        self.equality_attrs.push(attr);
-                    }
-                }
-            }
-            ConditionExpr::Comparison { left, op, right } => {
-                match other_comparison(left, op, right, tracker) {
-                    Some(other) => self.others.push(other),
-                    None => self.plain = false,
-                }
-            }
-            _ => self.plain = false,
-        }
-    }
-
-    /// Whether the expression is one of the shapes the two specific messages
-    /// are extended to, whatever the index: it has a comparison that is not
-    /// `=`, it is otherwise plain, and no attribute carries both `=` and
-    /// another operator. Any other expression is refused as it always was.
-    ///
-    /// The captured requests were `tenant < :t` and `tenant = :t AND
-    /// category < :c`. Nothing was captured for an expression that also holds
-    /// an OR, a NOT, a function or a comparison written value first, nor for
-    /// one that puts `=` and a second operator on one attribute, so none of
-    /// those is taken to earn a specific message.
-    fn may_hold(&self) -> bool {
-        self.plain
-            && !self.others.is_empty()
-            && !self
-                .others
-                .iter()
-                .any(|other| self.equality_attrs.contains(&other.attr))
+    fn is_equality_on(&self, attr: &str) -> bool {
+        self.op == CompOp::Eq && self.attr == attr
     }
 }
 
-/// The range operator `op` as it is written, or `None` for `=` and `<>`.
+/// A range operator as written, or `None` for `=` and `<>`.
 fn range_operator(op: &CompOp) -> Option<&'static str> {
     match op {
         CompOp::Lt => Some("<"),
@@ -722,190 +646,205 @@ fn range_operator(op: &CompOp) -> Option<&'static str> {
     }
 }
 
-/// DynamoDB's two rejections for a comparison that is not `=`, when one of
-/// `others` earns one under `vix`. `None` when none does, and the expression
-/// keeps [`invalid_comparator`].
-///
-/// Two requests were captured, in every region that answered on 2026-11-21:
-///
-/// - `tenant < :t`, `tenant` being the HASH element, declared S: the HASH
-///   attribute must use `=`. It was reported ahead of the
-///   missing-HASH-condition message.
-/// - `tenant = :t AND category < :c`, `category` being an INLINE_FILTER
-///   element declared S and `:c` a string: the operator is allowed only on
-///   Number attributes, with the operator, the attribute and its type.
-///
-/// Everything wider is inferred from those two, not captured:
-///
-/// - The HASH wording for the other operators (`<=`, `>`, `>=`, `<>`), and
-///   for a HASH element declared N. The message itself says the attribute
-///   must use `=`.
-/// - The Number wording for the other range operators, for an element
-///   declared B, and for an operand that is not a string. The type it reports
-///   is the declared one. The capture had a string on both sides, so it can't
-///   tell the declared type from the operand's.
-/// - The Number wording with no `=` on the HASH element beside it (a bare
-///   `category < :c`), where it is reported ahead of the
-///   missing-HASH-condition message, and on an index with no HASH element.
-/// - Either comparison written through a `#name`, inside brackets, or beside
-///   further `=` conditions.
-/// - Which comparison is worded when there are several and each earns a
-///   message by itself. One on the HASH element comes first. Failing that it
-///   is the first written, so of two that both earn the Number wording,
-///   swapping them changes which is named. An expression where any of them
-///   earns no message by itself keeps [`invalid_comparator`]: see
-///   [`holds_other_comparisons`].
-fn specific_comparison_error(
-    others: &[OtherComparison],
-    vix: &crate::types::VectorIndex,
-    attr_defs: &[crate::types::AttributeDefinition],
-) -> Option<DynoxideError> {
-    if let Some(hash) = hash_attr(vix)
-        && others.iter().any(|other| other.attr == hash)
-    {
-        return Some(DynoxideError::ValidationException(format!(
-            "SearchConditionExpression must use = on the HASH attribute, not inside OR or \
-             NOT; HASH attribute: {hash}"
-        )));
+/// Whether an expression is comparisons joined by AND, each between one
+/// attribute and one value, with a nested path only under `=`.
+fn is_plain(expr: &ConditionExpr) -> bool {
+    match expr {
+        ConditionExpr::And(left, right) => is_plain(left) && is_plain(right),
+        ConditionExpr::Comparison { left, op, right } => match (left, right) {
+            (Operand::Path(path), Operand::ValueRef(_))
+            | (Operand::ValueRef(_), Operand::Path(path)) => *op == CompOp::Eq || path.len() == 1,
+            _ => false,
+        },
+        _ => false,
     }
-    others.iter().find_map(|other| {
-        let operator = range_operator(&other.op)?;
-        let is_inline_filter = vix.search_schema.as_ref().is_some_and(|schema| {
-            schema.iter().any(|element| {
-                element.attribute_name == other.attr
-                    && element.search_schema_element_type == "INLINE_FILTER"
-            })
-        });
-        let declared = attr_defs
-            .iter()
-            .find(|def| def.attribute_name == other.attr)
-            .map(|def| scalar_type_str(&def.attribute_type))?;
-        (is_inline_filter && declared != "N").then(|| {
-            DynoxideError::ValidationException(format!(
-                "SearchConditionExpression allows this operator only on Number (N) attributes; \
-                 operator: {operator}, attribute: {attr}, attribute type: {declared}",
-                attr = other.attr
-            ))
-        })
-    })
 }
 
-/// Whether the comparisons that are not `=` are held until the index has been
-/// resolved, instead of being refused with [`invalid_comparator`] during the
-/// restriction pass, ahead of the table lookup. `vix` is the index the search
-/// names, read early for this decision.
-///
-/// An expression is held when [`ComparisonSurvey::may_hold`] allows it and
-/// every one of those comparisons earns a specific message by itself. One
-/// that pairs such a comparison with another that earns none (a range
-/// operator on a Number element, `<>` on an INLINE_FILTER element, anything on
-/// an attribute outside the SearchSchema) is not held: nothing says which of
-/// the two DynamoDB reports, so it keeps the generic message it had.
-///
-/// The two specific messages name the index's HASH attribute or an attribute's
-/// declared type, so DynamoDB can't raise them before it has the index. An
-/// expression that earns one is therefore held, and a fault the handler checks
-/// on its way to the index is reported first: an undefined value in an `=`
-/// condition written after it, a nested or repeated `=` condition, an unused
-/// name or value, a faulty ProjectionExpression, the index's build window and
-/// the vector's dimension. That order is inferred from what the messages
-/// need. No capture pairs one of these comparisons with a second fault.
-///
-/// Everything else is refused where it always was, so its answer is
-/// unchanged: an expression that isn't held, and any search whose table or
-/// index can't be read. Nothing was captured for a comparison on a missing
-/// table or index, so the answer it had stands.
-fn holds_other_comparisons(
-    survey: &ComparisonSurvey,
-    vix: &crate::types::VectorIndex,
-    attr_defs: &[crate::types::AttributeDefinition],
-) -> bool {
-    survey.may_hold()
-        && survey.others.iter().all(|other| {
-            specific_comparison_error(std::slice::from_ref(other), vix, attr_defs).is_some()
-        })
-}
-
-/// One `attribute = :value` conjunct of a SearchConditionExpression.
-struct EqualityPair {
-    /// Resolved top-level attribute name.
-    attr: String,
-    /// Whether the path descends below the top level. A nested path can never
-    /// equal a stored scalar schema value, so such a pair matches nothing
-    /// (uncaptured; the top-level name still counts for schema membership).
-    nested: bool,
-    /// The resolved comparison operand.
-    value: AttributeValue,
-}
-
-/// Restriction pass over the parsed condition AST: only `=` comparisons
-/// joined by AND are legal, each pairing a document path with a value
-/// reference. Collects the equality pairs and every referenced top-level
-/// attribute name.
-///
-/// With `hold_others` set, a comparison that is not `=` is passed over here
-/// and left for [`specific_comparison_error`] to word once the index is
-/// resolved (see [`holds_other_comparisons`], which holds only an expression
-/// whose every such comparison is an [`OtherComparison`]). Without it, and
-/// for every other disallowed shape either way, the refusal is made here.
-fn collect_equalities(
+/// Read a parsed SearchConditionExpression into its conjuncts, before the
+/// table is looked up. An expression that is not [`is_plain`] is refused
+/// here whole, as it always has been (see [`invalid_comparator`]), ahead of
+/// any undefined name or value inside it. Which comparisons are allowed
+/// takes the index, so that is left to [`condition_rule_error`].
+fn collect_conjuncts(
     expr: &ConditionExpr,
     tracker: &expressions::TrackedExpressionAttributes,
-    pairs: &mut Vec<EqualityPair>,
-    attrs: &mut Vec<String>,
-    hold_others: bool,
+    conjuncts: &mut Vec<Conjunct>,
+) -> Result<()> {
+    if !is_plain(expr) {
+        return Err(invalid_comparator());
+    }
+    read_conjuncts(expr, tracker, conjuncts)
+}
+
+/// The conjuncts of an expression [`is_plain`] has accepted, in the order
+/// they are written.
+fn read_conjuncts(
+    expr: &ConditionExpr,
+    tracker: &expressions::TrackedExpressionAttributes,
+    conjuncts: &mut Vec<Conjunct>,
 ) -> Result<()> {
     match expr {
         ConditionExpr::And(left, right) => {
-            collect_equalities(left, tracker, pairs, attrs, hold_others)?;
-            collect_equalities(right, tracker, pairs, attrs, hold_others)?;
-            Ok(())
+            read_conjuncts(left, tracker, conjuncts)?;
+            read_conjuncts(right, tracker, conjuncts)
         }
         ConditionExpr::Comparison { left, op, right } => {
-            if *op != CompOp::Eq {
-                return if hold_others {
-                    Ok(())
-                } else {
-                    Err(invalid_comparator())
-                };
-            }
-            let (path, value_ref) = match (left, right) {
-                (Operand::Path(p), Operand::ValueRef(v))
-                | (Operand::ValueRef(v), Operand::Path(p)) => (p, v),
+            let (path, value_ref, value_first) = match (left, right) {
+                (Operand::Path(p), Operand::ValueRef(v)) => (p, v, false),
+                (Operand::ValueRef(v), Operand::Path(p)) => (p, v, true),
                 _ => return Err(invalid_comparator()),
             };
-            let top = match path.first() {
-                Some(PathElement::Attribute(name)) => tracker.resolve_name(name).map_err(|e| {
-                    DynoxideError::ValidationException(format!(
-                        "Invalid SearchConditionExpression: {e}"
-                    ))
-                })?,
+            let prefixed = |e: String| {
+                DynoxideError::ValidationException(format!(
+                    "Invalid SearchConditionExpression: {e}"
+                ))
+            };
+            let attr = match path.first() {
+                Some(PathElement::Attribute(name)) => {
+                    tracker.resolve_name(name).map_err(prefixed)?
+                }
                 // A path starting with an index access cannot parse, so this
                 // arm is defensive.
                 _ => return Err(invalid_comparator()),
             };
             // An undefined `:value` carries the operation's prefix, matching
-            // the `resolve_name` arm above and the captured prefix
-            // convention (the prefixed form itself is uncaptured for value
-            // references).
-            let value = tracker
-                .resolve_value(value_ref)
-                .map_err(|e| {
-                    DynoxideError::ValidationException(format!(
-                        "Invalid SearchConditionExpression: {e}"
-                    ))
-                })?
-                .clone();
-            attrs.push(top.clone());
-            pairs.push(EqualityPair {
-                attr: top,
+            // the `resolve_name` arm above (captured on a missing table and a
+            // missing index, eu-west-2 and us-west-2, 2026-11-30).
+            let value = tracker.resolve_value(value_ref).map_err(prefixed)?.clone();
+            conjuncts.push(Conjunct {
+                attr,
                 nested: path.len() > 1,
+                op: op.clone(),
+                value_first,
                 value,
             });
             Ok(())
         }
         _ => Err(invalid_comparator()),
     }
+}
+
+/// What DynamoDB refuses in the conjuncts of a SearchConditionExpression
+/// (`None` for no expression) once it has the index, in the order it checks
+/// them. Captured in eu-west-2 and us-west-2 on 2026-11-30, identical in both
+/// and on every repeat:
+///
+/// 1. The HASH attribute takes `=` and nothing else, whichever way round the
+///    comparison is written and even beside a valid `=` on it. This comes
+///    first, ahead of a missing equality and of a String filter's range.
+/// 2. Every attribute must be in the SearchSchema.
+/// 3. The HASH attribute must have an `=`. With no expression at all the
+///    message is a different one (captured 2026-08-11).
+/// 4. A range operator (`<`, `<=`, `>`, `>=`) is allowed on an INLINE_FILTER
+///    attribute only if it is declared N. The message names the first such
+///    operator in the order the expression is written, as written. `<>` is
+///    allowed on any filter attribute.
+/// 5. Each value's type must match the attribute's declared type.
+/// 6. The HASH value must not be an empty string (captured 2026-08-13).
+///
+/// Where 2 and 5 sit against the others is not captured, apart from 2 coming
+/// after 1 for `tenant = :t AND nosuch < :c`; they keep the places they had.
+fn condition_rule_error(
+    conjuncts: Option<&[Conjunct]>,
+    vix: &crate::types::VectorIndex,
+    attr_defs: &[crate::types::AttributeDefinition],
+) -> Option<DynoxideError> {
+    let refuse = |message: String| Some(DynoxideError::ValidationException(message));
+    let hash = hash_attr(vix);
+    let Some(conjuncts) = conjuncts else {
+        return hash.and_then(|_| {
+            refuse(
+                "SearchConditionExpression must be provided when SearchSchema has a HASH key"
+                    .to_string(),
+            )
+        });
+    };
+
+    if let Some(hash) = hash
+        && conjuncts
+            .iter()
+            .any(|c| c.attr == hash && c.op != CompOp::Eq)
+    {
+        return refuse(format!(
+            "SearchConditionExpression must use = on the HASH attribute, not inside OR or NOT; \
+             HASH attribute: {hash}"
+        ));
+    }
+
+    let schema = vix.search_schema.as_deref().unwrap_or_default();
+    let element = |attr: &str| schema.iter().find(|e| e.attribute_name == attr);
+    if let Some(outside) = conjuncts.iter().find(|c| element(&c.attr).is_none()) {
+        // The message preserves AWS's own grammar exactly as captured.
+        return refuse(format!(
+            "SearchConditionExpression must not contain any attributes that is not in \
+             SearchSchema. Invalid attribute: {}",
+            outside.attr
+        ));
+    }
+
+    if let Some(hash) = hash
+        && !conjuncts.iter().any(|c| c.is_equality_on(hash))
+    {
+        return refuse(
+            "SearchConditionExpression must have all HASH attributes in configured SearchSchema"
+                .to_string(),
+        );
+    }
+
+    let declared = |attr: &str| {
+        attr_defs
+            .iter()
+            .find(|def| def.attribute_name == attr)
+            .map(|def| scalar_type_str(&def.attribute_type))
+    };
+    for c in conjuncts {
+        if let Some(operator) = range_operator(&c.op)
+            && element(&c.attr).is_some_and(|e| e.search_schema_element_type == "INLINE_FILTER")
+            && let Some(declared) = declared(&c.attr)
+            && declared != "N"
+        {
+            return refuse(format!(
+                "SearchConditionExpression allows this operator only on Number (N) attributes; \
+                 operator: {operator}, attribute: {attr}, attribute type: {declared}",
+                attr = c.attr
+            ));
+        }
+    }
+
+    // CreateTable guarantees a declaration for every SearchSchema attribute,
+    // so a missing one is defensive only. The format is captured for an N
+    // value against a declared S on the HASH attribute (2026-08-13), and on
+    // INLINE_FILTER attributes in both directions, under `=` and `>`
+    // (2026-11-30).
+    for c in conjuncts {
+        if let Some(declared) = declared(&c.attr) {
+            let actual = c.value.type_name();
+            if actual != declared {
+                return refuse(format!(
+                    "Type of '{attr}' attribute in SearchConditionExpression ({actual}) does not \
+                     match type in search schema ({declared})",
+                    attr = c.attr
+                ));
+            }
+        }
+    }
+
+    // An empty-string operand rejects with a "Key:" suffix, distinct from the
+    // write path's IndexName/IndexKey form (captured from real DynamoDB
+    // (eu-west-2 and us-east-1, 2026-08-13)). An empty binary operand is
+    // uncaptured and falls through: the write path never stores an empty
+    // binary hash value, so it matches nothing.
+    if let Some(hash) = hash
+        && conjuncts.iter().any(|c| {
+            c.is_equality_on(hash) && matches!(&c.value, AttributeValue::S(s) if s.is_empty())
+        })
+    {
+        return refuse(format!(
+            "One or more parameter values are not valid. The AttributeValue for a key attribute \
+             cannot contain an empty string value. Key: {hash}"
+        ));
+    }
+    None
 }
 
 /// Compute one candidate's score against the query vector. Elements are f32
@@ -1125,25 +1064,18 @@ pub async fn execute<S: StorageBackend>(
 
     check_expression_parameters(&request)?;
 
-    // Expression syntax and the equality-only restriction pass run before the
-    // table existence check, mirroring the Query family's captured
-    // validate-input-first ordering (uncaptured for this operation). Schema
-    // membership needs the index definition and runs after resolution below,
-    // as does the wording of a comparison that earns one of DynamoDB's two
-    // specific messages.
+    // Expression syntax, and the reading of the expression into comparisons,
+    // run before the table existence check, mirroring the Query family's
+    // captured validate-input-first ordering. Which comparisons the index
+    // allows is decided once it is resolved below: a comparison the index
+    // refuses, sent to a table or an index that doesn't exist, gets the
+    // missing table or index (captured eu-west-2 and us-west-2, 2026-11-30).
     let tracker = expressions::TrackedExpressionAttributes::new(
         &request.expression_attribute_names,
         &request.expression_attribute_values,
     );
 
-    let mut pairs: Vec<EqualityPair> = Vec::new();
-    let mut referenced_attrs: Vec<String> = Vec::new();
-    // The comparisons that are not `=`, when they are held for the index, and
-    // the table's metadata when deciding that meant reading it. The read
-    // refuses nothing: a missing table is still reported by the lookup below,
-    // in its own place.
-    let mut held_comparisons: Vec<OtherComparison> = Vec::new();
-    let mut early_meta: Option<crate::storage::TableMetadata> = None;
+    let mut conjuncts: Vec<Conjunct> = Vec::new();
     let condition = match request.search_condition_expression.as_deref() {
         Some("") => {
             return Err(DynoxideError::ValidationException(
@@ -1170,28 +1102,7 @@ pub async fn execute<S: StorageBackend>(
                     "Invalid SearchConditionExpression: {e}"
                 ))
             })?;
-            let survey = ComparisonSurvey::of(&parsed, &tracker);
-            let mut hold_others = false;
-            if survey.may_hold() {
-                early_meta = storage.get_table_metadata(&request.table_name).await?;
-                if let Some(meta) = &early_meta {
-                    let vixs = parse_vector_defs(meta)?;
-                    if let Some(vix) = vixs.iter().find(|v| v.index_name == request.index_name) {
-                        hold_others =
-                            holds_other_comparisons(&survey, vix, &parse_attr_defs(meta)?);
-                    }
-                }
-            }
-            collect_equalities(
-                &parsed,
-                &tracker,
-                &mut pairs,
-                &mut referenced_attrs,
-                hold_others,
-            )?;
-            if hold_others {
-                held_comparisons = survey.others;
-            }
+            collect_conjuncts(&parsed, &tracker, &mut conjuncts)?;
             Some(parsed)
         }
         None => None,
@@ -1217,7 +1128,7 @@ pub async fn execute<S: StorageBackend>(
     // 2026). Without
     // this a nested path silently matched nothing, so a malformed search was
     // indistinguishable from one that found nothing.
-    if pairs.iter().any(|p| p.nested) {
+    if conjuncts.iter().any(|c| c.nested) {
         return Err(DynoxideError::ValidationException(
             "Invalid SearchConditionExpression: SearchConditionExpression cannot have \
              conditions on nested attributes"
@@ -1225,22 +1136,24 @@ pub async fn execute<S: StorageBackend>(
         ));
     }
 
-    // Exactly one condition per attribute. Two that contradict, two that agree,
-    // and two carrying a type error between them all give this same message,
-    // and the order they appear in does not change it (captured eu-west-2,
-    // 2026-08-19). Reconciling two scope values would be modelling something
-    // the wire never accepts, so the checks below can assume one pair each.
+    // Exactly one `=` condition per attribute. Two that contradict, two that
+    // agree, and two carrying a type error between them all give this same
+    // message, and the order they appear in does not change it (captured
+    // eu-west-2, 2026-08-19). Reconciling two scope values would be modelling
+    // something the wire never accepts, so the checks below can assume one
+    // HASH equality. An `=` beside a range operator on one attribute is not
+    // two `=` conditions, and is answered by the index's rules below.
     {
-        let mut seen: Vec<&str> = Vec::with_capacity(pairs.len());
-        for pair in &pairs {
-            if seen.contains(&pair.attr.as_str()) {
+        let mut seen: Vec<&str> = Vec::with_capacity(conjuncts.len());
+        for c in conjuncts.iter().filter(|c| c.op == CompOp::Eq) {
+            if seen.contains(&c.attr.as_str()) {
                 return Err(DynoxideError::ValidationException(
                     "Invalid SearchConditionExpression: SearchConditionExpression must only \
                      contain one condition per attribute"
                         .to_string(),
                 ));
             }
-            seen.push(&pair.attr);
+            seen.push(&c.attr);
         }
     }
 
@@ -1257,10 +1170,7 @@ pub async fn execute<S: StorageBackend>(
     }
     tracker.check_unused()?;
 
-    let meta = match early_meta {
-        Some(meta) => meta,
-        None => helpers::require_table_for_item_op(storage, &request.table_name).await?,
-    };
+    let meta = helpers::require_table_for_item_op(storage, &request.table_name).await?;
     let vixs = parse_vector_defs(&meta)?;
     let Some(vix) = vixs.iter().find(|v| v.index_name == request.index_name) else {
         return Err(DynoxideError::ValidationException(format!(
@@ -1294,103 +1204,33 @@ pub async fn execute<S: StorageBackend>(
         )));
     }
 
-    // The comparisons held by the restriction pass, worded by the attribute's
-    // place in the SearchSchema. The order against the checks above is
-    // inferred, not captured: see `holds_other_comparisons`. So is most of the
-    // order against the SearchSchema checks below. One thing was captured: the
-    // HASH wording is reported ahead of the missing-HASH-condition message.
-    // That the Number wording also comes ahead of it, and that either comes
-    // ahead of an attribute outside the SearchSchema, a HASH value of the
-    // wrong type and an empty HASH value, is inferred. The comparator message
-    // these requests used to get was refused ahead of all of those too.
-    //
-    // A held comparison always ends the request here. It was held because it
-    // earns a specific message under this same index, so the generic message
-    // is a fallback that isn't expected to be reached.
-    if !held_comparisons.is_empty() {
-        let attr_defs = parse_attr_defs(&meta)?;
-        return Err(
-            specific_comparison_error(&held_comparisons, vix, &attr_defs)
-                .unwrap_or_else(invalid_comparator),
-        );
-    }
-
-    // Every referenced attribute must belong to the SearchSchema. The message
-    // preserves AWS's own grammar exactly as captured.
-    for attr in &referenced_attrs {
-        let in_schema = vix
-            .search_schema
-            .as_ref()
-            .is_some_and(|schema| schema.iter().any(|e| e.attribute_name == *attr));
-        if !in_schema {
-            return Err(DynoxideError::ValidationException(format!(
-                "SearchConditionExpression must not contain any attributes that is not in \
-                 SearchSchema. Invalid attribute: {attr}"
-            )));
-        }
-    }
-
-    // A HASH-schema index scopes every search to one partition value, so an
-    // equality on the HASH attribute is mandatory. Captured for the
-    // absent-expression case; an expression that omits the HASH attribute
-    // adopts the same string (uncaptured).
-    let index_hash_attr = hash_attr(vix);
-    if let Some(hash) = index_hash_attr {
-        let provided = pairs.iter().any(|p| p.attr == hash && !p.nested);
-        if !provided {
-            return Err(DynoxideError::ValidationException(
-                "SearchConditionExpression must be provided when SearchSchema has a HASH key"
-                    .to_string(),
-            ));
-        }
+    // The comparisons the index allows, now that it is in hand. Captured
+    // behind the dimension check: a range on the HASH attribute with a
+    // vector of the wrong length is answered with the dimension (eu-west-2
+    // and us-west-2, 2026-11-30).
+    let attr_defs = parse_attr_defs(&meta)?;
+    let condition_conjuncts = condition.as_ref().map(|_| conjuncts.as_slice());
+    if let Some(e) = condition_rule_error(condition_conjuncts, vix, &attr_defs) {
+        return Err(e);
     }
 
     // Candidate load, scoped through the indexed hash_value column when the
     // schema declares a HASH element. The operand is encoded with the same
     // key-string encoding the write path stores, so the two sides agree by
-    // construction.
+    // construction. The rules above leave exactly one `=` on the HASH
+    // attribute and nothing else on it.
+    let index_hash_attr = hash_attr(vix);
     let mut hash_scope: Option<String> = None;
     let mut unscopable_hash = false;
     if let Some(hash) = index_hash_attr {
-        let attr_defs = parse_attr_defs(&meta)?;
-        // At most one pair survives the duplicate check above, so this settles
-        // a single scope value rather than reconciling several.
-        for pair in pairs.iter().filter(|p| p.attr == hash) {
-            // An operand whose type differs from the attribute's declared
-            // AttributeDefinitions type rejects. Captured for an N operand
-            // against a declared S (eu-west-2 and us-east-1, 2026-08-13);
-            // the format generalises to every other operand type, so the
-            // BOOL, L, and M letters are uncaptured within the captured
-            // format. CreateTable guarantees a declaration exists for every
-            // SearchSchema attribute, so the lookup is defensive only.
-            if let Some(def) = attr_defs.iter().find(|d| d.attribute_name == hash) {
-                let declared = scalar_type_str(&def.attribute_type);
-                let actual = pair.value.type_name();
-                if actual != declared {
-                    return Err(DynoxideError::ValidationException(format!(
-                        "Type of '{hash}' attribute in SearchConditionExpression ({actual}) \
-                         does not match type in search schema ({declared})"
-                    )));
-                }
-            }
-            // An empty-string operand rejects with a "Key:" suffix, distinct
-            // from the write path's IndexName/IndexKey form (captured from
-            // real DynamoDB (eu-west-2 and us-east-1, 2026-08-13)). An empty
-            // binary operand is uncaptured and falls through: the write path
-            // never stores an empty binary hash value, so it matches nothing.
-            if matches!(&pair.value, AttributeValue::S(s) if s.is_empty()) {
-                return Err(DynoxideError::ValidationException(format!(
-                    "One or more parameter values are not valid. The AttributeValue for a key \
-                     attribute cannot contain an empty string value. Key: {hash}"
-                )));
-            }
+        for c in conjuncts.iter().filter(|c| c.is_equality_on(hash)) {
             // The non-key-able arm of `to_key_string` is unreachable after the
             // type check above, which itself only runs when the attribute has a
             // declaration to check against. It stays as defence in depth, and
             // it fails closed: leaving the scope unset would load every
             // partition rather than none, so a value that cannot be a key
             // matches nothing instead of matching everything.
-            match pair.value.to_key_string() {
+            match c.value.to_key_string() {
                 Some(key) => hash_scope = Some(key),
                 None => unscopable_hash = true,
             }
@@ -1408,28 +1248,28 @@ pub async fn execute<S: StorageBackend>(
             .await?
     };
 
-    // Score the candidates that pass every INLINE_FILTER equality: the pairs
-    // compare wire-shaped values against the stored filter_json entries with
-    // the condition machinery's equality (numeric for N). An item without
-    // the filter attribute is excluded. HASH pairs were fully settled by the
-    // scoped load above.
-    let filter_pairs: Vec<&EqualityPair> = pairs
+    // Score the candidates that pass every INLINE_FILTER comparison: each
+    // compares the stored filter_json entry with the condition machinery's
+    // comparison (numeric for N). An item without the filter attribute is
+    // excluded, whatever the operator; that is captured for `=` alone. HASH
+    // comparisons were fully settled by the scoped load above.
+    let filter_conjuncts: Vec<&Conjunct> = conjuncts
         .iter()
-        .filter(|p| Some(p.attr.as_str()) != index_hash_attr)
+        .filter(|c| Some(c.attr.as_str()) != index_hash_attr)
         .collect();
     let mut scored: Vec<(f64, &VectorCandidateRow)> = Vec::with_capacity(candidates.len());
     for row in &candidates {
-        let filter_map: HashMap<String, AttributeValue> = if filter_pairs.is_empty() {
+        let filter_map: HashMap<String, AttributeValue> = if filter_conjuncts.is_empty() {
             HashMap::new()
         } else {
             serde_json::from_str(&row.filter_json).map_err(|e| {
                 DynoxideError::InternalServerError(format!("Bad filter JSON in storage: {e}"))
             })?
         };
-        let passes = filter_pairs.iter().all(|pair| {
+        let passes = filter_conjuncts.iter().all(|c| {
             filter_map
-                .get(&pair.attr)
-                .is_some_and(|stored| expressions::condition::values_equal(stored, &pair.value))
+                .get(&c.attr)
+                .is_some_and(|stored| c.passes(stored))
         });
         if !passes {
             continue;

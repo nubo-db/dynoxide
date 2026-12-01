@@ -841,49 +841,10 @@ async fn non_equality_comparator_rejects_on_hash_and_inline_filter_elements() {
     );
 }
 
-/// Three shapes the two comparator messages were not captured for keep the
-/// message they had: `<>` on an INLINE_FILTER element, a range operator on an
-/// attribute outside the SearchSchema, and a comparison between two
-/// attributes.
-#[tokio::test(flavor = "current_thread")]
-async fn other_disallowed_condition_shapes_keep_the_generic_comparator_message() {
-    let storage = Storage::memory().unwrap();
-    create_schema_fixture(&storage, "VecCompRest").await;
-
-    let both = json!({":t": {"S": "t1"}, ":c": {"S": "c9"}});
-    let tenant_only = json!({":t": {"S": "t1"}});
-    let cases = [
-        ("tenant = :t AND category <> :c", &both),
-        ("tenant = :t AND shade < :c", &both),
-        ("tenant = :t AND category < tenant", &tenant_only),
-    ];
-    for (expression, values) in cases {
-        let err = search(
-            &storage,
-            json!({
-                "TableName": "VecCompRest", "IndexName": "schema",
-                "SearchVector": n_vec(&["1", "0", "0"]), "TopK": 1,
-                "SearchConditionExpression": expression,
-                "ExpressionAttributeValues": values
-            }),
-        )
-        .await
-        .unwrap_err();
-        assert_eq!(
-            err.to_string(),
-            "Invalid SearchConditionExpression: Invalid comparator used in \
-             SearchConditionExpression",
-            "{expression}"
-        );
-    }
-}
-
 const GENERIC_COMPARATOR: &str =
     "Invalid SearchConditionExpression: Invalid comparator used in SearchConditionExpression";
 const HASH_MUST_USE_EQUALS: &str = "SearchConditionExpression must use = on the HASH attribute, \
      not inside OR or NOT; HASH attribute: tenant";
-const CATEGORY_IS_NOT_A_NUMBER: &str = "SearchConditionExpression allows this operator only on \
-     Number (N) attributes; operator: <, attribute: category, attribute type: S";
 
 /// The SearchSchema of the `schema` index the comparator tests search: the
 /// schema fixture's two elements and two more INLINE_FILTER elements, `price`,
@@ -1000,10 +961,8 @@ async fn comparator_refusal(
         .to_string()
 }
 
-/// Inferred, not captured: the HASH wording was captured for `<` alone, on a
-/// HASH element declared as a string. The other operators get it because the
-/// message says the attribute must use `=`, and so does a HASH element
-/// declared as a number.
+/// The HASH wording for every other operator, and on a HASH element declared
+/// as a number (captured eu-west-2 and us-west-2, 2026-11-30).
 #[tokio::test(flavor = "current_thread")]
 async fn the_hash_wording_extends_to_the_other_operators_and_a_number_hash_element() {
     let storage = Storage::memory().unwrap();
@@ -1024,11 +983,11 @@ async fn the_hash_wording_extends_to_the_other_operators_and_a_number_hash_eleme
     );
 }
 
-/// Inferred, not captured: the Number wording was captured for `<` on an
-/// element declared as a string, with a string operand. The other range
-/// operators get it, written as the request wrote them, and so does an element
-/// declared as binary. The type reported is the element's declared one, which
-/// the capture can't tell from the operand's, since both were strings.
+/// The Number wording for every range operator on an element declared as a
+/// string, written as the request wrote it (captured eu-west-2 and us-west-2,
+/// 2026-11-30). Inferred, not captured: the same for an element declared as
+/// binary, and for a number operand against a string element, where the type
+/// reported is the element's declared one.
 #[tokio::test(flavor = "current_thread")]
 async fn the_number_wording_extends_to_the_other_range_operators_and_declared_types() {
     let storage = Storage::memory().unwrap();
@@ -1053,155 +1012,497 @@ async fn the_number_wording_extends_to_the_other_range_operators_and_declared_ty
     }
 }
 
-/// Inferred, not captured: the two captured comparisons get the same message
-/// when written through a `#name` alias, inside redundant brackets, or beside
-/// further `=` conditions. So does `category < :c` with no `=` on the HASH
-/// element beside it, where the Number wording comes ahead of the
-/// missing-HASH-condition message, and on an index with no HASH element.
+/// Shapes that are not comparisons between one attribute and one value joined
+/// by AND keep the generic message, refused before the table is looked up:
+/// OR, NOT, BETWEEN, IN, a function, and a comparison between two attributes.
+/// DynamoDB answered several of these differently on 30 November 2026 (it
+/// accepted OR, NOT, IN and BETWEEN on a Number filter attribute); they are
+/// left as they were until that is taken up on its own.
 #[tokio::test(flavor = "current_thread")]
-async fn the_captured_comparisons_keep_their_wording_when_respelt() {
+async fn shapes_other_than_attribute_value_comparisons_keep_the_generic_message() {
     let storage = Storage::memory().unwrap();
-    create_number_filter_fixture(&storage, "VecRespelt").await;
+    create_number_filter_fixture(&storage, "VecCompRest").await;
 
     let cases = [
-        ("schema", "#h < :t", HASH_MUST_USE_EQUALS),
-        ("schema", "(tenant < :t)", HASH_MUST_USE_EQUALS),
+        ("VecCompRest", "tenant = :t AND category < tenant"),
         (
-            "schema",
-            "tenant < :t AND category = :c",
+            "VecCompRest",
+            "tenant = :t AND (price = :p OR category = :c)",
+        ),
+        ("VecCompRest", "tenant = :t AND NOT price = :p"),
+        ("VecCompRest", "tenant = :t AND price BETWEEN :p AND :p"),
+        ("VecCompRest", "tenant = :t AND price IN (:p)"),
+        ("VecCompRest", "tenant = :t AND begins_with(category, :c)"),
+        ("NoSuchTable", "tenant = :t OR category < :c"),
+        // The undefined value inside is not reached: the shape is refused
+        // whole.
+        (
+            "VecCompRest",
+            "tenant < :t AND category = :undefined AND NOT price = :p",
+        ),
+    ];
+    for (table, expression) in cases {
+        assert_eq!(
+            comparator_refusal(&storage, table, "schema", expression, &json!({})).await,
+            GENERIC_COMPARATOR,
+            "{expression} on {table}"
+        );
+    }
+}
+
+const HASH_MISSING: &str =
+    "SearchConditionExpression must have all HASH attributes in configured SearchSchema";
+
+/// The comparator answers below were captured in eu-west-2 and us-west-2 on
+/// 2026-11-30, identical in both regions and on every repeat, on a table of
+/// this shape: a hash-only key, and an index `filters` whose SearchSchema has
+/// `tenant` (S) as HASH and `category` (S), `price` (N) and `rating` (N) as
+/// INLINE_FILTER elements. `nohash` has the three filter elements and no
+/// HASH. Four items in tenant t1 and one, p5, in t2 that would pass every
+/// range below, so a result holding it has ignored the HASH attribute.
+async fn create_filters_fixture(storage: &Storage, table: &str) {
+    let index = |name: &str, schema: serde_json::Value| {
+        json!({
+            "IndexName": name, "VectorAttribute": {"AttributeName": "embedding"},
+            "Dimensions": 3, "DistanceFunction": "COSINE",
+            "Projection": {"ProjectionType": "ALL"},
+            "SearchSchema": schema
+        })
+    };
+    let filter =
+        |name: &str| json!({"AttributeName": name, "SearchSchemaElementType": "INLINE_FILTER"});
+    create_table(
+        storage,
+        json!({
+            "TableName": table,
+            "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
+            "AttributeDefinitions": [
+                {"AttributeName": "pk", "AttributeType": "S"},
+                {"AttributeName": "tenant", "AttributeType": "S"},
+                {"AttributeName": "category", "AttributeType": "S"},
+                {"AttributeName": "price", "AttributeType": "N"},
+                {"AttributeName": "rating", "AttributeType": "N"}
+            ],
+            "BillingMode": "PAY_PER_REQUEST",
+            "VectorIndexes": [
+                index("filters", json!([
+                    {"AttributeName": "tenant", "SearchSchemaElementType": "HASH"},
+                    filter("category"), filter("price"), filter("rating")
+                ])),
+                index("nohash", json!([filter("category"), filter("price"), filter("rating")]))
+            ]
+        }),
+    )
+    .await;
+    for (pk, tenant, category, price, rating, embedding) in [
+        ("p1", "t1", "c1", "10", "1", ["1", "0", "0"]),
+        ("p2", "t1", "c1", "20", "2", ["0", "1", "0"]),
+        ("p3", "t1", "c2", "30", "3", ["0", "0", "1"]),
+        ("p4", "t1", "c2", "40", "4", ["0.6", "0.8", "0"]),
+        ("p5", "t2", "c1", "20", "2", ["1", "0", "0"]),
+    ] {
+        put_item(
+            storage,
+            table,
+            json!({
+                "pk": {"S": pk}, "tenant": {"S": tenant}, "category": {"S": category},
+                "price": {"N": price}, "rating": {"N": rating},
+                "embedding": {"L": n_vec(&embedding)}
+            }),
+        )
+        .await;
+    }
+}
+
+/// A search of `index` under `expression`, with every value the cases use.
+fn filtered_search(table: &str, index: &str, expression: &str) -> serde_json::Value {
+    let mut values = serde_json::Map::new();
+    for (name, value) in [
+        (":t", json!({"S": "t1"})),
+        (":u", json!({"S": "t2"})),
+        (":c", json!({"S": "c2"})),
+        (":d", json!({"S": "c0"})),
+        (":e", json!({"S": "c9"})),
+        (":p", json!({"N": "20"})),
+        (":lo", json!({"N": "15"})),
+        (":hi", json!({"N": "35"})),
+        (":r", json!({"N": "4"})),
+        (":s", json!({"S": "15"})),
+        (":n", json!({"N": "1"})),
+    ] {
+        // A name that is a prefix of another (`:t` in `:tx`) never occurs in
+        // these cases, so a substring test is enough.
+        if expression.contains(name) {
+            values.insert(name.to_string(), value);
+        }
+    }
+    json!({
+        "TableName": table, "IndexName": index,
+        "SearchVector": n_vec(&["1", "0", "0"]), "TopK": 10,
+        "SearchConditionExpression": expression,
+        "ExpressionAttributeValues": values
+    })
+}
+
+async fn filtered_refusal(storage: &Storage, table: &str, index: &str, expression: &str) -> String {
+    search(storage, filtered_search(table, index, expression))
+        .await
+        .unwrap_err()
+        .to_string()
+}
+
+/// The keys a search returns, sorted.
+async fn filtered_keys(
+    storage: &Storage,
+    table: &str,
+    index: &str,
+    expression: &str,
+) -> Vec<String> {
+    let resp = search(storage, filtered_search(table, index, expression))
+        .await
+        .unwrap_or_else(|e| panic!("{expression}: {e}"));
+    let mut pks: Vec<String> = scores(&resp).into_iter().map(|(pk, _)| pk).collect();
+    pks.sort();
+    pks
+}
+
+/// The HASH attribute takes `=` and nothing else, written either way round,
+/// beside an equality on it, and ahead of a String filter attribute's range in
+/// either order.
+#[tokio::test(flavor = "current_thread")]
+async fn the_hash_attribute_refuses_any_other_operator_however_it_is_written() {
+    let storage = Storage::memory().unwrap();
+    create_filters_fixture(&storage, "VecHashOnly").await;
+
+    for expression in [
+        ":t < tenant",
+        "tenant = :t AND tenant < :u",
+        "tenant < :u AND tenant = :t",
+        "tenant < :t AND category < :c",
+        "category < :c AND tenant < :t",
+        "price > :lo AND tenant <> :t",
+    ] {
+        assert_eq!(
+            filtered_refusal(&storage, "VecHashOnly", "filters", expression).await,
             HASH_MUST_USE_EQUALS,
+            "{expression}"
+        );
+    }
+}
+
+/// A condition with no `=` on the HASH attribute is refused for that, whatever
+/// else it compares, including a String filter attribute's range. With no
+/// condition at all the message is the one captured on 2026-08-11.
+#[tokio::test(flavor = "current_thread")]
+async fn a_condition_without_the_hash_equality_is_refused_whatever_else_it_compares() {
+    let storage = Storage::memory().unwrap();
+    create_filters_fixture(&storage, "VecNoHash").await;
+
+    for expression in [
+        "category < :c",
+        ":c < category",
+        "category = :c",
+        "price > :lo AND rating < :r",
+        "rating < :r AND price > :lo",
+    ] {
+        assert_eq!(
+            filtered_refusal(&storage, "VecNoHash", "filters", expression).await,
+            HASH_MISSING,
+            "{expression}"
+        );
+    }
+}
+
+/// A range operator on a String filter attribute is refused naming the first
+/// such operator in the order written, as written, beside an equality on it
+/// and beside a Number attribute's range, in either order. On an index with
+/// no HASH element the same message applies. `<>` is allowed.
+#[tokio::test(flavor = "current_thread")]
+async fn a_range_on_a_string_filter_attribute_names_the_first_operator_as_written() {
+    let storage = Storage::memory().unwrap();
+    create_filters_fixture(&storage, "VecStringRange").await;
+
+    let number_only = |operator: &str| {
+        format!(
+            "SearchConditionExpression allows this operator only on Number (N) attributes; \
+             operator: {operator}, attribute: category, attribute type: S"
+        )
+    };
+    let cases = [
+        ("filters", "tenant = :t AND :c < category", "<"),
+        (
+            "filters",
+            "tenant = :t AND category < :c AND category > :d",
+            "<",
         ),
         (
-            "schema",
-            "tenant = :t AND #f < :c",
-            CATEGORY_IS_NOT_A_NUMBER,
+            "filters",
+            "tenant = :t AND category > :d AND category < :c",
+            ">",
         ),
         (
-            "schema",
-            "(tenant = :t) AND (category < :c)",
-            CATEGORY_IS_NOT_A_NUMBER,
+            "filters",
+            "tenant = :t AND category <= :c AND category >= :d",
+            "<=",
         ),
         (
-            "schema",
-            "price = :p AND tenant = :t AND category < :c",
-            CATEGORY_IS_NOT_A_NUMBER,
+            "filters",
+            "tenant = :t AND category = :c AND category < :e",
+            "<",
         ),
-        ("schema", "category < :c", CATEGORY_IS_NOT_A_NUMBER),
-        ("filters", "category < :c", CATEGORY_IS_NOT_A_NUMBER),
         (
-            "by-price",
-            "price = :p AND category < :c",
-            CATEGORY_IS_NOT_A_NUMBER,
+            "filters",
+            "tenant = :t AND category < :e AND category = :c",
+            "<",
         ),
+        (
+            "filters",
+            "tenant = :t AND category < :c AND price > :lo",
+            "<",
+        ),
+        (
+            "filters",
+            "tenant = :t AND price > :lo AND category < :c",
+            "<",
+        ),
+        ("filters", ":t = tenant AND :c < category", "<"),
+        ("nohash", "category < :c AND price > :lo", "<"),
+        ("nohash", "price > :lo AND category < :c", "<"),
+        ("nohash", ":c < category", "<"),
+    ];
+    for (index, expression, operator) in cases {
+        assert_eq!(
+            filtered_refusal(&storage, "VecStringRange", index, expression).await,
+            number_only(operator),
+            "{expression} on {index}"
+        );
+    }
+}
+
+/// A Number filter attribute takes range operators freely: two of them, on
+/// one attribute or two, in any order, written either way round, and beside
+/// an equality on the same attribute. Every comparison applies. `<>` applies
+/// on either type.
+#[tokio::test(flavor = "current_thread")]
+async fn range_comparisons_on_number_filter_attributes_are_applied() {
+    let storage = Storage::memory().unwrap();
+    create_filters_fixture(&storage, "VecNumberRange").await;
+
+    let cases: [(&str, &str, &[&str]); 13] = [
+        (
+            "filters",
+            "tenant = :t AND price > :lo AND rating < :r",
+            &["p2", "p3"],
+        ),
+        (
+            "filters",
+            "tenant = :t AND rating < :r AND price > :lo",
+            &["p2", "p3"],
+        ),
+        (
+            "filters",
+            "price > :lo AND rating < :r AND tenant = :t",
+            &["p2", "p3"],
+        ),
+        (
+            "filters",
+            "tenant = :t AND price > :lo AND price < :hi",
+            &["p2", "p3"],
+        ),
+        (
+            "filters",
+            "tenant = :t AND price < :hi AND price > :lo",
+            &["p2", "p3"],
+        ),
+        (
+            "filters",
+            "tenant = :t AND :lo < price",
+            &["p2", "p3", "p4"],
+        ),
+        ("filters", ":t = tenant AND :p = price", &["p2"]),
+        (
+            "filters",
+            "tenant = :t AND price = :p AND price < :hi",
+            &["p2"],
+        ),
+        (
+            "filters",
+            "tenant = :t AND price < :hi AND price = :p",
+            &["p2"],
+        ),
+        (
+            "filters",
+            "tenant = :t AND price >= :p AND price <= :hi",
+            &["p2", "p3"],
+        ),
+        (
+            "filters",
+            "tenant = :t AND price <> :p",
+            &["p1", "p3", "p4"],
+        ),
+        ("filters", "tenant = :t AND category <> :c", &["p1", "p2"]),
+        ("nohash", "price > :lo AND rating < :r", &["p2", "p3", "p5"]),
     ];
     for (index, expression, expected) in cases {
         assert_eq!(
-            comparator_refusal(&storage, "VecRespelt", index, expression, &json!({})).await,
+            filtered_keys(&storage, "VecNumberRange", index, expression).await,
             expected,
             "{expression} on {index}"
         );
     }
 }
 
-/// Which of several comparisons is worded, when each earns a specific message
-/// by itself. One on the HASH element comes first, wherever it is written.
-/// Failing that it is the first written, so swapping two that both earn the
-/// Number wording changes which is named. None of this is captured: the two
-/// captured requests held one comparison each.
-///
-/// An expression that pairs such a comparison with one that earns no specific
-/// message by itself keeps the generic message it had, in either order.
+/// A value whose type is not the attribute's declared one is refused on a
+/// filter attribute too, under `=` and under a range operator.
 #[tokio::test(flavor = "current_thread")]
-async fn of_several_comparisons_the_hash_one_is_worded_then_the_first_written() {
+async fn a_filter_value_of_the_wrong_type_is_refused() {
     let storage = Storage::memory().unwrap();
-    create_number_filter_fixture(&storage, "VecOrder").await;
+    create_filters_fixture(&storage, "VecFilterType").await;
 
-    let digest_is_not_a_number = "SearchConditionExpression allows this operator only on Number \
-         (N) attributes; operator: >=, attribute: digest, attribute type: B";
-    let cases = [
-        (
-            "tenant = :t AND category < :c AND digest >= :c",
-            CATEGORY_IS_NOT_A_NUMBER,
-        ),
-        (
-            "tenant = :t AND digest >= :c AND category < :c",
-            digest_is_not_a_number,
-        ),
-        ("category < :c AND tenant < :t", HASH_MUST_USE_EQUALS),
-        ("tenant < :t AND category < :c", HASH_MUST_USE_EQUALS),
-        ("tenant <> :t AND tenant < :t", HASH_MUST_USE_EQUALS),
-        (
-            "tenant = :t AND price < :p AND category < :c",
-            GENERIC_COMPARATOR,
-        ),
-        (
-            "tenant = :t AND category < :c AND price < :p",
-            GENERIC_COMPARATOR,
-        ),
-        (
-            "tenant = :t AND category <> :c AND digest < :c",
-            GENERIC_COMPARATOR,
-        ),
-        ("price < :p AND tenant < :t", GENERIC_COMPARATOR),
-        ("tenant < :t AND shade > :c", GENERIC_COMPARATOR),
-        ("tenant = :t AND price < :p", GENERIC_COMPARATOR),
+    assert_eq!(
+        filtered_refusal(
+            &storage,
+            "VecFilterType",
+            "filters",
+            "tenant = :t AND price > :s"
+        )
+        .await,
+        "Type of 'price' attribute in SearchConditionExpression (S) does not match type in \
+         search schema (N)"
+    );
+    assert_eq!(
+        filtered_refusal(
+            &storage,
+            "VecFilterType",
+            "filters",
+            "tenant = :t AND category = :n"
+        )
+        .await,
+        "Type of 'category' attribute in SearchConditionExpression (N) does not match type in \
+         search schema (S)"
+    );
+}
+
+/// An attribute outside the SearchSchema is refused for that beside a valid
+/// HASH equality, whatever its operator.
+#[tokio::test(flavor = "current_thread")]
+async fn a_range_on_an_attribute_outside_the_search_schema_is_refused_for_that() {
+    let storage = Storage::memory().unwrap();
+    create_filters_fixture(&storage, "VecOutsideRange").await;
+
+    assert_eq!(
+        filtered_refusal(
+            &storage,
+            "VecOutsideRange",
+            "filters",
+            "tenant = :t AND nosuch < :c"
+        )
+        .await,
+        "SearchConditionExpression must not contain any attributes that is not in \
+         SearchSchema. Invalid attribute: nosuch"
+    );
+}
+
+/// The table, then the index, are settled before any comparator rule, and
+/// the vector's dimension before the rules too.
+#[tokio::test(flavor = "current_thread")]
+async fn a_missing_table_or_index_is_reported_before_the_condition() {
+    let storage = Storage::memory().unwrap();
+    create_filters_fixture(&storage, "VecMissing").await;
+
+    let broken = [
+        "category < :c",
+        "tenant < :t",
+        "tenant = :t AND tenant < :u",
+        "tenant = :t AND category < :c",
+        ":c < category",
+        "tenant = :t AND nosuch < :c",
     ];
-    for (expression, expected) in cases {
+    for expression in broken {
         assert_eq!(
-            comparator_refusal(&storage, "VecOrder", "schema", expression, &json!({})).await,
-            expected,
+            filtered_refusal(&storage, "NoSuchTable", "filters", expression).await,
+            "Requested resource not found",
+            "{expression}"
+        );
+        assert_eq!(
+            filtered_refusal(&storage, "VecMissing", "no-such-index", expression).await,
+            "The table does not have the specified index: no-such-index",
             "{expression}"
         );
     }
+
+    let mut req = filtered_search("VecMissing", "filters", "tenant < :t");
+    req["SearchVector"] = n_vec(&["1", "0"]);
+    assert_eq!(
+        search(&storage, req).await.unwrap_err().to_string(),
+        "Input search vector dimension 2 does not match vector index dimension 3"
+    );
 }
 
-/// Shapes the two specific messages are not extended to, which keep the
-/// generic message they had before: a comparison written value first, where
-/// nothing says how DynamoDB would word the operator; `=` and a second
-/// operator on one attribute; and a comparison that would earn a specific
-/// message in an expression that also holds a NOT. The last case has a third
-/// fault, an undefined value, to show the whole expression is refused where it
-/// always was and not just worded generically.
+/// A request built in Rust, without serde, meets the same rules and the same
+/// evaluation as one decoded from a body.
 #[tokio::test(flavor = "current_thread")]
-async fn shapes_beyond_the_captured_ones_keep_the_generic_comparator_message() {
+async fn a_request_built_in_rust_meets_the_same_comparator_rules() {
+    use dynoxide::types::AttributeValue;
+    use std::collections::HashMap;
+
     let storage = Storage::memory().unwrap();
-    create_number_filter_fixture(&storage, "VecBeyond").await;
+    create_filters_fixture(&storage, "VecTyped").await;
 
-    let cases = [
-        ":t < tenant",
-        "tenant = :t AND :c < category",
-        "tenant = :t AND tenant < :t",
-        "category = :c AND category < :c AND tenant = :t",
-        ":c = category AND category < :c AND tenant = :t",
-        "tenant = :t AND category.part = :c AND category < :c",
-        "tenant < :t AND category = :undefined AND NOT price = :p",
-    ];
-    for expression in cases {
-        assert_eq!(
-            comparator_refusal(&storage, "VecBeyond", "schema", expression, &json!({})).await,
-            GENERIC_COMPARATOR,
-            "{expression}"
-        );
-    }
+    let request = |expression: &str, values: &[(&str, AttributeValue)]| SearchVectorsRequest {
+        table_name: "VecTyped".to_string(),
+        index_name: "filters".to_string(),
+        search_vector: n_vec_values(&["1", "0", "0"]),
+        top_k: 10,
+        search_condition_expression: Some(expression.to_string()),
+        expression_attribute_values: Some(
+            values
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.clone()))
+                .collect::<HashMap<_, _>>(),
+        ),
+        ..Default::default()
+    };
+    let lifecycle = VectorIndexLifecycle::new();
+
+    let t1 = AttributeValue::S("t1".to_string());
+    let resp = dynoxide::actions::search_vectors::execute(
+        &storage,
+        request(
+            "tenant = :t AND :lo < price",
+            &[
+                (":t", t1.clone()),
+                (":lo", AttributeValue::N("15".to_string())),
+            ],
+        ),
+        &lifecycle,
+    )
+    .await
+    .unwrap();
+    let mut pks: Vec<String> = scores(&resp).into_iter().map(|(pk, _)| pk).collect();
+    pks.sort();
+    assert_eq!(pks, ["p2", "p3", "p4"]);
+
+    let err = dynoxide::actions::search_vectors::execute(
+        &storage,
+        request(":t < tenant", &[(":t", t1)]),
+        &lifecycle,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.to_string(), HASH_MUST_USE_EQUALS);
 }
 
-/// A comparison that earns one of the two specific messages is not refused
-/// until the index is resolved, so a fault the handler checks on the way there
-/// is reported in its place. This order is inferred, not captured: both
-/// messages name something only the index holds, so DynamoDB can't raise them
-/// before it has the index. No capture pairs one of these comparisons with a
-/// second fault.
+/// Faults the handler finds before it has the index are reported ahead of the
+/// comparator rules: an unused value (captured on a missing table and index,
+/// 2026-11-30), a second `=` on one attribute, a nested path, an undefined
+/// value and a faulty ProjectionExpression.
 #[tokio::test(flavor = "current_thread")]
-async fn a_comparison_the_index_words_gives_way_to_a_fault_found_before_the_index() {
+async fn a_comparison_the_index_refuses_gives_way_to_a_fault_found_before_the_index() {
     let storage = Storage::memory().unwrap();
     create_number_filter_fixture(&storage, "VecHeld").await;
 
     let cases = [
-        (
-            "tenant < :t",
-            json!({"SearchVector": n_vec(&["1", "0"])}),
-            "Input search vector dimension 2 does not match vector index dimension 3",
-        ),
         (
             "tenant = :t AND category < :c",
             json!({"ExpressionAttributeValues": {":unused": {"S": "x"}}}),
@@ -1226,6 +1527,12 @@ async fn a_comparison_the_index_words_gives_way_to_a_fault_found_before_the_inde
              is not defined; attribute value: :undefined",
         ),
         (
+            "tenant < :undefined",
+            json!({}),
+            "Invalid SearchConditionExpression: An expression attribute value used in expression \
+             is not defined; attribute value: :undefined",
+        ),
+        (
             "tenant < :t",
             json!({"ProjectionExpression": ""}),
             "Invalid ProjectionExpression: The expression can not be empty;",
@@ -1240,12 +1547,11 @@ async fn a_comparison_the_index_words_gives_way_to_a_fault_found_before_the_inde
     }
 }
 
-/// The same inferred order inside an index's build window: a comparison the
-/// index words gives way to the build-window refusal, and one that keeps the
-/// generic message is refused ahead of it, as it always was. Once the window
-/// has passed the first gets its own message.
+/// Inside an index's build window every comparator rule gives way to the
+/// build-window refusal, which comes with the index. Once the window has
+/// passed the rule's own message is given.
 #[tokio::test(flavor = "current_thread")]
-async fn a_comparison_the_index_words_gives_way_to_the_build_window() {
+async fn a_comparison_the_index_refuses_gives_way_to_the_build_window() {
     let clock = ManualClock::new(ARMED);
     let storage = Storage::memory().unwrap().with_clock(clock.arc());
     let lifecycle = VectorIndexLifecycle::new();
@@ -1290,69 +1596,21 @@ async fn a_comparison_the_index_words_gives_way_to_the_build_window() {
                 .to_string()
         }
     };
-    assert_eq!(
-        refusal("tenant < :t").await,
-        "Cannot search backfilling vector index: schema"
-    );
-    assert_eq!(
-        refusal("tenant = :t AND price < :p").await,
-        GENERIC_COMPARATOR
-    );
+    for expression in [
+        "tenant < :t",
+        "tenant = :t AND category < :c",
+        "category < :c",
+    ] {
+        assert_eq!(
+            refusal(expression).await,
+            "Cannot search backfilling vector index: schema",
+            "{expression}"
+        );
+    }
 
     advance_past_the_window(&clock);
     assert_eq!(refusal("tenant < :t").await, HASH_MUST_USE_EQUALS);
-}
-
-/// A comparison that keeps the generic message is refused where it was before
-/// the two specific messages existed: ahead of an unused value, the table, the
-/// index and the vector's dimension. Telling a Number element or an attribute
-/// outside the SearchSchema from one that earns a specific message takes the
-/// index, so the handler reads it early to keep these answers as they were.
-///
-/// With the table or the index missing there is no index to read, so every
-/// comparison is refused there with the generic message, the two captured
-/// ones included. Nothing was captured for a search with a comparison on a
-/// missing table or index.
-#[tokio::test(flavor = "current_thread")]
-async fn a_comparison_that_keeps_the_generic_message_is_refused_ahead_of_the_table() {
-    let storage = Storage::memory().unwrap();
-    create_number_filter_fixture(&storage, "VecEarly").await;
-
-    let two = json!({"SearchVector": n_vec(&["1", "0"])});
-    let unused = json!({"ExpressionAttributeValues": {":unused": {"S": "x"}}});
-    let none = json!({});
-    let cases = [
-        ("NoSuchTable", "schema", "tenant < :t", &none),
-        (
-            "NoSuchTable",
-            "schema",
-            "tenant = :t AND category < :c",
-            &none,
-        ),
-        ("NoSuchTable", "schema", "category <> :c", &none),
-        ("NoSuchTable", "schema", "tenant = :t AND shade < :c", &none),
-        ("VecEarly", "nope", "tenant < :t", &none),
-        ("VecEarly", "nope", "tenant = :t AND category < :c", &none),
-        ("VecEarly", "nope", "tenant = :t AND price < :p", &none),
-        ("VecEarly", "nope", "tenant = :t AND category <> :c", &none),
-        ("VecEarly", "schema", "tenant = :t AND price < :p", &two),
-        ("VecEarly", "schema", "tenant = :t AND shade < :c", &two),
-        ("VecEarly", "schema", "tenant = :t AND category <> :c", &two),
-        ("VecEarly", "schema", "tenant = :t AND price >= :p", &unused),
-        (
-            "NoSuchTable",
-            "schema",
-            "tenant = :t OR category < :c",
-            &none,
-        ),
-    ];
-    for (table, index, expression, patch) in cases {
-        assert_eq!(
-            comparator_refusal(&storage, table, index, expression, patch).await,
-            GENERIC_COMPARATOR,
-            "{expression} on {table}.{index} with {patch}"
-        );
-    }
+    assert_eq!(refusal("category < :c").await, HASH_MISSING);
 }
 
 #[tokio::test(flavor = "current_thread")]

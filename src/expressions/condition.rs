@@ -619,17 +619,12 @@ fn resolve_operand(
 // Comparison logic
 // ---------------------------------------------------------------------------
 
-/// DynamoDB equality between two resolved attribute values. Exposed for the
-/// SearchVectors filter evaluation so its wire-shape comparisons agree with
-/// the condition machinery (numeric `N` equality in particular).
-pub fn values_equal(left: &AttributeValue, right: &AttributeValue) -> bool {
-    compare_values(left, &CompOp::Eq, right)
-}
-
 /// Compare two AttributeValues using a comparison operator.
 ///
 /// Shared with the PartiQL executor, which reaches the same predicates by a
-/// different route. The two had separate implementations and drifted: PartiQL's
+/// different route, and with the SearchVectors filter evaluation, so its
+/// wire-shape comparisons agree with the condition machinery (numeric `N`
+/// comparison in particular). The two had separate implementations and drifted: PartiQL's
 /// handled strings, numbers and booleans and answered every other type from a
 /// catch-all. A capture against real DynamoDB found the two surfaces agree on
 /// every type, so there is one set of semantics to implement and this is it.

@@ -3,10 +3,9 @@
 //! messages, Scan's refusal of a vector index, and the search capacity figure.
 //!
 //! The comparator messages were captured in every DynamoDB region that
-//! answered on 21 November 2026, and the rest in eu-west-2 on 29 November
-//! 2026. The one exception is what a search with a comparison answers on a
-//! missing table, which was not captured and is kept as it was before the two
-//! comparator messages.
+//! answered on 21 November 2026, and the comparator rules and their order
+//! against a missing table or index in eu-west-2 and us-west-2 on 30 November
+//! 2026. The rest was captured in eu-west-2 on 29 November 2026.
 
 #![cfg(feature = "http-server")]
 
@@ -199,30 +198,127 @@ async fn search_vectors_words_a_comparator_by_the_element_it_is_used_on() {
     );
 }
 
-/// On a table that doesn't exist every comparison keeps the generic message,
-/// ahead of the missing table, as it did before the two specific messages.
-/// The specific wording needs an index to read, and nothing was captured for
-/// a search with a comparison on a missing table.
+/// The table, then the index, are settled before the comparator rules, so a
+/// comparison the index would refuse gets the missing table or index. A range
+/// on a Number filter attribute is applied, and one written value first is
+/// read as the comparison it states.
 #[tokio::test]
-async fn search_vectors_on_a_missing_table_keeps_the_generic_comparator_message() {
+async fn search_vectors_settles_the_table_and_index_before_the_condition() {
     let url = start().await;
-    let search = |expression: &str| {
+    let mut table = table_with(
+        "Ranges",
+        json!([{
+            "IndexName": "filters",
+            "VectorAttribute": {"AttributeName": "embedding"},
+            "Dimensions": 3,
+            "DistanceFunction": "COSINE",
+            "Projection": {"ProjectionType": "ALL"},
+            "SearchSchema": [
+                {"AttributeName": "tenant", "SearchSchemaElementType": "HASH"},
+                {"AttributeName": "category", "SearchSchemaElementType": "INLINE_FILTER"},
+                {"AttributeName": "price", "SearchSchemaElementType": "INLINE_FILTER"}
+            ]
+        }]),
+    );
+    table["AttributeDefinitions"] = json!([
+        {"AttributeName": "pk", "AttributeType": "S"},
+        {"AttributeName": "tenant", "AttributeType": "S"},
+        {"AttributeName": "category", "AttributeType": "S"},
+        {"AttributeName": "price", "AttributeType": "N"}
+    ]);
+    ok(&url, "CreateTable", table).await;
+    for (pk, tenant, price) in [("p1", "t1", "10"), ("p2", "t1", "20"), ("p3", "t2", "20")] {
+        ok(
+            &url,
+            "PutItem",
+            json!({"TableName": "Ranges", "Item": {
+                "pk": {"S": pk}, "tenant": {"S": tenant}, "category": {"S": "c1"},
+                "price": {"N": price}, "embedding": {"L": n_vec(&[1.0, 0.0, 0.0])}
+            }}),
+        )
+        .await;
+    }
+
+    let search = |table: &str, index: &str, expression: &str| {
+        let mut values = serde_json::Map::new();
+        for (name, value) in [
+            (":t", json!({"S": "t1"})),
+            (":c", json!({"S": "c2"})),
+            (":lo", json!({"N": "15"})),
+        ] {
+            if expression.contains(name) {
+                values.insert(name.to_string(), value);
+            }
+        }
         json!({
-            "TableName": "Missing", "IndexName": "schema",
-            "SearchVector": n_vec(&[1.0, 0.0, 0.0]), "TopK": 1,
+            "TableName": table, "IndexName": index,
+            "SearchVector": n_vec(&[1.0, 0.0, 0.0]), "TopK": 10,
             "SearchConditionExpression": expression,
-            "ExpressionAttributeValues": {":v": {"S": "x"}}
+            "ExpressionAttributeValues": values
         })
     };
-    for expression in ["tenant < :v", "category <> :v"] {
+    for expression in [
+        "tenant < :t",
+        "tenant = :t AND category < :c",
+        "category < :c",
+    ] {
         assert_eq!(
-            refusal(&url, "SearchVectors", search(expression)).await,
-            validation(
-                "Invalid SearchConditionExpression: Invalid comparator used in \
-                 SearchConditionExpression"
+            refusal(
+                &url,
+                "SearchVectors",
+                search("Missing", "filters", expression)
+            )
+            .await,
+            (
+                "ResourceNotFoundException".to_string(),
+                "Requested resource not found".to_string()
             ),
             "{expression}"
         );
+        assert_eq!(
+            refusal(&url, "SearchVectors", search("Ranges", "nope", expression)).await,
+            validation("The table does not have the specified index: nope"),
+            "{expression}"
+        );
+    }
+
+    assert_eq!(
+        refusal(
+            &url,
+            "SearchVectors",
+            search("Ranges", "filters", ":t < tenant")
+        )
+        .await,
+        validation(
+            "SearchConditionExpression must use = on the HASH attribute, not inside OR or \
+             NOT; HASH attribute: tenant"
+        )
+    );
+    assert_eq!(
+        refusal(
+            &url,
+            "SearchVectors",
+            search("Ranges", "filters", "category < :c")
+        )
+        .await,
+        validation(
+            "SearchConditionExpression must have all HASH attributes in configured SearchSchema"
+        )
+    );
+    for expression in ["tenant = :t AND price > :lo", "tenant = :t AND :lo < price"] {
+        let found = ok(
+            &url,
+            "SearchVectors",
+            search("Ranges", "filters", expression),
+        )
+        .await;
+        let pks: Vec<&str> = found["SearchResults"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["Item"]["pk"]["S"].as_str().unwrap())
+            .collect();
+        assert_eq!(pks, ["p2"], "{expression}");
     }
 }
 

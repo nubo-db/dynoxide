@@ -361,15 +361,26 @@ The crate moves to `dynoxide-rs` 5.0.0: see Breaking (Rust API).
     simple path`. Double quotes are the way to quote a table name;
   - an unquoted keyword as an attribute name, `VALUE {'pk': 'a', size: 'x'}`:
     `Statement wasn't well formed, can't be processed: Unexpected keyword`.
-    The capture is for `size`, at the top of the item. Refused the same way,
-    and not captured: the 244 other words DynamoDB refused as the part of a
-    path after a dot (`a.size`) in eu-west-2 and us-east-1 on 9 October 2026,
-    which is what shows it reads them as keywords, and any of them as a name
-    in a map nested in the item, a map in a list included. A word it accepted
-    there, such as `year`, is still a name. `true`, `false`, `null` and
-    `missing` as names are read as they were, and so is a map written in an
-    UPDATE's SET or in a WHERE clause (`SET h = {size: 1}`); none of those was
-    captured either.
+    The capture is for `size`, at the top of the item. Other keywords are
+    refused in the words DynamoDB used for them in eu-west-2 and us-west-2 on
+    30 November 2026: `select` is an `Unexpected term`, `values` is `Expected
+    LEFT_PAREN for row value constructor`, `update` is `Expected identifier
+    for simple path`, `delete` is `Expected FROM after DELETE`, `and` is an
+    `Unexpected operator`, and `date`, `time` and `cast` each have a message
+    of their own. Refused the same way, and not captured: the other words
+    DynamoDB refused as the part of a path after a dot (`a.size`) in
+    eu-west-2 and us-east-1 on 9 October 2026, each in the words of the
+    captured keyword it reads like, and any of them as a name in a map or a
+    list nested in the item;
+  - any other key that isn't a string in single quotes: `Tuple keys must be
+    of type String. Actual type: Id under root at`, then where the key is.
+    The type is `Id` for a name, bare or in double quotes (`foo`, `"value"`),
+    `NULL`, `BOOL`, `Missing` or `INT` for `null`, `true` or `false`,
+    `missing` and a number, as captured in eu-west-2 and us-west-2 on 30
+    November 2026, and the same for a key of a nested map. `year: 1` and
+    `"size": 1`, which were stored, are refused this way. A map written in an
+    UPDATE's SET or in a WHERE clause (`SET h = {size: 1}`) is read as it was;
+    that was not captured.
 
   Both statements captured had nothing else wrong with them. An INSERT that
   is refused for something else as well is still refused for that: a table
@@ -380,6 +391,21 @@ The crate moves to `dynoxide-rs` 5.0.0: see Breaking (Rust API).
   item keys contains duplicates` and, refused, adds nothing to the batch's
   `ConsumedCapacity`; in ExecuteTransaction the refusal is reported against
   its statement once no statement is cancelled.
+- **A name as a value inside a PartiQL INSERT's item is refused where it
+  stands.** A bare word in a map nested in the item, `{'pk': 'a', 'm': {'f':
+  yes}}`, was refused with `Unexpected value in item literal: yes`, and one in
+  a list, `'l': [yes]`, was stored as the string `yes`. Both are now refused
+  as DynamoDB refused them in eu-west-2 and us-west-2 on 30 November 2026:
+  `Unsupported data type: Id under key root.f at`, then where the word is,
+  the path naming where it stands inside the top-level attribute's value
+  (`root.a.b`, `root[0]`, `root[0].a`). A
+  name in double quotes is an `Id` too, a dotted or indexed name (`foo.bar`)
+  a `Path`, `missing` a `Missing`, and a `?` in a nested map a `Parameter`.
+  A name in double quotes at the top of the item names itself without its
+  quotes, `Unsupported data type: foo under key root at`, and a name after a
+  string in a set, `<<'a', foo>>`, is `Unsupported data type: Id under key
+  root at`. A name in a list used to be stored, so an INSERT that is refused
+  for something else as well is still refused for that, as above.
 - **A PartiQL SELECT list can't name two paths that come back under one
   name.** `SELECT m.a.b, m.l[0].b FROM ...` returned a single `b`, the second
   path's. It is now refused with `Duplicate identifiers in select clause: b`,
@@ -768,6 +794,14 @@ The next crate release is `dynoxide-rs` 5.0.0.
 
 ### Fixed
 
+- **A deeply nested PartiQL statement is read on a small stack.** Brackets,
+  NOT, AND and OR in a WHERE clause, list, map and bag literals, a SET
+  value's brackets and `list_append` and `if_not_exists` calls, and a
+  statement with no verb were each read one function call per level, so a
+  statement nested fewer than 40 levels deep could exhaust a 512 KB thread
+  stack in a debug build. The parser now keeps what it has open in a list, and reads each of
+  them to its limit of 64 levels, refusing one nested deeper with `Statement
+  is nested too deeply to parse` as before.
 - **A list index in an UpdateExpression may have whitespace inside its
   brackets.** `SET l[ 1 ] = :v` was a syntax error and is now read as
   `l[1]`, as DynamoDB read it in eu-west-2 and us-west-2 on 29 November 2026.
@@ -1138,9 +1172,7 @@ The next crate release is `dynoxide-rs` 5.0.0.
   - a bare word as a value, `VALUE {'pk': 'a', 'flag': yes}`: `Unsupported
     data type: yes under key root at`, then where the word is. The capture is
     one word at the top of the item. Not captured: of two words the first is
-    named, as it was before; a word inside a nested map keeps the answer it
-    had (`Unexpected value in item literal: yes`); and a word inside a list
-    is still stored as a string;
+    named, as it was before;
   - a negative list index in an UPDATE, `SET tags[-1] = ?`: `List index is
     not within the allowable range; index: [-1] at`, then where its digits
     are. Refused the same way and not captured: a REMOVE path, and an index

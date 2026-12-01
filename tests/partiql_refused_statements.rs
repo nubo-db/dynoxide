@@ -432,6 +432,93 @@ fn a_bare_word_is_not_a_value_an_insert_can_store() {
     );
 }
 
+/// Run as written: a key that isn't a string in single quotes, and a name as
+/// a value inside the item, each refused where it stands. A nested name's
+/// path runs from the top-level attribute's value.
+#[test]
+fn a_name_or_a_key_that_is_not_a_string_in_an_inserts_item_is_refused_where_it_stands() {
+    let db = db();
+    let insert = |member: &str| format!(r#"INSERT INTO "Things" VALUE {{'pk': 'n', {member}}}"#);
+    let at =
+        |statement: &str, token: &str| format!("1:{}:{}", column_of(statement, token), token.len());
+    for (key, kind) in [
+        ("null", "NULL"),
+        ("true", "BOOL"),
+        ("false", "BOOL"),
+        ("missing", "Missing"),
+        ("foo", "Id"),
+        ("1", "INT"),
+        ("\"value\"", "Id"),
+    ] {
+        let statement = insert(&format!("{key}: 'x'"));
+        assert_eq!(
+            refusal(&db, &statement, None),
+            format!(
+                "Tuple keys must be of type String. Actual type: {kind} under root at {}",
+                at(&statement, key)
+            ),
+            "{statement}"
+        );
+    }
+    let statement = insert("'m': {foo: 1}");
+    assert_eq!(
+        refusal(&db, &statement, None),
+        format!(
+            "Tuple keys must be of type String. Actual type: Id under root at {}",
+            at(&statement, "foo")
+        )
+    );
+
+    for (member, token, kind, path) in [
+        ("'m': {'a': foo}", "foo", "Id", "root.a"),
+        ("'m': {'a': 1, 'b': foo}", "foo", "Id", "root.b"),
+        ("'m': {'a': {'b': foo}}", "foo", "Id", "root.a.b"),
+        ("'l': [foo]", "foo", "Id", "root[0]"),
+        ("'l': [1, foo]", "foo", "Id", "root[1]"),
+        ("'l': [[foo]]", "foo", "Id", "root[0][0]"),
+        ("'m': {'a': [foo]}", "foo", "Id", "root.a[0]"),
+        ("'l': [{'a': foo}]", "foo", "Id", "root[0].a"),
+        ("'m': {'a': \"foo\"}", "\"foo\"", "Id", "root.a"),
+        ("'m': {'a': foo.bar}", "foo", "Path", "root.a"),
+        ("'m': {'a': missing}", "missing", "Missing", "root.a"),
+    ] {
+        let statement = insert(member);
+        assert_eq!(
+            refusal(&db, &statement, None),
+            format!(
+                "Unsupported data type: {kind} under key {path} at {}",
+                at(&statement, token)
+            ),
+            "{statement}"
+        );
+    }
+    let statement = insert("'m': {'a': ?}");
+    assert_eq!(
+        refusal(&db, &statement, Some(vec![s("param")])),
+        format!(
+            "Unsupported data type: Parameter under key root.a at {}",
+            at(&statement, "?")
+        )
+    );
+    let statement = insert("'f': \"foo\"");
+    assert_eq!(
+        refusal(&db, &statement, None),
+        format!(
+            "Unsupported data type: foo under key root at {}",
+            at(&statement, "\"foo\"")
+        )
+    );
+    let statement = insert("'s': <<'a', foo>>");
+    assert_eq!(
+        refusal(&db, &statement, None),
+        format!(
+            "Unsupported data type: Id under key root at {}",
+            at(&statement, "foo")
+        )
+    );
+    assert_eq!(stored(&db), 2, "a refused INSERT wrote something");
+}
+
 /// Not run on DynamoDB: a bare word beside something else. The statement that
 /// was run held one bare word and nothing else wrong.
 #[test]
@@ -461,32 +548,34 @@ fn a_bare_word_beside_another_fault_or_nested_is_answered_as_it_always_was() {
             "{statement}"
         );
     }
-    // A word inside a nested map keeps the answer it had.
+    // A word inside a nested map is refused as a name under its path within
+    // the top-level attribute's value.
+    let statement = r#"INSERT INTO "Things" VALUE {'pk': 'w', 'm': {'f': yes}}"#;
     assert_eq!(
-        refusal(
-            &db,
-            r#"INSERT INTO "Things" VALUE {'pk': 'w', 'm': {'f': yes}}"#,
-            None
-        ),
-        format!("{NOT_WELL_FORMED}Unexpected value in item literal: yes")
+        refusal(&db, statement, None),
+        format!(
+            "Unsupported data type: Id under key root.f at 1:{}:3",
+            column_of(statement, "yes")
+        )
     );
     assert_eq!(stored(&db), 2, "a refused INSERT wrote something");
 }
 
-/// Run as written: `size` as an attribute name at the top of the item (in
-/// the list of statements that are not well formed). The rest was not run.
-/// The other words refused are the ones DynamoDB refused as a path's dot
-/// component in eu-west-2 and us-east-1 on 2026-10-09, which is what shows it
-/// reads them as keywords; a word it accepted there (`year`) is accepted.
+/// Run as written: `size`, `value` and `select` as attribute names at the top
+/// of the item, and `foo` and `"value"` as keys that are names rather than
+/// strings. The nested ones were not run. A keyword is refused in the words
+/// DynamoDB uses for that keyword (`select` is an unexpected term), and any
+/// other key that isn't a single-quoted string is a tuple key of the wrong
+/// type.
 #[test]
 fn a_keyword_as_an_attribute_name_is_refused_anywhere_in_an_inserts_item() {
     let db = db();
-    for literal in [
-        "{'pk': 'k', select: 1}",
-        "{'pk': 'k', VALUE: 1}",
-        "{'pk': 'k', 'm': {size: 1}}",
-        "{'pk': 'k', 'l': [{size: 1}]}",
-        "{'pk': 'k', 'l': [{'a': {size: 1}}]}",
+    for (literal, expected) in [
+        ("{'pk': 'k', select: 1}", "Unexpected term"),
+        ("{'pk': 'k', VALUE: 1}", "Unexpected keyword"),
+        ("{'pk': 'k', 'm': {size: 1}}", "Unexpected keyword"),
+        ("{'pk': 'k', 'l': [{size: 1}]}", "Unexpected keyword"),
+        ("{'pk': 'k', 'l': [{'a': {size: 1}}]}", "Unexpected keyword"),
     ] {
         assert_eq!(
             refusal(
@@ -494,7 +583,22 @@ fn a_keyword_as_an_attribute_name_is_refused_anywhere_in_an_inserts_item() {
                 &format!(r#"INSERT INTO "Things" VALUE {literal}"#),
                 None
             ),
-            format!("{NOT_WELL_FORMED}Unexpected keyword"),
+            format!("{NOT_WELL_FORMED}{expected}"),
+            "{literal}"
+        );
+    }
+    for (literal, name) in [
+        ("{'pk': 'k3', year: 1}", "year"),
+        ("{'pk': 'k2', \"size\": 1}", "\"size\""),
+    ] {
+        let statement = format!(r#"INSERT INTO "Things" VALUE {literal}"#);
+        assert_eq!(
+            refusal(&db, &statement, None),
+            format!(
+                "Tuple keys must be of type String. Actual type: Id under root at 1:{}:{}",
+                column_of(&statement, name),
+                name.len()
+            ),
             "{literal}"
         );
     }
@@ -502,9 +606,7 @@ fn a_keyword_as_an_attribute_name_is_refused_anywhere_in_an_inserts_item() {
 
     for literal in [
         "{'pk': 'k1', 'size': 1}",
-        "{'pk': 'k2', \"size\": 1}",
-        "{'pk': 'k3', year: 1}",
-        "{'pk': 'k4', 'l': [{'size': 1}, {year: 1}]}",
+        "{'pk': 'k4', 'l': [{'size': 1}, {'year': 1}]}",
     ] {
         run(
             &db,
@@ -513,7 +615,7 @@ fn a_keyword_as_an_attribute_name_is_refused_anywhere_in_an_inserts_item() {
         )
         .unwrap_or_else(|e| panic!("{literal}: {e}"));
     }
-    assert_eq!(stored(&db), 6);
+    assert_eq!(stored(&db), 4);
 
     // A map written in a SET or a WHERE clause is not an INSERT's item:
     // neither was run, and both read as they always did.

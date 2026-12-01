@@ -1993,9 +1993,9 @@ fn statement_refusal(error: DynoxideError) -> CheckFailure {
 pub(crate) fn held_refusal(stmt: &Statement) -> Option<String> {
     match stmt {
         Statement::Insert {
-            refusal: Some(detail),
+            refusal: Some(refusal),
             ..
-        } => Some(ParseError::Syntax(detail.to_string()).into_message()),
+        } => Some(refusal.clone().into_message()),
         Statement::Select { projections, .. } => duplicate_identifier(projections)
             .map(|name| format!("Duplicate identifiers in select clause: {name}")),
         _ => None,

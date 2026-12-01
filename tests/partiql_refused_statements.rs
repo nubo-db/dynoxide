@@ -840,21 +840,67 @@ fn any_two_paths_that_come_back_under_one_name_are_duplicate_identifiers() {
             "{list}"
         );
     }
-    // Paths that end in a list index are not compared. What DynamoDB makes
-    // of two that end in the same one is not captured: they still come back
-    // as one.
-    let items = run(
-        &db,
-        r#"SELECT l[0], l[0] FROM "Things" WHERE pk = 'seed'"#,
-        None,
-    )
-    .unwrap()
-    .items
-    .unwrap();
+}
+
+/// Run as written: a list index repeated, and paths that overlap, each named
+/// as DynamoDB named them, the later path first.
+#[test]
+fn a_repeated_list_index_and_overlapping_paths_are_refused_in_a_select_list() {
+    let db = db();
     assert_eq!(
-        items,
-        vec![HashMap::from([("l[0]".to_string(), s("zero"))])]
+        refusal(
+            &db,
+            r#"SELECT l[0], l[0] FROM "Things" WHERE pk = 'seed'"#,
+            None
+        ),
+        "Duplicate identifiers in select clause: l[0]"
     );
+    for (list, one, two) in [
+        ("a, a.b", "[a, b]", "[a]"),
+        ("a.b, a", "[a]", "[a, b]"),
+        ("l, l[0]", "[l, [0]]", "[l]"),
+    ] {
+        assert_eq!(
+            refusal(
+                &db,
+                &format!(r#"SELECT {list} FROM "Things" WHERE pk = 'seed'"#),
+                None
+            ),
+            format!(
+                "Two document paths overlap with each other; must remove or rewrite one of \
+                 these paths; path one: {one}, path two: {two}"
+            ),
+            "{list}"
+        );
+    }
+    assert_eq!(
+        refusal(&db, r#"SELECT *, pk FROM "Things""#, None),
+        format!(
+            "{NOT_WELL_FORMED}Other expressions may not be present in the select list when \
+             '*' is used without dot notation."
+        )
+    );
+}
+
+/// Not run on DynamoDB: a star and a comma with no name after it. Nothing
+/// captured says whether DynamoDB reports the star or what is missing, so the
+/// statement is refused for what it was refused for before.
+#[test]
+fn a_star_and_a_comma_with_no_name_after_it_report_the_fault_they_always_did() {
+    let db = db();
+    for statement in [
+        "SELECT * ,",
+        r#"SELECT *, FROM "Things""#,
+        r#"SELECT *, , pk FROM "Things""#,
+        r#"SELECT *, * FROM "Things""#,
+        r#"SELECT *, WHERE FROM "Things""#,
+    ] {
+        assert_eq!(
+            refusal(&db, statement, None),
+            format!("{NOT_WELL_FORMED}Expected 'FROM' but got ','"),
+            "{statement}"
+        );
+    }
 }
 
 /// Not run on DynamoDB: duplicate identifiers in a statement with something

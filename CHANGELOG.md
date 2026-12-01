@@ -410,12 +410,21 @@ The crate moves to `dynoxide-rs` 5.0.0: see Breaking (Rust API).
   name.** `SELECT m.a.b, m.l[0].b FROM ...` returned a single `b`, the second
   path's. It is now refused with `Duplicate identifiers in select clause: b`,
   as DynamoDB refused it in eu-west-2 on 29 November 2026. That statement is
-  what was captured. Any other two paths that come back under one name are
-  refused the same way and were not: an attribute named twice (`pk, pk`), a
-  quoted name beside the same one bare, a top-level attribute beside a nested
-  one of its name. Paths that end in a list index are not compared:
-  `SELECT l[0], l[0]` still returns one `l[0]`, and what DynamoDB makes of it
-  is not captured. A statement that is refused for something else as well is
+  what was captured, and so, on 30 November 2026 in eu-west-2 and us-west-2,
+  were `a, a`, `a, "a"`, `a.b, c.b` and `l[0], l[0]`, the last naming
+  `l[0]`. Any other two paths that come back under one name are refused the
+  same way and were not captured. A list where one path leads into another,
+  `SELECT a, a.b`, which returned both, is refused with `Two document paths
+  overlap with each other; must remove or rewrite one of these paths; path
+  one: [a, b], path two: [a]`, the later path named first, as `a.b, a` and
+  `l, l[0]` were in the same capture; a list holding both faults reports the
+  duplicate, which was not captured. `SELECT *, x` is refused with
+  `Statement wasn't well formed, can't be processed: Other expressions may
+  not be present in the select list when '*' is used without dot notation.`
+  where it said `Expected 'FROM' but got ','`, and so is a star followed by
+  any other name; a star and a comma followed by no name, such as
+  `SELECT * ,`, still says `Expected 'FROM' but got ','`, which was not
+  captured. A statement that is refused for something else as well is
   still refused for that, as nothing captured says which DynamoDB reports: a
   table or index that isn't there, an attribute the index doesn't carry, a
   number too large, an unknown function, a refused ORDER BY. The capture is

@@ -1977,11 +1977,15 @@ fn statement_refusal(error: DynoxideError) -> CheckFailure {
 /// DynamoDB refused had nothing else wrong with it:
 ///
 /// - an INSERT that is not well formed, for a table name in single quotes or
-///   a keyword as an attribute name;
+///   a keyword as an attribute name, or that holds a key that isn't a string
+///   or a name as a value in a list;
 /// - a SELECT list naming two paths that come back under one name, `SELECT
-///   m.a.b, m.l[0].b`, which is `Duplicate identifiers in select clause: b`.
+///   m.a.b, m.l[0].b`, which is `Duplicate identifiers in select clause: b`;
+/// - a SELECT list where one path leads into another, `SELECT a, a.b`. A list
+///   holding both faults gets the duplicate, which was not captured.
 ///
-/// All run on DynamoDB in eu-west-2, 2026-11-29. Which refusal DynamoDB
+/// All run on DynamoDB in eu-west-2, 2026-11-29 and 2026-11-30, and the
+/// SELECT lists in us-west-2 too on 2026-11-30. Which refusal DynamoDB
 /// reports when the statement holds another fault was not run. So the
 /// statement is run as it always was, and whatever it was refused for it
 /// still is; this refusal is made in place of the answer of a statement that
@@ -1997,7 +2001,8 @@ pub(crate) fn held_refusal(stmt: &Statement) -> Option<String> {
             ..
         } => Some(refusal.clone().into_message()),
         Statement::Select { projections, .. } => duplicate_identifier(projections)
-            .map(|name| format!("Duplicate identifiers in select clause: {name}")),
+            .map(|name| format!("Duplicate identifiers in select clause: {name}"))
+            .or_else(|| overlapping_paths(projections)),
         _ => None,
     }
 }
@@ -2244,22 +2249,57 @@ fn insert_nested_projection(result: &mut Item, path: &str, val: AttributeValue) 
 
 /// The first name two of a SELECT list's paths would both come back under.
 ///
-/// The statement that was run named `m.a.b` beside `m.l[0].b`: two paths
-/// through different parents ending in one name. Any two paths that come back
-/// under one name are taken to be refused the same way, and none of the
-/// others was run: an attribute named twice, a quoted and an unquoted
-/// spelling of one name, a top-level attribute beside a nested one of its
-/// name, and the like. Paths that end in a list index are not compared: what
-/// DynamoDB makes of `l[0], l[0]` is not captured, and it still returns one
-/// `l[0]`.
+/// Captured: `m.a.b` beside `m.l[0].b` (eu-west-2, 2026-11-29), and `a, a`,
+/// `a, "a"`, `a.b, c.b` and `l[0], l[0]` (eu-west-2 and us-west-2,
+/// 2026-11-30). A path ending in a list index comes back under its last name
+/// with the index, so `l[0]` is the name repeated there. Any other two paths
+/// that come back under one name are taken to be refused the same way.
 fn duplicate_identifier(projections: &[String]) -> Option<String> {
     // See `held_refusal` for when the refusal is made.
     let mut seen = std::collections::HashSet::new();
     projections
         .iter()
-        .filter(|path| !path.ends_with(']'))
         .map(|path| projection_key(path))
         .find(|name| !seen.insert(name.clone()))
+}
+
+/// DynamoDB's refusal of a SELECT list where one path leads into another,
+/// `a, a.b`. The later of the two is named first, whichever is longer:
+/// `a, a.b` names `[a, b]` then `[a]`, `a.b, a` names `[a]` then `[a, b]`, and
+/// `l, l[0]` names `[l, [0]]` then `[l]` (captured eu-west-2 and us-west-2,
+/// 2026-11-30). With more than two paths, the first later path that overlaps
+/// an earlier one is named, beside the first earlier one it overlaps; that
+/// order was not captured.
+fn overlapping_paths(projections: &[String]) -> Option<String> {
+    // See `held_refusal` for when the refusal is made.
+    let paths: Vec<Option<Vec<PathSegment>>> = projections
+        .iter()
+        .map(|path| split_path_segments(path))
+        .collect();
+    let shown = |path: &[PathSegment]| {
+        let steps: Vec<String> = path
+            .iter()
+            .map(|segment| match segment {
+                PathSegment::Key(name) => name.to_string(),
+                PathSegment::Index(index) => format!("[{index}]"),
+            })
+            .collect();
+        format!("[{}]", steps.join(", "))
+    };
+    for (index, later) in paths.iter().enumerate() {
+        let Some(later) = later else { continue };
+        for earlier in paths[..index].iter().flatten() {
+            if later != earlier && (later.starts_with(earlier) || earlier.starts_with(later)) {
+                return Some(format!(
+                    "Two document paths overlap with each other; must remove or rewrite one \
+                     of these paths; path one: {}, path two: {}",
+                    shown(later),
+                    shown(earlier)
+                ));
+            }
+        }
+    }
+    None
 }
 
 /// The key a projected path is returned under: its last name, with any list

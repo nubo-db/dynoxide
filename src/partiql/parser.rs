@@ -2462,6 +2462,26 @@ fn parse_projections(t: &mut Tokenizer) -> Result<Vec<String>, String> {
 
     if tok == "*" {
         t.next_token()?; // consume *
+        // Captured eu-west-2 and us-west-2, 2026-11-30, for `SELECT *, x`.
+        // A comma followed by anything but a name, such as `SELECT * ,`,
+        // `SELECT *, FROM` or `SELECT *, *`, wasn't captured, so it keeps the
+        // refusal it had before.
+        if t.peek_token()?.as_deref() == Some(",")
+            && t.peek_token_at(1)?.is_some_and(|next| {
+                !is_any(&next, KEYWORDS)
+                    && !is_any(&next, OPERATOR_WORDS)
+                    && next
+                        .chars()
+                        .next()
+                        .is_some_and(|c| c.is_alphabetic() || c == '_' || c == '"')
+            })
+        {
+            return Err(
+                "Other expressions may not be present in the select list when '*' is \
+                        used without dot notation."
+                    .to_string(),
+            );
+        }
         return Ok(Vec::new());
     }
 

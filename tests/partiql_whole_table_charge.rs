@@ -248,15 +248,15 @@ fn the_whole_table_charge_rounds_each_partition_up_by_itself() {
     );
 }
 
-/// Scan and a SELECT with no key condition are not changed by any of this:
-/// each is still charged on the rows it read, rounded once. On the 100-row
-/// table of the 13 November 2026 capture that is 12.5 and 25, where DynamoDB
-/// charged both 13.5 and 27, as it charged the statements above.
+/// A SELECT with no key condition is a scan of the whole table and is charged
+/// as one, 13.5 and 27 on the 100-row table of the 13 November 2026 capture,
+/// as DynamoDB charged it. Scan is still charged on the rows it read, rounded
+/// once: 12.5 and 25, where DynamoDB charged it 13.5 and 27 too.
 #[test]
-fn scan_and_a_select_with_no_key_condition_are_charged_as_they_were() {
+fn scan_is_charged_as_it_was_and_a_select_with_no_key_condition_as_a_whole_table() {
     let (_, db, _, _) = captured_tables().pop().unwrap();
     let quoted = format!("\"{TABLE}\"");
-    for (consistent, units) in [(false, 12.5), (true, 25.0)] {
+    for (consistent, units, selected_units) in [(false, 12.5, 13.5), (true, 25.0, 27.0)] {
         let scanned = db
             .scan(
                 serde_json::from_value(json!({
@@ -279,7 +279,10 @@ fn scan_and_a_select_with_no_key_condition_are_charged_as_they_were() {
             })
             .unwrap();
         assert_eq!(selected.items.unwrap().len(), 100);
-        assert_eq!(selected.consumed_capacity.unwrap().capacity_units, units);
+        assert_eq!(
+            selected.consumed_capacity.unwrap().capacity_units,
+            selected_units
+        );
     }
 }
 
@@ -327,19 +330,49 @@ fn other_clauses_beside_an_unusable_partition_key_are_charged_as_they_were() {
     }
 }
 
-/// Not captured: no capture ran these statements with a `Limit`. The read is
-/// paged as it always was, so a statement that can't match is one empty page
-/// with no token, and it costs what it costs without the `Limit`.
+/// Captured eu-west-2 and us-west-2, 30 November 2026, on a table of three
+/// small rows: under a `Limit` an unusable partition key beside a closed range
+/// pages as a SELECT of the whole table does, every page empty. The first page
+/// costs the whole table and each later page what it read.
 #[test]
-fn under_a_limit_an_unusable_partition_key_is_still_one_page() {
-    let db = scaled(8, 0);
+fn under_a_limit_an_unusable_partition_key_pages_as_the_whole_table() {
+    let three = (1..=3)
+        .map(|n| json!({"pk": {"S": "k"}, "sk": {"S": format!("row-{n}")}}))
+        .collect();
+    let db = table(on_demand(), three);
     let quoted = format!("\"{TABLE}\"");
     for literal in ["true", "1"] {
         let clause = format!("pk = {literal} AND {}", RANGES[0]);
-        let page = select(&db, &quoted, &clause, false, Some(1));
-        assert_eq!(page.items.unwrap(), Vec::new(), "{clause}");
-        assert!(page.next_token.is_none(), "{clause}");
-        assert_eq!(page.consumed_capacity.unwrap().capacity_units, 2.0);
+        for (limit, expected) in [
+            (1, vec![(true, 2.0), (true, 0.5), (true, 0.5), (false, 0.5)]),
+            (2, vec![(true, 2.0), (false, 0.5)]),
+            (3, vec![(true, 2.0), (false, 0.5)]),
+            (4, vec![(false, 2.0)]),
+        ] {
+            let mut pages = Vec::new();
+            let mut token = None;
+            for _ in 0..8 {
+                let page = db
+                    .execute_statement(ExecuteStatementRequest {
+                        statement: format!("SELECT * FROM {quoted} WHERE {clause}"),
+                        return_consumed_capacity: Some("TOTAL".into()),
+                        limit: Some(limit),
+                        next_token: token.take(),
+                        ..Default::default()
+                    })
+                    .unwrap();
+                assert_eq!(page.items.unwrap(), Vec::new(), "{clause}");
+                token = page.next_token;
+                pages.push((
+                    token.is_some(),
+                    page.consumed_capacity.unwrap().capacity_units,
+                ));
+                if token.is_none() {
+                    break;
+                }
+            }
+            assert_eq!(pages, expected, "{clause} under Limit {limit}");
+        }
     }
 }
 

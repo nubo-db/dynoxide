@@ -80,7 +80,8 @@ fn an_or_filter_reads_only_the_shared_partition() {
         true,
     );
     assert_eq!(page.items.unwrap().len(), 5);
-    assert_eq!(page.consumed_capacity.unwrap().capacity_units, 7.0);
+    // A scan of the whole table, charged by partition.
+    assert_eq!(page.consumed_capacity.unwrap().capacity_units, 10.0);
 }
 
 /// ANDed pairs that each name the sort key positively are accepted however

@@ -3874,9 +3874,9 @@ fn select_with_common_partition_key_across_or_groups_reads_only_that_partition()
     let table_or = read("SELECT * FROM \"SharedPartition\" WHERE pk = 'k' AND (x = 1 OR x = 2)");
     assert_eq!(table_or.items.as_ref().unwrap().len(), 2);
     let table_or_capacity = table_or.consumed_capacity.as_ref().unwrap().capacity_units;
+    let table_keyed_capacity = table_keyed.consumed_capacity.unwrap().capacity_units;
     assert_eq!(
-        table_or_capacity,
-        table_keyed.consumed_capacity.unwrap().capacity_units,
+        table_or_capacity, table_keyed_capacity,
         "an OR whose branches all pin the same table partition should read only that partition"
     );
 
@@ -3890,19 +3890,24 @@ fn select_with_common_partition_key_across_or_groups_reads_only_that_partition()
         "an OR whose branches all pin the same index partition should read only that partition"
     );
 
-    // If every branch does not pin one shared partition, keep the scan plan.
+    // A branch that pins no partition keeps the scan plan.
     let full_scan = read("SELECT * FROM \"SharedPartition\" WHERE x = 999");
-    for statement in [
-        "SELECT * FROM \"SharedPartition\" WHERE pk = 'k' OR x = 999",
-        "SELECT * FROM \"SharedPartition\" WHERE pk = 'k' OR pk = 'other'",
-    ] {
-        let response = read(statement);
-        assert_eq!(
-            response.consumed_capacity.unwrap().capacity_units,
-            full_scan.consumed_capacity.as_ref().unwrap().capacity_units,
-            "a query without a shared partition key should remain a scan: {statement}"
-        );
-    }
+    let response = read("SELECT * FROM \"SharedPartition\" WHERE pk = 'k' OR x = 999");
+    assert_eq!(
+        response.consumed_capacity.unwrap().capacity_units,
+        full_scan.consumed_capacity.as_ref().unwrap().capacity_units,
+        "a query without a shared partition key should remain a scan"
+    );
+
+    // Branches that pin different partitions read each of them, and cost what
+    // reading each by itself costs.
+    let other_keyed = read("SELECT * FROM \"SharedPartition\" WHERE pk = 'other'");
+    let both = read("SELECT * FROM \"SharedPartition\" WHERE pk = 'k' OR pk = 'other'");
+    assert_eq!(both.items.as_ref().unwrap().len(), 6);
+    assert_eq!(
+        both.consumed_capacity.unwrap().capacity_units,
+        table_keyed_capacity + other_keyed.consumed_capacity.unwrap().capacity_units,
+    );
 
     let page = |next_token| {
         db.execute_statement(ExecuteStatementRequest {

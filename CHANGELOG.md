@@ -452,12 +452,19 @@ The crate moves to `dynoxide-rs` 5.0.0: see Breaking (Rust API).
     one, two and three ranges beside a partition key with rows in the range,
     with none, one that isn't in the table, and `true` or `1` on a string key;
     and two and nine pairs beside a partition key that has rows.
-  - **Only the charge changes.** The rows returned, their order and the
-    paging are as they were. Nothing captured shows the order DynamoDB
-    returns matching rows in for these statements. No capture has a `Limit`:
-    a statement answered in one page costs what it costs without one, so
-    `pk = true` beside a range is still one empty page with no `NextToken`,
-    and a page that does leave a `NextToken` is charged on the rows it read.
+  - **Under a `Limit`.** A partition key value that can't be the key beside a
+    range walks the whole table as that scan, every page empty: on a table of
+    three rows, Limit 1 takes four pages costing 2, 0.5, 0.5 and 0.5, Limit 2
+    or 3 two pages costing 2 and 0.5, and Limit 4 one page costing 2 (captured
+    eu-west-2 and us-west-2, 30 November 2026). It used to be one empty page
+    with no `NextToken`. The pairs page the same way beside a partition key
+    that has rows, the first page charged as described below. A range beside
+    a partition key that has rows is still read by key, and a page of it that
+    leaves a `NextToken` is still charged on the rows it read: nothing
+    captured shows how DynamoDB pages one.
+  - **Rows.** The rows returned and their order are as they were. Nothing
+    captured shows the order DynamoDB returns matching rows in for these
+    statements.
   - **Charged the same way and not captured:** a strict bound (`sk > 'a' AND
     sk < 'b'`), four or more ranges, any other number of pairs, a condition
     on another attribute beside one range, the pairs beside a partition key
@@ -468,9 +475,64 @@ The crate moves to `dynoxide-rs` 5.0.0: see Breaking (Rust API).
     charged by key, as DynamoDB charged them. Beside a partition key value
     that can't be the key, any other clause Dynoxide accepts (two equalities
     on the sort key, two lower bounds, `BETWEEN` with a further bound, `pk IN
-    [true]`) still costs half a unit. Scan and a SELECT with no key condition
-    are still charged on the rows they read, rounded once: 12.5 and 25 on
-    that 100-row table, where DynamoDB charged both 13.5 and 27. (#288)
+    [true]`) still costs half a unit. Scan is still charged on the rows it
+    reads, rounded once: 12.5 and 25 on that 100-row table, where DynamoDB
+    charged it 13.5 and 27. (#288)
+
+- **A PartiQL SELECT that names no partition is charged as a scan of the
+  whole table.** `SELECT * FROM T`, and a SELECT whose clause reads no chosen
+  partition, such as `WHERE x = 1` or `WHERE pk = 'k' OR x = 1`, cost what
+  each of the table's partitions holds rounded up to 4 KB by itself, and a
+  unit for each partition that holds nothing. They were charged on the rows
+  they read, rounded once. On an on-demand table of three small rows that is
+  2, or 4 with `ConsistentRead`, where it was 0.5 and 1; on 100 rows of 1 KB
+  it is 13.5 and 27, as DynamoDB charged it on 13 November 2026, where it was
+  12.5 and 25.
+  - **Under a `Limit`.** The first page costs what it read from each
+    partition, rounded by itself, and a unit for each partition it read
+    nothing from. Each later page costs what it read. A SELECT of three small
+    rows under Limit 1 costs 4, 1, 1 and 1 with `ConsistentRead` (captured
+    eu-west-2 and us-west-2, 30 November 2026). That the first page is
+    charged by the partitions it read from is inferred: on three rows it
+    can't be told from the whole table.
+  - **A filter doesn't change the charge.** A SELECT whose clause names no
+    partition is charged as `SELECT *` is, since a filter matching one row or
+    none cost what the unfiltered read cost (captured eu-west-2, 15 and 16
+    August 2026). Its own figures under the new charge follow from that and
+    weren't captured.
+  - **Not changed.** A SELECT of an index with no key condition, and Scan,
+    are charged as they were.
+
+- **PartiQL OR branches that name different partitions are read a partition
+  at a time.** `(pk = 'z' AND sk = 'row-1') OR (pk = '0' AND sk = 'row-1')`,
+  and `pk IN ['z', '0'] AND sk = 'row-1'`, used to scan the table. Each
+  partition is now read by the sort keys its branches name, in the byte order
+  of the partition keys, whatever order the branches are written in, and
+  then by sort key (captured eu-west-2 and us-west-2, 30 November 2026).
+  - **What is charged.** Each key costs half a unit, or one with
+    `ConsistentRead`, whether or not it finds a row, and a range what it
+    finds: four keys in four partitions cost 2, and a range in each of two
+    partitions 1. A partition read with no sort-key condition costs what it
+    holds, rounded once, which is inferred.
+  - **Paging.** `Limit` counts the rows found, so two keys that find nothing
+    are one empty page with no `NextToken` even under Limit 1. A page that
+    fills hands back a `NextToken` while a row or a partition is left, and a
+    missing key in a later partition keeps it for one empty page costing half
+    a unit. Three keys under Limit 1 take a page each.
+  - **Not changed.** A table with no sort key is still scanned, since nothing
+    captured shows how DynamoDB reads one this way. `ORDER BY` the sort key
+    across partitions is refused, as it was.
+
+- **A PartiQL read of a global index reads the other OR branches before
+  refusing one filtered on an attribute it doesn't project.** With
+  `(gsiPk = 'y' AND nonproj = 'np1') OR (gsiPk = 'y2')` on a KEYS_ONLY index,
+  the rows under `y2` come back with a `NextToken`, and the request that uses
+  it is refused with `Secondary index ... does not project one or more filter
+  attributes: [nonproj]`. A branch under a key with no rows still gives one
+  empty page first. When every branch filters on such an attribute, the
+  statement is refused at once. It used to be read as a scan of the index,
+  returning what the filters matched and refusing nothing (captured
+  eu-west-2 and us-west-2, 30 November 2026).
 
 - **BatchWriteItem with an empty `RequestItems` is refused as a missing one
   again.** `{"RequestItems": {}}` answers `The requestItems parameter is

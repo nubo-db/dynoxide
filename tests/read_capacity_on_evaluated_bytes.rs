@@ -13,7 +13,16 @@
 //!
 //! The fixture holds four rows of a little over 3KB, so the four together cross
 //! two 4KB read units and one row on its own does not. That gap is what makes a
-//! charge on returned bytes visible: it reports 0.5 where the whole read is 1.5.
+//! charge on returned bytes visible: it reports 0.5 where the whole partition
+//! is 1.5.
+//!
+//! A PartiQL SELECT that reads no chosen partition is a scan of the table, and
+//! costs what each of the table's partitions holds rounded up to 4 KB by
+//! itself, and a unit for each partition that holds nothing (captured
+//! eu-west-2 and us-west-2, 30 November 2026). On demand that is four
+//! partitions, so these four rows under one key cost 3 units and three empty
+//! partitions cost 3 more: 3.0, eventually consistent. Those figures follow
+//! from the capture rather than being captured on this fixture.
 
 use dynoxide::Database;
 
@@ -94,7 +103,10 @@ fn scan(db: &Database, extra: serde_json::Value) -> f64 {
 fn an_unkeyed_select_is_charged_on_every_row_it_walked() {
     let db = table();
     let all = statement(&db, &format!("SELECT * FROM \"{TABLE}\""));
-    assert_eq!(all, 1.5, "four rows of ~3KB span three read units");
+    assert_eq!(
+        all, 3.0,
+        "four rows of ~3KB span three read units, and three partitions hold nothing"
+    );
 }
 
 #[test]
@@ -215,7 +227,10 @@ fn consistent_read_doubles_the_charge_on_the_evaluated_bytes() {
         .consumed_capacity
         .expect("TOTAL mode reports capacity")
         .capacity_units;
-    assert_eq!(units, 3.0, "three units, undiscounted");
+    assert_eq!(
+        units, 6.0,
+        "three units, and one for each of three empty partitions, undiscounted"
+    );
 }
 
 #[test]
@@ -232,9 +247,11 @@ fn a_limit_bounds_the_rows_evaluated_and_so_the_charge() {
         .consumed_capacity
         .expect("TOTAL mode reports capacity")
         .capacity_units;
+    // The first page of a scan is charged by partition: the row it read, and
+    // a unit for each partition it read nothing from.
     assert_eq!(
-        units, 0.5,
-        "one row read, none matched, and one row is still charged for"
+        units, 2.0,
+        "one row read, none matched, and the row and three empty partitions are charged for"
     );
 }
 

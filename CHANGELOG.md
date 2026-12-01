@@ -79,9 +79,10 @@ you upgrade. See the second entry under Behaviour changes. The crate moves to
     in a 1,051 MB one, and on a busy machine two to three times as long. The
     server answers nothing until it is done. It prints
     a line to stderr that starts `Dynoxide is upgrading this database` before
-    any of the upgrade's steps, and one that starts `Dynoxide finished
-    upgrading this database` at the end, with the time taken and the number
-    of index tables and rows it copied.
+    the steps from schema version 10 on, which a file recorded below version
+    10 runs only after its older steps, and one that starts `Dynoxide
+    finished upgrading this database` at the end, with the time taken and the
+    number of index tables and rows it copied.
   - **The npm and Python launchers wait for it.** `start()` stops counting
     `readyTimeoutMs` (`ready_timeout` in Python) when it sees the first of
     those lines, and waits for the server to be ready or to exit. A launcher
@@ -98,12 +99,13 @@ you upgrade. See the second entry under Behaviour changes. The crate moves to
     1,051 MB file above, whose three indexes are 268 MB each. It also writes
     temporary files of about 83 bytes for each row of that index between
     them, wherever SQLite keeps temporary files (the directory `SQLITE_TMPDIR`
-    or `TMPDIR` names, or else the system's temporary directory). The
-    database ends up larger than it began, 1,344 MB in that case, most of the
-    difference being free pages that later writes reuse. If either place
-    fills, the open fails with an error that names the index it was copying
-    and the room the copy needs in each, and the `-wal` file can stay at the
-    size of that index until the next open.
+    or `TMPDIR` names, or else the system's temporary directory). Builds with
+    encryption keep those in memory instead. The database ends up larger than
+    it began, 1,344 MB in that case, most of the difference being free pages
+    that later writes reuse. If either place fills, the open fails with an
+    error that names the index it was copying and the room the copy needs in
+    each, and the `-wal` file can stay at the size of that index until the
+    next open.
   - **It is one way.** Dynoxide 1.3.0 to 1.8.x read no further than version
     12 and refuse the file afterwards, so copy it first if you might go back.
     The open records versions 13 and 14 before it copies any index, so they

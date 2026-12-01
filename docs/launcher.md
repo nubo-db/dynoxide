@@ -353,9 +353,10 @@ Dynoxide is upgrading this database
 When a stderr line starts with those words, stop counting the ready timeout,
 and wait for the ready line or for the process to exit, however long either
 takes. Match the start of the line and nothing after it: the rest can change.
-The line comes before the upgrade's first step, once the server has the
-file's write lock, which it waits up to 30 seconds for when another process
-holds it. A second line, starting `Dynoxide finished upgrading this
+The server prints it before the upgrade steps from schema version 10 on. Two
+waits can come before it: the open first takes the file's write lock, which
+it waits up to 30 seconds for when another process holds it, and a file
+recorded below schema version 10 runs its older steps first. A second line, starting `Dynoxide finished upgrading this
 database`, follows when the upgrade is done, with the ready line after it.
 An upgrade that fails exits `1` with the reason on stderr, which is the
 exit-before-the-ready-line error above.

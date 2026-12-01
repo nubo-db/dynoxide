@@ -320,18 +320,30 @@ pub fn index_copy_failed(
         Some(bytes) => format!(" (the database file is {} MB)", bytes.div_ceil(1_000_000)),
         None => String::new(),
     };
-    let temporary = (rows.max(0) as u64 * INDEX_COPY_TEMPORARY_BYTES_PER_ROW).div_ceil(1_000_000);
     format!(
         "{what} The copy ran out of disk space. Each index is copied whole before \
          the old copy is dropped, so the upgrade needs free space of about {} times \
-         the size of the largest index{size} on the volume that holds the database. \
-         It also needs about {INDEX_COPY_TEMPORARY_BYTES_PER_ROW} bytes for each row \
-         of the index it copies (about {temporary} MB for this one) wherever SQLite \
-         keeps temporary files: the directory SQLITE_TMPDIR or TMPDIR names, or \
-         else the system's temporary directory. Either can be the one that filled. \
-         That index and any after it are as they were. Free some space and open the \
-         database again; the upgrade carries on from this index.",
-        INDEX_COPY_ROOM
+         the size of the largest index{size} on the volume that holds the \
+         database.{} That index and any after it are as they were. Free some space \
+         and open the database again; the upgrade carries on from this index.",
+        INDEX_COPY_ROOM,
+        index_copy_temporary_room(rows)
+    )
+}
+
+/// What the full-disk message says of the temporary space the copy of an
+/// index of `rows` rows takes. Builds with encryption keep SQLite's temporary
+/// files in memory (`SQLITE_TEMP_STORE=2`), so for them it says nothing.
+fn index_copy_temporary_room(rows: i64) -> String {
+    if cfg!(feature = "_has-encryption") {
+        return String::new();
+    }
+    let megabytes = (rows.max(0) as u64 * INDEX_COPY_TEMPORARY_BYTES_PER_ROW).div_ceil(1_000_000);
+    format!(
+        " It also needs about {INDEX_COPY_TEMPORARY_BYTES_PER_ROW} bytes for each row \
+         of the index it copies (about {megabytes} MB for this one) wherever SQLite \
+         keeps temporary files: the directory SQLITE_TMPDIR or TMPDIR names, or else \
+         the system's temporary directory. Either can be the one that filled."
     )
 }
 
@@ -606,19 +618,26 @@ mod tests {
             Some(1_051_000_000),
             "backend: database or disk is full",
         );
+        let temporary = if cfg!(feature = "_has-encryption") {
+            ""
+        } else {
+            " It also needs about 83 bytes for each row of the index it copies (about 34 \
+             MB for this one) wherever SQLite keeps temporary files: the directory \
+             SQLITE_TMPDIR or TMPDIR names, or else the system's temporary directory. \
+             Either can be the one that filled."
+        };
         assert_eq!(
             message,
-            "upgrading this database stopped while copying index g of table T (400000 \
-             rows) into the layout this version reads: backend: database or disk is \
-             full. The copy ran out of disk space. Each index is copied whole before the \
-             old copy is dropped, so the upgrade needs free space of about 2.2 times the \
-             size of the largest index (the database file is 1051 MB) on the volume that \
-             holds the database. It also needs about 83 bytes for each row of the index \
-             it copies (about 34 MB for this one) wherever SQLite keeps temporary files: \
-             the directory SQLITE_TMPDIR or TMPDIR names, or else the system's temporary \
-             directory. Either can be the one that filled. That index and any after it \
-             are as they were. Free some space and open the database again; the upgrade \
-             carries on from this index."
+            format!(
+                "upgrading this database stopped while copying index g of table T (400000 \
+                 rows) into the layout this version reads: backend: database or disk is \
+                 full. The copy ran out of disk space. Each index is copied whole before \
+                 the old copy is dropped, so the upgrade needs free space of about 2.2 \
+                 times the size of the largest index (the database file is 1051 MB) on \
+                 the volume that holds the database.{temporary} That index and any after \
+                 it are as they were. Free some space and open the database again; the \
+                 upgrade carries on from this index."
+            )
         );
         let other = index_copy_failed("T", "g", 7, None, "backend: no such table: x");
         assert_eq!(

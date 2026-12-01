@@ -295,11 +295,12 @@ pub async fn execute<S: StorageBackend>(
     // The cap is also a total across the request's tables. More than 100 keys
     // in all, with no table over 100 by itself, is refused bare and names no
     // table (captured eu-west-2, 2026-11-29, for 60 keys on one table and 41
-    // on another). That request had no other fault. Not captured: where this
-    // refusal comes against a ReturnConsumedCapacity outside its enum, a key
-    // given twice, an empty attribute name in a key, a key of the wrong type
-    // and a table that doesn't exist. It is made here, ahead of all five,
-    // because the key count was already checked here.
+    // on another). Three faults the request shows by itself come ahead of
+    // that refusal, and a key that doesn't fit its table and a table that
+    // doesn't exist come after it (captured eu-west-2 and us-west-2,
+    // 2026-11-30): see `fault_ahead_of_the_total`. Not captured: where it
+    // comes against any other fault, such as an empty attribute name or a key
+    // value that is not valid. Those stay behind it.
     //
     // A table name that breaks its constraints is reported first, whatever the
     // total: the map-key error wins over the key count (captured eu-west-2 and
@@ -316,12 +317,16 @@ pub async fn execute<S: StorageBackend>(
             .filter(|(_, ka)| ka.keys.len() > 100)
             .max_by_key(|(_, ka)| ka.keys.len())
             .map(|(name, _)| name.as_str());
-        return Err(DynoxideError::ValidationException(match over_by_itself {
-            Some(table_name) => format!(
+        return Err(match over_by_itself {
+            Some(table_name) => DynoxideError::ValidationException(format!(
                 "1 validation error detected: Value at 'RequestItems.{table_name}.member.Keys' failed to satisfy constraint: Member must have length less than or equal to 100"
-            ),
-            None => "Too many items requested for the BatchGetItem call".to_string(),
-        }));
+            )),
+            None => fault_ahead_of_the_total(&request).unwrap_or_else(|| {
+                DynoxideError::ValidationException(
+                    "Too many items requested for the BatchGetItem call".to_string(),
+                )
+            }),
+        });
     }
 
     // A table name that breaks its constraints is a constraint on the
@@ -480,25 +485,8 @@ pub async fn execute<S: StorageBackend>(
             )?;
         }
 
-        // Duplicate keys check
-        if keys_and_attrs.keys.len() > 1 {
-            let serialised: Vec<String> = keys_and_attrs
-                .keys
-                .iter()
-                .map(|k| {
-                    let mut pairs: Vec<_> = k.iter().map(|(k, v)| format!("{k}={v:?}")).collect();
-                    pairs.sort();
-                    pairs.join(",")
-                })
-                .collect();
-            let mut seen = std::collections::HashSet::new();
-            for s in &serialised {
-                if !seen.insert(s) {
-                    return Err(DynoxideError::ValidationException(
-                        "Provided list of item keys contains duplicates".to_string(),
-                    ));
-                }
-            }
+        if has_repeated_key(&keys_and_attrs.keys) {
+            return Err(duplicate_keys());
         }
     }
 
@@ -633,6 +621,53 @@ pub async fn execute<S: StorageBackend>(
         unprocessed_keys,
         consumed_capacity,
     })
+}
+
+/// The fault a request for more than 100 keys across its tables is refused
+/// with ahead of the count, when it has one: a `ReturnConsumedCapacity` outside
+/// its enum, then a table's `ProjectionExpression` that does not parse, then a
+/// table's key given twice, which needs no table to find. Each was captured
+/// alone against the count (eu-west-2 and us-west-2, 2026-11-30), for 51 keys
+/// on one table and 50 on another; the order among them is the order they are
+/// checked in for a request within the cap.
+fn fault_ahead_of_the_total(request: &BatchGetItemRequest) -> Option<DynoxideError> {
+    if let Some(msg) = crate::validation::return_consumed_capacity_rejection(
+        request.return_consumed_capacity.as_deref(),
+    ) {
+        return Some(DynoxideError::ValidationException(
+            crate::validation::envelope_message(&msg),
+        ));
+    }
+    let mut tables: Vec<(&String, &KeysAndAttributes)> = request.request_items.iter().collect();
+    tables.sort_unstable_by(|a, b| a.0.cmp(b.0));
+    for (_, ka) in tables {
+        if let Some(Err(message)) = ka
+            .projection_expression
+            .as_deref()
+            .filter(|pe| !pe.is_empty())
+            .map(expressions::projection::parse)
+        {
+            return Some(DynoxideError::ValidationException(message));
+        }
+        if has_repeated_key(&ka.keys) {
+            return Some(duplicate_keys());
+        }
+    }
+    None
+}
+
+/// Whether a table's `Keys` names one key twice.
+fn has_repeated_key(keys: &[HashMap<String, AttributeValue>]) -> bool {
+    let mut seen = std::collections::HashSet::new();
+    keys.iter().any(|key| {
+        let mut pairs: Vec<_> = key.iter().map(|(k, v)| format!("{k}={v:?}")).collect();
+        pairs.sort();
+        !seen.insert(pairs.join(","))
+    })
+}
+
+fn duplicate_keys() -> DynoxideError {
+    DynoxideError::ValidationException("Provided list of item keys contains duplicates".to_string())
 }
 
 /// The `RequestItems` map as DynamoDB echoes it in a constraint message: JSON,

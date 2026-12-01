@@ -241,6 +241,145 @@ fn batch_get_over_100_keys_across_tables_names_no_table() {
     assert_eq!(resp.responses["CapB"].len(), 1);
 }
 
+/// Two hash-keyed tables, `SpreadA` and `SpreadB`, for a request spread across
+/// tables.
+fn setup_two_hash_tables() -> Database {
+    let db = setup_db();
+    for name in ["SpreadA", "SpreadB"] {
+        let req: CreateTableRequest = serde_json::from_value(serde_json::json!({
+            "TableName": name,
+            "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
+            "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}],
+            "BillingMode": "PAY_PER_REQUEST"
+        }))
+        .unwrap();
+        db.create_table(req).unwrap();
+    }
+    db
+}
+
+fn spread_keys(prefix: &str, n: usize) -> Vec<serde_json::Value> {
+    (0..n)
+        .map(|i| serde_json::json!({"pk": {"S": format!("{prefix}{i}")}}))
+        .collect()
+}
+
+fn validation_message(err: DynoxideError) -> String {
+    match err {
+        DynoxideError::ValidationException(message) => message,
+        other => panic!("expected a ValidationException, got {other:?}"),
+    }
+}
+
+/// A request built in code for more than 100 keys across two tables reports a
+/// fault it shows by itself ahead of the count, as one read from a body does
+/// (captured on DynamoDB in eu-west-2 and us-west-2, 2026-11-30): a
+/// ReturnConsumedCapacity outside its enum, a ProjectionExpression that does
+/// not parse, and a key given twice, even in a table that does not exist. A
+/// table that does not exist is still reported after the count.
+#[test]
+fn batch_get_over_100_keys_across_tables_reports_a_fault_the_request_shows_by_itself_first() {
+    let db = setup_two_hash_tables();
+    let mut repeated = spread_keys("a", 50);
+    repeated.push(repeated[0].clone());
+    let cases: [(serde_json::Value, &str); 5] = [
+        (
+            serde_json::json!({
+                "RequestItems": {
+                    "SpreadA": {"Keys": spread_keys("a", 51)},
+                    "SpreadB": {"Keys": spread_keys("b", 50)}
+                },
+                "ReturnConsumedCapacity": "BOGUS"
+            }),
+            "1 validation error detected: Value 'BOGUS' at 'returnConsumedCapacity' failed to \
+             satisfy constraint: Member must satisfy enum value set: [INDEXES, TOTAL, NONE]",
+        ),
+        (
+            serde_json::json!({"RequestItems": {
+                "SpreadA": {"Keys": spread_keys("a", 51), "ProjectionExpression": "a,,b"},
+                "SpreadB": {"Keys": spread_keys("b", 50)}
+            }}),
+            r#"Invalid ProjectionExpression: Syntax error; token: ",", near: ",,b""#,
+        ),
+        (
+            serde_json::json!({"RequestItems": {
+                "SpreadA": {"Keys": repeated.clone()},
+                "SpreadB": {"Keys": spread_keys("b", 50)}
+            }}),
+            "Provided list of item keys contains duplicates",
+        ),
+        (
+            serde_json::json!({"RequestItems": {
+                "Missing": {"Keys": repeated},
+                "SpreadB": {"Keys": spread_keys("b", 50)}
+            }}),
+            "Provided list of item keys contains duplicates",
+        ),
+        (
+            serde_json::json!({"RequestItems": {
+                "SpreadA": {"Keys": spread_keys("a", 51)},
+                "Missing": {"Keys": spread_keys("b", 50)}
+            }}),
+            "Too many items requested for the BatchGetItem call",
+        ),
+    ];
+    for (request, expected) in cases {
+        let req: BatchGetItemRequest = serde_json::from_value(request.clone()).unwrap();
+        assert_eq!(
+            validation_message(db.batch_get_item(req).unwrap_err()),
+            expected,
+            "{request}"
+        );
+    }
+}
+
+/// A request built in code for more than 25 writes across two tables reports a
+/// ReturnConsumedCapacity or ReturnItemCollectionMetrics outside its enum
+/// ahead of the count, and the count ahead of a key written twice (captured on
+/// DynamoDB in eu-west-2 and us-west-2, 2026-11-30).
+#[test]
+fn batch_write_over_25_writes_across_tables_reports_an_unknown_enum_first() {
+    let db = setup_two_hash_tables();
+    let puts = |prefix: &str, n: usize| -> Vec<serde_json::Value> {
+        spread_keys(prefix, n)
+            .into_iter()
+            .map(|item| serde_json::json!({"PutRequest": {"Item": item}}))
+            .collect()
+    };
+    let mut repeated = puts("a", 12);
+    repeated.push(repeated[0].clone());
+    let cases: [(serde_json::Value, &str); 3] = [
+        (
+            serde_json::json!({
+                "RequestItems": {"SpreadA": puts("a", 13), "SpreadB": puts("b", 13)},
+                "ReturnConsumedCapacity": "BOGUS"
+            }),
+            "1 validation error detected: Value 'BOGUS' at 'returnConsumedCapacity' failed to \
+             satisfy constraint: Member must satisfy enum value set: [INDEXES, TOTAL, NONE]",
+        ),
+        (
+            serde_json::json!({
+                "RequestItems": {"SpreadA": puts("a", 13), "SpreadB": puts("b", 13)},
+                "ReturnItemCollectionMetrics": "BOGUS2"
+            }),
+            "1 validation error detected: Value 'BOGUS2' at 'returnItemCollectionMetrics' failed \
+             to satisfy constraint: Member must satisfy enum value set: [SIZE, NONE]",
+        ),
+        (
+            serde_json::json!({"RequestItems": {"SpreadA": repeated, "SpreadB": puts("b", 13)}}),
+            "Too many items requested for the BatchWriteItem call",
+        ),
+    ];
+    for (request, expected) in cases {
+        let req: BatchWriteItemRequest = serde_json::from_value(request.clone()).unwrap();
+        assert_eq!(
+            validation_message(db.batch_write_item(req).unwrap_err()),
+            expected,
+            "{request}"
+        );
+    }
+}
+
 #[test]
 fn test_batch_get_empty_request_items_uses_validation_envelope() {
     let db = setup_db();

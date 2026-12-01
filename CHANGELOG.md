@@ -471,6 +471,20 @@ The next crate release is `dynoxide-rs` 5.0.0.
   satisfy constraint: Member must have length less than or equal to 100`,
   naming the table with the most keys. A table holding more than 100 keys by
   itself still gets that message.
+- **The batch operations report a fault the request shows by itself ahead of
+  their count across tables.** BatchGetItem for more than 100 keys across
+  tables, with none over 100 by itself, now reports a
+  `ReturnConsumedCapacity` outside its enum, a `ProjectionExpression` that
+  doesn't parse, or a key given twice, even in a table that doesn't exist,
+  ahead of `Too many items requested for the BatchGetItem call`.
+  BatchWriteItem for more than 25 writes across tables reports a
+  `ReturnConsumedCapacity` or `ReturnItemCollectionMetrics` outside its enum
+  ahead of `Too many items requested for the BatchWriteItem call`. Both used
+  to give the count. A key that doesn't fit its table and a table that
+  doesn't exist still give way to the count, and so does a key written twice
+  on BatchWriteItem. Captured on DynamoDB in eu-west-2 and us-west-2 on 30
+  November 2026. Any other fault beside the count, such as an empty attribute
+  name, wasn't captured and still gets the count.
 
 ## [1.8.2] - 2026-12-03
 

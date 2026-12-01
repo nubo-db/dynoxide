@@ -392,11 +392,19 @@ pub(crate) fn check_request(request: &BatchWriteItemRequest) -> Result<()> {
 
     // More than 25 requests across tables that each hold 25 or fewer is
     // refused alone, with no envelope (captured eu-west-2 and us-east-1,
-    // 13 November 2026).
+    // 13 November 2026). A ReturnConsumedCapacity or
+    // ReturnItemCollectionMetrics outside its enum is reported ahead of it,
+    // without a table name that breaks its constraints, and a key written
+    // twice, an item that doesn't fit its table and a table that doesn't
+    // exist come after it (captured eu-west-2 and us-west-2, 2026-11-30, for
+    // 13 puts to each of two tables). Not captured: a malformed table name
+    // beside the count, which gets the count.
     let total_requests: usize = request.request_items.values().map(Vec::len).sum();
     if total_requests > 25 {
         return Err(DynoxideError::ValidationException(
-            "Too many items requested for the BatchWriteItem call".to_string(),
+            crate::validation::format_validation_errors(&enum_faults).unwrap_or_else(|| {
+                "Too many items requested for the BatchWriteItem call".to_string()
+            }),
         ));
     }
 

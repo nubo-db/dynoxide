@@ -839,7 +839,9 @@ pub(crate) fn replay_response(
 /// refuses included, is reported as it would be without the refusal, since
 /// how DynamoDB orders the two is not captured.
 /// The refusal is decided after every action has run, so a fault found as an
-/// action runs, such as an empty key value, still comes first.
+/// action runs, such as an empty key value, still comes first. The size
+/// limits an [`Outcome`] holds back are judged after it, so where one of them
+/// meets the refusal, the refusal is given; nothing captured orders the two.
 ///
 /// `operand_fault` is what [`validate_condition_operands`] found in the
 /// request, if anything. It is returned in place of a commit, or of a

@@ -296,6 +296,55 @@ fn a_condition_the_operand_rules_refuse_is_answered_as_before() {
     assert_eq!(stored(&db, "k"), None);
 }
 
+/// An Update over the statement limit, in the Update that holds the refusal
+/// or in another, is judged only once nothing else is wrong. No capture
+/// orders it against the refusal, so the refusal keeps the answer it had,
+/// and nothing is applied.
+#[test]
+fn an_update_over_the_statement_limit_beside_it_does_not_change_the_answer() {
+    let db = db();
+    put(&db, &json!({"pk": {"S": "big"}, "c": {"S": "small"}}));
+    let huge = json!({"S": "x".repeat(409_600)});
+    let over_the_limit = json!({"Update": {
+        "TableName": "Tbl", "Key": {"pk": {"S": "big"}},
+        "UpdateExpression": "SET c = if_not_exists(c, :v)",
+        "ExpressionAttributeValues": {":v": huge}
+    }});
+    let as_one_update = json!({"Update": {
+        "TableName": "Tbl", "Key": {"pk": {"S": "big"}},
+        "UpdateExpression": "SET c = if_not_exists(c, :v) DELETE a :operand",
+        "ExpressionAttributeValues": {":v": huge, ":operand": {"S": "x"}}
+    }});
+
+    // On its own the Update over the limit is refused in UpdateItem's words.
+    match db.transact_write_items(request(json!({"TransactItems": [over_the_limit]}))) {
+        Err(DynoxideError::ValidationException(message)) => assert_eq!(
+            message,
+            "Item size to update has exceeded the maximum allowed size"
+        ),
+        other => panic!("on its own: expected a ValidationException, got {other:?}"),
+    }
+
+    for (case, items) in [
+        (
+            "in another action",
+            json!([delete_string_on(json!({"pk": {"S": "k"}})), over_the_limit]),
+        ),
+        ("in the same Update", json!([as_one_update])),
+    ] {
+        assert_refused(
+            db.transact_write_items(request(json!({"TransactItems": items}))),
+            "STRING",
+        );
+        assert_eq!(stored(&db, "k"), None, "{case}");
+        assert_eq!(
+            stored(&db, "big"),
+            Some(json!({"pk": {"S": "big"}, "c": {"S": "small"}})),
+            "{case}"
+        );
+    }
+}
+
 #[cfg(feature = "http-server")]
 #[tokio::test]
 async fn over_http_the_refusal_is_a_top_level_validation_exception() {

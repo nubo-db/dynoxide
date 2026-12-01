@@ -105,9 +105,10 @@ pub struct DeleteAction {
 }
 
 impl UpdateExpr {
-    /// The size a standalone `UpdateItem` holds this statement to, beside the
-    /// size of the finished item. Both limits are 409,600 bytes and both are
-    /// refused in the same words.
+    /// The size `UpdateItem`, and an Update inside `TransactWriteItems`, hold
+    /// this statement to, beside the size of the finished item. Both limits
+    /// are 409,600 bytes and both are refused in the same words. A PartiQL
+    /// UPDATE is held to the finished item alone.
     ///
     /// The figure is summed over the SET and ADD clauses. Each counts the
     /// UTF-8 bytes of every attribute name in its target path, with a `#name`

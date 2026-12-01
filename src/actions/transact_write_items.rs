@@ -997,6 +997,17 @@ async fn execute_within_transaction<S: StorageBackend>(
         ));
     }
 
+    // Each Update is held to the statement limit UpdateItem applies, on its
+    // own, and refused for the whole request in UpdateItem's words. Returning
+    // here rolls back whatever the other actions wrote.
+    if let Some(refusal) = items
+        .iter()
+        .filter_map(|item| item.update.as_ref())
+        .find_map(|update| update_statement_refusal(update).transpose())
+    {
+        return Err(refusal?);
+    }
+
     let metrics = item_collection_metrics(storage, items, return_item_collection_metrics).await?;
     Ok((capacity, metrics))
 }
@@ -1069,6 +1080,35 @@ async fn item_collection_metrics<S: StorageBackend>(
         }
     }
     Ok((!metrics.is_empty()).then_some(metrics))
+}
+
+/// The refusal an Update gets when what its SET and ADD clauses are given
+/// adds up to more than an item may hold, sized as UpdateItem sizes it (see
+/// `UpdateExpr::statement_size`). `None` when it is within the limit.
+///
+/// DynamoDB was captured holding a transacted Update to this limit, to the
+/// byte and per action, in eu-west-2 and us-west-2 on 30 November and
+/// 1 December 2026: the refusal is a top-level ValidationException, and a
+/// Put beside it is not written. Where it sits among the transaction's other
+/// faults was not captured, so it is judged once every action has run and
+/// nothing else has cancelled the transaction or been held back: a
+/// transaction with another fault as well, in any action, gets the answer it
+/// always got.
+fn update_statement_refusal(update: &TransactUpdate) -> Result<Option<DynoxideError>> {
+    let parsed = crate::expressions::update::parse(&update.update_expression)
+        .map_err(DynoxideError::ValidationException)?;
+    let tracker = crate::expressions::TrackedExpressionAttributes::without_tracking(
+        &update.expression_attribute_names,
+        &update.expression_attribute_values,
+    );
+    let size = parsed
+        .statement_size(&tracker)
+        .map_err(DynoxideError::ValidationException)?;
+    Ok((size > types::MAX_ITEM_SIZE).then(|| {
+        DynoxideError::ValidationException(
+            "Item size to update has exceeded the maximum allowed size".to_string(),
+        )
+    }))
 }
 
 /// What an action came to when nothing a transaction was always refused for
@@ -1715,13 +1755,10 @@ async fn execute_update<S: StorageBackend>(
     // Reject an index key this update set to an invalid value (see helpers).
     helpers::validate_updated_index_keys(&before_item, &item, &meta)?;
 
-    // A transacted update is measured flat against the resulting item. The
-    // standalone UpdateItem is also held to a figure worked out from its
-    // statement, which nothing captured applies here. The flat measure is what 30
-    // regions applied on 2026-10-08, when eu-west-2, eu-north-1 and
-    // ap-northeast-2 had begun charging a transacted update for its request up
-    // front, and what eu-west-2 applied on 2026-11-21, storing a finished item
-    // of exactly 409,600.
+    // The finished item is measured flat, key included: what eu-west-2
+    // applied on 2026-11-21, storing a finished item of exactly 409,600. The
+    // statement limit UpdateItem also applies is judged once every action has
+    // run (see `update_statement_refusal`).
     let flat_size = types::item_size(&item);
     if flat_size > types::MAX_ITEM_SIZE {
         return Err(DynoxideError::ValidationException(

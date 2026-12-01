@@ -1033,10 +1033,29 @@ The next crate release is `dynoxide-rs` 5.0.0.
   size`. Of the 90 updates captured on 9 October 2026, 78 now stop later and
   12 where they did. A value given to `if_not_exists` is counted at its size
   whatever its type, as measured for a string, a number, binary, a boolean,
-  null, a list, a map and a string set. An update
-  given in AttributeUpdates is held to the finished item alone, as before.
-  The Update of a transaction and a PartiQL UPDATE are held to the finished
-  item alone as before: the statement limit was not measured on them.
+  null, a list, a map and a string set.
+
+  The Update of a transaction and an update given in AttributeUpdates are
+  held to the statement limit too, to the byte, as DynamoDB held them in
+  eu-west-2 and us-west-2 on 30 November and 1 December 2026:
+  - A transacted Update whose statement is over the limit is refused with a
+    top-level `ValidationException` in the same words, not a cancellation,
+    and nothing in the transaction is written. Each Update is held to the
+    limit on its own, so two Updates of 205,800 bytes each are accepted
+    together. A transaction used to accept such an Update and leave the item
+    small, for example `SET c = if_not_exists(c, :v)` with `c` present.
+  - In AttributeUpdates each PUT or ADD costs the attribute's name and the
+    value it is given, and a DELETE nothing. It binds ahead of the finished
+    item only where the item keeps less than it was given, as when an ADD
+    cancels the number stored: a 20-byte number added to its negative counts
+    20 bytes and leaves a zero.
+
+  Where these two sit among a request's other faults was not captured, so
+  both are checked last, before anything is written: a transaction with a
+  condition that fails, a missing table or a finished item over 400 KB, in
+  any action, is answered for that as before, and so is an AttributeUpdates
+  request with another fault. A PartiQL UPDATE is still held to the finished
+  item alone, as DynamoDB held it on all three PartiQL routes.
 - **PutItem, DeleteItem and UpdateItem let through an expression value nested
   32 levels.** A value in `ExpressionAttributeValues` nested 32 levels, one
   more than an item may store, was refused for its depth. In eu-west-2 and

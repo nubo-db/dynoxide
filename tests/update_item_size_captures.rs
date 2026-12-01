@@ -26,8 +26,10 @@
 //!   stop later than on 9 October, and 12 were held by the finished item then
 //!   as now. [`MEASURED_AGAIN`] lists the 22 whose form was sent again on
 //!   30 November 2026. For the other 64 sent as an UpdateExpression, the
-//!   ceiling follows from the rule measured on 30 November. The 4 sent as AttributeUpdates were held by the finished
-//!   item alone then and still are.
+//!   ceiling follows from the rule measured on 30 November. The 4 sent as
+//!   AttributeUpdates were held by the finished item then and still are: they
+//!   store what they are given, so the finished item, key included, binds
+//!   ahead of the statement limit AttributeUpdates also answers to.
 //! - The limits measured on 21 November 2026 still hold under the rule.
 //!
 //! A fixture writes the padding as `{"$pad": "<char>"}` wherever it appears
@@ -197,7 +199,7 @@ enum Ruling {
     /// Its form was not sent again: the ceiling follows from the rule
     /// measured on 30 November 2026.
     FollowsFromTheRule,
-    /// AttributeUpdates: the finished item alone, then and now.
+    /// AttributeUpdates: held by the finished item, then and now.
     Legacy,
 }
 

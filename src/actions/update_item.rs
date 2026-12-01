@@ -758,8 +758,8 @@ async fn execute_inner<S: StorageBackend>(
     // validation above still answers first. The order was captured against
     // eu-west-2 on 9 October 2026, and the figure, what the SET and ADD
     // clauses are given, in eu-west-2 and us-west-2 on 30 November 2026; see
-    // `UpdateExpr::statement_size`. The legacy AttributeUpdates parameter has
-    // no such figure, only the finished item's.
+    // `UpdateExpr::statement_size`. The legacy AttributeUpdates parameter is
+    // held to the same limit, checked last (see below).
     if let Some(ref update_expr) = request.update_expression {
         let parsed = crate::expressions::update::parse(update_expr)
             .map_err(DynoxideError::ValidationException)?;
@@ -996,6 +996,24 @@ async fn execute_inner<S: StorageBackend>(
                     "ExpressionAttributeValues exceeds max size".to_string(),
                 ));
             }
+            // AttributeUpdates is held to the statement limit an update
+            // expression is: each PUT or ADD costs the attribute's name and
+            // the value it is given, and DELETE nothing. It binds ahead of
+            // the finished item only where an item keeps less than it was
+            // given, as when an ADD cancels the number stored. Captured in
+            // eu-west-2 and us-west-2 on 30 November and 1 December 2026,
+            // at the same edge as `SET b = :pad ADD n :x`. Where it sits among
+            // the request's other faults was not captured, so it is the last
+            // refusal: a request with another fault as well gets the answer
+            // it always got.
+            if let Some(ref updates) = request.attribute_updates
+                && request.update_expression.is_none()
+                && attribute_updates_statement_size(updates) > types::MAX_ITEM_SIZE
+            {
+                return Err(DynoxideError::ValidationException(
+                    "Item size to update has exceeded the maximum allowed size".to_string(),
+                ));
+            }
 
             // What the row records and the write is charged: the billed size, with
             // a vector attribute at 4 bytes per dimension. The limit above sizes it
@@ -1163,6 +1181,18 @@ async fn execute_inner<S: StorageBackend>(
         consumed_capacity,
         item_collection_metrics,
     })
+}
+
+/// What AttributeUpdates' PUT and ADD actions are given, sized as an update
+/// expression's SET and ADD clauses are (see `UpdateExpr::statement_size`):
+/// the attribute's name and its value. A DELETE, and an action with no value,
+/// count nothing.
+fn attribute_updates_statement_size(updates: &HashMap<String, AttributeValueUpdate>) -> usize {
+    updates
+        .iter()
+        .filter(|(_, update)| update.action != "DELETE")
+        .filter_map(|(name, update)| Some(name.len() + update.value.as_ref()?.size()))
+        .sum()
 }
 
 /// Apply legacy `AttributeUpdates` to the item, mutating it in place.

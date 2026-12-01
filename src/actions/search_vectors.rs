@@ -772,16 +772,38 @@ fn use_kind(op: &CompOp) -> UseKind {
 /// they may use (see [`condition_rule_error`]). Anything else keeps
 /// [`invalid_comparator`]. The shape is refused whole, ahead of any undefined
 /// name or value inside it.
-fn shape_error(expr: &ConditionExpr, top: bool) -> Option<DynoxideError> {
+///
+/// A condition of 300 operators can be 300 levels deep, so the walk keeps the
+/// terms still to visit in a list rather than calling itself once per level.
+fn shape_error(expr: &ConditionExpr) -> Option<DynoxideError> {
+    // Each term with whether it is joined to the top by AND alone, the right
+    // side pushed first so that terms are visited in written order.
+    let mut pending = vec![(expr, true)];
+    while let Some((term, top)) = pending.pop() {
+        match term {
+            ConditionExpr::And(left, right) => {
+                pending.push((right, top));
+                pending.push((left, top));
+            }
+            ConditionExpr::Or(left, right) => {
+                pending.push((right, false));
+                pending.push((left, false));
+            }
+            ConditionExpr::Not(inner) => pending.push((inner, false)),
+            term => {
+                if let Some(e) = term_shape_error(term, top) {
+                    return Some(e);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// [`shape_error`] for one term that is not AND, OR or NOT.
+fn term_shape_error(expr: &ConditionExpr, top: bool) -> Option<DynoxideError> {
     let single = |path: &[PathElement]| path.len() == 1;
     match expr {
-        ConditionExpr::And(left, right) => {
-            shape_error(left, top).or_else(|| shape_error(right, top))
-        }
-        ConditionExpr::Or(left, right) => {
-            shape_error(left, false).or_else(|| shape_error(right, false))
-        }
-        ConditionExpr::Not(inner) => shape_error(inner, false),
         ConditionExpr::Comparison { left, op, right } => match (left, right) {
             (Operand::Path(path), Operand::ValueRef(_))
             | (Operand::ValueRef(_), Operand::Path(path)) => {
@@ -874,45 +896,61 @@ fn read_condition(
     expr: &ConditionExpr,
     tracker: &expressions::TrackedExpressionAttributes,
 ) -> Result<SearchCondition> {
-    if let Some(e) = shape_error(expr, true) {
+    if let Some(e) = shape_error(expr) {
         return Err(e);
     }
     let mut condition = SearchCondition::default();
-    read_top(expr, tracker, &mut condition)?;
+    // The terms joined by AND alone, in written order, without a call per
+    // level (see [`shape_error`]).
+    let mut pending = vec![expr];
+    while let Some(term) = pending.pop() {
+        match term {
+            ConditionExpr::And(left, right) => {
+                pending.push(right);
+                pending.push(left);
+            }
+            ConditionExpr::Comparison { left, op, right } => {
+                let conjunct = read_comparison(left, op, right, tracker)?;
+                condition.uses.push(AttrUse {
+                    attr: conjunct.attr.clone(),
+                    kind: use_kind(op),
+                    top: true,
+                    values: vec![conjunct.value.clone()],
+                });
+                condition.conjuncts.push(conjunct);
+            }
+            other => {
+                read_uses(other, tracker, &mut condition.uses)?;
+                condition.others.push(other.clone());
+            }
+        }
+    }
     Ok(condition)
 }
 
-fn read_top(
+/// The attribute uses inside a term that is not a plain comparison, in
+/// written order, without a call per level (see [`shape_error`]).
+fn read_uses(
     expr: &ConditionExpr,
     tracker: &expressions::TrackedExpressionAttributes,
-    condition: &mut SearchCondition,
+    uses: &mut Vec<AttrUse>,
 ) -> Result<()> {
-    match expr {
-        ConditionExpr::And(left, right) => {
-            read_top(left, tracker, condition)?;
-            read_top(right, tracker, condition)
-        }
-        ConditionExpr::Comparison { left, op, right } => {
-            let conjunct = read_comparison(left, op, right, tracker)?;
-            condition.uses.push(AttrUse {
-                attr: conjunct.attr.clone(),
-                kind: use_kind(op),
-                top: true,
-                values: vec![conjunct.value.clone()],
-            });
-            condition.conjuncts.push(conjunct);
-            Ok(())
-        }
-        other => {
-            read_uses(other, tracker, &mut condition.uses)?;
-            condition.others.push(other.clone());
-            Ok(())
+    let mut pending = vec![expr];
+    while let Some(term) = pending.pop() {
+        match term {
+            ConditionExpr::And(left, right) | ConditionExpr::Or(left, right) => {
+                pending.push(right);
+                pending.push(left);
+            }
+            ConditionExpr::Not(inner) => pending.push(inner),
+            term => read_term_uses(term, tracker, uses)?,
         }
     }
+    Ok(())
 }
 
-/// The attribute uses inside a term that is not a plain comparison.
-fn read_uses(
+/// [`read_uses`] for one term that is not AND, OR or NOT.
+fn read_term_uses(
     expr: &ConditionExpr,
     tracker: &expressions::TrackedExpressionAttributes,
     uses: &mut Vec<AttrUse>,
@@ -926,11 +964,6 @@ fn read_uses(
         });
     };
     match expr {
-        ConditionExpr::And(left, right) | ConditionExpr::Or(left, right) => {
-            read_uses(left, tracker, uses)?;
-            read_uses(right, tracker, uses)
-        }
-        ConditionExpr::Not(inner) => read_uses(inner, tracker, uses),
         ConditionExpr::Comparison { left, op, right } => {
             let c = read_comparison(left, op, right, tracker)?;
             push(c.attr, use_kind(op), vec![c.value]);

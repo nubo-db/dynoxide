@@ -110,20 +110,26 @@ pub(crate) async fn run_open_migrations<S: StorageBackend>(
             .await?;
         }
     }
-    // Whatever version is recorded, every index table is looked at: the
+    // Whatever version is recorded, the index tables are looked at: the
     // version is recorded as the first table is copied, so an open stopped
-    // part way leaves a file at this version with tables still to copy.
-    let found = index_tables_before_tie_order(storage).await?;
-    // Said at every open, whatever version is recorded: an index table kept
-    // under another name than the one worked out here is passed over as
-    // missing, and a file at this version is where that would go unseen.
-    for line in &found.missing {
-        crate::stderr_line(format_args!("{line}"));
+    // part way leaves a file at this version with tables still to copy. They
+    // are told by their shape, so no table's metadata is read unless one is
+    // found.
+    let old_tables = old_layout_index_tables(storage).await?;
+    let mut found = IndexTablesFound::default();
+    if !old_tables.is_empty() && !plan.read_only {
+        found = index_tables_before_tie_order(storage, &old_tables).await?;
+        // A table whose indexes the upgrade passes over is named at each open
+        // that finds it, since the tables left in the old layout bring every
+        // open back here.
+        for line in &found.passed_over {
+            crate::stderr_line(format_args!("{line}"));
+        }
     }
     if plan.read_only {
         // As for the hash prefixes: with no index table to change the file
         // is left as it is, and with one the open is refused.
-        if !found.old.is_empty() {
+        if !old_tables.is_empty() {
             return Err(DynoxideError::InternalServerError(
                 schema::read_only_needs_index_tie_order(),
             ));
@@ -151,12 +157,58 @@ struct OldIndexTable {
 }
 
 /// What [`index_tables_before_tie_order`] found.
+#[derive(Default)]
 struct IndexTablesFound {
     /// The index tables without the tie digest, in the order they are copied.
     old: Vec<OldIndexTable>,
     /// A line for each index a table's metadata lists that has no table in
-    /// the database under the name looked for.
-    missing: Vec<String>,
+    /// the database under the name looked for, and for each table whose
+    /// metadata can't be read.
+    passed_over: Vec<String>,
+}
+
+/// The name of every GSI and LSI table in the database that an earlier build
+/// made, without the column for the tie digest. Reads no table's metadata:
+/// the tables are told by their names (see
+/// [`secondary_index_table_named`](crate::storage_backend::names::secondary_index_table_named)),
+/// and costs one small query for each index table.
+async fn old_layout_index_tables<S: StorageBackend>(storage: &S) -> Result<HashSet<String>> {
+    let mut old = HashSet::new();
+    for name in storage.sqlite_table_names().await? {
+        if let Some(index_table) = crate::storage_backend::names::secondary_index_table_named(&name)
+            && lacks_tie_digest(storage, &index_table).await?
+        {
+            old.insert(name);
+        }
+    }
+    Ok(old)
+}
+
+/// A GSI or LSI a table's metadata records, with the SQLite table it is
+/// stored in.
+type SecondaryIndex = (super::gsi::IndexDef, IndexKind, IndexTable<'static>);
+
+/// The key attributes and the GSIs and LSIs `meta` records, or `None` for a
+/// table with neither. An error when the metadata can't be read.
+fn secondary_indexes(
+    meta: &TableMetadata,
+) -> Result<Option<(super::helpers::KeySchema, Vec<SecondaryIndex>)>> {
+    let gsis = super::gsi::parse_gsi_defs(meta)?;
+    let lsis = super::lsi::parse_lsi_defs(meta)?;
+    if gsis.is_empty() && lsis.is_empty() {
+        return Ok(None);
+    }
+    let key_schema = super::helpers::parse_key_schema(meta)?;
+    let indexes = gsis
+        .into_iter()
+        .map(|def| (def, IndexKind::Gsi))
+        .chain(lsis.into_iter().map(|def| (def, IndexKind::Lsi)))
+        .map(|(def, kind)| {
+            let index_table = meta.index_table(kind, &def.index_name)?.into_owned();
+            Ok((def, kind, index_table))
+        })
+        .collect::<Result<_>>()?;
+    Ok(Some((key_schema, indexes)))
 }
 
 /// Whether `index_table`, which SQLite holds, was made without the tie
@@ -171,58 +223,53 @@ async fn lacks_tie_digest<S: StorageBackend>(
         .await?)
 }
 
-/// Find every GSI and LSI table an earlier build made: one with no column for
-/// the digest that orders rows sharing an index key (see
-/// `IndexDef::tie_hash`). Reads only, and costs two small queries for each
-/// index.
+/// Match the index tables in `old_tables`, which an earlier build made (see
+/// [`old_layout_index_tables`]), to the tables and indexes whose metadata
+/// records them, with what working out their rows' digests needs. Reads only.
 ///
-/// A table is told by its shape and not by the version the database records,
-/// so an index table that already has the column is passed over, and a
-/// database can hold both kinds: the step to schema version 10 remakes a
-/// multi-attribute GSI's table before this runs, and an open stopped part way
-/// through the copy leaves the tables it had not reached.
+/// A database can hold index tables of both layouts: the step to schema
+/// version 10 remakes a multi-attribute GSI's table before this runs, and an
+/// open stopped part way through the copy leaves the tables it had not
+/// reached.
 ///
-/// An index table that is missing, as an interrupted CreateTable or
-/// DeleteTable can leave, is not made. It is reported in `missing`, because
-/// the name looked for is worked out here: were index tables ever stored
-/// under another name, every one would be missing and none copied, and
-/// nothing else would say so.
-async fn index_tables_before_tie_order<S: StorageBackend>(storage: &S) -> Result<IndexTablesFound> {
-    let mut found = IndexTablesFound {
-        old: Vec::new(),
-        missing: Vec::new(),
-    };
+/// Two things are passed over, each with a line in `passed_over` naming the
+/// table, and the rest of the database is upgraded. A table whose metadata
+/// can't be read keeps its indexes as they are: requests to it fail as they
+/// did before. An index table that is missing, as an interrupted CreateTable
+/// or DeleteTable can leave, is not made: the name looked for is worked out
+/// here, and were index tables ever stored under another name, every one
+/// would be missing and none copied, and nothing else would say so.
+async fn index_tables_before_tie_order<S: StorageBackend>(
+    storage: &S,
+    old_tables: &HashSet<String>,
+) -> Result<IndexTablesFound> {
+    let mut found = IndexTablesFound::default();
     let sqlite_tables: HashSet<String> = storage.sqlite_table_names().await?.into_iter().collect();
     for table_name in storage.list_table_names().await? {
         let Some(meta) = storage.get_table_metadata(&table_name).await? else {
             continue;
         };
-        let gsis = super::gsi::parse_gsi_defs(&meta)?;
-        let lsis = super::lsi::parse_lsi_defs(&meta)?;
-        if gsis.is_empty() && lsis.is_empty() {
-            continue;
-        }
-        let key_schema = super::helpers::parse_key_schema(&meta)?;
-        let indexes = gsis
-            .into_iter()
-            .map(|def| (def, IndexKind::Gsi))
-            .chain(lsis.into_iter().map(|def| (def, IndexKind::Lsi)));
-        for (def, kind) in indexes {
-            let Ok(index_table) = meta.index_table(kind, &def.index_name) else {
-                found.missing.push(schema::index_table_unrecorded_line(
-                    &table_name,
-                    &def.index_name,
-                ));
+        let (key_schema, indexes) = match secondary_indexes(&meta) {
+            Ok(Some(read)) => read,
+            Ok(None) => continue,
+            Err(err) => {
+                found
+                    .passed_over
+                    .push(schema::index_metadata_unreadable_line(
+                        &table_name,
+                        &err.to_string(),
+                    ));
                 continue;
-            };
-            let index_table = index_table.into_owned();
+            }
+        };
+        for (def, kind, index_table) in indexes {
             if !sqlite_tables.contains(index_table.name()) {
-                found.missing.push(schema::index_table_missing_line(
+                found.passed_over.push(schema::index_table_missing_line(
                     &table_name,
                     &def.index_name,
                     index_table.name(),
                 ));
-            } else if lacks_tie_digest(storage, &index_table).await? {
+            } else if old_tables.contains(index_table.name()) {
                 found.old.push(OldIndexTable {
                     table_name: table_name.clone(),
                     partition_key: key_schema.partition_key.clone(),
@@ -2161,6 +2208,68 @@ mod tests {
             assert_eq!(now.len(), fresh.len());
             assert_eq!(differing, 5, "{count} rows of a {kind:?}");
         }
+    }
+
+    /// Write `key_schema` for `table` straight into `_tables`, as damage to
+    /// the file would.
+    fn damage_key_schema(path: &str, table: &str) {
+        let changed = Connection::open(path)
+            .unwrap()
+            .execute(
+                "UPDATE _tables SET key_schema = 'x' WHERE table_name = ?1",
+                [table],
+            )
+            .unwrap();
+        assert_eq!(changed, 1);
+    }
+
+    /// An open with no index table to copy reads no table's metadata, so
+    /// metadata it can't read leaves the rest of the file to be used.
+    #[test]
+    fn an_up_to_date_file_with_one_unreadable_table_opens() {
+        let (_tmp, path, _) = fresh_tie_fixture(Some(schema::INDEX_TIE_ORDER));
+        assert_eq!(recorded(&path), current());
+        damage_key_schema(&path, "Flat");
+
+        let db = Database::new(&path).unwrap();
+        assert_recorded_order(&db);
+    }
+
+    /// An open that copies index tables passes over a table whose metadata
+    /// it can't read, leaving its indexes as they are, and copies the rest.
+    #[test]
+    fn a_table_whose_metadata_cannot_be_read_is_passed_over_by_the_upgrade() {
+        let (_tmp, path, _) = fresh_tie_fixture(Some(BEFORE));
+        before_tie_order(&path, Some(BEFORE));
+        damage_key_schema(&path, "Flat");
+
+        {
+            let db = Database::new(&path).unwrap();
+            assert_recorded_order(&db);
+        }
+        assert_eq!(recorded(&path), current());
+        let flat = tie_index_table(&path, "Flat", "by-g", IndexKind::Gsi);
+        let old: bool = Connection::open(&path)
+            .unwrap()
+            .query_row(
+                sql_builders::TABLE_HAS_COLUMN,
+                [flat.name(), sql_builders::INDEX_TIE_HASH_COLUMN],
+                |r| r.get::<_, bool>(0).map(|has| !has),
+            )
+            .unwrap();
+        assert!(old, "the unreadable table's index is left as it was");
+        assert_eq!(tables_with_tie_digest(&path), TIE_INDEXES.len() - 1);
+
+        // Once the metadata reads again, the next open copies that index too.
+        Connection::open(&path)
+            .unwrap()
+            .execute(
+                "UPDATE _tables SET key_schema = ?1 WHERE table_name = 'Flat'",
+                [r#"[{"AttributeName":"pk","KeyType":"HASH"}]"#],
+            )
+            .unwrap();
+        drop(Database::new(&path).unwrap());
+        assert_eq!(tables_with_tie_digest(&path), TIE_INDEXES.len());
     }
 
     #[cfg(unix)]

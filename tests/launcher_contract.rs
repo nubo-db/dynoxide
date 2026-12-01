@@ -1557,25 +1557,37 @@ fn a_database_an_earlier_release_wrote_is_upgraded_and_says_so_on_stderr() {
     );
 }
 
-/// CreateTable lists an index before it makes the index's table, and
-/// DeleteTable drops the table before it unlists the index, so a file can
-/// list an index that has no table. A start names each one on stderr, on a
-/// file already at this build's version as much as on one being upgraded,
-/// and carries on: the other index still reads.
-#[test]
-fn an_index_with_no_table_in_the_file_is_named_on_stderr() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("gone.db");
-    let path = path.to_str().unwrap();
-    ties_file(path);
-    let gone = {
-        let conn = rusqlite::Connection::open(path).unwrap();
-        let gone = stored_index_table(&conn, "gsi:g-all");
-        conn.execute_batch(&format!("DROP TABLE \"{gone}\""))
-            .unwrap();
-        gone
-    };
+/// Age `Ties`'s local index to the layout an earlier release made, and
+/// record the version before this one, the last without the digest.
+fn local_index_as_an_earlier_release_left_it(conn: &rusqlite::Connection) {
+    index_table_as_an_earlier_release_made_it(
+        conn,
+        &stored_index_table(conn, "lsi:l-all"),
+        ["pk", "sk", "base_pk", "base_sk"],
+    );
+    let changed = conn
+        .execute(
+            "UPDATE _config SET value = CAST(value AS INTEGER) - 1 WHERE key = 'schema_version'",
+            [],
+        )
+        .unwrap();
+    assert_eq!(changed, 1);
+}
 
+/// A Query of `Ties`'s local index for the six `tie` rows.
+fn local_tie_query() -> serde_json::Value {
+    serde_json::json!({
+        "TableName": "Ties",
+        "IndexName": "l-all",
+        "KeyConditionExpression": "pk = :p AND l = :l",
+        "ExpressionAttributeValues": {":p": {"S": "tie"}, ":l": {"S": "t"}}
+    })
+}
+
+/// Start a server on the file at `path`, check it answers the local index
+/// Query with `rows` rows when given them, stop it, and return what it wrote
+/// to stderr.
+fn serve_once(path: &str, rows: Option<usize>) -> String {
     let args = [
         "--port",
         "0",
@@ -1586,26 +1598,86 @@ fn an_index_with_no_table_in_the_file_is_named_on_stderr() {
     ];
     let mut server = Launched::spawn(serve(&args), Stdio::piped());
     let endpoint = server.ready_line()["endpoint"].as_str().unwrap().to_owned();
-    let line = server.wait_for_stderr("Dynoxide found no table for index");
+    if let Some(rows) = rows {
+        assert_eq!(
+            queried_sort_keys(&endpoint, &local_tie_query(), None).len(),
+            rows
+        );
+    }
+    drop(server.child.stdin.take());
+    assert!(server.wait_exit(STOP_TIMEOUT).is_some());
+    server.finish();
+    server.stderr_text()
+}
+
+/// CreateTable lists an index before it makes the index's table, and
+/// DeleteTable drops the table before it unlists the index, so a file can
+/// list an index that has no table. A start that upgrades the file names
+/// each one on stderr and carries on: the other index is copied and reads.
+/// A start with nothing to upgrade reads no table's metadata, and says
+/// nothing.
+#[test]
+fn an_index_with_no_table_in_the_file_is_named_on_stderr_by_the_upgrade() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("gone.db");
+    let path = path.to_str().unwrap();
+    ties_file(path);
+    let gone = {
+        let conn = rusqlite::Connection::open(path).unwrap();
+        local_index_as_an_earlier_release_left_it(&conn);
+        let gone = stored_index_table(&conn, "gsi:g-all");
+        conn.execute_batch(&format!("DROP TABLE \"{gone}\""))
+            .unwrap();
+        gone
+    };
+
+    let stderr = serve_once(path, Some(6));
+    let line = stderr
+        .lines()
+        .find(|line| line.starts_with("Dynoxide found no table for index"))
+        .unwrap_or_else(|| panic!("no line for the missing index: {stderr}"));
     assert!(
         line.starts_with("Dynoxide found no table for index g-all of table Ties in this database")
             && line.contains(&format!("{gone:?}")),
         "{line}"
     );
-    let local = serde_json::json!({
-        "TableName": "Ties",
-        "IndexName": "l-all",
-        "KeyConditionExpression": "pk = :p AND l = :l",
-        "ExpressionAttributeValues": {":p": {"S": "tie"}, ":l": {"S": "t"}}
-    });
-    assert_eq!(queried_sort_keys(&endpoint, &local, None).len(), 6);
-    drop(server.child.stdin.take());
-    assert!(server.wait_exit(STOP_TIMEOUT).is_some());
-    server.finish();
-    let stderr = server.stderr_text();
-    assert!(!stderr.contains(UPGRADING), "nothing to upgrade: {stderr}");
+    assert!(stderr.contains(UPGRADING), "{stderr}");
     assert!(
-        !stderr.contains("l-all"),
+        !stderr.contains("index l-all"),
         "the local index is there: {stderr}"
+    );
+
+    let stderr = serve_once(path, Some(6));
+    assert!(
+        !stderr.contains("Dynoxide found") && !stderr.contains(UPGRADING),
+        "nothing to upgrade: {stderr}"
+    );
+}
+
+/// A table whose metadata can't be read is named on stderr by a start that
+/// upgrades the file, which leaves that table's indexes as they are and
+/// still gets to the ready line.
+#[test]
+fn a_table_whose_metadata_cannot_be_read_is_named_on_stderr_by_the_upgrade() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("damaged.db");
+    let path = path.to_str().unwrap();
+    ties_file(path);
+    {
+        let conn = rusqlite::Connection::open(path).unwrap();
+        local_index_as_an_earlier_release_left_it(&conn);
+        conn.execute(
+            "UPDATE _tables SET key_schema = 'x' WHERE table_name = 'Ties'",
+            [],
+        )
+        .unwrap();
+    }
+
+    let stderr = serve_once(path, None);
+    assert!(
+        stderr.lines().any(|line| line.starts_with(
+            "Dynoxide could not read the indexes of table Ties in this database (Bad key schema JSON"
+        )),
+        "{stderr}"
     );
 }

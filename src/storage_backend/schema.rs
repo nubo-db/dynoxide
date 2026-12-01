@@ -263,14 +263,14 @@ pub fn index_table_missing_line(table_name: &str, index_name: &str, looked_for: 
     )
 }
 
-/// The line an open writes to stderr for an index of a table whose metadata
-/// records the SQLite table of each of its indexes but none for this one.
-/// Requests that need the index fail; the upgrade leaves it alone rather
-/// than look for it under the name an earlier build would have given it.
-pub fn index_table_unrecorded_line(table_name: &str, index_name: &str) -> String {
+/// The line an open writes to stderr for a table whose metadata it can't
+/// read while it upgrades the database's index tables. `error` says what is
+/// wrong with it. Requests to the table fail as they did before the upgrade,
+/// which leaves its indexes as they are.
+pub fn index_metadata_unreadable_line(table_name: &str, error: &str) -> String {
     format!(
-        "Dynoxide found no table recorded for index {index_name} of table {table_name} \
-         in this database, so the upgrade left that index alone."
+        "Dynoxide could not read the indexes of table {table_name} in this database \
+         ({error}), and left them as they are."
     )
 }
 

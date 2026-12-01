@@ -96,6 +96,18 @@ impl<'a> IndexTable<'a> {
     }
 }
 
+/// The table SQLite holds under `name` as an index table, when the name is
+/// shaped like a GSI's or an LSI's under either naming above: it holds
+/// `::gsi::` or `::lsi::`, which no DynamoDB name, no data table and none of
+/// Dynoxide's own tables can. For the open, which looks for index tables an
+/// earlier build made without reading any table's metadata.
+pub(crate) fn secondary_index_table_named(name: &str) -> Option<IndexTable<'_>> {
+    [IndexKind::Gsi, IndexKind::Lsi]
+        .iter()
+        .any(|kind| name.contains(&format!("::{}::", kind.as_str())))
+        .then_some(IndexTable(Cow::Borrowed(name)))
+}
+
 #[cfg(test)]
 impl<'a> DataTable<'a> {
     /// A data table of any name, for tests of the SQL built against it.
@@ -265,6 +277,42 @@ mod tests {
         assert_eq!(lookup_plain(json, IndexKind::Lsi, "byG"), Some(Some("c")));
         assert_eq!(lookup_plain(json, IndexKind::Gsi, "x"), Some(None));
         assert_eq!(lookup_plain("{\"a\":1}", IndexKind::Gsi, "a"), None);
+    }
+
+    /// Index tables under both namings are told from data tables, vector
+    /// tables and Dynoxide's own.
+    #[test]
+    fn a_secondary_index_table_is_told_by_its_name() {
+        use crate::storage_backend::sql_builders::{encoded_index_name, encoded_table_name};
+        let index = [
+            IndexTable::pre_19("Ties", IndexKind::Gsi, "g-all")
+                .name()
+                .to_string(),
+            IndexTable::pre_19("Ties", IndexKind::Lsi, "l-all")
+                .name()
+                .to_string(),
+            encoded_index_name("Ties", IndexKind::Gsi, "g-all"),
+            encoded_index_name("Ties", IndexKind::Lsi, "l-all"),
+        ];
+        for name in &index {
+            assert_eq!(
+                secondary_index_table_named(name).map(|t| t.name().to_string()),
+                Some(name.clone())
+            );
+        }
+        let other = [
+            "Ties".to_string(),
+            encoded_table_name("Ties"),
+            IndexTable::pre_19("Ties", IndexKind::Vector, "v")
+                .name()
+                .to_string(),
+            encoded_index_name("Ties", IndexKind::Vector, "v"),
+            "_tables".to_string(),
+            "_dynoxide::streams".to_string(),
+        ];
+        for name in &other {
+            assert!(secondary_index_table_named(name).is_none(), "{name}");
+        }
     }
 
     #[test]

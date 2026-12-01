@@ -106,6 +106,16 @@ The crate moves to `dynoxide-rs` 5.0.0: see Breaking (Rust API).
     a syntax error at the `-`
   - a list index above 2,147,483,647, which used to append: `List index is
     not within the allowable range; index: [2147483648]`
+- **A legacy `Expected` NOT_CONTAINS fails on a missing attribute.** It was
+  read as the negation of CONTAINS, so a PutItem, UpdateItem or DeleteItem
+  guarded by it went ahead when the item lacked the attribute, and created
+  the item when the key held none. The write is now refused with
+  `ConditionalCheckFailedException`, `The conditional request failed`, and
+  nothing is created, as DynamoDB answered on all three operations in
+  eu-west-2 and us-west-2 on 30 November 2026. The expression form
+  `NOT contains(a, :v)` still holds of a missing attribute, as it does on
+  DynamoDB, and so does NOT_CONTAINS in a legacy QueryFilter or ScanFilter,
+  which was not part of that run.
 - **UpdateItem no longer creates an item when it has nothing to store.** An
   update made only of REMOVE and DELETE clauses, or only of legacy
   `AttributeUpdates` DELETE actions, against a key with no item used to write

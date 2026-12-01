@@ -1606,7 +1606,14 @@ pub fn convert_expected_to_condition(
                     if let Some(val) = single_val() {
                         let val_name = format!(":expected_v{val_idx}");
                         val_idx += 1;
-                        parts.push(format!("NOT contains({name_ref}, {val_name})"));
+                        // Not the negation of CONTAINS: it needs an attribute
+                        // to look in, so a missing one fails it, with or
+                        // without an item (captured on PutItem, UpdateItem and
+                        // DeleteItem in eu-west-2 and us-west-2, 2026-11-30).
+                        // Bracketed so an OR between conditions joins it whole.
+                        parts.push(format!(
+                            "(attribute_exists({name_ref}) AND NOT contains({name_ref}, {val_name}))"
+                        ));
                         values.insert(val_name, val);
                     } else {
                         return Err(DynoxideError::ValidationException(format!(

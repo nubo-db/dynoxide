@@ -136,24 +136,31 @@ pub(crate) async fn run_open_migrations<S: StorageBackend>(
     // found.
     let old_tables = old_layout_index_tables(storage).await?;
     let mut found = IndexTablesFound::default();
-    if !old_tables.is_empty() && !plan.read_only {
+    if !old_tables.is_empty() {
         found = index_tables_before_tie_order(storage, &old_tables).await?;
-        // A table whose indexes the upgrade passes over is named at each open
-        // that finds it, since the tables left in the old layout bring every
-        // open back here.
-        for line in &found.passed_over {
-            crate::stderr_line(format_args!("{line}"));
-        }
     }
     // As for the hash prefixes: with no index table to change a read-only
-    // file is left as it is, and with one the open is refused.
+    // file is left as it is, and with one the open is refused, naming the
+    // tables whose indexes need the copy.
     if plan.read_only {
         if !old_tables.is_empty() {
+            let mut tables: Vec<String> = Vec::new();
+            for old in &found.old {
+                if !tables.contains(&old.table_name) {
+                    tables.push(old.table_name.clone());
+                }
+            }
             return Err(DynoxideError::InternalServerError(
-                schema::read_only_needs_index_tie_order(),
+                schema::read_only_needs_index_tie_order(&tables),
             ));
         }
         return Ok(());
+    }
+    // A table whose indexes the upgrade passes over is named at each open
+    // that finds it, since the tables left in the old layout bring every
+    // open back here.
+    for line in &found.passed_over {
+        crate::stderr_line(format_args!("{line}"));
     }
     let mut copied = (0, 0);
     if !found.old.is_empty() {
@@ -2024,7 +2031,9 @@ mod tests {
             Err(e) => e.to_string(),
         };
         assert!(
-            message.contains(&schema::read_only_needs_index_tie_order()),
+            message.contains(&schema::read_only_needs_index_tie_order(&[
+                "Flat".to_string()
+            ])),
             "{message}"
         );
         assert_eq!(std::fs::read(&path).unwrap(), before);
@@ -2314,7 +2323,10 @@ mod tests {
             Err(e) => e.to_string(),
         };
         assert!(
-            message.contains(&schema::read_only_needs_index_tie_order()),
+            message.contains(&schema::read_only_needs_index_tie_order(&[
+                "Flat".to_string(),
+                "Ties".to_string()
+            ])),
             "{message}"
         );
         assert_eq!(std::fs::read(&path).unwrap(), before);

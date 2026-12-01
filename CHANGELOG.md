@@ -111,12 +111,19 @@ you upgrade. See the second entry under Behaviour changes. The crate moves to
     index, until this release opens it again. Releases before 1.3.0 don't
     check the version: they open the file, and then fail every write that
     puts an entry into a secondary index, so they must not open it.
-  - **A read-only database needs one writable open.** A read-only open of a
-    healthy file with no stream and no secondary index an earlier release
-    made reads it as it is. A read-only open of a damaged one, or of one with
-    a table that has or had a stream or has a secondary index an earlier
-    release made, is refused until the file has been opened writable once,
-    with its `-wal` and `-shm` files writable too, and is left as it was.
+  - **A read-only database may need one writable open.** See the next
+    entry.
+
+- **A read-only open of a file an earlier release wrote is refused when the
+  upgrade has something to change.** That is a file with a secondary index an
+  earlier release made, one with a table that has or had a stream, and one
+  damaged by a CreateTable before 1.8.1. The open leaves the file as it was
+  and says to open it writable once to upgrade it, with its `-wal` and `-shm`
+  files writable too, naming the tables whose indexes need copying. After that
+  it opens read-only as it is. A healthy file with no stream and no secondary
+  index an earlier release made opens read-only as it is from the start. A
+  file shipped read-only, such as one bundled with an app or kept as a CI
+  fixture, needs that writable open before it is used with this release.
 
 - **Rows that share a secondary index key come back in the order recorded
   from DynamoDB.** A Query or Scan of a local or global secondary index, and

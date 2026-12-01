@@ -121,8 +121,9 @@ stopped part way, the next open carries on.
 A file opened read-only, such as one bundled with an app or kept as a CI
 fixture, opens as it is if it's healthy, no table in it has or had a stream
 and it has no secondary index an earlier release made. Any other is refused
-with a message saying to open it writable once. For that writable open, the
-`-wal` and `-shm` files beside the database need to be writable too.
+and left as it is, with a message saying to open it writable once to upgrade
+it and naming the tables whose indexes need copying. For that writable open,
+the `-wal` and `-shm` files beside the database need to be writable too.
 
 **Depending on the `dynoxide-rs` crate?** It's now 5.0.0. The storage layer
 takes the stored SQLite names of a table and its indexes, and `TableMetadata`

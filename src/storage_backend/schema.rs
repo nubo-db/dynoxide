@@ -206,18 +206,33 @@ pub fn read_only_needs_stream_history() -> String {
 
 /// What an open says of a database open read-only that holds a secondary
 /// index made before the tie digest: giving its rows one is a write.
+/// `tables` names the tables those indexes belong to, as far as the open
+/// could tell, in the order found.
 ///
 /// The `-wal` and `-shm` files are named for the reason
 /// [`read_only_needs_hash_prefixes`] gives.
-pub fn read_only_needs_index_tie_order() -> String {
-    "this database holds secondary indexes an earlier version of Dynoxide wrote, \
-     whose rows need the digest that orders rows sharing an index key before \
-     they can be read, and it is open read-only. Make the database file \
-     writable, and its -wal and -shm files beside it as well: a read-only open \
-     gives them the database file's permissions when it creates them or finds \
-     them empty. Then open it once so this build can bring those indexes up to \
-     date. The database has not been changed."
-        .to_string()
+pub fn read_only_needs_index_tie_order(tables: &[String]) -> String {
+    let whose = match tables {
+        [] => String::new(),
+        [table] => format!(" (those of table {table})"),
+        [first, second] => format!(" (those of tables {first} and {second})"),
+        [first, second, third] => {
+            format!(" (those of tables {first}, {second} and {third})")
+        }
+        [first, second, third, rest @ ..] => format!(
+            " (those of tables {first}, {second}, {third} and {} more)",
+            rest.len()
+        ),
+    };
+    format!(
+        "this database holds secondary indexes an earlier version of Dynoxide \
+         wrote{whose}, which need copying into the layout this version reads before \
+         they can be read, and it is open read-only. To upgrade it, open it \
+         writable once, with the database file and the -wal and -shm files beside \
+         it all writable: a read-only open gives those two the database file's \
+         permissions when it creates them or finds them empty. After that it opens \
+         read-only as it is. The database has not been changed."
+    )
 }
 
 /// How the line an open writes to stderr starts when it is about to upgrade
@@ -511,6 +526,36 @@ mod tests {
                 newer_than_this_build: Some(SCHEMA_VERSION + 1),
             }
         );
+    }
+
+    #[test]
+    fn the_read_only_refusal_names_the_tables_and_says_how_to_upgrade() {
+        let tables =
+            |names: &[&str]| -> Vec<String> { names.iter().map(|name| name.to_string()).collect() };
+        assert_eq!(
+            read_only_needs_index_tie_order(&tables(&["Ties"])),
+            "this database holds secondary indexes an earlier version of Dynoxide \
+             wrote (those of table Ties), which need copying into the layout this \
+             version reads before they can be read, and it is open read-only. To \
+             upgrade it, open it writable once, with the database file and the -wal \
+             and -shm files beside it all writable: a read-only open gives those two \
+             the database file's permissions when it creates them or finds them \
+             empty. After that it opens read-only as it is. The database has not \
+             been changed."
+        );
+        assert!(
+            read_only_needs_index_tie_order(&tables(&["A", "B"]))
+                .contains(" (those of tables A and B),")
+        );
+        assert!(
+            read_only_needs_index_tie_order(&tables(&["A", "B", "C"]))
+                .contains(" (those of tables A, B and C),")
+        );
+        assert!(
+            read_only_needs_index_tie_order(&tables(&["A", "B", "C", "D", "E"]))
+                .contains(" (those of tables A, B, C and 2 more),")
+        );
+        assert!(read_only_needs_index_tie_order(&[]).contains("Dynoxide wrote, which need"));
     }
 
     #[test]

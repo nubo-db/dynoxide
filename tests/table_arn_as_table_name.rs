@@ -1113,6 +1113,54 @@ async fn a_retried_transaction_that_respells_its_table_is_the_same_request() {
 }
 
 #[tokio::test]
+async fn a_retry_that_respells_its_table_and_a_number_is_still_the_same_request() {
+    // The two ways a token matches a retry hold together: the table is matched
+    // as the table it is, and a number an Update's expression uses is matched
+    // by its value. A retry that changes both spellings at once is a replay,
+    // and one that also changes the number's value is a mismatch. Each rule
+    // was captured alone (eu-west-2 and us-west-2, 2026-11-30); both in one
+    // retry is not captured.
+    let (url, _db) = server_with_orders().await;
+
+    for (n, (first, retry)) in [(ARN, TABLE), (TABLE, ARN)].into_iter().enumerate() {
+        let pk = format!("respelt-both-{n}");
+        let transaction = |table: &str, one: &str| {
+            json!({
+                "TransactItems": [{"Update": {
+                    "TableName": table, "Key": key(&pk),
+                    "UpdateExpression": "ADD n :one",
+                    "ExpressionAttributeValues": {":one": {"N": one}}
+                }}],
+                "ReturnConsumedCapacity": "TOTAL",
+                "ClientRequestToken": format!("respelt-both-{n}")
+            })
+        };
+        call(&url, "TransactWriteItems", transaction(first, "1")).await;
+
+        for respelt in ["1.0", "1e0"] {
+            let replayed = call(&url, "TransactWriteItems", transaction(retry, respelt)).await;
+            assert_eq!(
+                replayed["ConsumedCapacity"][0]["TableName"], retry,
+                "{first} {respelt}"
+            );
+            assert!(
+                replayed["ConsumedCapacity"][0]["ReadCapacityUnits"].is_number(),
+                "{first} {respelt}: {replayed}"
+            );
+        }
+        assert_eq!(
+            refused(&url, "TransactWriteItems", transaction(retry, "2"))
+                .await
+                .0,
+            "IdempotentParameterMismatchException",
+            "{first}"
+        );
+        // Applied once.
+        assert_eq!(read(&url, &pk).await["n"], json!({"N": "1"}), "{first}");
+    }
+}
+
+#[tokio::test]
 async fn a_transaction_naming_one_item_by_arn_and_by_name_names_it_twice() {
     let (url, _db) = server_with_orders().await;
 

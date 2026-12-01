@@ -964,6 +964,22 @@ async fn execute_by_name<S: StorageBackend>(
     // limit stays on the stored size.
     let vector_defs = super::vector_index::parse_vector_defs(&meta)?;
     let mut billed_cumulative_size = 0usize;
+    // A Scan of the table from the start that reaches the end is charged as a
+    // read of every partition: each one's items rounded up to 4 KB by itself,
+    // and a unit for each that holds none. Captured eu-west-2 and us-east-1,
+    // 13 November 2026: 2 and 4 on three small rows on demand, 0.5 and 1 on
+    // six on a provisioned 5/5 table, and 13.5 and 27 on 100 rows of 1 KB,
+    // eventually and strongly consistent. A filter is applied after the read
+    // and doesn't change the charge. A page a Limit
+    // or 1 MB cuts, a parallel Scan and one resumed from an
+    // `ExclusiveStartKey` are charged on what they read, rounded once, as
+    // before: nothing captured shows what those cost.
+    let mut table_tally = (request.index_name.is_none()
+        && exclusive_start_key.is_none()
+        && request.segment.is_none())
+    .then(|| {
+        super::partitions::PartitionTally::new(super::partitions::partition_count(&meta, None))
+    });
 
     // A local index Scan is charged on the index's arm, and what it fetches
     // from the table on the table's: each item fetched costs its own bytes
@@ -1049,7 +1065,11 @@ async fn execute_by_name<S: StorageBackend>(
         // entries is cut by the items behind them (not captured).
         cumulative_size += crate::types::item_size(fetched.as_ref().unwrap_or(&item));
         if request.index_name.is_none() {
-            billed_cumulative_size += crate::types::billed_item_size(&item, &vector_defs);
+            let billed = crate::types::billed_item_size(&item, &vector_defs);
+            billed_cumulative_size += billed;
+            if let Some(tally) = table_tally.as_mut() {
+                tally.add(item.get(&table_key_schema.partition_key), billed);
+            }
         }
 
         // Apply filter. It reads what the Scan read: the item when one was
@@ -1182,9 +1202,9 @@ async fn execute_by_name<S: StorageBackend>(
         )
     } else {
         // A table Scan.
-        crate::types::consumed_capacity(
-            &request.table_name,
-            crate::types::read_capacity_units_with_consistency(
+        let units = match table_tally.filter(|_| !has_more) {
+            Some(tally) => tally.units() * if consistent { 1.0 } else { 0.5 },
+            None => crate::types::read_capacity_units_with_consistency(
                 if request.index_name.is_none() {
                     billed_cumulative_size
                 } else {
@@ -1192,6 +1212,10 @@ async fn execute_by_name<S: StorageBackend>(
                 },
                 consistent,
             ),
+        };
+        crate::types::consumed_capacity(
+            &request.table_name,
+            units,
             &request.return_consumed_capacity,
         )
     };

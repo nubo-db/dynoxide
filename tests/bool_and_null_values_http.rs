@@ -650,6 +650,13 @@ async fn consistent_read_reads_the_strings_a_bool_reads() {
             } else {
                 &body["ConsumedCapacity"]
             };
+            // A whole Scan also pays a unit for each of the table's three
+            // empty partitions: four units where a key read pays one.
+            let units = if operation == "Scan" {
+                units * 4.0
+            } else {
+                units
+            };
             assert_eq!(
                 consumed["CapacityUnits"],
                 json!(units),

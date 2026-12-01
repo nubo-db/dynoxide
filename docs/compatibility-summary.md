@@ -472,7 +472,7 @@ itself and a unit for each that holds none, and, when it fetches, a unit on the
 table arm for each of those empty partitions too (captured eu-west-2 and
 us-west-2, 30 November 2026; the table's unit for an empty partition is
 inferred). A page a `Limit` cuts is charged its entries rounded once. An unkeyed
-PartiQL read of an LSI is still charged on its entries rounded once, and still
+PartiQL read of an LSI is charged the same way, which is inferred, and still
 filters on the entry.
 
 Two PartiQL `SELECT` shapes pin the partition key and are still answered by
@@ -511,14 +511,18 @@ a global index, a branch filtered on an attribute the index doesn't project is
 refused only after the other branches have been read and a page has handed back
 a `NextToken`; with no other branch, it is refused at once.
 
-One read-side gap remains, and it is not specific to indexes: `Scan`, a PartiQL
-read whose clause names no partition, and a PartiQL read of an index with no key
-condition, are charged on the rows they read alone, rounded once and without the
-unit for an empty partition. A small on-demand table costs 0.5 to scan here and
-2 on DynamoDB, and 100 rows of 1 KB cost 12.5 here and 13.5 there. A PartiQL
-`SELECT` with no WHERE clause is charged by partition, so it costs more here
-than the same read with a filter, where DynamoDB charges the two alike. Other
-clauses DynamoDB scans beside a partition key, such as `contains(sk, ...)` and
+A `Scan` of a table from the start that reaches the end, and a PartiQL `SELECT`
+of a table whose clause names no partition, are charged the same way, a filter
+or not: a small on-demand table costs 2, or 4 with `ConsistentRead`, and 100
+rows of 1 KB cost 13.5 and 27 (captured eu-west-2 and us-east-1, 13 November
+2026).
+
+Some read-side gaps remain. A page of a `Scan` that a `Limit` or 1 MB cuts, a
+parallel `Scan`, one resumed from an `ExclusiveStartKey`, a `Scan` of a global
+index, and a PartiQL read of a global index with no key condition, are charged
+on the rows they read alone, rounded once and without the unit for an empty
+partition; nothing captured shows what DynamoDB charges for them. Other clauses
+DynamoDB scans beside a partition key, such as `contains(sk, ...)` and
 `size(sk) = 5`, are read and charged by key here.
 
 ---

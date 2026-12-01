@@ -615,7 +615,9 @@ async fn read_units(storage: &Storage, table: &str) -> (ReadUnits, ReadUnits, f6
             units_of(&get),
             units_of(&batch_get),
             units_of(&query_resp),
-            units_of(&scan_resp),
+            // A whole Scan also pays a unit for each of the three partitions
+            // the one item isn't in. Taken off, it compares on the item alone.
+            units_of(&scan_resp) - if consistent { 3.0 } else { 1.5 },
             units_of(&statement),
             units_of(&batch_statement),
         ]));

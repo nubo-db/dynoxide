@@ -971,9 +971,10 @@ fn a_local_index_scan_filters_on_the_item_it_fetched() {
     assert_eq!(selected["Items"], json!([]));
 }
 
-/// The rows agree. What each is charged no longer does: a whole Scan is
-/// charged by partition, and the PartiQL read, not captured, is still charged
-/// on the entries it read rounded once and on what it fetched.
+/// The rows agree, and so does the charge: the PartiQL read, not captured, is
+/// charged by partition as the whole Scan is, the index its entries and a unit
+/// for each empty partition, and the table what it fetched and a unit for each
+/// of those partitions.
 #[test]
 fn a_local_index_scan_returns_what_an_unkeyed_partiql_read_of_it_does() {
     let db = scanned();
@@ -998,6 +999,10 @@ fn a_local_index_scan_returns_what_an_unkeyed_partiql_read_of_it_does() {
             );
             assert_eq!(
                 scanned["Items"], selected["Items"],
+                "{index} {columns} {consistent}"
+            );
+            assert_eq!(
+                scanned["ConsumedCapacity"], selected["ConsumedCapacity"],
                 "{index} {columns} {consistent}"
             );
         }

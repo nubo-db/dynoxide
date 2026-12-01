@@ -248,15 +248,14 @@ fn the_whole_table_charge_rounds_each_partition_up_by_itself() {
     );
 }
 
-/// A SELECT with no key condition is a scan of the whole table and is charged
-/// as one, 13.5 and 27 on the 100-row table of the 13 November 2026 capture,
-/// as DynamoDB charged it. Scan is still charged on the rows it read, rounded
-/// once: 12.5 and 25, where DynamoDB charged it 13.5 and 27 too.
+/// Scan, and a SELECT with no key condition, are each a scan of the whole
+/// table and are charged as one: 13.5 and 27 on the 100-row table of the 13
+/// November 2026 capture, as DynamoDB charged both.
 #[test]
-fn scan_is_charged_as_it_was_and_a_select_with_no_key_condition_as_a_whole_table() {
+fn scan_and_a_select_with_no_key_condition_are_charged_as_a_whole_table() {
     let (_, db, _, _) = captured_tables().pop().unwrap();
     let quoted = format!("\"{TABLE}\"");
-    for (consistent, units, selected_units) in [(false, 12.5, 13.5), (true, 25.0, 27.0)] {
+    for (consistent, units, selected_units) in [(false, 13.5, 13.5), (true, 27.0, 27.0)] {
         let scanned = db
             .scan(
                 serde_json::from_value(json!({

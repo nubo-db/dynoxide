@@ -478,17 +478,30 @@ The crate moves to `dynoxide-rs` 5.0.0: see Breaking (Rust API).
     charged by key, as DynamoDB charged them. Beside a partition key value
     that can't be the key, any other clause Dynoxide accepts (two equalities
     on the sort key, two lower bounds, `BETWEEN` with a further bound, `pk IN
-    [true]`) still costs half a unit. Scan is still charged on the rows it
-    reads, rounded once: 12.5 and 25 on that 100-row table, where DynamoDB
-    charged it 13.5 and 27. (#288)
+    [true]`) still costs half a unit.
 
-- **A PartiQL SELECT of a whole table is charged as a scan of it.**
-  `SELECT * FROM T`, with no WHERE clause, costs what each of the table's
+- **A Scan of a whole table is charged by partition.** A Scan from the start
+  that reaches the end, not a parallel one, costs what each of the table's
   partitions holds rounded up to 4 KB by itself, and a unit for each partition
-  that holds nothing. It was charged on the rows it read, rounded once. On an
-  on-demand table of three small rows that is 2, or 4 with `ConsistentRead`,
-  where it was 0.5 and 1; on 100 rows of 1 KB it is 13.5 and 27, as DynamoDB
-  charged it on 13 November 2026, where it was 12.5 and 25.
+  that holds nothing. It was charged on the items it read, rounded once.
+  That a filter doesn't change the charge is inferred from the PartiQL
+  capture below. On an on-demand table of three small rows that is 2,
+  or 4 with `ConsistentRead`, where it was 0.5 and 1; on a provisioned 5/5
+  table of six rows 0.5 and 1; on 100 rows of 1 KB 13.5 and 27, where it was
+  12.5 and 25 (captured eu-west-2 and us-east-1, 13 November 2026). A page a
+  `Limit` or 1 MB cuts, a parallel Scan, one resumed from an
+  `ExclusiveStartKey`, and a Scan of a global index are charged as they were:
+  nothing captured shows what those cost. (#288)
+
+- **A PartiQL SELECT that names no partition is charged as a scan.**
+  `SELECT * FROM T`, and a SELECT whose clause names no partition, such as
+  `WHERE x = 1` or `WHERE pk = 'k' OR x = 1`, cost what a Scan of the table
+  costs. They were charged on the rows they read, rounded once. `SELECT *`
+  cost what the Scan did in the 13 November 2026 capture. A filter
+  matching one row or none cost what the unfiltered read cost (captured
+  eu-west-2, 15 and 16 August 2026), so the filtered figures follow from the
+  unfiltered ones and weren't captured themselves. An unkeyed SELECT of a
+  local index is charged as a Scan of the index is, which is inferred.
   - **Under a `Limit`.** The first page costs what it read from each
     partition, rounded by itself, and a unit for each partition it read
     nothing from. Each later page costs what it read. A SELECT of three small
@@ -496,12 +509,9 @@ The crate moves to `dynoxide-rs` 5.0.0: see Breaking (Rust API).
     eu-west-2 and us-west-2, 30 November 2026). That the first page is
     charged by the partitions it read from is inferred: on three rows it
     can't be told from the whole table.
-  - **Not changed.** A SELECT whose clause names no partition, such as
-    `WHERE x = 1`, a SELECT of an index with no key condition, and Scan are
-    charged as they were, on the rows they read rounded once. DynamoDB
-    charges a filtered SELECT as it charges a filtered Scan, and charges a
-    Scan by partition too, so `SELECT *` now costs more than `WHERE x = 1`
-    over the same rows here, where on DynamoDB the two cost the same.
+  - **Not changed.** A SELECT of a global index with no key condition is
+    charged as it was, on the entries it read rounded once, as a Scan of a
+    global index is.
 
 - **PartiQL OR branches that name different partitions are read a partition
   at a time.** `(pk = 'z' AND sk = 'row-1') OR (pk = '0' AND sk = 'row-1')`,
@@ -840,11 +850,9 @@ The crate moves to `dynoxide-rs` 5.0.0: see Breaking (Rust API).
     Limit 2 costs 1 and 3, and Limit 3 costs 1 and 6, or 1 and 0 with
     nothing to fetch.
   - **Not changed.** An unkeyed PartiQL `SELECT` from the index still filters
-    on the entry, and is still charged on the entries it read rounded once
-    and on what it fetched, so on a whole read of a local index it no longer
-    matches the Scan's figure. A parallel Scan of a local index, and a Scan
-    resumed from an `ExclusiveStartKey`, are charged on the entries rounded
-    once.
+    on the entry. It is charged as the Scan is, which is inferred. A
+    parallel Scan of a local index, and a Scan resumed from an
+    `ExclusiveStartKey`, are charged on the entries rounded once.
 
 ### Changed
 

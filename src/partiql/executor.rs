@@ -2630,12 +2630,15 @@ async fn execute_select<S: StorageBackend>(
         _ => None,
     };
 
-    let base_read_units = window.base_read_units;
+    let mut base_read_units = window.base_read_units;
     let first_page = capacity_wanted && order.is_none() && cursor.is_none();
     let whole_statement = first_page && !window.continues;
-    // A SELECT of a table with no WHERE clause is a scan of it, and DynamoDB
-    // answers the statements `scanned_by_dynamodb` names with a scan of the
-    // whole table too. Read in one page, either costs what that scan costs.
+    // A SELECT of a table or of a local index that names no partition is a
+    // scan of it, and DynamoDB answers the statements `scanned_by_dynamodb`
+    // names with a scan of the whole table too. Read in one page, each costs
+    // what that scan costs, as Scan does, and a filter doesn't change it: a
+    // SELECT of the table with a filter matching one row or none cost what one
+    // with no filter cost (captured eu-west-2, 15 and 16 August 2026).
     // Under a Limit the first page costs what it read from each partition,
     // and a unit for each partition it read nothing from, and each later page
     // what it read: a SELECT of three rows under Limit 1 costs 4, 1, 1 and 1
@@ -2647,13 +2650,13 @@ async fn execute_select<S: StorageBackend>(
     // charge of a keyed read on a page that doesn't finish it: nothing
     // captured shows what that page costs.
     //
-    // A SELECT whose clause names no partition is still charged on the rows
-    // it read, rounded once, as a filtered Scan of the table is here. DynamoDB
-    // charges the two alike, and charges a Scan by partition too (captured
-    // 13 November 2026), but Scan isn't charged that way here yet, and the two
-    // are kept equal until it is.
+    // A local index is read in its table's partitions. When the read fetches
+    // from the table, the table is charged a unit for each partition the index
+    // held nothing in, as a Scan of the index is; that is inferred. A global
+    // index with no key condition is still charged on the entries it read,
+    // rounded once, as a Scan of one is.
     let table_scan =
-        window.scanned && ((where_clause.is_none() && index.is_none()) || walk_whole_table);
+        window.scanned && (index.as_ref().is_none_or(|idx| idx.is_lsi) || walk_whole_table);
     let scan_shaped =
         table_scan || where_clause.is_some_and(|wc| scanned_by_dynamodb(wc, read_pk, read_sk));
     let first_page_by_partition = table_scan
@@ -2661,7 +2664,13 @@ async fn execute_select<S: StorageBackend>(
             .is_some_and(|wc| scan_shape(wc, read_pk, read_sk) == Some(ScanShape::Pairs));
     let read_units = match where_clause {
         _ if whole_statement && scan_shaped => {
-            whole_read_units(storage, index.as_ref(), meta, read_pk, &vector_defs).await?
+            let tally =
+                whole_read_tally(storage, index.as_ref(), meta, read_pk, &vector_defs).await?;
+            if reach_back && table_scan && index.as_ref().is_some_and(|idx| idx.is_lsi) {
+                let scale = if consistent_read { 1.0 } else { 0.5 };
+                base_read_units += f64::from(tally.untouched()) * scale;
+            }
+            tally.units()
         }
         _ if first_page && first_page_by_partition => {
             let mut tally = partition_tally(meta, index.as_ref());
@@ -2888,18 +2897,18 @@ fn scan_shape(wc: &WhereClause, read_pk: &str, read_sk: Option<&str>) -> Option<
     (rest.len() >= 2 && rest.iter().all(|term| pair(term))).then_some(ScanShape::Pairs)
 }
 
-/// What a scan of a whole table or index costs, in strongly consistent read
-/// units: each partition DynamoDB keeps it in rounds what it holds up to 4 KB
-/// by itself, and costs one unit when it holds nothing (see
-/// `actions::partitions`). The whole table is read in one go however large
-/// it is.
-async fn whole_read_units<S: StorageBackend>(
+/// A scan of a whole table or index, tallied by partition. Its `units()` are
+/// what the scan costs in strongly consistent read units: each partition
+/// DynamoDB keeps it in rounds what it holds up to 4 KB by itself, and costs
+/// one unit when it holds nothing (see `actions::partitions`). The whole table
+/// is read in one go however large it is.
+async fn whole_read_tally<S: StorageBackend>(
     storage: &S,
     index: Option<&ResolvedIndex>,
     meta: &crate::storage::TableMetadata,
     read_pk: &str,
     vector_defs: &[crate::types::VectorIndex],
-) -> Result<f64> {
+) -> Result<crate::actions::partitions::PartitionTally> {
     let mut tally = partition_tally(meta, index);
     let params = crate::storage::ScanParams::default();
     let rows = match index {
@@ -2918,7 +2927,7 @@ async fn whole_read_units<S: StorageBackend>(
         };
         tally.add(item.get(read_pk), bytes);
     }
-    Ok(tally.units())
+    Ok(tally)
 }
 
 /// The partitions DynamoDB keeps a table or index in, with nothing read from

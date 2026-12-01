@@ -1258,7 +1258,10 @@ fn parse_set_operand(stream: &mut TokenStream) -> Result<SetOperand, String> {
                 stream.expect(&Token::RParen)?;
                 return Ok(SetOperand::IfNotExists(path, Box::new(default)));
             }
-            "list_append" => {
+            // Only as written: `LIST_APPEND`, or any other case, is an unknown
+            // function name (UpdateItem in eu-west-2). `if_not_exists` in
+            // another case is not captured and is still read as the function.
+            "list_append" if orig_name == "list_append" => {
                 stream.next();
                 stream.expect(&Token::LParen)?;
                 let list1 = parse_set_operand(stream)?;

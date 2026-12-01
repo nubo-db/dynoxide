@@ -195,6 +195,12 @@ The next crate release is `dynoxide-rs` 5.0.0.
   operand type. DynamoDB answered that way in eu-west-2 and us-west-2 on
   30 November 2026. The refusal is made from the request alone, so UpdateItem
   no longer reads the item to word it.
+- **`list_append` is read only in lower case.** An UpdateExpression that wrote
+  `LIST_APPEND(...)`, or the name in any case but lower case, appended as
+  `list_append` does. It is now refused as an unknown function, `Invalid
+  UpdateExpression: Invalid function name; function: LIST_APPEND`, and
+  nothing is changed, as DynamoDB answers in eu-west-2. `if_not_exists` in
+  another case is not captured and is still read as the function.
 - **Three UpdateItem refusals use DynamoDB's words.** All three were refused
   before, in other words:
   - a SET `+` or `-`, or an ADD, whose result needs more than 38 significant

@@ -1273,6 +1273,26 @@ async fn execute_update<S: StorageBackend>(
         &key_schema,
         &update.expression_attribute_names,
     )?;
+    // With no item under the key, an Update made only of REMOVE and DELETE
+    // clauses has nothing to store. The transaction commits and this action
+    // stores nothing: no item, no index entry, no stream record. A nested
+    // target such as `b.c` has no document to be checked against either.
+    // Captured in eu-west-2 and us-west-2, 2026-11-30, as UpdateItem answers
+    // the same update. The action is still charged one write, which the
+    // transaction doubles, and no index (same capture).
+    if existing_json.is_none() && parsed.only_takes_away() {
+        // The references still have to be defined: an undefined name or value
+        // cancels the action as it does when the item exists.
+        crate::expressions::update::resolve_takeaway_references(&parsed, &tracker)
+            .map_err(DynoxideError::ValidationException)?;
+        return Ok(WriteCapacity::new(
+            &update.table_name,
+            None,
+            None,
+            HashMap::new(),
+            HashMap::new(),
+        ));
+    }
     crate::expressions::update::apply(&mut item, &parsed, &tracker)
         .map_err(DynoxideError::ValidationException)?;
 

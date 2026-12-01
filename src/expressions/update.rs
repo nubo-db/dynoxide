@@ -453,6 +453,23 @@ pub fn track_references(
     check_target_overlaps(expr, tracker)
 }
 
+/// Resolve every name and value a REMOVE or DELETE clause refers to, in the
+/// order [`apply`] resolves them, for a caller that skips `apply` because
+/// there is no item to take anything away from.
+pub(crate) fn resolve_takeaway_references(
+    expr: &UpdateExpr,
+    tracker: &TrackedExpressionAttributes,
+) -> Result<(), String> {
+    for action in &expr.delete_actions {
+        track_path_refs(&action.path, tracker)?;
+        tracker.resolve_value(&action.value_ref)?;
+    }
+    for path in &expr.remove_actions {
+        track_path_refs(path, tracker)?;
+    }
+    Ok(())
+}
+
 /// Refuse a DELETE operand that is not a set, the one type DELETE takes. The
 /// operand is judged from the request alone, so the refusal is the same
 /// whatever the key holds: a set, an item without the attribute, or no item at

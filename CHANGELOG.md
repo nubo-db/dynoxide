@@ -124,10 +124,16 @@ The crate moves to `dynoxide-rs` 5.0.0: see Breaking (Rust API).
   `ReturnValues` asks for. A REMOVE or DELETE through a nested path such as
   `REMOVE a.b` is accepted on a missing item too, where it was refused as an
   invalid document path. SET and ADD still create the item. Captured on
-  DynamoDB in eu-west-2 and us-west-2 on 29 November 2026. The Update action
-  of TransactWriteItems is unchanged: an update there made only of REMOVE or
-  DELETE clauses on a missing key still stores an item holding just the key,
-  because DynamoDB's answer on that route has not been captured.
+  DynamoDB in eu-west-2 and us-west-2 on 29 November 2026.
+- **An Update in TransactWriteItems no longer creates an item when it has
+  nothing to store.** An Update made only of REMOVE and DELETE clauses on a
+  key with no item stored an item holding just the key, with an index entry
+  and a stream record. The transaction now commits and that Update stores
+  nothing, as UpdateItem does, and a nested target such as `REMOVE b.c` no
+  longer cancels it as an invalid document path. The Update is charged one
+  write, doubled for the transaction, with no index line, and
+  `ItemCollectionMetrics` still names its item collection. DynamoDB answered
+  each of these in eu-west-2 and us-west-2 on 30 November 2026.
 - **`ReturnValues` UPDATED_OLD and UPDATED_NEW return only the list elements
   an update touched.** `SET l[1] = :v` used to return the whole of `l`. It now
   returns a one-element list, and the elements of several clauses come back

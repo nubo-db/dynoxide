@@ -86,6 +86,12 @@ pub(crate) fn check_key(key: &HashMap<String, AttributeValue>) -> Result<()> {
     Ok(())
 }
 
+/// Whether any value in `key` wraps more than `levels` maps or lists around a
+/// leaf. Like the checks here, it stops looking one level past `levels`.
+pub(crate) fn key_wraps_more_than(key: &HashMap<String, AttributeValue>, levels: usize) -> bool {
+    key.values().any(|value| nests_deeper_than(value, levels))
+}
+
 /// A key on DeleteItem or UpdateItem: refused inside the envelope.
 pub(crate) fn check_key_enveloped(key: &HashMap<String, AttributeValue>) -> Result<()> {
     if key.values().any(too_deep) {

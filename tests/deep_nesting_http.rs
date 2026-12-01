@@ -1933,7 +1933,10 @@ fn check_with_deep_key(depth: usize) -> String {
 /// value nested too deep against one of five other faults: an empty attribute
 /// name, a condition's syntax error, an unused value, a condition that is too
 /// long and an UpdateExpression that is too long. The answer is the same
-/// whether the deep value is one the parser follows (40 levels) or not (100).
+/// whether the deep value is one the parser follows (40 levels) or not (100),
+/// except for a condition that is too long beside its own action's key, which
+/// is answered by the key's depth (captured on 2026-12-01; see
+/// `tests/condition_size_by_key_depth.rs`).
 ///
 /// The rows don't show that any two kinds of fault are reported in action
 /// order. A malformed number, a table name outside its pattern or an unknown
@@ -2047,9 +2050,15 @@ async fn a_transaction_checks_its_actions_one_at_a_time_in_request_order() {
                     r#","ConditionExpression":"{long_condition}","ExpressionAttributeValues":{{":v":{{"S":"x"}}}}"#
                 ),
             )],
-            // Without the figure, as eu-west-2 sent it on 2026-11-29.
-            "Invalid ConditionExpression: Expression size has exceeded the maximum allowed size;"
-                .to_string(),
+            // With the figure, as eu-west-2 and us-west-2 sent it for a Delete
+            // whose key nests 100 levels on 2026-12-01. A shallower key gets
+            // no figure, or the key's own refusal: see
+            // `tests/condition_size_by_key_depth.rs`.
+            format!(
+                "Invalid ConditionExpression: Expression size has exceeded the maximum allowed \
+                 size; expression size: {}",
+                long_condition.len()
+            ),
         ),
         (
             "an oversized UpdateExpression, then a ConditionCheck key nested 100 levels",

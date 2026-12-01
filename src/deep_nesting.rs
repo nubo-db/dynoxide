@@ -182,7 +182,14 @@ fn first_action_fault(body: &str, values: &[Value]) -> Option<DynoxideError> {
     .ok()?;
     let request: transact_write_items::TransactWriteItemsRequest =
         crate::serde_errors::deserialize(checked.as_ref()).ok()?;
-    transact_write_items::check_actions(&request.transact_items).err()
+    // The stand-in hides how deep a key went, which decides how a condition
+    // that is too long beside it is answered.
+    let deep_keys: Vec<usize> = values
+        .iter()
+        .filter(|value| value.nesting as usize >= transact_write_items::KEY_NESTING_FOR_SIZE_FIGURE)
+        .filter_map(|value| value.action_key)
+        .collect();
+    transact_write_items::check_actions_with_deep_keys(&request.transact_items, &deep_keys).err()
 }
 
 /// A body too deep to decode is checked by DynamoDB's older validation layer,
@@ -535,6 +542,9 @@ struct Value {
     key: (usize, usize),
     /// How many maps or lists deep it goes: a bare scalar is 0.
     nesting: u32,
+    /// Which of a TransactWriteItems request's actions it is a key attribute
+    /// of, if it is one.
+    action_key: Option<usize>,
 }
 
 /// What the members or elements of a JSON container are.
@@ -578,6 +588,22 @@ struct Frame {
     /// For the attribute-value roles: which value, and how deep this one is.
     value: usize,
     nesting: u32,
+    /// For an array: which element is being read, from 0.
+    element: usize,
+}
+
+/// Which action of a TransactWriteItems body a value starting inside `stack`
+/// is a key attribute of: `{"TransactItems": [{"Delete": {"Key": {...}}}]}`.
+fn action_key(stack: &[Frame], bytes: &[u8]) -> Option<usize> {
+    let [top, actions, _, action, key] = stack else {
+        return None;
+    };
+    let member = |frame: &Frame| &bytes[frame.key.0..frame.key.1];
+    (member(top) == b"TransactItems"
+        && !actions.is_object
+        && member(action) == b"Key"
+        && key.role == Role::Values(Origin::Plain))
+    .then_some(actions.element)
 }
 
 /// The role of a value that starts inside a container with role `parent`
@@ -633,6 +659,9 @@ fn scan(body: &str) -> Option<Vec<Value>> {
             b',' => {
                 if let Some(top) = stack.last_mut() {
                     top.expect_key = top.is_object;
+                    if !top.is_object {
+                        top.element += 1;
+                    }
                 }
                 i += 1;
             }
@@ -690,6 +719,7 @@ fn scan(body: &str) -> Option<Vec<Value>> {
                                 origin,
                                 key,
                                 nesting: 0,
+                                action_key: action_key(&stack, bytes),
                             });
                             value = values.len() - 1;
                         }
@@ -712,6 +742,7 @@ fn scan(body: &str) -> Option<Vec<Value>> {
                     expect_key: is_object,
                     value,
                     nesting,
+                    element: 0,
                 });
                 i += 1;
             }

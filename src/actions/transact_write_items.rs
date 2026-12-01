@@ -445,16 +445,28 @@ mod wire;
 /// Within an action an empty attribute name comes first, then the checks of
 /// [`validate_action_request`], and a Delete, ConditionCheck or Update key
 /// nested too deep last: a condition's syntax error, its size and an unused
-/// value all beat the same action's key (among the 14 requests). Each is a
+/// value all beat the same action's key (among the 14 requests). A Delete's or
+/// ConditionCheck's condition that is too long beats the key only when the key
+/// nests 61 levels or more (see [`validate_keyed_condition_size`]). Each is a
 /// top-level rejection, never a cancellation reason.
 ///
 /// A request whose values nest deeper than the JSON parser follows is checked
 /// here too, with a shallower stand-in for each of them (see
 /// `crate::deep_nesting`), so both paths answer in the same order.
 pub(crate) fn check_actions(items: &[TransactWriteItem]) -> Result<()> {
-    for item in items {
+    check_actions_with_deep_keys(items, &[])
+}
+
+/// [`check_actions`] for a request whose deepest values were swapped for
+/// shallower stand-ins: `deep_keys` lists the actions whose key nested
+/// [`KEY_NESTING_FOR_SIZE_FIGURE`] levels or more before the swap.
+pub(crate) fn check_actions_with_deep_keys(
+    items: &[TransactWriteItem],
+    deep_keys: &[usize],
+) -> Result<()> {
+    for (index, item) in items.iter().enumerate() {
         empty_name_in_write_action(item)?;
-        validate_action_request(item)?;
+        validate_action_request(item, deep_keys.contains(&index))?;
         let key = item
             .delete
             .as_ref()
@@ -1061,7 +1073,7 @@ async fn execute_single_action<S: StorageBackend>(
 /// ConditionExpression message, and put a Put's item depth ahead of its
 /// condition size, where us-east-1 reports the size first. Dynoxide follows
 /// the majority except on that last point, which keeps PutItem's order.
-fn validate_action_request(item: &TransactWriteItem) -> Result<()> {
+fn validate_action_request(item: &TransactWriteItem, deep_key: bool) -> Result<()> {
     // Every action's sets are checked first, empty or with a repeated member,
     // in its item or key and its expression values: ahead of a missing table
     // and a condition's syntax error, as a top-level refusal (us-east-1,
@@ -1119,7 +1131,11 @@ fn validate_action_request(item: &TransactWriteItem) -> Result<()> {
         )?;
     } else if let Some(ref delete) = item.delete {
         validate_expression_value_depth(&delete.expression_attribute_values)?;
-        validate_condition_size(delete.condition_expression.as_deref())?;
+        validate_keyed_condition_size(
+            delete.condition_expression.as_deref(),
+            &delete.key,
+            deep_key,
+        )?;
         validate_condition_syntax(delete.condition_expression.as_deref())?;
         validate_expression_references(
             &delete.expression_attribute_names,
@@ -1129,7 +1145,7 @@ fn validate_action_request(item: &TransactWriteItem) -> Result<()> {
         )?;
     } else if let Some(ref check) = item.condition_check {
         validate_expression_value_depth(&check.expression_attribute_values)?;
-        validate_condition_size(Some(&check.condition_expression))?;
+        validate_keyed_condition_size(Some(&check.condition_expression), &check.key, deep_key)?;
         validate_condition_syntax(Some(&check.condition_expression))?;
         validate_expression_references(
             &check.expression_attribute_names,
@@ -1326,6 +1342,49 @@ fn validate_condition_operands(item: &TransactWriteItem) -> Result<()> {
         .map_err(|e| {
             DynoxideError::ValidationException(format!("Invalid ConditionExpression: {e}"))
         })
+}
+
+/// How deep a Delete's or ConditionCheck's key nests before a condition that
+/// is too long is refused with its size in bytes.
+pub(crate) const KEY_NESTING_FOR_SIZE_FIGURE: usize = 61;
+
+/// A Delete's or ConditionCheck's condition over 4,096 bytes, which DynamoDB
+/// answers by how deep the same action's key nests. Captured in eu-west-2 and
+/// us-west-2 on 1 December 2026, with the same answers in both, for a table
+/// that doesn't exist, a key holding a string inside N maps, and a condition
+/// of 4,097 bytes (one function call) or 4,109 bytes (an AND chain):
+///
+/// - to 31 levels, `...size;` with no figure (N = 0, 1 and 31);
+/// - from 32 to 60 levels, the key's nesting refusal, as with a short
+///   condition or none (N = 32 and 33, and on a Delete every level from 34 to
+///   60 that was sampled);
+/// - from 61 levels, `...size; expression size: <bytes>` (on a Delete at
+///   every level sampled from 61 to 100, and on a ConditionCheck at 100).
+///
+/// The switch at 61 levels is DynamoDB's, seen on a Delete between 60 and 61;
+/// a ConditionCheck between 34 and 99 is inferred to switch at the same
+/// level. `deep_key` says the key nested that far before it was swapped for a
+/// stand-in (see `crate::deep_nesting`); otherwise the key is measured here.
+fn validate_keyed_condition_size(
+    expression: Option<&str>,
+    key: &HashMap<String, AttributeValue>,
+    deep_key: bool,
+) -> Result<()> {
+    let Some(expr) = expression else {
+        return Ok(());
+    };
+    if crate::expressions::check_expression_size(expr).is_ok() {
+        return Ok(());
+    }
+    if deep_key || crate::value_nesting::key_wraps_more_than(key, KEY_NESTING_FOR_SIZE_FIGURE - 1) {
+        return Err(DynoxideError::ValidationException(format!(
+            "Invalid ConditionExpression: Expression size has exceeded the maximum allowed size; \
+             expression size: {}",
+            expr.len()
+        )));
+    }
+    crate::value_nesting::check_key(key)?;
+    validate_condition_size(Some(expr))
 }
 
 fn validate_condition_size(expression: Option<&str>) -> Result<()> {

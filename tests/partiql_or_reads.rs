@@ -80,8 +80,7 @@ fn an_or_filter_reads_only_the_shared_partition() {
         true,
     );
     assert_eq!(page.items.unwrap().len(), 5);
-    // A scan of the whole table, charged by partition.
-    assert_eq!(page.consumed_capacity.unwrap().capacity_units, 10.0);
+    assert_eq!(page.consumed_capacity.unwrap().capacity_units, 7.0);
 }
 
 /// ANDed pairs that each name the sort key positively are accepted however
@@ -293,7 +292,16 @@ fn many_or_groups_evaluate_as_a_tree_and_keep_the_partition_read() {
         assert!(page.items.unwrap().is_empty());
         let page = read(&db, &sql, Some(1), page.next_token, true);
         assert!(page.items.unwrap().is_empty());
-        let scan_capacity = read(&db, "SELECT * FROM \"OrReads\"", None, None, true)
+        // An unkeyed filter is charged as a filtered Scan of the table is.
+        let scan_capacity = db
+            .scan(
+                serde_json::from_value(json!({
+                    "TableName": "OrReads", "ConsistentRead": true,
+                    "ReturnConsumedCapacity": "TOTAL"
+                }))
+                .unwrap(),
+            )
+            .unwrap()
             .consumed_capacity
             .unwrap()
             .capacity_units;

@@ -2629,23 +2629,27 @@ async fn execute_select<S: StorageBackend>(
     let base_read_units = window.base_read_units;
     let first_page = capacity_wanted && order.is_none() && cursor.is_none();
     let whole_statement = first_page && !window.continues;
-    // A SELECT of a table that reads no chosen partition is a scan of it, and
-    // DynamoDB answers the statements `scanned_by_dynamodb` names with a scan
-    // of the whole table too. Read in one page, either costs what that scan
-    // costs. Under a Limit the first page costs what it read from each
-    // partition, and a unit for each partition it read nothing from, and each
-    // later page what it read: a SELECT of three rows under Limit 1 costs 4,
-    // 1, 1 and 1 consistently, and `pk = true` beside a closed range pages the
-    // same with every page empty (captured eu-west-2 and us-west-2, 30
-    // November 2026). The first page's partitions are an inference: on three
-    // rows they can't be told from the whole table. A filter doesn't change
-    // what a scan costs, so a SELECT whose clause names no partition is
-    // charged as one with no clause (captured eu-west-2, 15 and 16 August
-    // 2026). ANDed pairs beside a partition key a row can have page the same
-    // way. A range beside one, read by key, keeps the charge of a keyed read
-    // on a page that doesn't finish it: nothing captured shows what that page
-    // costs.
-    let table_scan = window.scanned && (index.is_none() || walk_whole_table);
+    // A SELECT of a table with no WHERE clause is a scan of it, and DynamoDB
+    // answers the statements `scanned_by_dynamodb` names with a scan of the
+    // whole table too. Read in one page, either costs what that scan costs.
+    // Under a Limit the first page costs what it read from each partition,
+    // and a unit for each partition it read nothing from, and each later page
+    // what it read: a SELECT of three rows under Limit 1 costs 4, 1, 1 and 1
+    // consistently, and `pk = true` beside a closed range pages the same with
+    // every page empty (captured eu-west-2 and us-west-2, 30 November 2026).
+    // The first page's partitions are an inference: on three rows they can't
+    // be told from the whole table. ANDed pairs beside a partition key a row
+    // can have page the same way. A range beside one, read by key, keeps the
+    // charge of a keyed read on a page that doesn't finish it: nothing
+    // captured shows what that page costs.
+    //
+    // A SELECT whose clause names no partition is still charged on the rows
+    // it read, rounded once, as a filtered Scan of the table is here. DynamoDB
+    // charges the two alike, and charges a Scan by partition too (captured
+    // 13 November 2026), but Scan isn't charged that way here yet, and the two
+    // are kept equal until it is.
+    let table_scan =
+        window.scanned && ((where_clause.is_none() && index.is_none()) || walk_whole_table);
     let scan_shaped =
         table_scan || where_clause.is_some_and(|wc| scanned_by_dynamodb(wc, read_pk, read_sk));
     let first_page_by_partition = table_scan

@@ -489,11 +489,10 @@ and us-east-1, 5, 6 and 13 November 2026). The rows returned and their order are
 those of the keyed read; the order DynamoDB returns them in is not captured. A
 table that has grown past the partitions it was created with is not modelled.
 
-A PartiQL `SELECT` of a table that names no partition, with no WHERE clause or
-with one that reads no chosen partition, is charged the same way, since a filter
-doesn't change what a scan costs. Under a `Limit` the first page costs what it
-read from each partition, rounded by itself, and a unit for each partition it
-read nothing from, and each later page what it read: three small rows under
+A PartiQL `SELECT` of a table with no WHERE clause is charged the same way.
+Under a `Limit` the first page costs what it read from each partition, rounded
+by itself, and a unit for each partition it read nothing from, and each later
+page what it read: three small rows under
 Limit 1 cost 4, 1, 1 and 1 with `ConsistentRead` (captured eu-west-2 and
 us-west-2, 30 November 2026). A partition key value that can't be the key beside
 a range pages the same way, every page empty. The pairs beside a partition key
@@ -510,13 +509,15 @@ a global index, a branch filtered on an attribute the index doesn't project is
 refused only after the other branches have been read and a page has handed back
 a `NextToken`; with no other branch, it is refused at once.
 
-One read-side gap remains, and it is not specific to indexes: `Scan`, and a
-PartiQL read of an index with no key condition, are charged on the rows they
-read alone, rounded once and without the unit for an empty partition. A small
-on-demand table costs 0.5 to scan here and 2 on DynamoDB, and 100 rows of 1 KB
-cost 12.5 here and 13.5 there. Other clauses DynamoDB scans beside a partition
-key, such as `contains(sk, ...)` and `size(sk) = 5`, are read and charged by key
-here.
+One read-side gap remains, and it is not specific to indexes: `Scan`, a PartiQL
+read whose clause names no partition, and a PartiQL read of an index with no key
+condition, are charged on the rows they read alone, rounded once and without the
+unit for an empty partition. A small on-demand table costs 0.5 to scan here and
+2 on DynamoDB, and 100 rows of 1 KB cost 12.5 here and 13.5 there. A PartiQL
+`SELECT` with no WHERE clause is charged by partition, so it costs more here
+than the same read with a filter, where DynamoDB charges the two alike. Other
+clauses DynamoDB scans beside a partition key, such as `contains(sk, ...)` and
+`size(sk) = 5`, are read and charged by key here.
 
 ---
 

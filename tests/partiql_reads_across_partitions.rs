@@ -387,6 +387,29 @@ fn an_unprojected_filter_in_one_branch_is_refused_after_the_other_branches() {
 /// A SELECT of the whole table costs each partition what it holds, rounded
 /// up by itself, and a unit for each empty one, on the page that starts the
 /// read. Each later page costs what it read.
+/// A read of a global index across two of its partitions, one row a page,
+/// resumes inside the rows sharing a key where the page before stopped: the
+/// pages put together are the rows one read returns, each once, in the order
+/// a Query of each key gives.
+#[test]
+fn pages_of_one_row_through_rows_sharing_an_index_key_join_up() {
+    let db = setup();
+    let statement = "SELECT pk, sk FROM \"Keys\".\"g-keys\" WHERE g = 'y' OR g = 'y2'";
+    let (whole, error) = walk(&db, statement, None, false);
+    assert!(error.is_none(), "{error:?}");
+    let whole: Vec<String> = whole.into_iter().flat_map(|p| p.0).collect();
+    let mut expected = index_rows(&db, "y");
+    expected.extend(index_rows(&db, "y2"));
+    assert_eq!(expected.len(), 4);
+    assert_eq!(whole, expected);
+
+    let (pages, error) = walk(&db, statement, Some(1), false);
+    assert!(error.is_none(), "{error:?}");
+    assert!(pages.iter().all(|page| page.0.len() <= 1), "{pages:?}");
+    let paged: Vec<String> = pages.into_iter().flat_map(|p| p.0).collect();
+    assert_eq!(paged, expected);
+}
+
 #[test]
 fn a_select_of_the_whole_table_pages_with_the_first_page_charged_by_partition() {
     let db = Database::memory().unwrap();

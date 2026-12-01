@@ -1344,6 +1344,20 @@ fn index_table_as_an_earlier_release_made_it(
     .unwrap();
 }
 
+/// The SQLite table `_tables` records for the index of `Ties` under `key`,
+/// such as `gsi:g-all`.
+fn stored_index_table(conn: &rusqlite::Connection, key: &str) -> String {
+    let stored: String = conn
+        .query_row(
+            "SELECT index_tables FROM _tables WHERE table_name = 'Ties'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let stored: serde_json::Value = serde_json::from_str(&stored).unwrap();
+    stored[key].as_str().unwrap().to_owned()
+}
+
 /// Write a database file with this build: table `Ties`, keyed on
 /// `(pk, sk)`, with a local index `l-all` on `(pk, l)` and a global index
 /// `g-all` on `(g, l)`, and six rows of partition `tie` that share a key in
@@ -1441,23 +1455,14 @@ fn a_database_an_earlier_release_wrote_is_upgraded_and_says_so_on_stderr() {
     ties_file(path);
     {
         let conn = rusqlite::Connection::open(path).unwrap();
-        // The SQLite table each index is stored in, as `_tables` records it.
-        let stored: String = conn
-            .query_row(
-                "SELECT index_tables FROM _tables WHERE table_name = 'Ties'",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
-        let stored: serde_json::Value = serde_json::from_str(&stored).unwrap();
         index_table_as_an_earlier_release_made_it(
             &conn,
-            stored["lsi:l-all"].as_str().unwrap(),
+            &stored_index_table(&conn, "lsi:l-all"),
             ["pk", "sk", "base_pk", "base_sk"],
         );
         index_table_as_an_earlier_release_made_it(
             &conn,
-            stored["gsi:g-all"].as_str().unwrap(),
+            &stored_index_table(&conn, "gsi:g-all"),
             ["gsi_pk", "gsi_sk", "table_pk", "table_sk"],
         );
         // The version before this one, the last without the digest.
@@ -1563,10 +1568,13 @@ fn an_index_with_no_table_in_the_file_is_named_on_stderr() {
     let path = dir.path().join("gone.db");
     let path = path.to_str().unwrap();
     ties_file(path);
-    rusqlite::Connection::open(path)
-        .unwrap()
-        .execute_batch("DROP TABLE \"Ties::gsi::g-all\"")
-        .unwrap();
+    let gone = {
+        let conn = rusqlite::Connection::open(path).unwrap();
+        let gone = stored_index_table(&conn, "gsi:g-all");
+        conn.execute_batch(&format!("DROP TABLE \"{gone}\""))
+            .unwrap();
+        gone
+    };
 
     let args = [
         "--port",
@@ -1581,7 +1589,7 @@ fn an_index_with_no_table_in_the_file_is_named_on_stderr() {
     let line = server.wait_for_stderr("Dynoxide found no table for index");
     assert!(
         line.starts_with("Dynoxide found no table for index g-all of table Ties in this database")
-            && line.contains("\"Ties::gsi::g-all\""),
+            && line.contains(&format!("{gone:?}")),
         "{line}"
     );
     let local = serde_json::json!({

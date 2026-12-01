@@ -1213,6 +1213,112 @@ fn a_write_through_a_handle_that_missed_a_new_stream_is_recorded_in_it() {
     assert_every_record_in_one_stream(&here, &path, "Evt", "the other process");
 }
 
+/// Writes item "a" to `table` through `operation`, setting `v` to 1, or
+/// deleting it for DeleteItem.
+fn write_through(db: &Database, operation: &str, table: &str) {
+    let item = json!({"pk": {"S": "a"}, "v": {"N": "1"}});
+    let key = json!({"pk": {"S": "a"}});
+    match operation {
+        "PutItem" => {
+            let request = json!({"TableName": table, "Item": item});
+            db.put_item(serde_json::from_value(request).unwrap())
+                .unwrap();
+        }
+        "UpdateItem" => {
+            let request = json!({
+                "TableName": table,
+                "Key": key,
+                "UpdateExpression": "SET v = :v",
+                "ExpressionAttributeValues": {":v": {"N": "1"}}
+            });
+            db.update_item(serde_json::from_value(request).unwrap())
+                .unwrap();
+        }
+        "DeleteItem" => {
+            let request = json!({"TableName": table, "Key": key});
+            db.delete_item(serde_json::from_value(request).unwrap())
+                .unwrap();
+        }
+        "BatchWriteItem" => {
+            let request = json!({"RequestItems": {table: [{"PutRequest": {"Item": item}}]}});
+            db.batch_write_item(serde_json::from_value(request).unwrap())
+                .unwrap();
+        }
+        "TransactWriteItems" => {
+            let request = json!({"TransactItems": [{"Put": {"TableName": table, "Item": item}}]});
+            db.transact_write_items(serde_json::from_value(request).unwrap())
+                .unwrap();
+        }
+        "ExecuteStatement" => {
+            let statement = format!("UPDATE \"{table}\" SET v = 1 WHERE pk = 'a'");
+            let request = json!({"Statement": statement});
+            db.execute_statement(serde_json::from_value(request).unwrap())
+                .unwrap();
+        }
+        other => panic!("no write through {other}"),
+    }
+}
+
+/// This handle reads each table while it has no stream. The other process
+/// then enables one with both images, and a write through this handle over
+/// the stored item is recorded with the item it replaced, whichever
+/// operation makes it.
+#[test]
+fn every_kind_of_write_through_a_handle_that_missed_a_new_stream_records_the_item_it_replaced() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = temp_path(&dir);
+    let here = Database::new(&path).unwrap();
+    let there = Database::new(&path).unwrap();
+    for (operation, event, new_image) in [
+        ("PutItem", "MODIFY", true),
+        ("UpdateItem", "MODIFY", true),
+        ("DeleteItem", "REMOVE", false),
+        ("BatchWriteItem", "MODIFY", true),
+        ("TransactWriteItems", "MODIFY", true),
+        ("ExecuteStatement", "MODIFY", true),
+    ] {
+        create(&here, operation, None);
+        put(&here, operation, "a");
+        let arn = enable(&there, operation, "NEW_AND_OLD_IMAGES");
+        write_through(&here, operation, operation);
+        assert_eq!(
+            record_images(&there, &arn),
+            [record("a", event, "NEW_AND_OLD_IMAGES", new_image, true)],
+            "{operation}"
+        );
+    }
+}
+
+/// This handle reads a table, the other process changes that table's
+/// stream, and this handle then reads a table it hadn't read before. The
+/// next write to the first table is still recorded as its stream now is.
+#[test]
+fn a_handle_that_reads_another_table_after_missing_a_stream_change_still_sees_the_change() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = temp_path(&dir);
+    let here = Database::new(&path).unwrap();
+    let there = Database::new(&path).unwrap();
+    let get = |table: &str| {
+        let request = json!({"TableName": table, "Key": {"pk": {"S": "a"}}});
+        here.get_item(serde_json::from_value(request).unwrap())
+            .unwrap();
+    };
+    create(&here, "Evt", Some("NEW_AND_OLD_IMAGES"));
+    create(&there, "Other", None);
+    put(&here, "Evt", "a");
+    // This handle holds the table's details from before the change below.
+    get("Evt");
+
+    set_stream(&there, "Evt", None).unwrap();
+    let second = enable(&there, "Evt", "KEYS_ONLY");
+    get("Other");
+    put(&here, "Evt", "a");
+    assert_eq!(
+        record_images(&there, &second),
+        [record("a", "MODIFY", "KEYS_ONLY", false, false)]
+    );
+}
+
 /// BatchWriteItem reads each table's details before it writes. Both tables'
 /// streams changed after this handle read them, and each write is recorded
 /// as its table's stream now is.

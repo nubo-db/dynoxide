@@ -426,6 +426,10 @@ async fn execute_by_name<S: StorageBackend>(
             expression_attribute_values: &request.expression_attribute_values,
             expression_attribute_values_raw: &no_raw_eav,
             layer: crate::validation::ValueLayer::Current,
+            oversized_expression: helpers::any_oversized([
+                request.filter_expression.as_deref(),
+                request.projection_expression.as_deref(),
+            ]),
         };
         helpers::validate_expression_params(&ctx)?;
     }
@@ -834,8 +838,9 @@ async fn execute_by_name<S: StorageBackend>(
         // BETWEEN's bounds and the operand rules added with them are applied
         // to the caller's own filter here, where it is about to be run over
         // the items, however many there are (see `validate_filter_operands`).
-        if !generated_filter {
+        if !generated_filter && let Some(ref text) = request.filter_expression {
             helpers::validate_filter_operands(
+                text,
                 filter,
                 &request.expression_attribute_names,
                 &request.expression_attribute_values,

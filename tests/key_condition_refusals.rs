@@ -150,6 +150,61 @@ fn begins_with_is_matched_as_written() {
         ),
         "Invalid KeyConditionExpression: Invalid function name; function: BEGINS_WITH"
     );
+    // Not captured: a wrongly cased name beside another fault. Every fault a
+    // key condition was refused for before this rule is still reported in its
+    // place, so the name is looked at once the rest has passed.
+    for (table, expr, values, other) in [
+        (
+            "Tbl",
+            "pk = :p AND BEGINS_WITH(sk, :n)",
+            json!({":p": {"S": "p"}, ":n": {"N": "1"}}),
+            "Invalid KeyConditionExpression: Incorrect operand type for operator or function; \
+             operator or function: begins_with, operand type: N",
+        ),
+        (
+            "Tbl",
+            "pk = :p AND Begins_With(sk, :w)",
+            json!({":p": {"S": "p"}}),
+            "Invalid KeyConditionExpression: An expression attribute value used in expression \
+             is not defined; attribute value: :w",
+        ),
+        (
+            "Tbl",
+            "pk = :p AND begins_With(sk, :s)",
+            json!({":p": {"S": "p"}, ":s": {"S": "s"}, ":u": {"S": "u"}}),
+            "Value provided in ExpressionAttributeValues unused in expressions: keys: {:u}",
+        ),
+        (
+            "Tbl",
+            "pk = :p AND BEGINS_WITH(zz, :s)",
+            p_and_s(),
+            "Query condition missed key schema element: sk",
+        ),
+        (
+            "Tbl",
+            "pk = :p AND BEGINS_WITH(sk, :s, :s)",
+            p_and_s(),
+            r#"Invalid KeyConditionExpression: Syntax error; token: ",", near: ":s, :s""#,
+        ),
+        (
+            "Tbl",
+            "pk = :p AND SIZE(sk)",
+            json!({":p": {"S": "p"}}),
+            r#"Invalid KeyConditionExpression: Syntax error; token: "<EOF>", near: ")""#,
+        ),
+        (
+            "Tbl",
+            "pk = :p AND Contains(sk, :s)",
+            p_and_s(),
+            "Unexpected operator in KeyConditionExpression: (",
+        ),
+    ] {
+        assert_eq!(
+            refusal(&db, table, expr, values, json!(null)),
+            other,
+            "{expr}"
+        );
+    }
     let query = db
         .query(request(json!({
             "TableName": "Tbl",

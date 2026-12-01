@@ -578,3 +578,121 @@ async fn a_well_formed_placeholder_key_is_accepted_over_http() {
         }
     }
 }
+
+/// Not captured: a key too long for the newer rule that also makes its
+/// expression longer than 4,096 bytes. That expression was refused for its
+/// size before the rule existed and still is, so a long key the expression
+/// uses, or any other key in the same request, is not looked at for its
+/// length there. A key the older checks refuse (here one with no `:`) keeps
+/// their syntax error.
+fn oversized_through_a_long_key() -> Vec<(&'static str, Value, String)> {
+    let size = |expression: &str| {
+        format!("Invalid {expression}: Expression size has exceeded the maximum allowed size;")
+    };
+    // A key that brings `fixed` up to 4,097 bytes.
+    let key = |prefix: char, fixed: &str| format!("{prefix}{}", "k".repeat(4096 - fixed.len()));
+    let value = key(':', "x = ");
+    let condition = format!("x = {value}");
+    let name = key('#', "");
+    let partition = key(':', "pk = ");
+    let unused = format!(":{}", "u".repeat(299));
+    let padded = format!("x = :x{}", " ".repeat(4091));
+    assert_eq!(condition.len(), 4097);
+    assert_eq!(padded.len(), 4097);
+    vec![
+        (
+            "GetItem",
+            json!({
+                "TableName": "Tbl", "Key": {"pk": {"S": "k1"}},
+                "ProjectionExpression": name, "ExpressionAttributeNames": {&name: "foo"}
+            }),
+            size("ProjectionExpression"),
+        ),
+        (
+            "Scan",
+            json!({
+                "TableName": "Tbl", "FilterExpression": condition,
+                "ExpressionAttributeValues": {&value: {"S": "a"}}
+            }),
+            size("FilterExpression"),
+        ),
+        (
+            "Query",
+            json!({
+                "TableName": "Tbl", "KeyConditionExpression": format!("pk = {partition}"),
+                "ExpressionAttributeValues": {&partition: {"S": "k1"}}
+            }),
+            size("KeyConditionExpression"),
+        ),
+        (
+            "PutItem",
+            json!({
+                "TableName": "Tbl", "Item": {"pk": {"S": "new"}},
+                "ConditionExpression": condition,
+                "ExpressionAttributeValues": {&value: {"S": "a"}}
+            }),
+            format!("{ENVELOPE}{}", size("ConditionExpression")),
+        ),
+        (
+            "DeleteItem",
+            json!({
+                "TableName": "Tbl", "Key": {"pk": {"S": "k1"}},
+                "ConditionExpression": condition,
+                "ExpressionAttributeValues": {&value: {"S": "a"}}
+            }),
+            format!("{ENVELOPE}{}", size("ConditionExpression")),
+        ),
+        (
+            "UpdateItem",
+            json!({
+                "TableName": "Tbl", "Key": {"pk": {"S": "k1"}},
+                "UpdateExpression": "SET written = :w", "ConditionExpression": condition,
+                "ExpressionAttributeValues": {&value: {"S": "a"}, ":w": {"S": "w"}}
+            }),
+            format!("{ENVELOPE}{}", size("ConditionExpression")),
+        ),
+        // A long key the expression doesn't use, beside the long expression.
+        (
+            "Scan",
+            json!({
+                "TableName": "Tbl", "FilterExpression": padded,
+                "ExpressionAttributeValues": {":x": {"S": "a"}, &unused: {"S": "u"}}
+            }),
+            size("FilterExpression"),
+        ),
+        // A long key with no `:` keeps the older syntax error.
+        (
+            "Scan",
+            json!({
+                "TableName": "Tbl", "FilterExpression": padded,
+                "ExpressionAttributeValues": {":x": {"S": "a"}, &unused[1..]: {"S": "u"}}
+            }),
+            values_syntax(&unused[1..]),
+        ),
+    ]
+}
+
+#[test]
+fn an_expression_a_long_key_makes_too_long_is_refused_for_its_size_by_the_typed_api() {
+    let db = db();
+    for (operation, body, want) in oversized_through_a_long_key() {
+        assert_eq!(
+            typed(&db, operation, body.clone()),
+            Err(want),
+            "{operation}"
+        );
+    }
+    assert_table_untouched(&db);
+}
+
+#[tokio::test]
+async fn an_expression_a_long_key_makes_too_long_is_refused_for_its_size_over_http() {
+    let url = start_server().await;
+    for (operation, body, want) in oversized_through_a_long_key() {
+        let (status, answer) = send(&url, operation, &body).await;
+        assert_eq!(status, 400, "{operation}: {answer}");
+        assert_eq!(answer["message"], want, "{operation}");
+    }
+    let (_, all) = send(&url, "Scan", &json!({"TableName": "Tbl"})).await;
+    assert_eq!(all["Count"], 1);
+}

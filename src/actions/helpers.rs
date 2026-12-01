@@ -797,6 +797,18 @@ pub struct ExpressionParamContext<'a> {
     /// The validation layer the operation runs on, which decides how a bad
     /// number or a duplicated set member in a value is worded.
     pub layer: crate::validation::ValueLayer,
+    /// Whether one of the request's expressions is longer than an expression
+    /// may be, which leaves the newer placeholder key checks unmade (see
+    /// [`check_placeholder_key`]). Set it with [`any_oversized`].
+    pub oversized_expression: bool,
+}
+
+/// Whether any of `expressions` is longer than an expression may be.
+pub(crate) fn any_oversized<'e>(expressions: impl IntoIterator<Item = Option<&'e str>>) -> bool {
+    expressions
+        .into_iter()
+        .flatten()
+        .any(|expr| crate::expressions::check_expression_size(expr).is_err())
 }
 
 /// The most bytes a placeholder may have, its `#` or `:` included.
@@ -834,7 +846,11 @@ const MAX_PLACEHOLDER_BYTES: usize = 255;
 /// or what it reports when a bad key sits beside another fault in either
 /// map. [`validate_expression_params`] takes keys in byte order, and applies
 /// what is new here only once both maps have passed the checks it already
-/// made, so those requests are answered as they were.
+/// made, so those requests are answered as they were. For the same reason a
+/// request with an expression over 4,096 bytes is left to be refused for that,
+/// as it was, without these checks: a long key the expression uses can make
+/// it so. A key the older checks refuse (no prefix, or a character outside
+/// ASCII) keeps their syntax error at any length.
 ///
 /// Only GetItem, PutItem, UpdateItem, DeleteItem, Query and Scan check their
 /// keys here. BatchGetItem and SearchVectors still make the older check alone
@@ -864,15 +880,28 @@ fn check_placeholder_key(
     if well_formed {
         return Ok(());
     }
-    Err(ClassifiedValidationError::enveloped(format!(
-        "{map} contains invalid key: Syntax error; key: \"{key}\""
-    )))
+    Err(placeholder_key_syntax_error(map, key))
 }
 
-/// Whether `key` breaks the rules Dynoxide has long applied to a placeholder:
-/// it lacks its prefix, or holds a character outside ASCII.
-fn long_refused_key(prefix: char, key: &str) -> bool {
-    !key.starts_with(prefix) || !key.is_ascii()
+fn placeholder_key_syntax_error(map: &str, key: &str) -> ClassifiedValidationError {
+    ClassifiedValidationError::enveloped(format!(
+        "{map} contains invalid key: Syntax error; key: \"{key}\""
+    ))
+}
+
+/// Refuse a key that breaks the rules Dynoxide has long applied to a
+/// placeholder: it lacks its prefix, or holds a character outside ASCII.
+/// Such a key is a syntax error however long it is, as it was before
+/// [`check_placeholder_key`]'s length rule.
+fn check_long_refused_key(
+    map: &str,
+    prefix: char,
+    key: &str,
+) -> std::result::Result<(), ClassifiedValidationError> {
+    if !key.starts_with(prefix) || !key.is_ascii() {
+        return Err(placeholder_key_syntax_error(map, key));
+    }
+    Ok(())
 }
 
 /// DynamoDB's refusal of a request that holds both expression and
@@ -993,9 +1022,7 @@ fn validate_expression_params_wording(
         }
         name_keys = in_byte_order(names.keys());
         for key in &name_keys {
-            if long_refused_key('#', key) {
-                check_placeholder_key("ExpressionAttributeNames", '#', key)?;
-            }
+            check_long_refused_key("ExpressionAttributeNames", '#', key)?;
         }
         // An empty name, or one given as null, is refused here on the older
         // layer, which doesn't check it ahead of everything else (see
@@ -1018,9 +1045,7 @@ fn validate_expression_params_wording(
             }
             value_keys = in_byte_order(obj.keys());
             for key in &value_keys {
-                if long_refused_key(':', key) {
-                    check_placeholder_key("ExpressionAttributeValues", ':', key)?;
-                }
+                check_long_refused_key("ExpressionAttributeValues", ':', key)?;
             }
             // Parse and validate values with key context
             let parsed =
@@ -1047,9 +1072,7 @@ fn validate_expression_params_wording(
         }
         value_keys = in_byte_order(values.keys());
         for key in &value_keys {
-            if long_refused_key(':', key) {
-                check_placeholder_key("ExpressionAttributeValues", ':', key)?;
-            }
+            check_long_refused_key("ExpressionAttributeValues", ':', key)?;
         }
         for key in &value_keys {
             validate_expression_attribute_value(key, &values[key.as_str()], ctx.layer, empty_set)?;
@@ -1057,7 +1080,10 @@ fn validate_expression_params_wording(
     }
 
     // The rest of what a key must be (see `check_placeholder_key`), once both
-    // maps have passed every older check.
+    // maps have passed every older check, unless an expression is too long.
+    if ctx.oversized_expression {
+        return Ok(parsed_values);
+    }
     for key in &name_keys {
         check_placeholder_key("ExpressionAttributeNames", '#', key)?;
     }
@@ -2044,13 +2070,14 @@ pub(crate) fn validate_read_expressions(
 /// when a request has another fault besides, and the one a read already
 /// reported is still the one it reports.
 pub(crate) fn validate_filter_operands(
+    text: &str,
     filter: &crate::expressions::condition::ConditionExpr,
     names: &Option<HashMap<String, String>>,
     values: &Option<HashMap<String, AttributeValue>>,
 ) -> Result<()> {
     use crate::expressions::condition;
     condition::validate_static(filter, values)
-        .and_then(|()| condition::validate_operand_rules(filter, names, values))
+        .and_then(|()| condition::validate_operand_rules(text, filter, names, values))
         .map_err(|e| DynoxideError::ValidationException(format!("Invalid FilterExpression: {e}")))
 }
 

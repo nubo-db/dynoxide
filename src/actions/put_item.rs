@@ -253,6 +253,7 @@ async fn execute_inner<S: StorageBackend>(
             expression_attribute_values: &request.expression_attribute_values,
             expression_attribute_values_raw: &None,
             layer,
+            oversized_expression: helpers::any_oversized([request.condition_expression.as_deref()]),
         };
         // Raw EAV not used for PutItem HTTP path. Enveloped families are
         // tagged for the request-validation envelope.
@@ -430,6 +431,7 @@ async fn execute_inner<S: StorageBackend>(
         // table holds (see `validate_operand_rules`).
         if !generated_condition {
             crate::expressions::condition::validate_operand_rules(
+                cond_expr,
                 &parsed,
                 &request.expression_attribute_names,
                 &request.expression_attribute_values,

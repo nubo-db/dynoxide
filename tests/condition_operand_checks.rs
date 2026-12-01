@@ -597,6 +597,36 @@ fn a_function_name_in_another_case_is_not_that_function() {
     }
 }
 
+/// Not captured: a wrongly cased name beside another fault. Every fault a
+/// condition was refused for before this rule is still reported in its
+/// place, so the name is looked at once the rest has passed.
+#[test]
+fn a_function_name_in_another_case_is_reported_after_every_other_fault() {
+    let db = db();
+    let cases = [
+        (
+            "BEGINS_WITH(tag, :v)",
+            json!({":v": {"N": "1"}}),
+            "Incorrect operand type for operator or function; operator or function: \
+             begins_with, operand type: N",
+        ),
+        (
+            "Contains(tag, :w)",
+            json!({":v": {"S": "t"}}),
+            "An expression attribute value used in expression is not defined; attribute \
+             value: :w",
+        ),
+        (
+            "Size(tag) = :v AND",
+            json!({":v": {"N": "1"}}),
+            r#"Syntax error; token: "<EOF>", near: "AND""#,
+        ),
+    ];
+    for (expr, values, detail) in cases {
+        assert_refused_everywhere(&db, expr, &json!(null), &values, detail);
+    }
+}
+
 /// The capture itself (DynamoDB in eu-west-2, 2026-11-29): `Size` and `SIZE`
 /// on the left of a comparison in a Scan's FilterExpression, each refused by
 /// the name it was written with, while `size` runs.

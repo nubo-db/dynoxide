@@ -4,9 +4,9 @@
 //! DynamoDB in eu-west-2, 2026-11-29, in a request with nothing else wrong.
 //! Dynoxide accepted an empty list and returned each item with no attributes.
 //!
-//! The same answer on a Query of the table itself is inferred, and so is the
-//! list's place among a request's other faults: see
-//! `an_empty_attributes_to_get_is_reported_where_a_limit_of_zero_is`.
+//! The same answer on a Query of the table itself is inferred. The list's
+//! place among a request's other faults was not captured: see
+//! `an_empty_attributes_to_get_is_reported_after_every_other_fault`.
 
 #![cfg(feature = "http-server")]
 
@@ -178,120 +178,88 @@ async fn a_query_sent_with_an_empty_attributes_to_get_is_refused() {
 }
 
 /// Not captured: which fault is reported when a request has an empty list and
-/// something else wrong. The captured message is worded as a `Limit` below 1
-/// is (`Value at 'Limit' ...`, the member capitalised and no value echoed),
-/// and that one is reported ahead of everything a Query checks afterwards, so
-/// the empty list is reported with it, ahead of the same faults. Each fault
-/// below is sent with an empty list, then with a `Limit` of 0 in its place,
-/// then alone, to show the list sits exactly where `Limit` does.
-///
-/// With both, the two are reported together, the list first: that order is a
-/// guess, the members' alphabetical order, which is also the order the
-/// captured pair of `Limit` and an empty `TableName` come in.
+/// something else wrong. Every fault a Query was refused for before the empty
+/// list was checked is still reported in its place, so the list is checked
+/// only once a request has passed all of them, just ahead of the read. Each
+/// request below is sent as it is, then with an empty list (in place of the
+/// list it has, if it has one), and must be answered the same way both times.
 #[tokio::test]
-async fn an_empty_attributes_to_get_is_reported_where_a_limit_of_zero_is() {
-    const ZERO_LIMIT: &str = "1 validation error detected: Value at 'Limit' failed to satisfy \
-        constraint: Member must have value greater than or equal to 1";
+async fn an_empty_attributes_to_get_is_reported_after_every_other_fault() {
     let url = start_server().await;
     let key_conditions = json!({"pk": {
         "ComparisonOperator": "EQ", "AttributeValueList": [{"S": "ITEM#1"}]
     }});
-    // (what else is wrong, the request, what it is refused for on its own)
+    let with = |extra: Value| {
+        let mut body = json!({"TableName": "Tbl", "KeyConditions": key_conditions});
+        for (member, value) in extra.as_object().unwrap() {
+            body[member.as_str()] = value.clone();
+        }
+        body
+    };
+    // (what else is wrong, the request without its list)
     let others = [
         (
             "a table name shorter than 3",
-            json!({"TableName": "ab", "KeyConditions": key_conditions}),
-            "1 validation error detected: Value 'ab' at 'tableName' failed to satisfy \
-             constraint: Member must have length greater than or equal to 3",
+            with(json!({"TableName": "ab"})),
         ),
+        ("an empty table name", with(json!({"TableName": ""}))),
         (
             "a table that doesn't exist",
-            json!({"TableName": "Nope", "KeyConditions": key_conditions}),
-            "Requested resource not found",
+            with(json!({"TableName": "Nope"})),
         ),
-        (
-            "no key condition",
-            json!({"TableName": "Tbl"}),
-            "Either the KeyConditions or KeyConditionExpression parameter must be specified in \
-             the request.",
-        ),
+        ("no key condition", json!({"TableName": "Tbl"})),
         (
             "an index that doesn't exist",
-            json!({"TableName": "Tbl", "IndexName": "nope", "KeyConditions": key_conditions}),
-            "The table does not have the specified index: nope",
+            with(json!({"IndexName": "nope"})),
+        ),
+        ("a Limit of 0", with(json!({"Limit": 0}))),
+        (
+            "a Limit of 0 and an empty table name",
+            with(json!({"Limit": 0, "TableName": ""})),
+        ),
+        // Faults that need a list to be there.
+        (
+            "counting",
+            with(json!({"Select": "COUNT", "AttributesToGet": ["kept"]})),
+        ),
+        (
+            "all attributes",
+            with(json!({"Select": "ALL_ATTRIBUTES", "AttributesToGet": ["kept"]})),
+        ),
+        (
+            "a projection expression",
+            with(json!({"ProjectionExpression": "kept", "AttributesToGet": ["kept"]})),
+        ),
+        (
+            "a consistent read of a global index",
+            json!({
+                "TableName": "Tbl", "IndexName": "gsi1", "ConsistentRead": true,
+                "KeyConditions": {"gsipk": {
+                    "ComparisonOperator": "EQ", "AttributeValueList": [{"S": "BUCKET#A"}]
+                }}
+            }),
+        ),
+        (
+            "a key condition on the wrong attribute",
+            json!({"TableName": "Tbl", "KeyConditions": {"kept": {
+                "ComparisonOperator": "EQ", "AttributeValueList": [{"S": "x"}]
+            }}}),
+        ),
+        (
+            "values with no expression",
+            with(json!({"ExpressionAttributeValues": {":v": {"S": "x"}}})),
         ),
     ];
-    for (what, body, alone) in &others {
-        let (status, answer) = send(&url, body).await;
-        assert_eq!(status, 400, "{what}: {answer}");
-        assert_eq!(answer["message"], *alone, "{what}");
-
+    for (what, body) in &others {
+        let (status, alone) = send(&url, body).await;
+        assert_eq!(status, 400, "{what}: {alone}");
+        assert_ne!(alone["message"], EMPTY_LIST, "{what}");
         let mut with_list = body.clone();
         with_list["AttributesToGet"] = json!([]);
-        let (_, answer) = send(&url, &with_list).await;
-        assert_eq!(answer["message"], EMPTY_LIST, "an empty list and {what}");
-
-        let mut with_limit = body.clone();
-        with_limit["Limit"] = json!(0);
-        let (_, answer) = send(&url, &with_limit).await;
-        assert_eq!(answer["message"], ZERO_LIMIT, "a Limit of 0 and {what}");
+        let (status, answer) = send(&url, &with_list).await;
+        assert_eq!(status, 400, "an empty list and {what}: {answer}");
+        assert_eq!(answer, alone, "an empty list and {what}");
     }
-
-    // Faults that need the list to be there: counting, and a projection
-    // written both ways. A list naming an attribute is refused for them; an
-    // empty one is refused for being empty, as a `Limit` of 0 beside either
-    // is refused for the `Limit`.
-    let conflicts = [
-        (
-            json!({"Select": "COUNT"}),
-            "1 validation error detected: Cannot specify the AttributesToGet when choosing to \
-             get only the Count",
-        ),
-        (
-            json!({"ProjectionExpression": "kept"}),
-            "Can not use both expression and non-expression parameters in the same request: \
-             Non-expression parameters: {AttributesToGet} Expression parameters: \
-             {ProjectionExpression}",
-        ),
-    ];
-    for (extra, alone) in &conflicts {
-        let build = |list: Value| {
-            let mut body = query(false, list);
-            for (member, value) in extra.as_object().unwrap() {
-                body[member.as_str()] = value.clone();
-            }
-            body
-        };
-        let (status, answer) = send(&url, &build(json!(["kept"]))).await;
-        assert_eq!(status, 400, "{extra}: {answer}");
-        assert_eq!(answer["message"], *alone, "{extra}");
-        let (_, answer) = send(&url, &build(json!([]))).await;
-        assert_eq!(answer["message"], EMPTY_LIST, "an empty list and {extra}");
-        let mut with_limit = build(json!(["kept"]));
-        with_limit["Limit"] = json!(0);
-        let (_, answer) = send(&url, &with_limit).await;
-        assert_eq!(answer["message"], ZERO_LIMIT, "a Limit of 0 and {extra}");
-    }
-
-    // The list, the `Limit` and an empty table name are reported together.
-    let mut both = query(false, json!([]));
-    both["Limit"] = json!(0);
-    let (_, answer) = send(&url, &both).await;
-    assert_eq!(
-        answer["message"],
-        "2 validation errors detected: Value at 'AttributesToGet' failed to satisfy constraint: \
-         Member must have length greater than or equal to 1; Value at 'Limit' failed to satisfy \
-         constraint: Member must have value greater than or equal to 1"
-    );
-    both["TableName"] = json!("");
-    let (_, answer) = send(&url, &both).await;
-    assert_eq!(
-        answer["message"],
-        "3 validation errors detected: Value at 'AttributesToGet' failed to satisfy constraint: \
-         Member must have length greater than or equal to 1; Value at 'Limit' failed to satisfy \
-         constraint: Member must have value greater than or equal to 1; Value at 'TableName' \
-         failed to satisfy constraint: Member must have length greater than or equal to 1"
-    );
 
     // A request with no TableName at all is answered about that, as it was.
     let mut nameless = query(false, json!([]));
@@ -310,8 +278,7 @@ async fn an_empty_attributes_to_get_is_reported_where_a_limit_of_zero_is() {
     built.limit = Some(0);
     assert_eq!(
         db.query(built).unwrap_err().to_string(),
-        "2 validation errors detected: Value at 'AttributesToGet' failed to satisfy constraint: \
-         Member must have length greater than or equal to 1; Value at 'Limit' failed to satisfy \
-         constraint: Member must have value greater than or equal to 1"
+        "1 validation error detected: Value at 'Limit' failed to satisfy constraint: Member \
+         must have value greater than or equal to 1"
     );
 }

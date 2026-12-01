@@ -115,15 +115,10 @@ pub(crate) fn select_rejection(select: &str) -> Option<String> {
 /// 2026-11-29, in a request with nothing else wrong; a Query of the table is
 /// answered the same by inference.
 ///
-/// Where it sits among a request's other faults was not captured. The message
-/// is worded as a `Limit` below 1 is by the layer that checks a request first
-/// (`Value at 'Limit' ...`), so it is reported with that one and ahead of
-/// whatever `Limit` is ahead of: a table name too short or unknown, a missing
-/// key condition, `Select: COUNT`, a ProjectionExpression beside the list.
-/// Those were reported before this check existed. With both faults the two
-/// are reported together, this one first: a guess, from the members'
-/// alphabetical order, which the captured `Limit` and `TableName` pair is in.
-/// A request with no `TableName` is still answered about that alone.
+/// Where it sits among a request's other faults was not captured, so every
+/// fault a Query refused before this check existed is still the one it
+/// reports: the list is checked once the request has passed all of them,
+/// just ahead of the read.
 const EMPTY_ATTRIBUTES_TO_GET: &str = "Value at 'AttributesToGet' failed to satisfy constraint: \
      Member must have length greater than or equal to 1";
 
@@ -214,9 +209,6 @@ impl<'de> serde::Deserialize<'de> for QueryRequest {
             }
         }
         let mut first_pass = Vec::new();
-        if raw.attributes_to_get.as_ref().is_some_and(Vec::is_empty) {
-            first_pass.push(EMPTY_ATTRIBUTES_TO_GET.to_string());
-        }
         if limit_too_small.is_some() {
             first_pass.push(
                 "Value at 'Limit' failed to satisfy constraint: \
@@ -325,13 +317,6 @@ async fn execute_by_name<S: StorageBackend>(
     // first, then any other table-name error, as the wire path reports them
     // when it reads the body; a request built in code gets the same answer.
     let mut first_pass = Vec::new();
-    if request
-        .attributes_to_get
-        .as_ref()
-        .is_some_and(Vec::is_empty)
-    {
-        first_pass.push(EMPTY_ATTRIBUTES_TO_GET.to_string());
-    }
     if request.limit == Some(0) {
         first_pass.push(
             "Value at 'Limit' failed to satisfy constraint: \
@@ -429,6 +414,11 @@ async fn execute_by_name<S: StorageBackend>(
             expression_attribute_values: &request.expression_attribute_values,
             expression_attribute_values_raw: &no_raw_eav,
             layer: crate::validation::ValueLayer::Current,
+            oversized_expression: helpers::any_oversized([
+                request.key_condition_expression.as_deref(),
+                request.filter_expression.as_deref(),
+                request.projection_expression.as_deref(),
+            ]),
         };
         helpers::validate_expression_params(&ctx)?;
     }
@@ -980,6 +970,24 @@ async fn execute_by_name<S: StorageBackend>(
         false
     };
 
+    // Two rules newer than everything above, checked once all of it has
+    // passed: a function name not written in lower case in the key condition
+    // (see `wrongly_cased_function`), then an empty `AttributesToGet`.
+    if let Some(fault) = expressions::condition::wrongly_cased_function(&key_condition_expression) {
+        return Err(DynoxideError::ValidationException(format!(
+            "Invalid KeyConditionExpression: {fault}"
+        )));
+    }
+    if request
+        .attributes_to_get
+        .as_ref()
+        .is_some_and(Vec::is_empty)
+    {
+        return Err(DynoxideError::ValidationException(
+            crate::validation::envelope_message(EMPTY_ATTRIBUTES_TO_GET),
+        ));
+    }
+
     let fetch_limit = request.limit;
     // A read that ends on its last matching row reads one row past its limit,
     // so it knows whether anything follows. That row is not part of the page.
@@ -1049,8 +1057,10 @@ async fn execute_by_name<S: StorageBackend>(
     // items, however many there are (see `validate_filter_operands`).
     if let Some(ref filter) = filter_expr
         && !generated_filter
+        && let Some(ref text) = request.filter_expression
     {
         helpers::validate_filter_operands(
+            text,
             filter,
             &request.expression_attribute_names,
             &request.expression_attribute_values,

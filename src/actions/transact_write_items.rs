@@ -1321,7 +1321,7 @@ fn validate_condition_operands(item: &TransactWriteItem) -> Result<()> {
         .and_then(|parsed| {
             condition::validate_static(&parsed, values)?;
             condition::validate_operand_semantics(&parsed, names, values)?;
-            condition::validate_operand_rules(&parsed, names, values)
+            condition::validate_operand_rules(expr, &parsed, names, values)
         })
         .map_err(|e| {
             DynoxideError::ValidationException(format!("Invalid ConditionExpression: {e}"))

@@ -450,6 +450,10 @@ async fn execute_inner<S: StorageBackend>(
             expression_attribute_values: &request.expression_attribute_values,
             expression_attribute_values_raw: &no_raw_eav,
             layer,
+            oversized_expression: helpers::any_oversized([
+                request.update_expression.as_deref(),
+                request.condition_expression.as_deref(),
+            ]),
         };
         // Enveloped families are tagged for the request-validation envelope.
         helpers::validate_update_expression_params(&ctx)
@@ -762,6 +766,7 @@ async fn execute_inner<S: StorageBackend>(
             crate::expressions::condition::parse(cond_expr)
                 .and_then(|parsed| {
                     crate::expressions::condition::validate_operand_rules(
+                        cond_expr,
                         &parsed,
                         &request.expression_attribute_names,
                         &request.expression_attribute_values,

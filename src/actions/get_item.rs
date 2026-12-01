@@ -176,6 +176,9 @@ async fn execute_by_name<S: StorageBackend>(
             expression_attribute_values: &None,
             expression_attribute_values_raw: &None,
             layer: crate::validation::ValueLayer::Current,
+            oversized_expression: helpers::any_oversized([request
+                .projection_expression
+                .as_deref()]),
         };
         helpers::validate_expression_params(&ctx)?;
     }

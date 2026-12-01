@@ -266,6 +266,7 @@ async fn execute_inner<S: StorageBackend>(
             expression_attribute_values: &request.expression_attribute_values,
             expression_attribute_values_raw: &request.expression_attribute_values_raw,
             layer,
+            oversized_expression: helpers::any_oversized([request.condition_expression.as_deref()]),
         };
         // DeleteItem wraps the request-validation families in the envelope, as
         // PutItem and UpdateItem do: the nesting rejection, mixing expression
@@ -424,6 +425,7 @@ async fn execute_inner<S: StorageBackend>(
         // table holds (see `validate_operand_rules`).
         if !generated_condition {
             crate::expressions::condition::validate_operand_rules(
+                cond_expr,
                 &parsed,
                 &request.expression_attribute_names,
                 &request.expression_attribute_values,

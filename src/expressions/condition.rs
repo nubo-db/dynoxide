@@ -289,10 +289,15 @@ pub(crate) fn key_condition_fault(expr: &str) -> Option<String> {
         match &tokens[at].0 {
             Token::Ne | Token::Or | Token::Not | Token::In => Some(OTHER_OPERATOR),
             Token::Identifier(name) if matches!(tokens.get(at + 1), Some((Token::LParen, _))) => {
+                // A function whose name is not in lower case is left to the
+                // key condition's own parser, which reported it before
+                // these messages were DynamoDB's (see `wrongly_cased_function`).
                 match name.as_str() {
                     "size" => Some(NESTED_OPERATION),
-                    "begins_with" => None,
-                    _ => Some(OTHER_OPERATOR),
+                    "attribute_exists" | "attribute_not_exists" | "attribute_type" | "contains" => {
+                        Some(OTHER_OPERATOR)
+                    }
+                    _ => None,
                 }
             }
             _ => None,
@@ -659,14 +664,12 @@ fn parenthesised_operand_starts_comparison(stream: &mut TokenStream) -> bool {
 
 /// Read one comparison, BETWEEN, IN or function call.
 fn parse_comparison_or_function(stream: &mut TokenStream) -> Result<ConditionExpr, String> {
-    // Check for function calls. A function's name is matched as written.
-    // DynamoDB refuses `Size` and `SIZE` as unknown functions (captured on
-    // the left of a comparison in a Scan FilterExpression, eu-west-2,
-    // 2026-11-29); the other functions' names are held to the same rule by
-    // inference.
+    // Check for function calls. A function's name is read here in any case,
+    // as it always has been, and one not written in lower case is refused
+    // later (see [`wrongly_cased_function`]).
     if let Some(Token::Identifier(name)) = stream.peek() {
         let name_owned = name.clone();
-        let func_name = name_owned.as_str();
+        let func_name = name_owned.to_ascii_lowercase();
 
         // If the next token after the identifier is '(', this is a function call
         let is_function_call = {
@@ -679,7 +682,7 @@ fn parse_comparison_or_function(stream: &mut TokenStream) -> Result<ConditionExp
 
         if is_function_call {
             // Known condition-level functions (return bool, valid as primary expression)
-            match func_name {
+            match func_name.as_str() {
                 "attribute_exists" => {
                     stream.next();
                     stream.expect(&Token::LParen)?;
@@ -881,17 +884,13 @@ fn parse_operand(stream: &mut TokenStream) -> Result<Operand, String> {
 
 /// An operand with no parentheses around it.
 fn parse_bare_operand(stream: &mut TokenStream) -> Result<Operand, String> {
-    // size() is the one function that stands as an operand. Its name is
-    // matched as written, like every function's: `Size(a)` is not it. The
-    // word with no argument list after it, in any case, is a syntax error at
-    // the token that follows, as it was before function names were matched
-    // as written: what DynamoDB says of `size = :n` was not captured.
+    // size() is the one function that stands as an operand, its name read in
+    // any case like every function's (see [`wrongly_cased_function`]). The
+    // word with no argument list after it is a syntax error at the token that
+    // follows: what DynamoDB says of `size = :n` was not captured.
     if let Some(Token::Identifier(name)) = stream.peek()
         && name.eq_ignore_ascii_case("size")
     {
-        if name != "size" && matches!(stream.peek_at(1), Some(Token::LParen)) {
-            return Err(format!("Invalid function name; function: {name}"));
-        }
         stream.next();
         stream.expect(&Token::LParen)?;
         let path = parse_path_argument(stream)?;
@@ -1281,9 +1280,48 @@ pub fn validate_operand_semantics(
     })
 }
 
+/// The functions a condition or a key condition can call.
+const FUNCTION_NAMES: [&str; 6] = [
+    "attribute_exists",
+    "attribute_not_exists",
+    "attribute_type",
+    "begins_with",
+    "contains",
+    "size",
+];
+
+/// The refusal of the first function call in `expr` whose name is one of the
+/// functions but not written in lower case, as `Size(a)` and `SIZE(a)` are.
+///
+/// DynamoDB refuses `Size` and `SIZE` as unknown functions, naming them as
+/// written (captured on the left of a comparison in a Scan FilterExpression,
+/// eu-west-2, 2026-11-29). The other functions, the other operations and a
+/// KeyConditionExpression are held to the same rule by inference.
+///
+/// The parsers read a function's name in any case, as they did before this
+/// rule, so a request whose wrongly cased name sits beside another fault is
+/// refused for that fault, as it was: nothing captured says which DynamoDB
+/// reports. This is checked with [`validate_operand_rules`], ahead of the
+/// rules there, and by a Query once its key condition has passed every other
+/// check.
+pub(crate) fn wrongly_cased_function(expr: &str) -> Option<String> {
+    let tokens = tokenize(expr).ok()?;
+    tokens.windows(2).find_map(|pair| match pair {
+        [(Token::Identifier(name), _), (Token::LParen, _)]
+            if !FUNCTION_NAMES.contains(&name.as_str())
+                && FUNCTION_NAMES.contains(&name.to_ascii_lowercase().as_str()) =>
+        {
+            Some(format!("Invalid function name; function: {name}"))
+        }
+        _ => None,
+    })
+}
+
 /// The operand rules added to the two in [`validate_operand_semantics`] and
-/// the two on BETWEEN's bounds in [`validate_static`]. Returns the raw
-/// reason; callers add the `Invalid <X>Expression:` prefix.
+/// the two on BETWEEN's bounds in [`validate_static`], after the case of
+/// `text`'s function names (see [`wrongly_cased_function`]). `text` is the
+/// expression `expr` was read from. Returns the raw reason; callers add the
+/// `Invalid <X>Expression:` prefix.
 ///
 /// - A comparison, `begins_with`, `contains` or `attribute_type` whose
 ///   operands are the same document path once its `#names` are resolved: the
@@ -1334,10 +1372,14 @@ pub fn validate_operand_semantics(
 /// expression before any of these, and BETWEEN's bounds of two types are
 /// reported as that, not as an unordered type.
 pub fn validate_operand_rules(
+    text: &str,
     expr: &ConditionExpr,
     names: &Option<HashMap<String, String>>,
     values: &Option<HashMap<String, AttributeValue>>,
 ) -> Result<(), String> {
+    if let Some(fault) = wrongly_cased_function(text) {
+        return Err(fault);
+    }
     let value_of = |operand: &Operand| match operand {
         Operand::ValueRef(name) => values.as_ref().and_then(|m| m.get(name.as_str())),
         Operand::Path(_) | Operand::Size(_) => None,

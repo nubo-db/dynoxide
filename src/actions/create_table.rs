@@ -496,10 +496,9 @@ fn ve(msg: String) -> DynoxideError {
 /// 2. BillingMode + ProvisionedThroughput consistency
 /// 3. ProvisionedThroughput out-of-bounds
 /// 4. Missing ProvisionedThroughput when the billing mode is PROVISIONED, which
-///    it is when the request names none. A request naming none reports an
-///    `OnDemandThroughput`, an `SSEType` or a `StreamViewType` outside its
-///    enum, or `Tags` TagResource would refuse instead, in an order no capture
-///    confirms
+///    it is when the request names none, unless an `SSEType` or a
+///    `StreamViewType` is outside its enum or `Tags` TagResource would refuse,
+///    which is reported instead. An `OnDemandThroughput` is refused after it
 /// 5. Key attribute definition checks ("Invalid KeySchema" / detailed missing-attr
 ///    message)
 /// 6. Key schema structure (duplicate names, wrong types)
@@ -596,18 +595,15 @@ fn validate_typed_request(request: &CreateTableRequest) -> Result<()> {
     // 30 November 2026), and ahead of a key attribute the definitions don't
     // have (eu-west-2, 29 November 2026).
     //
-    // No capture orders the missing throughput against an OnDemandThroughput,
-    // an `SSEType` or `StreamViewType` outside its enum, or `Tags` TagResource
-    // would refuse. Each request is answered as an earlier release answered
-    // it: one naming no billing mode, which that release took, reports the
-    // other fault, and one naming PROVISIONED reports the missing throughput.
+    // Whether the request names PROVISIONED or no billing mode, an `SSEType`
+    // or `StreamViewType` outside its enum and more than 50 tags are reported
+    // ahead of the missing throughput, and the missing throughput ahead of an
+    // OnDemandThroughput, which `execute` refuses later (eu-west-2 and
+    // us-west-2, 2 December 2026). A reserved or repeated tag key is reported
+    // where more than 50 tags are, which wasn't captured.
     if billing_mode_str == "PROVISIONED" && request.provisioned_throughput.is_none() {
-        let fault = request.billing_mode.is_none().then(|| {
-            on_demand_gate(request)
-                .or_else(|| enum_faults(request))
-                .or_else(|| (request.tags.as_deref()).and_then(super::tag_resource::tag_list_fault))
-        });
-        let fault = fault.flatten();
+        let fault = enum_faults(request)
+            .or_else(|| (request.tags.as_deref()).and_then(super::tag_resource::tag_list_fault));
         return Err(fault.unwrap_or_else(|| {
             DynoxideError::ValidationException(
                 "One or more parameter values were invalid: ReadCapacityUnits and \
@@ -1088,14 +1084,8 @@ fn validate_raw_and_build(raw: RawRequest) -> std::result::Result<CreateTableReq
         }
     }
 
-    // Missing ProvisionedThroughput when BillingMode is explicitly PROVISIONED.
-    if raw.billing_mode.as_deref() == Some("PROVISIONED") && raw.provisioned_throughput.is_none() {
-        return Err(
-            "One or more parameter values were invalid: ReadCapacityUnits and \
-             WriteCapacityUnits must both be specified when BillingMode is PROVISIONED"
-                .to_string(),
-        );
-    }
+    // A missing throughput is reported by `validate_typed_request`, after the
+    // enum and tag faults DynamoDB reports ahead of it.
 
     // Parse typed structures
     let key_schema: Vec<KeySchemaElement> = raw

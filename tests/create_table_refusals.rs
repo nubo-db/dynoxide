@@ -546,17 +546,19 @@ fn a_table_with_neither_a_billing_mode_nor_a_throughput_is_refused() {
     );
 }
 
-/// A request with no throughput and another fault is refused, with no billing
-/// mode or naming PROVISIONED, and leaves no table. Which of the two faults is
-/// reported isn't pinned: no capture orders them.
+/// With no throughput, whether the request names PROVISIONED or no billing
+/// mode, a view type or an encryption type outside its enum and more than 50
+/// tags are reported ahead of the missing throughput, and the missing
+/// throughput ahead of an `OnDemandThroughput` (eu-west-2 and us-west-2, 2
+/// December 2026). A reserved or repeated tag key is reported where more than
+/// 50 tags are, which wasn't captured. None leaves a table behind.
 #[test]
-fn a_request_with_no_throughput_and_another_fault_is_refused() {
+fn a_request_with_no_throughput_reports_its_faults_in_dynamodbs_order() {
     let db = Database::memory().unwrap();
     let rows = [
         (
-            json!({"OnDemandThroughput": {"MaxReadRequestUnits": 10}}),
-            "One or more parameter values were invalid: MaxReadRequestUnits for \
-             OnDemandThroughput cannot be specified when table BillingMode is PROVISIONED.",
+            json!({"OnDemandThroughput": {"MaxReadRequestUnits": 5}}),
+            THROUGHPUT_MISSING,
         ),
         (
             json!({"Tags": (0..51).map(|i| json!({"Key": format!("k{i}"), "Value": "v"})).collect::<Vec<_>>()}),
@@ -592,10 +594,10 @@ fn a_request_with_no_throughput_and_another_fault_is_refused() {
             if let Some(mode) = billing {
                 request["BillingMode"] = json!(mode);
             }
-            let answer = create(&db, request);
-            assert!(
-                answer == Err(validation(message)) || answer == Err(validation(THROUGHPUT_MISSING)),
-                "{extra} {billing:?}: {answer:?}"
+            assert_eq!(
+                create(&db, request),
+                Err(validation(message)),
+                "{extra} {billing:?}"
             );
         }
     }
@@ -844,17 +846,14 @@ fn both_outside_their_enums_are_listed_together() {
         "Both",
         json!({"StreamSpecification": {"StreamEnabled": true, "StreamViewType": "BOGUS"}}),
     );
-    // With no billing mode and no throughput, the request is refused for one
-    // fault or the other: no capture orders them.
+    // With no billing mode and no throughput, the view type is reported
+    // ahead of the missing throughput, as DynamoDB did.
     request.as_object_mut().unwrap().remove("BillingMode");
-    let answer = create(&db, request);
-    assert!(
-        answer
-            == Err(validation(&format!(
-                "1 validation error detected: {STREAM_VIEW_TYPE_OUTSIDE}"
-            )))
-            || answer == Err(validation(THROUGHPUT_MISSING)),
-        "{answer:?}"
+    assert_eq!(
+        create(&db, request),
+        Err(validation(&format!(
+            "1 validation error detected: {STREAM_VIEW_TYPE_OUTSIDE}"
+        )))
     );
     assert!(!exists(&db, "Both"));
 }
@@ -975,8 +974,9 @@ fn tags_are_refused_as_tag_resource_refuses_them() {
         assert!(!exists(&db, "Tagged"));
     }
 
-    // With no billing mode and no throughput, the request is refused for one
-    // fault or the other: no capture orders them.
+    // With no billing mode and no throughput, the tags are reported ahead of
+    // the missing throughput: more than 50 as DynamoDB did, and a reserved
+    // key where more than 50 are.
     for (tags, message) in [
         (
             json!(numbered(51)),
@@ -989,11 +989,7 @@ fn tags_are_refused_as_tag_resource_refuses_them() {
     ] {
         let mut request = with("Tagged", json!({"Tags": tags}));
         request.as_object_mut().unwrap().remove("BillingMode");
-        let answer = create(&db, request);
-        assert!(
-            answer == Err(validation(message)) || answer == Err(validation(THROUGHPUT_MISSING)),
-            "{answer:?}"
-        );
+        assert_eq!(create(&db, request), Err(validation(message)));
     }
     assert!(!exists(&db, "Tagged"));
 

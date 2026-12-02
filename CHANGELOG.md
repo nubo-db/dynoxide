@@ -946,10 +946,14 @@ you upgrade. See the second entry under Behaviour changes. The crate moves to
   missing throughput is reported ahead of a key attribute the definitions
   don't have, as DynamoDB did in eu-west-2 on 29 November 2026, and ahead of
   the faults checked after that, as it is for a request naming
-  `PROVISIONED`. An `OnDemandThroughput`, an `SSEType` or `StreamViewType`
-  outside its enum, and `Tags` TagResource would refuse are reported instead
-  of it, as they were before. No capture orders those against the missing
-  throughput. The MCP
+  `PROVISIONED`. Whether the request names `PROVISIONED` or no billing
+  mode, an `SSEType` or `StreamViewType` outside its enum and more than 50
+  `Tags` are reported ahead of the missing throughput, and the missing
+  throughput ahead of an `OnDemandThroughput`, as DynamoDB answered in
+  eu-west-2 and us-west-2 on 2 December 2026. A reserved or repeated tag key
+  is reported where more than 50 tags are. A request naming `PROVISIONED`
+  used to report the missing throughput ahead of all four, and one naming no
+  billing mode reported an `OnDemandThroughput` ahead of it. The MCP
   `create_table` tool makes the table on demand when given neither
   `billing_mode` nor `provisioned_throughput` and no index has a throughput,
   so an agent asking for a plain table still gets one. It used to make such a
@@ -1744,10 +1748,9 @@ you upgrade. See the second entry under Behaviour changes. The crate moves to
 
   These are checked after the table name is looked up, so a request that
   also names a table that exists, or has a fault an earlier release
-  reported, still reports that: no capture orders them. With no billing
-  mode, a stream view type outside the enum is reported ahead of a missing
-  throughput, as before, though no capture orders the two. An enabled stream
-  with no view type is now refused too: see Behaviour changes.
+  reported, still reports that: no capture orders them. A stream view type
+  outside the enum is reported ahead of a missing throughput: see Behaviour
+  changes. An enabled stream with no view type is now refused too.
 
 ### Changed
 

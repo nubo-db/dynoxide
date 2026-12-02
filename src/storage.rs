@@ -1673,6 +1673,53 @@ impl Storage {
     }
 
     /// Drop a data table.
+    /// Copy every item of `from` into the new backup table `backup`, and
+    /// return how many items it holds and their total size.
+    pub fn copy_into_backup(
+        &self,
+        backup: &crate::storage_backend::BackupTable,
+        from: DataTable<'_>,
+    ) -> Result<(i64, i64)> {
+        let (sql, params) = sql_builders::copy_into_backup(backup, from);
+        self.conn
+            .execute(&sql, rusqlite::params_from_iter(params.iter()))?;
+        let (sql, params) = sql_builders::backup_count_and_size(backup);
+        Ok(self
+            .conn
+            .query_row(&sql, rusqlite::params_from_iter(params.iter()), |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })?)
+    }
+
+    /// Up to `limit` of a backup's items after row `after`, in row order.
+    pub fn backup_items_page(
+        &self,
+        backup: &crate::storage_backend::BackupTable,
+        after: i64,
+        limit: usize,
+    ) -> Result<Vec<crate::storage_backend::BackupItemRow>> {
+        let (sql, params) = sql_builders::backup_items_page(backup, after, limit);
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(params.iter()), |row| {
+            Ok(crate::storage_backend::BackupItemRow {
+                rowid: row.get(0)?,
+                pk: row.get(1)?,
+                sk: row.get(2)?,
+                item_json: row.get(3)?,
+                item_size: row.get(4)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Drop a backup's table.
+    pub fn drop_backup_table(&self, backup: &crate::storage_backend::BackupTable) -> Result<()> {
+        let (sql, params) = sql_builders::drop_backup_table(backup);
+        self.conn
+            .execute(&sql, rusqlite::params_from_iter(params.iter()))?;
+        Ok(())
+    }
+
     pub fn drop_data_table(&self, table: DataTable<'_>) -> Result<()> {
         let (sql, params) = sql_builders::drop_data_table(table);
         self.conn

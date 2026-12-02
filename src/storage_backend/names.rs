@@ -96,6 +96,33 @@ impl<'a> IndexTable<'a> {
     }
 }
 
+/// The SQLite table one on-demand backup's items are kept in:
+/// `b::{backup id}`. No DynamoDB name holds a colon and every table Dynoxide
+/// stores a DynamoDB table in starts `t::` or is named for the DynamoDB table,
+/// so the name can't be taken by anything else. It has no `hash_prefix`
+/// column, so nothing that walks data tables takes it for one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackupTable(String);
+
+impl BackupTable {
+    /// The table backup `backup_id` keeps its items in. The id is the part
+    /// of the backup's ARN after `/backup/`: digits, a hyphen and hex.
+    pub fn for_backup(backup_id: &str) -> Self {
+        BackupTable(format!("b::{backup_id}"))
+    }
+
+    /// The SQLite table's name.
+    pub fn name(&self) -> &str {
+        &self.0
+    }
+
+    /// The name with embedded double quotes doubled, to put between double
+    /// quotes in SQL.
+    pub(crate) fn escaped(&self) -> String {
+        escape(&self.0)
+    }
+}
+
 /// The table SQLite holds under `name` as an index table, when the name is
 /// shaped like a GSI's or an LSI's under either naming above: it holds
 /// `::gsi::` or `::lsi::`, which no DynamoDB name, no data table and none of

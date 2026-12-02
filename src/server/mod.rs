@@ -885,6 +885,31 @@ fn dispatch_operation(db: &Database, operation: &str, body: &str) -> crate::Resu
             let resp = db.delete_resource_policy(req)?;
             serialize(&resp)
         }
+        "CreateBackup" => {
+            let req = deserialize(body)?;
+            let resp = db.create_backup(req)?;
+            serialize(&resp)
+        }
+        "DescribeBackup" => {
+            let req = deserialize(body)?;
+            let resp = db.describe_backup(req)?;
+            serialize(&resp)
+        }
+        "ListBackups" => {
+            let req = deserialize(body)?;
+            let resp = db.list_backups(req)?;
+            serialize(&resp)
+        }
+        "DeleteBackup" => {
+            let req = deserialize(body)?;
+            let resp = db.delete_backup(req)?;
+            serialize(&resp)
+        }
+        "RestoreTableFromBackup" => {
+            let req = deserialize(body)?;
+            let resp = db.restore_table_from_backup(req)?;
+            serialize(&resp)
+        }
         _ => {
             // This should not be reachable because the dynamo_ops::is_known_operation
             // gate on the target match filters first, but handle it defensively.

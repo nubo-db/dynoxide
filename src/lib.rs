@@ -1059,6 +1059,54 @@ impl Database<RusqliteBackend> {
     }
 
     // -------------------------------------------------------------------
+    // On-demand backups
+    // -------------------------------------------------------------------
+
+    /// Back up a table: copy its items and keep what a restore needs of its schema. The
+    /// answer says `CREATING`; the backup is `AVAILABLE` from the first describe. Backups
+    /// outlive their table.
+    pub fn create_backup(
+        &self,
+        request: actions::backups::CreateBackupRequest,
+    ) -> Result<actions::backups::CreateBackupResponse> {
+        self.with_storage(|s| pollster::block_on(actions::backups::create(s, request)))
+    }
+
+    /// Describe a backup, the table it was made from and that table's features.
+    pub fn describe_backup(
+        &self,
+        request: actions::backups::DescribeBackupRequest,
+    ) -> Result<actions::backups::DescribeBackupResponse> {
+        self.with_storage(|s| pollster::block_on(actions::backups::describe(s, request)))
+    }
+
+    /// List backups in the order they were made, filtered by table, time and type.
+    pub fn list_backups(
+        &self,
+        request: actions::backups::ListBackupsRequest,
+    ) -> Result<actions::backups::ListBackupsResponse> {
+        self.with_storage(|s| pollster::block_on(actions::backups::list(s, request)))
+    }
+
+    /// Delete a backup. The answer describes it with status `DELETED`.
+    pub fn delete_backup(
+        &self,
+        request: actions::backups::DeleteBackupRequest,
+    ) -> Result<actions::backups::DeleteBackupResponse> {
+        self.with_storage(|s| pollster::block_on(actions::backups::delete(s, request)))
+    }
+
+    /// Create a table from a backup: the key schema, attribute definitions, billing
+    /// mode, throughput, indexes and items it was made with. It holds the database's
+    /// write lock until every item and index entry is written.
+    pub fn restore_table_from_backup(
+        &self,
+        request: actions::backups::RestoreTableFromBackupRequest,
+    ) -> Result<actions::backups::RestoreTableFromBackupResponse> {
+        self.with_storage(|s| pollster::block_on(actions::backups::restore(s, request)))
+    }
+
+    // -------------------------------------------------------------------
     // Resource policies
     // -------------------------------------------------------------------
 

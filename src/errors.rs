@@ -111,6 +111,26 @@ pub enum DynoxideError {
     #[error("{0}")]
     IdempotentParameterMismatchException(String),
 
+    /// A restore to a table that is still being restored.
+    #[error("{0}")]
+    TableInUseException(String),
+
+    /// A restore to the name of a table that exists.
+    #[error("{0}")]
+    TableAlreadyExistsException(String),
+
+    /// A backup a restore is still being made from.
+    #[error("{0}")]
+    BackupInUseException(String),
+
+    /// A backup ARN that names no backup.
+    #[error("{0}")]
+    BackupNotFoundException(String),
+
+    /// A backup or restore names a table that doesn't exist.
+    #[error("{0}")]
+    TableNotFoundException(String),
+
     /// No resource-based policy, or not the revision a write expected, on the resource.
     #[error("{0}")]
     PolicyNotFoundException(String),
@@ -232,6 +252,21 @@ impl DynoxideError {
             DynoxideError::IdempotentParameterMismatchException(_) => {
                 "com.amazonaws.dynamodb.v20120810#IdempotentParameterMismatchException"
             }
+            DynoxideError::TableInUseException(_) => {
+                "com.amazonaws.dynamodb.v20120810#TableInUseException"
+            }
+            DynoxideError::TableAlreadyExistsException(_) => {
+                "com.amazonaws.dynamodb.v20120810#TableAlreadyExistsException"
+            }
+            DynoxideError::BackupInUseException(_) => {
+                "com.amazonaws.dynamodb.v20120810#BackupInUseException"
+            }
+            DynoxideError::BackupNotFoundException(_) => {
+                "com.amazonaws.dynamodb.v20120810#BackupNotFoundException"
+            }
+            DynoxideError::TableNotFoundException(_) => {
+                "com.amazonaws.dynamodb.v20120810#TableNotFoundException"
+            }
             DynoxideError::PolicyNotFoundException(_) => {
                 "com.amazonaws.dynamodb.v20120810#PolicyNotFoundException"
             }
@@ -273,6 +308,11 @@ impl DynoxideError {
             }
             DynoxideError::AccessDeniedException(_) => "AccessDenied",
             DynoxideError::IdempotentParameterMismatchException(_) => "IdempotentParameterMismatch",
+            DynoxideError::TableInUseException(_) => "TableInUse",
+            DynoxideError::TableAlreadyExistsException(_) => "TableAlreadyExists",
+            DynoxideError::BackupInUseException(_) => "BackupInUse",
+            DynoxideError::BackupNotFoundException(_) => "BackupNotFound",
+            DynoxideError::TableNotFoundException(_) => "TableNotFound",
             DynoxideError::PolicyNotFoundException(_) => "PolicyNotFound",
             DynoxideError::SerializationException(_) => "SerializationError",
             DynoxideError::LimitExceededException(_) => "RequestLimitExceeded",

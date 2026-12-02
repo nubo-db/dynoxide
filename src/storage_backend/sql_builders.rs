@@ -20,7 +20,7 @@
 use crate::storage::{CreateTableMetadata, QueryParams, ScanParams};
 use std::borrow::Cow;
 
-pub use super::names::{DataTable, IndexKind, IndexTable};
+pub use super::names::{BackupTable, DataTable, IndexKind, IndexTable};
 
 /// One bound SQL parameter, covering the SQLite value universe and nothing
 /// more.
@@ -306,6 +306,64 @@ pub fn list_records(kind: &str) -> (String, Vec<SqlParam<'static>>) {
             SqlParam::text(format!("{kind}:")),
             SqlParam::text(format!("{kind};")),
         ],
+    )
+}
+
+// --- Backups --------------------------------------------------------------
+//
+// An on-demand backup keeps a copy of its table's items in an SQLite table of
+// its own (see `names::BackupTable`): each item's keys and JSON as stored,
+// and its size. Not its digest or its index entries: a restore writes the
+// items as a write does, which works both out again.
+
+/// Copy every item of `from` into the new backup table `backup`, in the
+/// order the source stores them.
+pub fn copy_into_backup(
+    backup: &BackupTable,
+    from: DataTable<'_>,
+) -> (String, Vec<SqlParam<'static>>) {
+    (
+        format!(
+            "CREATE TABLE \"{}\" AS SELECT pk, sk, item_json, item_size FROM \"{}\" ORDER BY rowid",
+            backup.escaped(),
+            from.escaped()
+        ),
+        Vec::new(),
+    )
+}
+
+/// How many items a backup holds, and their total size.
+pub fn backup_count_and_size(backup: &BackupTable) -> (String, Vec<SqlParam<'static>>) {
+    (
+        format!(
+            "SELECT COUNT(*), COALESCE(SUM(item_size), 0) FROM \"{}\"",
+            backup.escaped()
+        ),
+        Vec::new(),
+    )
+}
+
+/// Up to `limit` of a backup's items after row `after`, in row order.
+pub fn backup_items_page(
+    backup: &BackupTable,
+    after: i64,
+    limit: usize,
+) -> (String, Vec<SqlParam<'static>>) {
+    (
+        format!(
+            "SELECT rowid, pk, sk, item_json, item_size FROM \"{}\" WHERE rowid > ?1 \
+             ORDER BY rowid LIMIT ?2",
+            backup.escaped()
+        ),
+        vec![SqlParam::Integer(after), SqlParam::Integer(limit as i64)],
+    )
+}
+
+/// Drop a backup's table.
+pub fn drop_backup_table(backup: &BackupTable) -> (String, Vec<SqlParam<'static>>) {
+    (
+        format!("DROP TABLE IF EXISTS \"{}\"", backup.escaped()),
+        Vec::new(),
     )
 }
 

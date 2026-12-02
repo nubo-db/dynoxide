@@ -35,6 +35,11 @@ fn short_error_type(err: &DynoxideError) -> &'static str {
         DynoxideError::IdempotentParameterMismatchException(_) => {
             "IdempotentParameterMismatchException"
         }
+        DynoxideError::TableInUseException(_) => "TableInUseException",
+        DynoxideError::TableAlreadyExistsException(_) => "TableAlreadyExistsException",
+        DynoxideError::BackupInUseException(_) => "BackupInUseException",
+        DynoxideError::BackupNotFoundException(_) => "BackupNotFoundException",
+        DynoxideError::TableNotFoundException(_) => "TableNotFoundException",
         DynoxideError::PolicyNotFoundException(_) => "PolicyNotFoundException",
         DynoxideError::UnsupportedCapability(_) => "UnsupportedOperation",
     }

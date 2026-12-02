@@ -15,8 +15,8 @@ use crate::storage::{
     TableStats, TableStream,
 };
 use crate::storage_backend::{
-    BackendError, BaseItemRow, Clock, DataTable, GsiItemRow, IndexKind, IndexTable, StorageBackend,
-    VectorCandidateRow, VectorItemRow,
+    BackendError, BackupItemRow, BackupTable, BaseItemRow, Clock, DataTable, GsiItemRow, IndexKind,
+    IndexTable, StorageBackend, VectorCandidateRow, VectorItemRow,
 };
 use crate::types::Tag;
 
@@ -206,6 +206,27 @@ impl StorageBackend for TestBackend {
     }
 
     async fn create_data_table(&self, _table: DataTable<'_>) -> Result<(), BackendError> {
+        unimplemented!()
+    }
+
+    async fn copy_into_backup(
+        &self,
+        _backup: &BackupTable,
+        _from: DataTable<'_>,
+    ) -> Result<(i64, i64), BackendError> {
+        unimplemented!()
+    }
+
+    async fn backup_items_page(
+        &self,
+        _backup: &BackupTable,
+        _after: i64,
+        _limit: usize,
+    ) -> Result<Vec<BackupItemRow>, BackendError> {
+        unimplemented!()
+    }
+
+    async fn drop_backup_table(&self, _backup: &BackupTable) -> Result<(), BackendError> {
         unimplemented!()
     }
 

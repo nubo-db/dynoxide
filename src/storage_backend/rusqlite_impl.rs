@@ -25,8 +25,8 @@ use crate::storage::{
 use crate::storage_backend::ScannedRow;
 use crate::storage_backend::sql_builders::ScanOrder;
 use crate::storage_backend::{
-    BackendError, BaseItemRow, Clock, DataTable, GsiItemRow, IndexKind, IndexTable, StorageBackend,
-    error,
+    BackendError, BackupItemRow, BackupTable, BaseItemRow, Clock, DataTable, GsiItemRow, IndexKind,
+    IndexTable, StorageBackend, error,
 };
 use crate::types::Tag;
 
@@ -259,6 +259,27 @@ impl StorageBackend for Storage {
 
     async fn create_data_table(&self, table: DataTable<'_>) -> Result<(), BackendError> {
         Storage::create_data_table(self, table).map_err(|e| self.backend_error(e))
+    }
+
+    async fn copy_into_backup(
+        &self,
+        backup: &BackupTable,
+        from: DataTable<'_>,
+    ) -> Result<(i64, i64), BackendError> {
+        Storage::copy_into_backup(self, backup, from).map_err(|e| self.backend_error(e))
+    }
+
+    async fn backup_items_page(
+        &self,
+        backup: &BackupTable,
+        after: i64,
+        limit: usize,
+    ) -> Result<Vec<BackupItemRow>, BackendError> {
+        Storage::backup_items_page(self, backup, after, limit).map_err(|e| self.backend_error(e))
+    }
+
+    async fn drop_backup_table(&self, backup: &BackupTable) -> Result<(), BackendError> {
+        Storage::drop_backup_table(self, backup).map_err(|e| self.backend_error(e))
     }
 
     async fn drop_data_table(&self, table: DataTable<'_>) -> Result<(), BackendError> {

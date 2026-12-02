@@ -43,7 +43,7 @@ dynoxide --port 0
 There are three ways to get it.
 
 - **A DynamoDB operation that only makes sense in the cloud**, such as
-  `CreateBackup`, `CreateGlobalTable` or `ExportTableToPointInTime`. Dynoxide answers `400` with
+  `CreateGlobalTable`, `DescribeGlobalTable` or `ExportTableToPointInTime`. Dynoxide answers `400` with
   `{"__type":"com.amazon.coral.service#UnknownOperationException"}`. The
   [compatibility summary](compatibility-summary.md#not-implemented) lists them.
   If code you're testing calls one, stub that call.

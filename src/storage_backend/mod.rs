@@ -67,11 +67,27 @@ pub use clock::{Clock, ManualClock, SystemClock};
 pub use error::BackendError;
 #[cfg(any(feature = "native-sqlite", feature = "_has-encryption"))]
 pub use error::from_rusqlite;
-pub use names::{DataTable, IndexKind, IndexTable};
+pub use names::{BackupTable, DataTable, IndexKind, IndexTable};
 #[doc(hidden)]
 pub use sql_builders::SqlParam;
 #[cfg(feature = "wasm-sqlite")]
 pub use wasm_backend::WasmBridgeBackend;
+
+/// One item kept in an on-demand backup, as
+/// [`StorageBackend::backup_items_page`] reads it.
+#[derive(Debug, Clone)]
+pub struct BackupItemRow {
+    /// The row's place in the backup, to read the next page after.
+    pub rowid: i64,
+    /// Partition key string, as the source table stored it.
+    pub pk: String,
+    /// Sort key string, as the source table stored it.
+    pub sk: String,
+    /// The item as the source table stored it.
+    pub item_json: String,
+    /// The item's size in bytes, as the source table stored it.
+    pub item_size: i64,
+}
 
 /// One base-table row for a bulk insert via [`StorageBackend::put_base_items`].
 ///
@@ -509,6 +525,25 @@ pub trait StorageBackend: private::Sealed {
     // -----------------------------------------------------------------------
 
     async fn create_data_table(&self, table: DataTable<'_>) -> Result<(), BackendError>;
+
+    /// Copy every item of `from` into the new backup table `backup`, and
+    /// return how many items it holds and their total size.
+    async fn copy_into_backup(
+        &self,
+        backup: &BackupTable,
+        from: DataTable<'_>,
+    ) -> Result<(i64, i64), BackendError>;
+
+    /// Up to `limit` of a backup's items after row `after`, in row order.
+    async fn backup_items_page(
+        &self,
+        backup: &BackupTable,
+        after: i64,
+        limit: usize,
+    ) -> Result<Vec<BackupItemRow>, BackendError>;
+
+    /// Drop a backup's table.
+    async fn drop_backup_table(&self, backup: &BackupTable) -> Result<(), BackendError>;
 
     async fn drop_data_table(&self, table: DataTable<'_>) -> Result<(), BackendError>;
 

@@ -1,0 +1,730 @@
+//! CreateBackup, DescribeBackup, ListBackups, DeleteBackup and
+//! RestoreTableFromBackup.
+//!
+//! The statuses, errors and messages, and what a restored table keeps of its
+//! source, follow the conformance suite's on-demand backup file, which was run
+//! on DynamoDB. The ListBackups filters, the refused restore overrides and the
+//! way a restored table stores its rows follow DynamoDB's API reference and
+//! Dynoxide's own write path, and say so where they are tested.
+
+#![cfg(feature = "http-server")]
+
+use dynoxide::Database;
+use serde_json::{Value, json};
+
+async fn start(db: Database) -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(dynoxide::server::serve_on(listener, db));
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    url
+}
+
+async fn start_server() -> String {
+    start(Database::memory().unwrap()).await
+}
+
+async fn call(url: &str, operation: &str, body: Value) -> (u16, Value) {
+    let response = reqwest::Client::new()
+        .post(url)
+        .header("x-amz-target", format!("DynamoDB_20120810.{operation}"))
+        .header("content-type", "application/x-amz-json-1.0")
+        .header(
+            "authorization",
+            "AWS4-HMAC-SHA256 Credential=fakekey/20260101/us-east-1/dynamodb/aws4_request, \
+             SignedHeaders=host;x-amz-date;x-amz-target, Signature=fakesig",
+        )
+        .header("x-amz-date", "20260101T000000Z")
+        .body(body.to_string())
+        .send()
+        .await
+        .unwrap();
+    let status = response.status().as_u16();
+    (status, response.json().await.unwrap())
+}
+
+async fn ok(url: &str, operation: &str, body: Value) -> Value {
+    let (status, answer) = call(url, operation, body).await;
+    assert_eq!(status, 200, "{operation}: {answer}");
+    answer
+}
+
+async fn refused(url: &str, operation: &str, body: Value, error: &str, message: &str) {
+    let (status, answer) = call(url, operation, body).await;
+    assert_eq!(status, 400, "{operation}: {answer}");
+    assert!(
+        answer["__type"].as_str().unwrap().ends_with(error),
+        "{operation}: {answer}"
+    );
+    assert_eq!(answer["message"], message, "{operation}");
+}
+
+async fn hash_table(url: &str, name: &str) {
+    ok(
+        url,
+        "CreateTable",
+        json!({
+            "TableName": name,
+            "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
+            "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}],
+            "BillingMode": "PAY_PER_REQUEST"
+        }),
+    )
+    .await;
+}
+
+async fn put(url: &str, table: &str, item: Value) {
+    ok(url, "PutItem", json!({"TableName": table, "Item": item})).await;
+}
+
+async fn backup(url: &str, table: &str, name: &str) -> String {
+    let created = ok(
+        url,
+        "CreateBackup",
+        json!({"TableName": table, "BackupName": name}),
+    )
+    .await;
+    created["BackupDetails"]["BackupArn"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+async fn describe_table(url: &str, table: &str) -> Value {
+    ok(url, "DescribeTable", json!({"TableName": table})).await["Table"].clone()
+}
+
+#[tokio::test]
+async fn a_backup_is_created_described_listed_and_deleted() {
+    let url = start_server().await;
+    hash_table(&url, "source").await;
+    put(&url, "source", json!({"pk": {"S": "a"}, "n": {"N": "1"}})).await;
+
+    let created = ok(
+        &url,
+        "CreateBackup",
+        json!({"TableName": "source", "BackupName": "nightly"}),
+    )
+    .await;
+    let details = &created["BackupDetails"];
+    let arn = details["BackupArn"].as_str().unwrap().to_string();
+    let table_arn = describe_table(&url, "source").await["TableArn"].clone();
+    let (prefix, id) = arn.rsplit_once("/backup/").unwrap();
+    assert_eq!(prefix, table_arn);
+    assert!(
+        id.len() == 23
+            && id[..14].bytes().all(|b| b.is_ascii_digit())
+            && &id[14..15] == "-"
+            && id[15..].bytes().all(|b| b.is_ascii_hexdigit()),
+        "{arn}"
+    );
+    assert_eq!(details["BackupName"], "nightly");
+    assert_eq!(details["BackupStatus"], "CREATING");
+    assert_eq!(details["BackupType"], "USER");
+    assert!(details["BackupCreationDateTime"].is_number());
+
+    let described = ok(&url, "DescribeBackup", json!({"BackupArn": arn})).await;
+    let description = &described["BackupDescription"];
+    assert_eq!(description["BackupDetails"]["BackupStatus"], "AVAILABLE");
+    let from = &description["SourceTableDetails"];
+    assert_eq!(from["TableName"], "source");
+    assert_eq!(from["TableArn"], table_arn);
+    assert_eq!(
+        from["KeySchema"],
+        json!([{"AttributeName": "pk", "KeyType": "HASH"}])
+    );
+    assert_eq!(from["BillingMode"], "PAY_PER_REQUEST");
+    assert_eq!(from["ItemCount"], 1);
+    assert_eq!(
+        from["ProvisionedThroughput"],
+        json!({"ReadCapacityUnits": 0, "WriteCapacityUnits": 0})
+    );
+
+    let listed = ok(&url, "ListBackups", json!({"TableName": "source"})).await;
+    assert_eq!(listed["BackupSummaries"][0]["BackupArn"], arn);
+    assert_eq!(listed["BackupSummaries"][0]["BackupStatus"], "AVAILABLE");
+
+    let deleted = ok(&url, "DeleteBackup", json!({"BackupArn": arn})).await;
+    assert_eq!(
+        deleted["BackupDescription"]["BackupDetails"]["BackupArn"],
+        arn
+    );
+    assert_eq!(
+        deleted["BackupDescription"]["BackupDetails"]["BackupStatus"],
+        "DELETED"
+    );
+    let listed = ok(&url, "ListBackups", json!({"TableName": "source"})).await;
+    assert_eq!(listed["BackupSummaries"], json!([]));
+
+    let gone = format!("Backup not found: {arn}");
+    refused(
+        &url,
+        "DescribeBackup",
+        json!({"BackupArn": arn}),
+        "BackupNotFoundException",
+        &gone,
+    )
+    .await;
+    refused(
+        &url,
+        "DeleteBackup",
+        json!({"BackupArn": arn}),
+        "BackupNotFoundException",
+        &gone,
+    )
+    .await;
+    refused(
+        &url,
+        "RestoreTableFromBackup",
+        json!({"TargetTableName": "from_gone", "BackupArn": arn}),
+        "BackupNotFoundException",
+        &gone,
+    )
+    .await;
+    refused(
+        &url,
+        "DescribeTable",
+        json!({"TableName": "from_gone"}),
+        "ResourceNotFoundException",
+        "Requested resource not found: Table: from_gone not found",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_backup_that_was_never_issued_is_not_found() {
+    let url = start_server().await;
+    hash_table(&url, "source").await;
+    let table_arn = describe_table(&url, "source").await["TableArn"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    // Well formed and never issued; then not shaped as a backup ARN at all
+    // (following the API reference, not a capture).
+    for arn in [
+        format!("{table_arn}/backup/01700000000000-0a1b2c3d"),
+        format!("{table_arn}/backup/not-a-backup-id"),
+    ] {
+        let message = format!("Backup not found: {arn}");
+        for operation in ["DescribeBackup", "DeleteBackup"] {
+            refused(
+                &url,
+                operation,
+                json!({"BackupArn": arn}),
+                "BackupNotFoundException",
+                &message,
+            )
+            .await;
+        }
+        refused(
+            &url,
+            "RestoreTableFromBackup",
+            json!({"TargetTableName": "from_nothing", "BackupArn": arn}),
+            "BackupNotFoundException",
+            &message,
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn a_table_that_does_not_exist_has_no_backups() {
+    let url = start_server().await;
+    refused(
+        &url,
+        "CreateBackup",
+        json!({"TableName": "absent", "BackupName": "nightly"}),
+        "TableNotFoundException",
+        "Table not found: absent",
+    )
+    .await;
+    let listed = ok(&url, "ListBackups", json!({"TableName": "absent"})).await;
+    assert_eq!(listed["BackupSummaries"], json!([]));
+}
+
+#[tokio::test]
+async fn backups_outlive_their_table() {
+    let url = start_server().await;
+    hash_table(&url, "source").await;
+    put(&url, "source", json!({"pk": {"S": "kept"}})).await;
+    let arn = backup(&url, "source", "kept").await;
+    ok(&url, "DeleteTable", json!({"TableName": "source"})).await;
+    let listed = ok(&url, "ListBackups", json!({"TableName": "source"})).await;
+    assert_eq!(listed["BackupSummaries"][0]["BackupArn"], arn);
+    ok(
+        &url,
+        "RestoreTableFromBackup",
+        json!({"TargetTableName": "source", "BackupArn": arn}),
+    )
+    .await;
+    let scan = ok(&url, "Scan", json!({"TableName": "source"})).await;
+    assert_eq!(scan["Items"], json!([{"pk": {"S": "kept"}}]));
+}
+
+/// The filters follow DynamoDB's API reference: creation order, `Limit` with
+/// `LastEvaluatedBackupArn`, a lower time bound that includes and an upper
+/// one that excludes, and `BackupType`.
+#[tokio::test]
+async fn list_backups_pages_and_filters_by_the_api_reference() {
+    let url = start_server().await;
+    hash_table(&url, "first").await;
+    hash_table(&url, "second").await;
+    let mut arns = Vec::new();
+    for (table, name) in [("first", "one"), ("second", "two"), ("first", "three")] {
+        arns.push(backup(&url, table, name).await);
+        // Ids are made from the millisecond, so space the backups out.
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    let arns_of = |answer: &Value| -> Vec<String> {
+        answer["BackupSummaries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|b| b["BackupArn"].as_str().unwrap().to_string())
+            .collect()
+    };
+
+    let all = ok(&url, "ListBackups", json!({})).await;
+    assert_eq!(arns_of(&all), arns);
+    assert_eq!(all.get("LastEvaluatedBackupArn"), None);
+
+    let page = ok(&url, "ListBackups", json!({"Limit": 2})).await;
+    assert_eq!(arns_of(&page), arns[..2]);
+    assert_eq!(page["LastEvaluatedBackupArn"], arns[1]);
+    let rest = ok(
+        &url,
+        "ListBackups",
+        json!({"Limit": 2, "ExclusiveStartBackupArn": arns[1]}),
+    )
+    .await;
+    assert_eq!(arns_of(&rest), arns[2..]);
+    assert_eq!(rest.get("LastEvaluatedBackupArn"), None);
+
+    let first = ok(&url, "ListBackups", json!({"TableName": "first"})).await;
+    assert_eq!(arns_of(&first), [arns[0].clone(), arns[2].clone()]);
+
+    let created: Vec<f64> = all["BackupSummaries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|b| b["BackupCreationDateTime"].as_f64().unwrap())
+        .collect();
+    let between = ok(
+        &url,
+        "ListBackups",
+        json!({"TimeRangeLowerBound": created[1], "TimeRangeUpperBound": created[2]}),
+    )
+    .await;
+    assert_eq!(arns_of(&between), arns[1..2]);
+
+    for (kind, expected) in [
+        ("USER", arns.len()),
+        ("ALL", arns.len()),
+        ("SYSTEM", 0),
+        ("AWS_BACKUP", 0),
+    ] {
+        let listed = ok(&url, "ListBackups", json!({"BackupType": kind})).await;
+        assert_eq!(arns_of(&listed).len(), expected, "{kind}");
+    }
+    refused(
+        &url,
+        "ListBackups",
+        json!({"Limit": 101}),
+        "ValidationException",
+        "1 validation error detected: Value '101' at 'limit' failed to satisfy constraint: \
+         Member must have value less than or equal to 100",
+    )
+    .await;
+}
+
+/// A source with a sort key, tags, a stream, TTL and deletion protection, and
+/// a backup of three of its items.
+async fn rich_source(url: &str) -> String {
+    ok(
+        url,
+        "CreateTable",
+        json!({
+            "TableName": "rich",
+            "AttributeDefinitions": [
+                {"AttributeName": "pk", "AttributeType": "S"},
+                {"AttributeName": "sk", "AttributeType": "N"}
+            ],
+            "KeySchema": [
+                {"AttributeName": "pk", "KeyType": "HASH"},
+                {"AttributeName": "sk", "KeyType": "RANGE"}
+            ],
+            "BillingMode": "PAY_PER_REQUEST",
+            "StreamSpecification": {"StreamEnabled": true, "StreamViewType": "NEW_AND_OLD_IMAGES"},
+            "Tags": [{"Key": "purpose", "Value": "restore-source"}],
+            "DeletionProtectionEnabled": true
+        }),
+    )
+    .await;
+    ok(
+        url,
+        "UpdateTimeToLive",
+        json!({
+            "TableName": "rich",
+            "TimeToLiveSpecification": {"Enabled": true, "AttributeName": "expires"}
+        }),
+    )
+    .await;
+    for n in 1..=3 {
+        put(
+            url,
+            "rich",
+            json!({"pk": {"S": "kept"}, "sk": {"N": n.to_string()}, "data": {"S": format!("value-{n}")}}),
+        )
+        .await;
+    }
+    let arn = backup(url, "rich", "rich").await;
+    put(
+        url,
+        "rich",
+        json!({"pk": {"S": "late"}, "sk": {"N": "1"}, "data": {"S": "after the backup"}}),
+    )
+    .await;
+    arn
+}
+
+#[tokio::test]
+async fn a_restored_table_keeps_the_schema_and_items_and_not_the_settings() {
+    let url = start_server().await;
+    let arn = rich_source(&url).await;
+
+    let answer = ok(
+        &url,
+        "RestoreTableFromBackup",
+        json!({"TargetTableName": "restored", "BackupArn": arn}),
+    )
+    .await;
+    let table = &answer["TableDescription"];
+    assert_eq!(table["TableName"], "restored");
+    assert_eq!(table["TableStatus"], "CREATING");
+    assert_eq!(table["RestoreSummary"]["SourceBackupArn"], arn);
+    assert_eq!(table["RestoreSummary"]["RestoreInProgress"], true);
+
+    // With strict timing off the restore is finished when it answers.
+    let table = describe_table(&url, "restored").await;
+    assert_eq!(table["TableStatus"], "ACTIVE");
+    assert_eq!(table["RestoreSummary"]["SourceBackupArn"], arn);
+    assert_eq!(table["RestoreSummary"]["RestoreInProgress"], false);
+    assert_eq!(
+        table["KeySchema"],
+        json!([
+            {"AttributeName": "pk", "KeyType": "HASH"},
+            {"AttributeName": "sk", "KeyType": "RANGE"}
+        ])
+    );
+    assert_eq!(table["AttributeDefinitions"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        table["BillingModeSummary"]["BillingMode"],
+        "PAY_PER_REQUEST"
+    );
+    assert_eq!(table["DeletionProtectionEnabled"], false);
+    assert_eq!(table.get("StreamSpecification"), None);
+    assert_eq!(table.get("LatestStreamArn"), None);
+    assert_eq!(table["ItemCount"], 3);
+
+    let scan = ok(
+        &url,
+        "Scan",
+        json!({"TableName": "restored", "ConsistentRead": true}),
+    )
+    .await;
+    let data: Vec<&str> = scan["Items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["data"]["S"].as_str().unwrap())
+        .collect();
+    assert_eq!(data, ["value-1", "value-2", "value-3"]);
+
+    let tags = ok(
+        &url,
+        "ListTagsOfResource",
+        json!({"ResourceArn": table["TableArn"]}),
+    )
+    .await;
+    assert_eq!(tags.get("Tags").cloned().unwrap_or(json!([])), json!([]));
+    let ttl = ok(&url, "DescribeTimeToLive", json!({"TableName": "restored"})).await;
+    assert_eq!(ttl["TimeToLiveDescription"]["TimeToLiveStatus"], "DISABLED");
+
+    refused(
+        &url,
+        "RestoreTableFromBackup",
+        json!({"TargetTableName": "rich", "BackupArn": arn}),
+        "TableAlreadyExistsException",
+        "Table already exists: rich",
+    )
+    .await;
+
+    // The backup describes what the source had, including what a restore
+    // leaves behind.
+    let described = ok(&url, "DescribeBackup", json!({"BackupArn": arn})).await;
+    let features = &described["BackupDescription"]["SourceTableFeatureDetails"];
+    assert_eq!(
+        features["StreamDescription"],
+        json!({"StreamEnabled": true, "StreamViewType": "NEW_AND_OLD_IMAGES"})
+    );
+    assert_eq!(
+        features["TimeToLiveDescription"],
+        json!({"TimeToLiveStatus": "ENABLED", "AttributeName": "expires"})
+    );
+}
+
+#[tokio::test]
+async fn with_strict_timing_a_restore_holds_its_table_and_backup_until_active() {
+    let url = start(Database::memory().unwrap().with_strict_timing(true)).await;
+    hash_table(&url, "source").await;
+    describe_table(&url, "source").await;
+    describe_table(&url, "source").await;
+    let arn = backup(&url, "source", "held").await;
+    ok(
+        &url,
+        "RestoreTableFromBackup",
+        json!({"TargetTableName": "restored", "BackupArn": arn}),
+    )
+    .await;
+
+    refused(
+        &url,
+        "RestoreTableFromBackup",
+        json!({"TargetTableName": "restored", "BackupArn": arn}),
+        "TableInUseException",
+        &format!("Table: restored is already being restored from backup: {arn}"),
+    )
+    .await;
+    refused(
+        &url,
+        "DeleteBackup",
+        json!({"BackupArn": arn}),
+        "BackupInUseException",
+        &format!("Backup is being used to restore table: {arn}"),
+    )
+    .await;
+    refused(
+        &url,
+        "CreateBackup",
+        json!({"TableName": "restored", "BackupName": "too_soon"}),
+        "TableNotFoundException",
+        "Table not found: restored",
+    )
+    .await;
+
+    let first = describe_table(&url, "restored").await;
+    assert_eq!(first["TableStatus"], "CREATING");
+    assert_eq!(first["RestoreSummary"]["RestoreInProgress"], true);
+    let second = describe_table(&url, "restored").await;
+    assert_eq!(second["TableStatus"], "ACTIVE");
+    assert_eq!(second["RestoreSummary"]["RestoreInProgress"], false);
+
+    refused(
+        &url,
+        "RestoreTableFromBackup",
+        json!({"TargetTableName": "restored", "BackupArn": arn}),
+        "TableAlreadyExistsException",
+        "Table already exists: restored",
+    )
+    .await;
+    ok(&url, "DeleteBackup", json!({"BackupArn": arn})).await;
+}
+
+/// Refused rather than ignored: Dynoxide restores a backup as it was taken.
+#[tokio::test]
+async fn a_restore_override_is_refused() {
+    let url = start_server().await;
+    hash_table(&url, "source").await;
+    let arn = backup(&url, "source", "plain").await;
+    refused(
+        &url,
+        "RestoreTableFromBackup",
+        json!({
+            "TargetTableName": "restored",
+            "BackupArn": arn,
+            "BillingModeOverride": "PROVISIONED"
+        }),
+        "ValidationException",
+        "One or more parameter values were invalid: Dynoxide restores a backup with the \
+         settings it was taken with and doesn't apply BillingModeOverride. Restore without \
+         it, then change the table with UpdateTable.",
+    )
+    .await;
+}
+
+/// How many partitions the indexed source's items are spread over.
+const PARTITIONS: usize = 17;
+
+/// A provisioned source with a global and a local index, whose rows share
+/// index keys and fill several Scan segments.
+async fn indexed_source(url: &str) {
+    ok(
+        url,
+        "CreateTable",
+        json!({
+            "TableName": "indexed",
+            "AttributeDefinitions": [
+                {"AttributeName": "pk", "AttributeType": "S"},
+                {"AttributeName": "sk", "AttributeType": "S"},
+                {"AttributeName": "g", "AttributeType": "S"},
+                {"AttributeName": "l", "AttributeType": "S"}
+            ],
+            "KeySchema": [
+                {"AttributeName": "pk", "KeyType": "HASH"},
+                {"AttributeName": "sk", "KeyType": "RANGE"}
+            ],
+            "GlobalSecondaryIndexes": [{
+                "IndexName": "by_g",
+                "KeySchema": [{"AttributeName": "g", "KeyType": "HASH"}],
+                "Projection": {"ProjectionType": "ALL"},
+                "ProvisionedThroughput": {"ReadCapacityUnits": 3, "WriteCapacityUnits": 4}
+            }],
+            "LocalSecondaryIndexes": [{
+                "IndexName": "by_l",
+                "KeySchema": [
+                    {"AttributeName": "pk", "KeyType": "HASH"},
+                    {"AttributeName": "l", "KeyType": "RANGE"}
+                ],
+                "Projection": {"ProjectionType": "KEYS_ONLY"}
+            }],
+            "ProvisionedThroughput": {"ReadCapacityUnits": 5, "WriteCapacityUnits": 6}
+        }),
+    )
+    .await;
+    // Written out of key order, and some overwritten, so storage order is
+    // not key order.
+    for round in 0..2 {
+        for n in (0..40).rev() {
+            let pk = format!("p{}", n % PARTITIONS);
+            let sk = format!("s{:02}", (n * 13) % 40);
+            let mut item = json!({
+                "pk": {"S": pk},
+                "sk": {"S": sk},
+                "l": {"S": "tie"},
+                "round": {"N": round.to_string()}
+            });
+            if n % 5 != 0 {
+                item["g"] = json!({"S": if n % 2 == 0 { "even" } else { "odd" }});
+            }
+            put(url, "indexed", item).await;
+        }
+    }
+}
+
+/// Every read whose order a restore has to keep, each as the items it
+/// returns, in order.
+async fn reads(url: &str, table: &str) -> Vec<(String, Value)> {
+    let mut reads = Vec::new();
+    reads.push((
+        "scan".to_string(),
+        ok(url, "Scan", json!({"TableName": table})).await["Items"].clone(),
+    ));
+    for segment in 0..3 {
+        reads.push((
+            format!("segment {segment}"),
+            ok(
+                url,
+                "Scan",
+                json!({"TableName": table, "Segment": segment, "TotalSegments": 3}),
+            )
+            .await["Items"]
+                .clone(),
+        ));
+    }
+    for g in ["even", "odd"] {
+        for forward in [true, false] {
+            reads.push((
+                format!("by_g {g} {forward}"),
+                ok(
+                    url,
+                    "Query",
+                    json!({
+                        "TableName": table,
+                        "IndexName": "by_g",
+                        "KeyConditionExpression": "g = :g",
+                        "ExpressionAttributeValues": {":g": {"S": g}},
+                        "ScanIndexForward": forward
+                    }),
+                )
+                .await["Items"]
+                    .clone(),
+            ));
+        }
+    }
+    reads.push((
+        "by_g scan".to_string(),
+        ok(
+            url,
+            "Scan",
+            json!({"TableName": table, "IndexName": "by_g"}),
+        )
+        .await["Items"]
+            .clone(),
+    ));
+    for p in 0..PARTITIONS {
+        for forward in [true, false] {
+            reads.push((
+                format!("by_l p{p} {forward}"),
+                ok(
+                    url,
+                    "Query",
+                    json!({
+                        "TableName": table,
+                        "IndexName": "by_l",
+                        "KeyConditionExpression": "pk = :p AND l = :l",
+                        "ExpressionAttributeValues": {":p": {"S": format!("p{p}")}, ":l": {"S": "tie"}},
+                        "ScanIndexForward": forward
+                    }),
+                )
+                .await["Items"]
+                    .clone(),
+            ));
+        }
+    }
+    reads
+}
+
+/// The restore writes the items through the bulk write path and builds each
+/// index from them, and every read returns what it returns from the source,
+/// in the same order.
+#[tokio::test]
+async fn a_restored_table_reads_in_the_order_its_source_does() {
+    let url = start_server().await;
+    indexed_source(&url).await;
+    let arn = backup(&url, "indexed", "ordered").await;
+    let restored = ok(
+        &url,
+        "RestoreTableFromBackup",
+        json!({"TargetTableName": "copy", "BackupArn": arn}),
+    )
+    .await;
+    assert_eq!(
+        restored["TableDescription"]["GlobalSecondaryIndexes"][0]["IndexStatus"],
+        "CREATING"
+    );
+
+    let from = reads(&url, "indexed").await;
+    let copy = reads(&url, "copy").await;
+    assert_eq!(from.len(), copy.len());
+    let mut segments = 0;
+    for ((read, source), (_, restored)) in from.iter().zip(&copy) {
+        let rows = source.as_array().unwrap().len();
+        assert!(rows > 0, "{read} returned nothing");
+        assert_eq!(source, restored, "{read}");
+        if read.starts_with("segment") {
+            segments += 1;
+        }
+    }
+    assert_eq!(segments, 3);
+
+    let table = describe_table(&url, "copy").await;
+    assert_eq!(table["BillingModeSummary"], Value::Null);
+    assert_eq!(table["ProvisionedThroughput"]["ReadCapacityUnits"], 5);
+    assert_eq!(table["ProvisionedThroughput"]["WriteCapacityUnits"], 6);
+    let gsi = &table["GlobalSecondaryIndexes"][0];
+    assert_eq!(gsi["IndexStatus"], "ACTIVE");
+    assert_eq!(gsi["ProvisionedThroughput"]["ReadCapacityUnits"], 3);
+    assert_eq!(gsi["ItemCount"], 32);
+    assert_eq!(table["LocalSecondaryIndexes"][0]["IndexName"], "by_l");
+    assert_eq!(table["ItemCount"], 40);
+}

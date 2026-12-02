@@ -9,7 +9,7 @@ detail behind each one.
 ## Operations it doesn't have
 
 Dynoxide serves every DynamoDB operation that makes sense on one machine. The
-rest are cloud infrastructure: backups and point-in-time restore, global
+rest are cloud infrastructure: point-in-time recovery, global
 tables, Kinesis streaming, table import and export, reserved capacity and a
 few more. Calling one returns `UnknownOperationException`. The
 [full list](compatibility-summary.md#not-implemented) is in the compatibility
@@ -45,6 +45,14 @@ summary.
   [Calling Dynoxide from a browser page](http-server.md#calling-dynoxide-from-a-browser-page).
   Requests with no `Origin`, which is what SDKs and the AWS CLI send, are
   unaffected.
+- **A restore from a backup holds the database.** `RestoreTableFromBackup`
+  writes the whole table, its items and its index entries in one write
+  transaction, so nothing else writes to the database file until it has
+  finished. Backups are kept in the same file, so a large one makes the file
+  larger by about the size of its table. The restore overrides
+  (`BillingModeOverride`, the index and throughput overrides and
+  `SSESpecificationOverride`) are refused with `ValidationException`; restore
+  without them and change the table with `UpdateTable`.
 
 ## Strict timing
 
@@ -76,6 +84,7 @@ setting on:
 | A global secondary index added by `UpdateTable` is `CREATING`, and its table `UPDATING` | the table's second `DescribeTable`, or the eighth other request about it | reads of the index, another index change and `DeleteTable` are refused |
 | A table whose provisioned throughput was changed stays `UPDATING` | the table's next `DescribeTable`, or the eighth other request about it | another change of its throughput is refused, and so is `DeleteTable` |
 | A table's class has changed twice | 30 days after the earlier change, on the database's clock | a third change is refused |
+| A table restored from a backup is `CREATING`, with `RestoreInProgress` | the table's second `DescribeTable`, or the eighth other request about it | as for a new table, and another restore to its name is refused with `TableInUseException`, `DeleteBackup` of its backup with `BackupInUseException`, and `CreateBackup` of it with `TableNotFoundException` |
 | A table's time to live has been turned on or off | an hour later, on the database's clock | another call to turn it on or off is refused |
 
 Even with the setting on, this isn't DynamoDB's timing:

@@ -368,6 +368,32 @@ impl PendingChanges {
         });
     }
 
+    /// Mark the creation armed on `table_name` as a restore from `source`.
+    fn mark_restore(&self, table_name: &str, source: &str) {
+        self.change(|entries| {
+            if let Some(table) = entries.get_mut(table_name)
+                && table.subjects.contains_key(&Subject::Creation)
+            {
+                table.restored_from = Some(source.to_string());
+            }
+        });
+    }
+
+    /// The table still being restored from `source`, if one is.
+    fn restoring_from(&self, source: &str) -> Option<String> {
+        if self.nothing_armed() {
+            return None;
+        }
+        let held = self.held.lock().unwrap_or_else(|e| e.into_inner());
+        held.entries
+            .iter()
+            .find(|(_, table)| {
+                table.subjects.contains_key(&Subject::Creation)
+                    && table.restored_from.as_deref() == Some(source)
+            })
+            .map(|(name, _)| name.clone())
+    }
+
     /// Forget one pending change, for the request that undoes it.
     pub(crate) fn forget(&self, table_name: &str, subject: &Subject) {
         if self.nothing_armed() {
@@ -722,6 +748,23 @@ pub(crate) fn arm_table_creation(meta: &TableMetadata) {
     in_force_for_request(|registry, request| {
         registry.arm(meta, Subject::Creation, TABLE_CREATION_DESCRIBES, request);
     });
+}
+
+/// Hold the table a restore has just made as being created, as
+/// [`arm_table_creation`] holds a new table, and record what it is being
+/// restored from, so a second restore to its name and a delete of the source
+/// backup can be refused while the hold lasts.
+pub(crate) fn arm_restore(meta: &TableMetadata, source: &str) {
+    in_force_for_request(|registry, request| {
+        registry.arm(meta, Subject::Creation, TABLE_CREATION_DESCRIBES, request);
+        registry.mark_restore(&meta.table_name, source);
+    });
+}
+
+/// The table still being restored from `source`, a backup's ARN or a source
+/// table's, if one is. Asking counts nothing.
+pub(crate) fn table_restoring_from(source: &str) -> Option<String> {
+    in_force(|registry| registry.restoring_from(source)).flatten()
 }
 
 /// Whether the table is still being created: `CreateTable` has answered and

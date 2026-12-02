@@ -47,6 +47,11 @@ pub const KNOWN_OPERATIONS: &[&str] = &[
     "PutResourcePolicy",
     "GetResourcePolicy",
     "DeleteResourcePolicy",
+    "CreateBackup",
+    "DescribeBackup",
+    "ListBackups",
+    "DeleteBackup",
+    "RestoreTableFromBackup",
 ];
 
 /// Whether `op` is a DynamoDB operation dynoxide recognises.

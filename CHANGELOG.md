@@ -1413,6 +1413,53 @@ you upgrade. See the second entry under Behaviour changes. The crate moves to
 
 ### Added
 
+- **CreateBackup, DescribeBackup, ListBackups, DeleteBackup and
+  RestoreTableFromBackup.** These used to get `UnknownOperationException`. A
+  backup copies its table's items into the database file, with what a
+  restore needs of the table's schema, and outlives the table. As the
+  conformance suite's on-demand backup file pins them, from runs on DynamoDB:
+  - CreateBackup answers `CREATING`, and DescribeBackup `AVAILABLE` from its
+    first call, with the backup's name, the `USER` type and the source
+    table's name, key schema and billing mode. DeleteBackup answers the
+    backup with status `DELETED`, and it is gone from DescribeBackup and
+    ListBackups at once.
+  - A backup that doesn't exist gets `BackupNotFoundException` `Backup not
+    found: <arn>` from DescribeBackup, DeleteBackup and
+    RestoreTableFromBackup. CreateBackup of a table that doesn't exist gets
+    `TableNotFoundException` `Table not found: <name>`, and ListBackups of
+    one lists nothing.
+  - A restore to the name of a table that exists gets
+    `TableAlreadyExistsException` `Table already exists: <name>`.
+  - A restored table has the source's key schema, attribute definitions,
+    billing mode and the items backed up, and starts without its tags,
+    stream, time to live setting or deletion protection. The answer says
+    `CREATING`, and DescribeTable gives the table's `RestoreSummary` for the
+    rest of its life.
+  - With strict timing on, a restored table is `CREATING` until its second
+    DescribeTable. Until then another restore to its name gets
+    `TableInUseException` `Table: <name> is already being restored from
+    backup: <arn>`, and DeleteBackup of its backup gets
+    `BackupInUseException` `Backup is being used to restore table: <arn>`.
+    With it off the restore is finished when it answers.
+
+  Beyond the file, following DynamoDB's API reference: a restored table also
+  takes the source's provisioned and on-demand throughput and its secondary
+  and vector indexes, and not its table class, encryption settings, resource
+  policy or contributor insights. CreateBackup of a table still being
+  created (strict timing on) gets `TableNotFoundException`. ListBackups lists
+  in creation order and honours `TableName`, `Limit` (1 to 100) with
+  `LastEvaluatedBackupArn` and `ExclusiveStartBackupArn`, the two time
+  bounds (the lower inclusive, the upper exclusive) and `BackupType`
+  (`USER` when absent; `SYSTEM` and `AWS_BACKUP` list nothing). The restore
+  overrides are refused with `ValidationException` rather than ignored. A
+  restore writes the table in one write transaction and holds the write lock
+  until it has finished; a restored table's rows are stored as writes store
+  them, so every Scan, parallel Scan segment and index Query returns what it
+  returns from the source, in the same order. `TableInUseException`,
+  `TableAlreadyExistsException`, `BackupInUseException`,
+  `BackupNotFoundException` and `TableNotFoundException` are new
+  `DynoxideError` variants. Each operation has a `Database` method and an MCP
+  tool. The wasm engine answers them as operations it doesn't serve.
 - **PutResourcePolicy, GetResourcePolicy and DeleteResourcePolicy.** These
   used to get `UnknownOperationException`. A table's policy is kept with its
   revision and enforced nowhere, and goes when the table is deleted. As the
@@ -1999,6 +2046,13 @@ The next crate release is `dynoxide-rs` 5.0.0.
   since the first schema version, so the schema version doesn't move, a
   database written by an earlier release needs nothing added to it, and an
   earlier release opening a newer database ignores the rows.
+- Not breaking, but new: `StorageBackend` gains `copy_into_backup`,
+  `backup_items_page` and `drop_backup_table`, and `Storage` has methods of
+  the same names, with the new `storage_backend::BackupTable` and
+  `BackupItemRow` types and `sql_builders` functions for each. A backup's
+  items are kept in an SQLite table named `b::<backup id>`, which no table a
+  DynamoDB table is stored in can be named, and has none of a data table's
+  columns past the item's. The schema version doesn't move.
 
 ### Fixed
 

@@ -915,6 +915,47 @@ pub struct DeleteResourcePolicyParams {
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct CreateBackupParams {
+    #[schemars(description = "Name of the table to back up")]
+    pub table_name: String,
+
+    #[schemars(description = "Name for the backup: 3 to 255 characters from a-z, A-Z, 0-9, _ . -")]
+    pub backup_name: String,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct BackupArnParams {
+    #[schemars(description = "ARN of the backup (from create_backup or list_backups)")]
+    pub backup_arn: String,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct ListBackupsParams {
+    #[schemars(description = "Only this table's backups")]
+    pub table_name: Option<String>,
+
+    #[schemars(description = "At most this many backups, 1 to 100")]
+    pub limit: Option<i64>,
+
+    #[schemars(
+        description = "Start after this backup (the last_evaluated_backup_arn of the page before)"
+    )]
+    pub exclusive_start_backup_arn: Option<String>,
+
+    #[schemars(description = "USER (the default), SYSTEM, AWS_BACKUP or ALL")]
+    pub backup_type: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct RestoreTableFromBackupParams {
+    #[schemars(description = "Name of the table to create; no table of the name may exist")]
+    pub target_table_name: String,
+
+    #[schemars(description = "ARN of the backup to restore")]
+    pub backup_arn: String,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct ListStreamsParams {
     #[schemars(description = "Filter streams by table name")]
     pub table_name: Option<String>,
@@ -2850,6 +2891,103 @@ impl McpServer {
     }
 
     // -----------------------------------------------------------------------
+    // On-demand backups
+    // -----------------------------------------------------------------------
+
+    #[tool(
+        description = "[WRITE] Back up a table (CreateBackup): copy its items and keep what a restore needs of its schema. Backups outlive their table."
+    )]
+    fn create_backup(
+        &self,
+        Parameters(params): Parameters<CreateBackupParams>,
+    ) -> Result<CallToolResult, McpError> {
+        if let Some(err) = self.reject_if_read_only("create_backup") {
+            return Ok(err);
+        }
+        let request = crate::actions::backups::CreateBackupRequest {
+            table_name: params.table_name,
+            backup_name: params.backup_name,
+        };
+        match self.db.create_backup(request) {
+            Ok(resp) => json_result(&resp),
+            Err(err) => Ok(to_tool_error(err)),
+        }
+    }
+
+    #[tool(
+        description = "Describe a backup, the table it was made from and that table's indexes, stream and TTL setting (DescribeBackup)."
+    )]
+    fn describe_backup(
+        &self,
+        Parameters(params): Parameters<BackupArnParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let request = crate::actions::backups::DescribeBackupRequest {
+            backup_arn: params.backup_arn,
+        };
+        match self.db.describe_backup(request) {
+            Ok(resp) => json_result(&resp),
+            Err(err) => Ok(to_tool_error(err)),
+        }
+    }
+
+    #[tool(
+        description = "List backups in the order they were made, optionally for one table (ListBackups)."
+    )]
+    fn list_backups(
+        &self,
+        Parameters(params): Parameters<ListBackupsParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let request = crate::actions::backups::ListBackupsRequest {
+            table_name: params.table_name,
+            limit: params.limit,
+            exclusive_start_backup_arn: params.exclusive_start_backup_arn,
+            backup_type: params.backup_type,
+            ..Default::default()
+        };
+        match self.db.list_backups(request) {
+            Ok(resp) => json_result(&resp),
+            Err(err) => Ok(to_tool_error(err)),
+        }
+    }
+
+    #[tool(description = "[WRITE] Delete a backup (DeleteBackup).")]
+    fn delete_backup(
+        &self,
+        Parameters(params): Parameters<BackupArnParams>,
+    ) -> Result<CallToolResult, McpError> {
+        if let Some(err) = self.reject_if_read_only("delete_backup") {
+            return Ok(err);
+        }
+        let request = crate::actions::backups::DeleteBackupRequest {
+            backup_arn: params.backup_arn,
+        };
+        match self.db.delete_backup(request) {
+            Ok(resp) => json_result(&resp),
+            Err(err) => Ok(to_tool_error(err)),
+        }
+    }
+
+    #[tool(
+        description = "[WRITE] Create a table from a backup (RestoreTableFromBackup): the key schema, attribute definitions, billing mode, throughput, indexes and items it was made with. Tags, the stream, the TTL setting and deletion protection are not restored."
+    )]
+    fn restore_table_from_backup(
+        &self,
+        Parameters(params): Parameters<RestoreTableFromBackupParams>,
+    ) -> Result<CallToolResult, McpError> {
+        if let Some(err) = self.reject_if_read_only("restore_table_from_backup") {
+            return Ok(err);
+        }
+        let request = crate::actions::backups::RestoreTableFromBackupRequest {
+            target_table_name: params.target_table_name,
+            backup_arn: params.backup_arn,
+        };
+        match self.db.restore_table_from_backup(request) {
+            Ok(resp) => json_result(&resp),
+            Err(err) => Ok(to_tool_error(err)),
+        }
+    }
+
+    // -----------------------------------------------------------------------
     // Resource policies
     // -----------------------------------------------------------------------
 
@@ -3143,6 +3281,11 @@ fn tool_operation(tool: &str) -> Option<&'static str> {
         "put_resource_policy" => "PutResourcePolicy",
         "get_resource_policy" => "GetResourcePolicy",
         "delete_resource_policy" => "DeleteResourcePolicy",
+        "create_backup" => "CreateBackup",
+        "describe_backup" => "DescribeBackup",
+        "list_backups" => "ListBackups",
+        "delete_backup" => "DeleteBackup",
+        "restore_table_from_backup" => "RestoreTableFromBackup",
         _ => return None,
     })
 }
@@ -3229,6 +3372,8 @@ impl ServerHandler for McpServer {
             Contributor insights: describe_contributor_insights, update_contributor_insights, \
             list_contributor_insights\n\
             Resource policies: put_resource_policy, get_resource_policy, delete_resource_policy\n\
+            Backups: create_backup, describe_backup, list_backups, delete_backup, \
+            restore_table_from_backup\n\
             Account: describe_limits, describe_endpoints\n\
             Snapshots: create_snapshot, restore_snapshot, list_snapshots, delete_snapshot\n\
             Info: get_database_info";
@@ -3688,7 +3833,7 @@ mod tool_operation_tests {
     /// Each tool's operation, spelt as `ValueLayer::for_operation` and the
     /// HTTP dispatch spell it. A misspelt name would read on the current layer
     /// without a word, so the whole map is pinned.
-    const OPERATIONS: [(&str, &str); 36] = [
+    const OPERATIONS: [(&str, &str); 41] = [
         ("list_tables", "ListTables"),
         ("describe_table", "DescribeTable"),
         ("create_table", "CreateTable"),
@@ -3728,6 +3873,11 @@ mod tool_operation_tests {
         ("put_resource_policy", "PutResourcePolicy"),
         ("get_resource_policy", "GetResourcePolicy"),
         ("delete_resource_policy", "DeleteResourcePolicy"),
+        ("create_backup", "CreateBackup"),
+        ("describe_backup", "DescribeBackup"),
+        ("list_backups", "ListBackups"),
+        ("delete_backup", "DeleteBackup"),
+        ("restore_table_from_backup", "RestoreTableFromBackup"),
     ];
 
     /// The tools whose operation reads values on the older layer.

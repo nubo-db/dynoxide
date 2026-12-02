@@ -1,3 +1,4 @@
+pub mod backups;
 pub mod batch_execute_statement;
 pub mod batch_get_item;
 pub mod batch_write_item;

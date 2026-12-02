@@ -190,7 +190,13 @@ fn test_tools_list() {
     assert!(tool_names.contains(&"put_resource_policy"));
     assert!(tool_names.contains(&"get_resource_policy"));
     assert!(tool_names.contains(&"delete_resource_policy"));
-    assert_eq!(tool_names.len(), 43);
+    // On-demand backups
+    assert!(tool_names.contains(&"create_backup"));
+    assert!(tool_names.contains(&"describe_backup"));
+    assert!(tool_names.contains(&"list_backups"));
+    assert!(tool_names.contains(&"delete_backup"));
+    assert!(tool_names.contains(&"restore_table_from_backup"));
+    assert_eq!(tool_names.len(), 48);
 
     drop(child.stdin.take());
     let _ = child.wait();

@@ -40,8 +40,8 @@ use crate::storage::{
 use crate::storage_backend::ScannedRow;
 use crate::storage_backend::sql_builders::{self, ScanOrder, SqlParam};
 use crate::storage_backend::{
-    BackendError, BaseItemRow, Clock, DataTable, GsiItemRow, IndexKind, IndexTable, IndexWriteOp,
-    StorageBackend, SystemClock, VectorCandidateRow, VectorItemRow,
+    BackendError, BackupItemRow, BackupTable, BaseItemRow, Clock, DataTable, GsiItemRow, IndexKind,
+    IndexTable, IndexWriteOp, StorageBackend, SystemClock, VectorCandidateRow, VectorItemRow,
 };
 use crate::types::Tag;
 
@@ -1025,6 +1025,44 @@ impl StorageBackend for WasmBridgeBackend {
 
     async fn create_data_table(&self, table: DataTable<'_>) -> Result<(), BackendError> {
         let (sql, params) = sql_builders::create_data_table(table);
+        self.exec(&sql, params).await
+    }
+
+    async fn copy_into_backup(
+        &self,
+        backup: &BackupTable,
+        from: DataTable<'_>,
+    ) -> Result<(i64, i64), BackendError> {
+        let (sql, params) = sql_builders::copy_into_backup(backup, from);
+        self.exec(&sql, params).await?;
+        let (sql, params) = sql_builders::backup_count_and_size(backup);
+        self.count_and_size(&sql, params).await
+    }
+
+    async fn backup_items_page(
+        &self,
+        backup: &BackupTable,
+        after: i64,
+        limit: usize,
+    ) -> Result<Vec<BackupItemRow>, BackendError> {
+        let (sql, params) = sql_builders::backup_items_page(backup, after, limit);
+        let rows = self.query(&sql, params).await?;
+        let mut page = Vec::with_capacity(rows.length() as usize);
+        for i in 0..rows.length() {
+            let row: js_sys::Array = rows.get(i).unchecked_into();
+            page.push(BackupItemRow {
+                rowid: col_i64(&row, 0),
+                pk: col_text(&row, 1).unwrap_or_default(),
+                sk: col_text(&row, 2).unwrap_or_default(),
+                item_json: col_text(&row, 3).unwrap_or_default(),
+                item_size: col_i64(&row, 4),
+            });
+        }
+        Ok(page)
+    }
+
+    async fn drop_backup_table(&self, backup: &BackupTable) -> Result<(), BackendError> {
+        let (sql, params) = sql_builders::drop_backup_table(backup);
         self.exec(&sql, params).await
     }
 

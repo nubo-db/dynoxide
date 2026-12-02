@@ -1882,6 +1882,11 @@ mod tests {
             "PutResourcePolicy",
             "GetResourcePolicy",
             "DeleteResourcePolicy",
+            "CreateBackup",
+            "DescribeBackup",
+            "ListBackups",
+            "DeleteBackup",
+            "RestoreTableFromBackup",
             "ListStreams",
         ] {
             let target = format!("DynamoDB_20120810.{op}");

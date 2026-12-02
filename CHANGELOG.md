@@ -231,7 +231,13 @@ you upgrade. See the second entry under Behaviour changes. The crate moves to
     connection costs more, as it is prepared then: there a PutItem of a 1 KB
     item costs 25% more, a PutItem to a table with a vector index 20% more
     and a DeleteItem 2 to 6% more. A Query or Scan costs within 1% of what
-    it did.
+    it did. A test run shaped like a typical CI suite, which creates tables
+    one after another, makes a few requests on each and deletes it, runs 10%
+    fewer instructions than before, or 2.5% fewer when each table has a GSI.
+    A connection keeps up to 128 statements, so a run with 24 tables in use
+    at once keeps every table's statements rather than evicting one table's
+    to prepare another's. The first request of each kind on a new table
+    still pays to prepare its statement.
 - **A Query or Scan page cut by the 1 MB limit ends on the item that takes it
   to 1 MB.** The page used to stop one item short while `ScannedCount` still
   counted that item, so an unfiltered page reported a `ScannedCount` one above

@@ -184,6 +184,7 @@ pub async fn execute<S: StorageBackend>(
         &changes,
     );
     fill_index_figures(storage, &meta, &mut desc).await;
+    desc.restore_summary = super::restore::summary(storage, &meta, &pending).await?;
 
     Ok(DescribeTableResponse { table: desc })
 }

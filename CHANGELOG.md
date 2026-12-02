@@ -1844,6 +1844,10 @@ you upgrade. See the second entry under Behaviour changes. The crate moves to
 
 The next crate release is `dynoxide-rs` 5.0.0.
 
+- `actions::TableDescription` gains a public `restore_summary` field, of the
+  new type `actions::RestoreSummary`. It is `None` for a table no restore
+  made. Code that builds a `TableDescription` with a struct literal needs to
+  set it or add `..Default::default()`.
 - `Database::create_table` refuses a `CreateTableRequest` with neither
   `billing_mode` nor `provisioned_throughput`, as CreateTable over the wire
   now does: see Behaviour changes. Set `billing_mode` to

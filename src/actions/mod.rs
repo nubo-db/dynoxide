@@ -34,6 +34,7 @@ pub mod pending_changes;
 pub mod put_item;
 pub mod query;
 pub mod resource_policy;
+pub(crate) mod restore;
 pub mod scan;
 pub(crate) mod schema_migrations;
 pub mod search_vectors;
@@ -146,6 +147,41 @@ pub struct TableDescription {
 
     #[serde(rename = "OnDemandThroughput", skip_serializing_if = "Option::is_none")]
     pub on_demand_throughput: Option<crate::types::OnDemandThroughput>,
+
+    /// What the table was restored from, for a table a restore made. Kept for
+    /// the life of the table.
+    #[serde(
+        rename = "RestoreSummary",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub restore_summary: Option<RestoreSummary>,
+}
+
+/// What a table was restored from, returned in TableDescription.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct RestoreSummary {
+    /// The backup restored, for a restore from a backup.
+    #[serde(
+        rename = "SourceBackupArn",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub source_backup_arn: Option<String>,
+    /// The table restored, for a restore to a point in time.
+    #[serde(
+        rename = "SourceTableArn",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub source_table_arn: Option<String>,
+    /// The point in time the table holds the items of, in seconds since the
+    /// Unix epoch: when the backup was made, for a restore from one.
+    #[serde(rename = "RestoreDateTime")]
+    pub restore_date_time: f64,
+    /// Whether the restore is still running: while the table is `CREATING`.
+    #[serde(rename = "RestoreInProgress")]
+    pub restore_in_progress: bool,
 }
 
 /// SSE description returned in TableDescription.
@@ -670,5 +706,7 @@ pub(crate) fn build_table_description(
         table_class_summary,
         deletion_protection_enabled,
         on_demand_throughput,
+        // Read from the table's records by the answers that give it.
+        restore_summary: None,
     }
 }

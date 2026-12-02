@@ -280,24 +280,6 @@ pub async fn execute<S: StorageBackend>(
         if storage.table_exists(&request.table_name).await? {
             return Err(table_already_exists(&request.table_name));
         }
-        storage
-            .insert_table_metadata(&crate::storage::CreateTableMetadata {
-                table_name: &request.table_name,
-                key_schema: &key_schema_json,
-                attribute_definitions: &attr_defs_json,
-                gsi_definitions: gsi_json.as_deref(),
-                lsi_definitions: lsi_json.as_deref(),
-                provisioned_throughput: pt_json.as_deref(),
-                created_at: now,
-                sse_specification: sse_json.as_deref(),
-                table_class: request.table_class.as_deref(),
-                deletion_protection_enabled: deletion_protection,
-                billing_mode: Some(billing_mode_str),
-                on_demand_throughput: on_demand_json.as_deref(),
-                vector_index_definitions: vector_json.as_deref(),
-            })
-            .await?;
-
         let indexes: Vec<(IndexKind, &str)> = request
             .global_secondary_indexes
             .iter()
@@ -318,62 +300,39 @@ pub async fn execute<S: StorageBackend>(
                     .map(|vix| (IndexKind::Vector, vix.index_name.as_str())),
             )
             .collect();
-        let physical_name = sql_builders::encoded_table_name(&request.table_name);
-        let index_tables = if indexes.is_empty() {
-            None
-        } else {
-            let tables: std::collections::BTreeMap<String, String> = indexes
-                .iter()
-                .map(|&(kind, index)| {
-                    (
-                        sql_builders::index_tables_key(kind, index),
-                        sql_builders::encoded_index_name(&request.table_name, kind, index),
-                    )
-                })
-                .collect();
-            Some(
-                serde_json::to_string(&tables)
-                    .map_err(|e| DynoxideError::InternalServerError(e.to_string()))?,
-            )
-        };
-        storage
-            .set_physical_names(
-                &request.table_name,
-                Some(&physical_name),
-                index_tables.as_deref(),
-            )
-            .await?;
-
-        // Every table is named from the row as stored.
-        let meta = super::helpers::require_table(storage, &request.table_name).await?;
-        storage.create_data_table(meta.data_table()).await?;
-        for (kind, index) in indexes {
-            let table = meta.index_table(kind, index)?;
-            match kind {
-                IndexKind::Gsi => storage.create_gsi_table(&table).await?,
-                IndexKind::Lsi => storage.create_lsi_table(&table).await?,
-                IndexKind::Vector => storage.create_vector_table(&table).await?,
-            }
-        }
-
-        if let Some(ref spec) = request.stream_specification
-            && spec.stream_enabled
-        {
-            let view_type = spec
-                .stream_view_type
-                .as_deref()
-                .unwrap_or("NEW_AND_OLD_IMAGES");
-            let label = streams::generate_stream_label(storage.clock());
-            storage
-                .enable_stream(&request.table_name, view_type, &label)
-                .await?;
-        }
-
-        if let Some(ref tags) = request.tags
-            && !tags.is_empty()
-        {
-            storage.set_tags(&request.table_name, tags).await?;
-        }
+        let stream_view_type = request
+            .stream_specification
+            .as_ref()
+            .filter(|spec| spec.stream_enabled)
+            .map(|spec| {
+                spec.stream_view_type
+                    .as_deref()
+                    .unwrap_or("NEW_AND_OLD_IMAGES")
+            });
+        create_in_transaction(
+            storage,
+            &NewTable {
+                metadata: crate::storage::CreateTableMetadata {
+                    table_name: &request.table_name,
+                    key_schema: &key_schema_json,
+                    attribute_definitions: &attr_defs_json,
+                    gsi_definitions: gsi_json.as_deref(),
+                    lsi_definitions: lsi_json.as_deref(),
+                    provisioned_throughput: pt_json.as_deref(),
+                    created_at: now,
+                    sse_specification: sse_json.as_deref(),
+                    table_class: request.table_class.as_deref(),
+                    deletion_protection_enabled: deletion_protection,
+                    billing_mode: Some(billing_mode_str),
+                    on_demand_throughput: on_demand_json.as_deref(),
+                    vector_index_definitions: vector_json.as_deref(),
+                },
+                indexes,
+                stream_view_type,
+                tags: request.tags.as_deref(),
+            },
+        )
+        .await?;
         Ok(())
     })
     .await;
@@ -460,6 +419,79 @@ pub async fn execute<S: StorageBackend>(
     Ok(CreateTableResponse {
         table_description: desc,
     })
+}
+
+/// A table to create, with everything about it prepared: the metadata row as
+/// it will be stored, the indexes whose tables it needs, the stream to start
+/// and the tags to set.
+pub(crate) struct NewTable<'a> {
+    pub(crate) metadata: crate::storage::CreateTableMetadata<'a>,
+    /// Each index the definitions in `metadata` name, by kind.
+    pub(crate) indexes: Vec<(IndexKind, &'a str)>,
+    /// The view type of a stream to start, or `None` for no stream.
+    pub(crate) stream_view_type: Option<&'a str>,
+    pub(crate) tags: Option<&'a [crate::types::Tag]>,
+}
+
+/// Write a new table: its metadata row, its stored names, its data table and
+/// each index's table, then its stream and its tags. The storage half of
+/// CreateTable, run inside a write transaction the caller holds, after the
+/// caller has made sure the name is free under that lock. Nothing here checks
+/// the request: CreateTable has checked it, and a restore copies a table that
+/// was checked when it was made. Returns the table's metadata as stored.
+pub(crate) async fn create_in_transaction<S: StorageBackend>(
+    storage: &S,
+    table: &NewTable<'_>,
+) -> Result<crate::storage::TableMetadata> {
+    let table_name = table.metadata.table_name;
+    storage.insert_table_metadata(&table.metadata).await?;
+
+    let physical_name = sql_builders::encoded_table_name(table_name);
+    let index_tables = if table.indexes.is_empty() {
+        None
+    } else {
+        let tables: std::collections::BTreeMap<String, String> = table
+            .indexes
+            .iter()
+            .map(|&(kind, index)| {
+                (
+                    sql_builders::index_tables_key(kind, index),
+                    sql_builders::encoded_index_name(table_name, kind, index),
+                )
+            })
+            .collect();
+        Some(
+            serde_json::to_string(&tables)
+                .map_err(|e| DynoxideError::InternalServerError(e.to_string()))?,
+        )
+    };
+    storage
+        .set_physical_names(table_name, Some(&physical_name), index_tables.as_deref())
+        .await?;
+
+    // Every table is named from the row as stored.
+    let meta = super::helpers::require_table(storage, table_name).await?;
+    storage.create_data_table(meta.data_table()).await?;
+    for &(kind, index) in &table.indexes {
+        let index_table = meta.index_table(kind, index)?;
+        match kind {
+            IndexKind::Gsi => storage.create_gsi_table(&index_table).await?,
+            IndexKind::Lsi => storage.create_lsi_table(&index_table).await?,
+            IndexKind::Vector => storage.create_vector_table(&index_table).await?,
+        }
+    }
+
+    if let Some(view_type) = table.stream_view_type {
+        let label = streams::generate_stream_label(storage.clock());
+        storage.enable_stream(table_name, view_type, &label).await?;
+    }
+
+    if let Some(tags) = table.tags
+        && !tags.is_empty()
+    {
+        storage.set_tags(table_name, tags).await?;
+    }
+    Ok(meta)
 }
 
 /// The refusal of an `OnDemandThroughput` on a table whose billing mode is

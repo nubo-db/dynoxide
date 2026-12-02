@@ -144,6 +144,10 @@ struct OnTable {
     /// these is not the one being built. An index given back exactly the same
     /// key schema, types and projection can't be told apart.
     index_shapes: HashMap<String, Option<String>>,
+    /// What a table being created is being restored from (the backup's ARN,
+    /// or the source table's), when the table is a restore's. Read only
+    /// while the creation is pending.
+    restored_from: Option<String>,
     /// The last request counted against the table, so a request that names
     /// it more than once counts once.
     last_request: u64,
@@ -346,6 +350,9 @@ impl PendingChanges {
                     .index_shapes
                     .insert(name.clone(), index_shape(meta, name));
             }
+            if subject == Subject::Creation {
+                table.restored_from = None;
+            }
             if describes == 0 {
                 table.subjects.remove(&subject);
             } else {
@@ -482,9 +489,7 @@ impl PendingChanges {
         }
         self.change_held(|held| {
             settle_for(held, meta);
-            held.entries
-                .get(&meta.table_name)
-                .map(|t| PendingOn::of(&t.subjects))
+            held.entries.get(&meta.table_name).map(PendingOn::of)
         })
         .unwrap_or_default()
     }
@@ -504,7 +509,7 @@ impl PendingChanges {
                 left.describes -= 1;
                 left.describes > 0
             });
-            Some(PendingOn::of(&table.subjects))
+            Some(PendingOn::of(table))
         })
         .unwrap_or_default()
     }
@@ -553,7 +558,7 @@ impl PendingChanges {
                 *count -= 1;
                 *count > 0
             });
-            Some(PendingOn::of(&table.subjects))
+            Some(PendingOn::of(table))
         })
         .unwrap_or_default()
     }
@@ -569,12 +574,13 @@ pub(crate) struct PendingOn {
     table: bool,
     creating: bool,
     indexes: HashSet<String>,
+    restored_from: Option<String>,
 }
 
 impl PendingOn {
-    fn of(subjects: &HashMap<Subject, Left>) -> Self {
+    fn of(table: &OnTable) -> Self {
         let mut pending = Self::default();
-        for subject in subjects.keys() {
+        for subject in table.subjects.keys() {
             match subject {
                 Subject::Table => pending.table = true,
                 Subject::Creation => pending.creating = true,
@@ -582,6 +588,9 @@ impl PendingOn {
                     pending.indexes.insert(name.clone());
                 }
             }
+        }
+        if pending.creating {
+            pending.restored_from = table.restored_from.clone();
         }
         pending
     }
@@ -594,6 +603,12 @@ impl PendingOn {
     /// Whether the table itself is still being created.
     pub(crate) fn creating(&self) -> bool {
         self.creating
+    }
+
+    /// What the table is being restored from, while it is still being
+    /// created by a restore.
+    pub(crate) fn restoring_from(&self) -> Option<&str> {
+        self.restored_from.as_deref()
     }
 
     /// Whether the index of this name is still being created.

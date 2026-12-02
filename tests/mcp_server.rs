@@ -1566,6 +1566,41 @@ fn test_create_table_tool_refuses_a_throughput_with_no_units() {
     assert!(!resp.to_string().contains("Empty"), "{resp}");
 }
 
+/// A GSI's throughput with no units is refused through the tool as over the
+/// wire, rather than making the index at 0 and 0.
+#[test]
+fn test_create_table_tool_refuses_a_gsi_throughput_with_no_units() {
+    let mut child = spawn_mcp();
+    init_mcp(&mut child);
+    let resp = call_tool(
+        &mut child,
+        1,
+        "create_table",
+        json!({
+            "table_name": "GsiEmpty",
+            "key_schema": [{"attribute_name": "pk", "key_type": "HASH"}],
+            "attribute_definitions": [{"attribute_name": "pk", "attribute_type": "S"}],
+            "provisioned_throughput": {"read_capacity_units": 5, "write_capacity_units": 5},
+            "global_secondary_indexes": [{
+                "IndexName": "byPk",
+                "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
+                "Projection": {"ProjectionType": "ALL"},
+                "ProvisionedThroughput": {}
+            }]
+        }),
+    );
+    assert_validation_tool_error(
+        &resp,
+        "2 validation errors detected: Value null at \
+         'globalSecondaryIndexes.1.member.provisionedThroughput.writeCapacityUnits' failed to \
+         satisfy constraint: Member must not be null; Value null at \
+         'globalSecondaryIndexes.1.member.provisionedThroughput.readCapacityUnits' failed to \
+         satisfy constraint: Member must not be null",
+    );
+    let resp = call_tool(&mut child, 2, "list_tables", json!({}));
+    assert!(!resp.to_string().contains("GsiEmpty"), "{resp}");
+}
+
 #[test]
 fn test_on_demand_throughput_semantics_over_mcp() {
     // Wire-level pin of the engine semantics captured from real DynamoDB

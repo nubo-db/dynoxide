@@ -546,18 +546,42 @@ fn validate_typed_request(request: &CreateTableRequest) -> Result<()> {
         )));
     }
 
-    // A throughput's units must be given and at least 1, as the JSON path
-    // requires, so one built in code can't make a table with 0/0.
+    // A throughput's units must be given and at least 1, the table's and each
+    // GSI's, as the JSON path requires and in the order it lists them, so one
+    // built in code can't make a table or an index with 0/0.
+    let mut errors = Vec::new();
     if let Some(ref pt) = request.provisioned_throughput {
-        let errors = capacity_unit_errors(pt);
-        if !errors.is_empty() {
-            let plural = if errors.len() == 1 { "" } else { "s" };
-            return Err(DynoxideError::ValidationException(format!(
-                "{} validation error{plural} detected: {}",
-                errors.len(),
-                errors.join("; ")
-            )));
+        errors.extend(capacity_unit_errors(
+            "provisionedThroughput",
+            pt.write_capacity_units,
+            pt.read_capacity_units,
+        ));
+    }
+    for (i, gsi) in request
+        .global_secondary_indexes
+        .iter()
+        .flatten()
+        .enumerate()
+    {
+        if let Some(ref pt) = gsi.provisioned_throughput {
+            errors.extend(capacity_unit_errors(
+                &format!(
+                    "globalSecondaryIndexes.{}.member.provisionedThroughput",
+                    i + 1
+                ),
+                pt.write_capacity_units,
+                pt.read_capacity_units,
+            ));
         }
+    }
+    errors.truncate(10);
+    if !errors.is_empty() {
+        let plural = if errors.len() == 1 { "" } else { "s" };
+        return Err(DynoxideError::ValidationException(format!(
+            "{} validation error{plural} detected: {}",
+            errors.len(),
+            errors.join("; ")
+        )));
     }
 
     // BillingMode + ProvisionedThroughput consistency
@@ -1170,50 +1194,54 @@ fn collect_pt_errors(pt_val: &Option<serde_json::Value>, errors: &mut Vec<String
     if let Some(v) = pt_val
         && let Some(obj) = v.as_object()
     {
-        for (key, member) in [
-            ("WriteCapacityUnits", "writeCapacityUnits"),
-            ("ReadCapacityUnits", "readCapacityUnits"),
-        ] {
-            let error = match obj.get(key) {
-                None | Some(serde_json::Value::Null) => Some(capacity_unit_null(member)),
-                Some(value) => value
-                    .as_i64()
-                    .and_then(|units| capacity_unit_below_one(member, units)),
-            };
-            errors.extend(error);
-        }
+        errors.extend(json_capacity_unit_errors("provisionedThroughput", obj));
     }
 }
 
-/// The faults in a typed `ProvisionedThroughput`'s units, write first, as the
-/// JSON path lists them.
-fn capacity_unit_errors(pt: &ProvisionedThroughput) -> Vec<String> {
-    [
-        ("writeCapacityUnits", pt.write_capacity_units),
-        ("readCapacityUnits", pt.read_capacity_units),
-    ]
-    .into_iter()
-    .filter_map(|(member, units)| match units {
-        None => Some(capacity_unit_null(member)),
-        Some(units) => capacity_unit_below_one(member, units),
-    })
-    .collect()
+/// [`capacity_unit_errors`] for a throughput held as JSON. A unit that isn't
+/// a whole number is left to the deserialisation that follows.
+fn json_capacity_unit_errors(
+    path: &str,
+    throughput: &serde_json::Map<String, serde_json::Value>,
+) -> Vec<String> {
+    let unit = |key: &str| match throughput.get(key) {
+        None | Some(serde_json::Value::Null) => Some(None),
+        Some(value) => value.as_i64().map(Some),
+    };
+    let mut errors = Vec::new();
+    for (key, member) in [
+        ("WriteCapacityUnits", "writeCapacityUnits"),
+        ("ReadCapacityUnits", "readCapacityUnits"),
+    ] {
+        if let Some(units) = unit(key) {
+            errors.extend(capacity_unit_error(path, member, units));
+        }
+    }
+    errors
 }
 
-fn capacity_unit_null(member: &str) -> String {
-    format!(
-        "Value null at 'provisionedThroughput.{member}' failed to satisfy constraint: Member \
-         must not be null"
-    )
+/// The faults in a throughput's units, write first, as DynamoDB lists them:
+/// each must be given and at least 1. `path` is the throughput's place in the
+/// request, such as `provisionedThroughput` or
+/// `globalSecondaryIndexes.1.member.provisionedThroughput`.
+fn capacity_unit_errors(path: &str, write: Option<i64>, read: Option<i64>) -> Vec<String> {
+    [("writeCapacityUnits", write), ("readCapacityUnits", read)]
+        .into_iter()
+        .filter_map(|(member, units)| capacity_unit_error(path, member, units))
+        .collect()
 }
 
-fn capacity_unit_below_one(member: &str, units: i64) -> Option<String> {
-    (units < 1).then(|| {
-        format!(
-            "Value '{units}' at 'provisionedThroughput.{member}' failed to satisfy constraint: \
-             Member must have value greater than or equal to 1"
-        )
-    })
+fn capacity_unit_error(path: &str, member: &str, units: Option<i64>) -> Option<String> {
+    match units {
+        None => Some(format!(
+            "Value null at '{path}.{member}' failed to satisfy constraint: Member must not be null"
+        )),
+        Some(units) if units < 1 => Some(format!(
+            "Value '{units}' at '{path}.{member}' failed to satisfy constraint: Member must \
+             have value greater than or equal to 1"
+        )),
+        Some(_) => None,
+    }
 }
 
 fn collect_ks_errors(ks_val: &Option<serde_json::Value>, errors: &mut Vec<String>) {
@@ -1400,22 +1428,11 @@ fn collect_gsi_errors(gsi_val: &Option<serde_json::Value>, errors: &mut Vec<Stri
                 }
                 // GSI ProvisionedThroughput
                 if let Some(pt) = obj.get("ProvisionedThroughput").and_then(|v| v.as_object()) {
-                    let wcu = pt.get("WriteCapacityUnits");
-                    let rcu = pt.get("ReadCapacityUnits");
-                    if let Some(w) = wcu.and_then(|v| v.as_i64()) {
-                        if w < 1 {
-                            errors.push(format!("Value '{}' at 'globalSecondaryIndexes.{}.member.provisionedThroughput.writeCapacityUnits' failed to satisfy constraint: Member must have value greater than or equal to 1", w, i + 1));
-                        }
-                    } else if wcu.is_none() || wcu == Some(&serde_json::Value::Null) {
-                        errors.push(format!("Value null at 'globalSecondaryIndexes.{}.member.provisionedThroughput.writeCapacityUnits' failed to satisfy constraint: Member must not be null", i + 1));
-                    }
-                    if let Some(r) = rcu.and_then(|v| v.as_i64()) {
-                        if r < 1 {
-                            errors.push(format!("Value '{}' at 'globalSecondaryIndexes.{}.member.provisionedThroughput.readCapacityUnits' failed to satisfy constraint: Member must have value greater than or equal to 1", r, i + 1));
-                        }
-                    } else if rcu.is_none() || rcu == Some(&serde_json::Value::Null) {
-                        errors.push(format!("Value null at 'globalSecondaryIndexes.{}.member.provisionedThroughput.readCapacityUnits' failed to satisfy constraint: Member must not be null", i + 1));
-                    }
+                    let path = format!(
+                        "globalSecondaryIndexes.{}.member.provisionedThroughput",
+                        i + 1
+                    );
+                    errors.extend(json_capacity_unit_errors(&path, pt));
                 }
             }
         }

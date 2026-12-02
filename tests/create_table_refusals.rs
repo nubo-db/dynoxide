@@ -701,6 +701,75 @@ fn a_throughput_built_in_code_needs_both_units_of_at_least_one() {
     assert!(!exists(&db, "Units"));
 }
 
+/// A GSI's throughput built in code is held to the same units, with the
+/// answer a client's JSON gets. It used to make the index at 0 and 0.
+#[test]
+fn a_gsi_throughput_built_in_code_needs_both_units_of_at_least_one() {
+    let db = Database::memory().unwrap();
+    let at =
+        |member: &str| format!("'globalSecondaryIndexes.1.member.provisionedThroughput.{member}'");
+    let rows = [
+        (
+            json!({}),
+            format!(
+                "2 validation errors detected: Value null at {} failed to satisfy constraint: \
+                 Member must not be null; Value null at {} failed to satisfy constraint: \
+                 Member must not be null",
+                at("writeCapacityUnits"),
+                at("readCapacityUnits")
+            ),
+        ),
+        (
+            json!({"ReadCapacityUnits": 0, "WriteCapacityUnits": 0}),
+            format!(
+                "2 validation errors detected: Value '0' at {} failed to satisfy constraint: \
+                 Member must have value greater than or equal to 1; Value '0' at {} failed to \
+                 satisfy constraint: Member must have value greater than or equal to 1",
+                at("writeCapacityUnits"),
+                at("readCapacityUnits")
+            ),
+        ),
+    ];
+    for (units, message) in rows {
+        let gsi = json!({
+            "IndexName": "byPk",
+            "KeySchema": hash_key("pk"),
+            "Projection": {"ProjectionType": "ALL"},
+            "ProvisionedThroughput": units
+        });
+        let built = CreateTableRequest {
+            billing_mode: Some("PROVISIONED".to_string()),
+            provisioned_throughput: Some(ProvisionedThroughput {
+                read_capacity_units: Some(5),
+                write_capacity_units: Some(5),
+            }),
+            global_secondary_indexes: Some(vec![serde_json::from_value(gsi.clone()).unwrap()]),
+            ..built("GsiUnits", "pk")
+        };
+        assert_eq!(
+            create_built(&db, built),
+            Err(validation(&message)),
+            "{units}"
+        );
+
+        // A client's JSON gets the same answer.
+        let request = json!({
+            "TableName": "GsiUnits",
+            "AttributeDefinitions": string_attribute("pk"),
+            "KeySchema": hash_key("pk"),
+            "BillingMode": "PROVISIONED",
+            "ProvisionedThroughput": {"ReadCapacityUnits": 5, "WriteCapacityUnits": 5},
+            "GlobalSecondaryIndexes": [gsi]
+        });
+        assert_eq!(
+            create(&db, request),
+            Err(validation(&message)),
+            "JSON {units}"
+        );
+    }
+    assert!(!exists(&db, "GsiUnits"));
+}
+
 // --- A stream view type or an encryption type ----------------------------
 
 const STREAM_VIEW_TYPE_OUTSIDE: &str = "Value 'BOGUS' at 'streamSpecification.streamViewType' \

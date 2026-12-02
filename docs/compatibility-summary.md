@@ -293,7 +293,7 @@ the ones worth knowing.
 | **PartiQL** | ExecuteStatement, BatchExecuteStatement, ExecuteTransaction | Full | Partial - wrong error code for duplicate INSERT |
 | **Vector search** | SearchVectors | Full (native and wasm) | Not supported |
 | **Contributor insights** | DescribeContributorInsights, UpdateContributorInsights, ListContributorInsights | The switch only: a change applies at once, and nothing is published to CloudWatch | Not compared |
-| **Resource policies** | PutResourcePolicy, GetResourcePolicy, DeleteResourcePolicy | Kept with their revisions on tables, and enforced nowhere; a stream takes none | Not compared |
+| **Resource policies** | PutResourcePolicy, GetResourcePolicy, DeleteResourcePolicy | Kept with their revisions on tables and their streams, and enforced nowhere; an index takes none | Not compared |
 | **On-demand backups** | CreateBackup, DescribeBackup, ListBackups, DeleteBackup, RestoreTableFromBackup | Backups are kept in the database file and outlive their table. A restore copies the schema, indexes and items, holds the write lock until it has written them, and refuses the restore overrides | Not compared |
 | **Account** | DescribeLimits, DescribeEndpoints | DynamoDB's default quotas, which nothing is held to; the address the request was sent to | Not compared |
 

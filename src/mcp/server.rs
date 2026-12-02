@@ -885,7 +885,9 @@ pub struct ListContributorInsightsParams {
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct PutResourcePolicyParams {
-    #[schemars(description = "ARN of the table (from describe_table's TableArn)")]
+    #[schemars(
+        description = "ARN of the table (describe_table's TableArn) or of one of its streams (LatestStreamArn)"
+    )]
     pub resource_arn: String,
 
     #[schemars(description = "The policy document, as JSON text of at most 20,480 bytes")]
@@ -899,13 +901,17 @@ pub struct PutResourcePolicyParams {
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct ResourceArnParams {
-    #[schemars(description = "ARN of the table (from describe_table's TableArn)")]
+    #[schemars(
+        description = "ARN of the table (describe_table's TableArn) or of one of its streams (LatestStreamArn)"
+    )]
     pub resource_arn: String,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct DeleteResourcePolicyParams {
-    #[schemars(description = "ARN of the table (from describe_table's TableArn)")]
+    #[schemars(
+        description = "ARN of the table (describe_table's TableArn) or of one of its streams (LatestStreamArn)"
+    )]
     pub resource_arn: String,
 
     #[schemars(
@@ -2992,7 +2998,7 @@ impl McpServer {
     // -----------------------------------------------------------------------
 
     #[tool(
-        description = "[WRITE] Attach a resource-based policy to a table, or replace the one it has (PutResourcePolicy). Returns the new revision; putting the attached document again returns its revision. Dynoxide keeps the policy and enforces nothing."
+        description = "[WRITE] Attach a resource-based policy to a table or a stream, or replace the one it has (PutResourcePolicy). Returns the new revision; putting the attached document again returns its revision. Dynoxide keeps the policy and enforces nothing."
     )]
     fn put_resource_policy(
         &self,
@@ -3014,7 +3020,7 @@ impl McpServer {
     }
 
     #[tool(
-        description = "Get the resource-based policy attached to a table and its revision (GetResourcePolicy). A table with none answers PolicyNotFoundException."
+        description = "Get the resource-based policy attached to a table or a stream, and its revision (GetResourcePolicy). One with none answers PolicyNotFoundException."
     )]
     fn get_resource_policy(
         &self,
@@ -3030,7 +3036,7 @@ impl McpServer {
     }
 
     #[tool(
-        description = "[WRITE] Remove the resource-based policy attached to a table (DeleteResourcePolicy). Returns the revision removed, or none when the table had no policy."
+        description = "[WRITE] Remove the resource-based policy attached to a table or a stream (DeleteResourcePolicy). Returns the revision removed, or none when it had no policy."
     )]
     fn delete_resource_policy(
         &self,

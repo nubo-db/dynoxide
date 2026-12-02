@@ -1486,10 +1486,14 @@ you upgrade. See the second entry under Behaviour changes. The crate moves to
     Putting the attached document again returns its revision.
 
   Beyond the file: a revision is a time in milliseconds, each later than the
-  last; an ARN in another region than the request's, and a stream's ARN, are
-  refused as invalid resource ARNs (DynamoDB takes a policy on a stream);
-  and a document that isn't a JSON object gets `One or more parameter values
-  were invalid: Invalid policy document`. `PolicyNotFoundException` is a new
+  last; an ARN in another region than the request's is refused as an invalid
+  resource ARN; and a document that isn't a JSON object gets `One or more
+  parameter values were invalid: Invalid policy document`. Following
+  DynamoDB's documentation, not a capture: a stream's ARN takes a policy of
+  its own, beside its table's and going with the table, and an index's ARN
+  is refused as an invalid resource ARN. A stream ARN with a label the table
+  has never had gets `ResourceNotFoundException` `Requested resource not
+  found: Stream: <arn> not found`, the words DescribeStream uses. `PolicyNotFoundException` is a new
   `DynoxideError` variant. Each operation has a `Database` method and an MCP
   tool. The wasm engine answers them as operations it doesn't serve.
 - **DescribeContributorInsights, UpdateContributorInsights and

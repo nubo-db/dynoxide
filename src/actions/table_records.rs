@@ -2,7 +2,8 @@
 //!
 //! Some of a table's state belongs to no column of its metadata row: when its
 //! settings last changed, its contributor insights status, its resource
-//! policy, and the backup or table it was restored from. Each is one JSON
+//! policy and its streams' policies, the backup or table it was restored
+//! from, and its point-in-time recovery setting. Each is one JSON
 //! record per table and [`Kind`], stored in `_config` through
 //! [`StorageBackend::get_record`] and its siblings, so a database written
 //! before a kind existed reads as having no record of it and needs nothing
@@ -37,15 +38,22 @@ pub(crate) enum Kind {
     ResourcePolicy,
     /// What the table was restored from, and when.
     RestoreSummary,
+    /// The resource-based policy of each of the table's streams, by label.
+    StreamPolicies,
+    /// Whether point-in-time recovery is on, its period and the start of its
+    /// window.
+    ContinuousBackups,
 }
 
 impl Kind {
     /// Every kind, for removing a table's records together.
-    pub(crate) const ALL: [Kind; 4] = [
+    pub(crate) const ALL: [Kind; 6] = [
         Kind::SettingChanges,
         Kind::ContributorInsights,
         Kind::ResourcePolicy,
         Kind::RestoreSummary,
+        Kind::StreamPolicies,
+        Kind::ContinuousBackups,
     ];
 
     /// The word the kind's keys start with.
@@ -55,6 +63,8 @@ impl Kind {
             Kind::ContributorInsights => "contributor_insights",
             Kind::ResourcePolicy => "resource_policy",
             Kind::RestoreSummary => "restore_summary",
+            Kind::StreamPolicies => "stream_policies",
+            Kind::ContinuousBackups => "continuous_backups",
         }
     }
 

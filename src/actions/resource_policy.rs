@@ -12,9 +12,16 @@
 //! must start with 'arn:': <arn>`, any other that isn't a table's with
 //! `One or more parameter values were invalid: Invalid resource Arn: <arn>`,
 //! and a table that doesn't exist with `ResourceNotFoundException`
-//! `Requested resource not found: Table: <name> not found`. A stream's ARN is
-//! refused as not a table's: DynamoDB takes a policy on a stream, and
-//! Dynoxide doesn't yet.
+//! `Requested resource not found: Table: <name> not found`.
+//!
+//! Following DynamoDB's documentation, not a capture: a stream's ARN
+//! (`<table ARN>/stream/<label>`) takes a policy of its own, kept beside the
+//! table's and going with the table, and an index's ARN is refused as not a
+//! table's or a stream's. A stream ARN whose label none of the table's
+//! streams has is answered as DescribeStream answers it,
+//! `Requested resource not found: Stream: <arn> not found`, and a revision
+//! condition on a stream names the stream ARN where a table's names the
+//! table; neither wording is captured.
 //!
 //! A document of more than 20,480 bytes, counted as sent with its whitespace,
 //! is refused. The document is stored compact, with `Version` and `Statement`
@@ -252,22 +259,61 @@ fn stored_document(sent: &str) -> Option<String> {
 // Shared checks
 // ---------------------------------------------------------------------------
 
-/// The table a `ResourceArn` names, or the validation error for one that
-/// isn't a table's ARN.
-fn table_of(resource_arn: &str) -> Result<String> {
+/// What a `ResourceArn` names: a table, or one of its streams.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Resource {
+    table_name: String,
+    /// The stream's label, for a stream's ARN.
+    stream_label: Option<String>,
+}
+
+impl Resource {
+    /// How a revision condition names the resource: the table by name, a
+    /// stream by its ARN.
+    fn named(&self, resource_arn: &str) -> String {
+        match self.stream_label {
+            None => format!("table {}", self.table_name),
+            Some(_) => format!("stream {resource_arn}"),
+        }
+    }
+}
+
+/// What `resource_arn` names, or the validation error for one that isn't a
+/// table's or a stream's ARN. An index's ARN is neither.
+fn resource_of(resource_arn: &str) -> Result<Resource> {
     if !crate::table_arn::is_arn(resource_arn) {
         return Err(DynoxideError::ValidationException(format!(
             "{INVALID}: ARNs must start with 'arn:': {resource_arn}"
         )));
     }
-    crate::table_arn::read(resource_arn, crate::table_arn::Plane::Control)
-        .map(|arn| arn.table_name.to_string())
-        .map_err(|_| {
-            DynoxideError::ValidationException(format!(
-                "{INVALID}: Invalid resource Arn: {resource_arn}"
-            ))
+    let invalid = || {
+        DynoxideError::ValidationException(format!(
+            "{INVALID}: Invalid resource Arn: {resource_arn}"
+        ))
+    };
+    let (table_arn, stream_label) = match resource_arn.split_once("/stream/") {
+        Some((table_arn, label)) if !label.is_empty() && !label.contains('/') => {
+            (table_arn, Some(label.to_string()))
+        }
+        Some(_) => return Err(invalid()),
+        None => (resource_arn, None),
+    };
+    crate::table_arn::read(table_arn, crate::table_arn::Plane::Control)
+        .map(|arn| Resource {
+            table_name: arn.table_name.to_string(),
+            stream_label,
         })
+        .map_err(|_| invalid())
 }
+
+fn stream_not_found(resource_arn: &str) -> DynoxideError {
+    DynoxideError::ResourceNotFoundException(format!(
+        "Requested resource not found: Stream: {resource_arn} not found"
+    ))
+}
+
+/// The policies of a table's streams, by label.
+type StreamPolicies = std::collections::BTreeMap<String, PolicyRecord>;
 
 fn table_not_found(table_name: &str) -> DynoxideError {
     DynoxideError::ResourceNotFoundException(format!(
@@ -282,20 +328,22 @@ fn policy_not_found(detail: &str) -> DynoxideError {
 }
 
 /// Refuse a write whose `ExpectedRevisionId` doesn't match what is attached.
-fn check_expected(expected: Option<&str>, record: &PolicyRecord, table_name: &str) -> Result<()> {
+/// `named` is how the message names the resource, `table <name>` or
+/// `stream <arn>`.
+fn check_expected(expected: Option<&str>, record: &PolicyRecord, named: &str) -> Result<()> {
     let Some(expected) = expected else {
         return Ok(());
     };
     match record.attached() {
         None if expected == NO_POLICY => Ok(()),
         None => Err(policy_not_found(&format!(
-            "Requested update for policy with revision id {expected}, but table \
-             {table_name} has no associated policy."
+            "Requested update for policy with revision id {expected}, but {named} has no \
+             associated policy."
         ))),
         Some((_, current)) if current == expected => Ok(()),
         Some((_, current)) => Err(policy_not_found(&format!(
             "Requested update for policy with revision id {expected}, but the policy \
-             associated to target table {table_name} has revision id {current}."
+             associated to target {named} has revision id {current}."
         ))),
     }
 }
@@ -307,19 +355,62 @@ fn required(member: &str) -> String {
     )
 }
 
-/// The table, read fresh under the write lock, and its policy record.
-async fn current<S: StorageBackend>(
+/// The resource's policy record as `meta`'s table holds it, with the
+/// policies of all its streams for a stream. A stream label none of the
+/// table's streams has is not found.
+async fn load_record<S: StorageBackend>(
     storage: &S,
-    table_name: &str,
-) -> Result<(TableMetadata, PolicyRecord)> {
-    let meta = storage
-        .fresh_table_metadata(table_name)
-        .await?
-        .ok_or_else(|| table_not_found(table_name))?;
-    let record = table_records::load(storage, Kind::ResourcePolicy, &meta)
+    meta: &TableMetadata,
+    resource: &Resource,
+    resource_arn: &str,
+) -> Result<(PolicyRecord, StreamPolicies)> {
+    let Some(label) = resource.stream_label.as_deref() else {
+        let record = table_records::load(storage, Kind::ResourcePolicy, meta)
+            .await?
+            .unwrap_or_default();
+        return Ok((record, StreamPolicies::new()));
+    };
+    let streams = storage.table_streams(&resource.table_name).await?;
+    if !streams.iter().any(|stream| stream.label == label) {
+        return Err(stream_not_found(resource_arn));
+    }
+    let policies: StreamPolicies = table_records::load(storage, Kind::StreamPolicies, meta)
         .await?
         .unwrap_or_default();
-    Ok((meta, record))
+    let record = policies.get(label).cloned().unwrap_or_default();
+    Ok((record, policies))
+}
+
+/// Store `record` as the resource's policy record.
+async fn store_record<S: StorageBackend>(
+    storage: &S,
+    meta: &TableMetadata,
+    resource: &Resource,
+    record: PolicyRecord,
+    mut policies: StreamPolicies,
+) -> Result<()> {
+    match resource.stream_label.as_deref() {
+        None => table_records::store(storage, Kind::ResourcePolicy, meta, &record).await,
+        Some(label) => {
+            policies.insert(label.to_string(), record);
+            table_records::store(storage, Kind::StreamPolicies, meta, &policies).await
+        }
+    }
+}
+
+/// The table, read fresh under the write lock, and the resource's policy
+/// record.
+async fn current<S: StorageBackend>(
+    storage: &S,
+    resource: &Resource,
+    resource_arn: &str,
+) -> Result<(TableMetadata, PolicyRecord, StreamPolicies)> {
+    let meta = storage
+        .fresh_table_metadata(&resource.table_name)
+        .await?
+        .ok_or_else(|| table_not_found(&resource.table_name))?;
+    let (record, policies) = load_record(storage, &meta, resource, resource_arn).await?;
+    Ok((meta, record, policies))
 }
 
 // ---------------------------------------------------------------------------
@@ -376,7 +467,8 @@ pub async fn put<S: StorageBackend>(
     storage: &S,
     request: PutResourcePolicyRequest,
 ) -> Result<PutResourcePolicyResponse> {
-    let table_name = table_of(&request.resource_arn)?;
+    let resource = resource_of(&request.resource_arn)?;
+    let table_name = resource.table_name.clone();
     if request.policy.len() > MAX_POLICY_BYTES {
         return Err(DynoxideError::ValidationException(format!(
             "{INVALID}: Maximum policy size of {MAX_POLICY_BYTES} bytes exceeded"
@@ -388,11 +480,12 @@ pub async fn put<S: StorageBackend>(
     super::pending_changes::served(&table_name);
 
     let revision = super::helpers::with_write_transaction(storage, async {
-        let (meta, mut record) = current(storage, &table_name).await?;
+        let (meta, mut record, policies) =
+            current(storage, &resource, &request.resource_arn).await?;
         check_expected(
             request.expected_revision_id.as_deref(),
             &record,
-            &table_name,
+            &resource.named(&request.resource_arn),
         )?;
         if let Some((attached, revision)) = record.attached()
             && attached == document
@@ -406,7 +499,7 @@ pub async fn put<S: StorageBackend>(
             revision_id: Some(revision.to_string()),
             last_revision: revision,
         };
-        table_records::store(storage, Kind::ResourcePolicy, &meta, &record).await?;
+        store_record(storage, &meta, &resource, record, policies).await?;
         Ok(revision.to_string())
     })
     .await?;
@@ -453,15 +546,14 @@ pub async fn get<S: StorageBackend>(
     storage: &S,
     request: GetResourcePolicyRequest,
 ) -> Result<GetResourcePolicyResponse> {
-    let table_name = table_of(&request.resource_arn)?;
-    super::pending_changes::served(&table_name);
+    let resource = resource_of(&request.resource_arn)?;
+    let table_name = resource.table_name.as_str();
+    super::pending_changes::served(table_name);
     let meta = storage
-        .get_table_metadata(&table_name)
+        .get_table_metadata(table_name)
         .await?
-        .ok_or_else(|| table_not_found(&table_name))?;
-    let record: PolicyRecord = table_records::load(storage, Kind::ResourcePolicy, &meta)
-        .await?
-        .unwrap_or_default();
+        .ok_or_else(|| table_not_found(table_name))?;
+    let (record, _) = load_record(storage, &meta, &resource, &request.resource_arn).await?;
     match record.attached() {
         Some((policy, revision)) => Ok(GetResourcePolicyResponse {
             policy: policy.to_string(),
@@ -513,15 +605,15 @@ pub async fn delete<S: StorageBackend>(
     storage: &S,
     request: DeleteResourcePolicyRequest,
 ) -> Result<DeleteResourcePolicyResponse> {
-    let table_name = table_of(&request.resource_arn)?;
-    super::pending_changes::served(&table_name);
+    let resource = resource_of(&request.resource_arn)?;
+    super::pending_changes::served(&resource.table_name);
 
     let revision = super::helpers::with_write_transaction(storage, async {
-        let (meta, record) = current(storage, &table_name).await?;
+        let (meta, record, policies) = current(storage, &resource, &request.resource_arn).await?;
         check_expected(
             request.expected_revision_id.as_deref(),
             &record,
-            &table_name,
+            &resource.named(&request.resource_arn),
         )?;
         let Some((_, revision)) = record.attached() else {
             return Ok(None);
@@ -532,7 +624,7 @@ pub async fn delete<S: StorageBackend>(
             revision_id: None,
             last_revision: record.last_revision,
         };
-        table_records::store(storage, Kind::ResourcePolicy, &meta, &emptied).await?;
+        store_record(storage, &meta, &resource, emptied, policies).await?;
         Ok(Some(revision))
     })
     .await?;
@@ -574,6 +666,33 @@ mod tests {
             once,
             r#"{"Version":"2012-10-17","Statement":[{"Sid":"x/y","Action":["a","b"]}]}"#
         );
+    }
+
+    #[test]
+    fn a_stream_arn_names_its_table_and_label_and_an_index_arn_is_refused() {
+        let table = crate::streams::table_arn("Orders");
+        assert_eq!(
+            resource_of(&table).unwrap(),
+            Resource {
+                table_name: "Orders".into(),
+                stream_label: None
+            }
+        );
+        assert_eq!(
+            resource_of(&format!("{table}/stream/2026-01-01T00:00:00.000")).unwrap(),
+            Resource {
+                table_name: "Orders".into(),
+                stream_label: Some("2026-01-01T00:00:00.000".into())
+            }
+        );
+        for refused in [
+            format!("{table}/index/byStatus"),
+            format!("{table}/stream/"),
+            format!("{table}/stream/a/b"),
+        ] {
+            let err = resource_of(&refused).unwrap_err().to_string();
+            assert!(err.contains("Invalid resource Arn"), "{refused}: {err}");
+        }
     }
 
     #[test]

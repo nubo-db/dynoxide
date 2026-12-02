@@ -328,3 +328,132 @@ async fn a_policy_goes_with_its_table() {
     )
     .await;
 }
+
+/// A stream takes a policy of its own, beside its table's, and an index
+/// doesn't take one. Following DynamoDB's documentation, not a capture: the
+/// wording for a stream label the table never had and for an index ARN is
+/// Dynoxide's.
+#[tokio::test]
+async fn a_stream_takes_a_policy_of_its_own_and_an_index_takes_none() {
+    let url = start_server().await;
+    let created = ok(
+        &url,
+        "CreateTable",
+        json!({
+            "TableName": "streamed",
+            "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
+            "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}],
+            "BillingMode": "PAY_PER_REQUEST",
+            "StreamSpecification": {"StreamEnabled": true, "StreamViewType": "NEW_IMAGE"}
+        }),
+    )
+    .await;
+    let table_arn = created["TableDescription"]["TableArn"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let stream_arn = created["TableDescription"]["LatestStreamArn"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let on_stream = policy(&stream_arn, "dynamodb:GetRecords");
+    let put = ok(
+        &url,
+        "PutResourcePolicy",
+        json!({"ResourceArn": stream_arn, "Policy": on_stream}),
+    )
+    .await;
+    let revision = put["RevisionId"].as_str().unwrap().to_string();
+    let got = ok(
+        &url,
+        "GetResourcePolicy",
+        json!({"ResourceArn": stream_arn}),
+    )
+    .await;
+    assert_eq!(got["RevisionId"], revision.as_str());
+    assert!(
+        got["Policy"]
+            .as_str()
+            .unwrap()
+            .contains("dynamodb:GetRecords")
+    );
+
+    // The table's policy is separate.
+    refused(
+        &url,
+        "GetResourcePolicy",
+        json!({"ResourceArn": table_arn}),
+        "PolicyNotFoundException",
+        &format!("{NOT_FOUND}{table_arn}"),
+    )
+    .await;
+
+    // A revision condition on the stream is held to the stream's revision.
+    refused(
+        &url,
+        "DeleteResourcePolicy",
+        json!({"ResourceArn": stream_arn, "ExpectedRevisionId": "1"}),
+        "PolicyNotFoundException",
+        &format!(
+            "Resource-based policy not found for the provided ResourceArn: Requested update for \
+             policy with revision id 1, but the policy associated to target stream {stream_arn} \
+             has revision id {revision}."
+        ),
+    )
+    .await;
+    let deleted = ok(
+        &url,
+        "DeleteResourcePolicy",
+        json!({"ResourceArn": stream_arn, "ExpectedRevisionId": revision}),
+    )
+    .await;
+    assert_eq!(deleted["RevisionId"], revision.as_str());
+    refused(
+        &url,
+        "GetResourcePolicy",
+        json!({"ResourceArn": stream_arn}),
+        "PolicyNotFoundException",
+        &format!("{NOT_FOUND}{stream_arn}"),
+    )
+    .await;
+
+    // A label the table has never had names no stream.
+    let other = format!("{table_arn}/stream/2000-01-01T00:00:00.000");
+    refused(
+        &url,
+        "PutResourcePolicy",
+        json!({"ResourceArn": other, "Policy": policy(&other, "dynamodb:GetRecords")}),
+        "ResourceNotFoundException",
+        &format!("Requested resource not found: Stream: {other} not found"),
+    )
+    .await;
+
+    // An index's ARN is not a resource a policy is attached to.
+    let index = format!("{table_arn}/index/byStatus");
+    refused(
+        &url,
+        "PutResourcePolicy",
+        json!({"ResourceArn": index, "Policy": policy(&index, "dynamodb:Query")}),
+        "ValidationException",
+        &format!("One or more parameter values were invalid: Invalid resource Arn: {index}"),
+    )
+    .await;
+
+    // The stream's policy goes with its table.
+    ok(
+        &url,
+        "PutResourcePolicy",
+        json!({"ResourceArn": stream_arn, "Policy": on_stream}),
+    )
+    .await;
+    ok(&url, "DeleteTable", json!({"TableName": "streamed"})).await;
+    refused(
+        &url,
+        "GetResourcePolicy",
+        json!({"ResourceArn": stream_arn}),
+        "ResourceNotFoundException",
+        "Requested resource not found: Table: streamed not found",
+    )
+    .await;
+}

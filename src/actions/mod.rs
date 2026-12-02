@@ -33,6 +33,7 @@ pub(crate) mod pre_19_files;
 pub mod pending_changes;
 pub mod put_item;
 pub mod query;
+pub mod resource_policy;
 pub mod scan;
 pub(crate) mod schema_migrations;
 pub mod search_vectors;

@@ -1413,6 +1413,38 @@ you upgrade. See the second entry under Behaviour changes. The crate moves to
 
 ### Added
 
+- **PutResourcePolicy, GetResourcePolicy and DeleteResourcePolicy.** These
+  used to get `UnknownOperationException`. A table's policy is kept with its
+  revision and enforced nowhere, and goes when the table is deleted. As the
+  conformance suite's resource policy file pins them, from runs on DynamoDB:
+  - A `ResourceArn` that doesn't start `arn:` gets `ValidationException`
+    `One or more parameter values were invalid: ARNs must start with 'arn:':
+    <arn>`, the ARN of another service `... Invalid resource Arn: <arn>`, and
+    a table that doesn't exist `ResourceNotFoundException` `Requested
+    resource not found: Table: <name> not found`.
+  - A table with no policy gets `PolicyNotFoundException` `Resource-based
+    policy not found for the provided ResourceArn: <arn>` from
+    GetResourcePolicy. DeleteResourcePolicy succeeds there with no
+    `RevisionId`.
+  - `ExpectedRevisionId` makes a put or a delete conditional on the revision
+    attached, `NO_POLICY` standing for none. A condition that doesn't hold is
+    refused with `PolicyNotFoundException`, the message naming the revision
+    found or saying the table has no associated policy.
+  - A policy of more than 20,480 bytes, counted as sent with its whitespace,
+    gets `One or more parameter values were invalid: Maximum policy size of
+    20480 bytes exceeded`.
+  - The document comes back compact, `Version` and `Statement` first, each
+    statement's `Sid`, `Effect`, `Principal`, `Action` and `Resource` first,
+    other keys as sent, and a one-element `Action` array as the string.
+    Putting the attached document again returns its revision.
+
+  Beyond the file: a revision is a time in milliseconds, each later than the
+  last; an ARN in another region than the request's, and a stream's ARN, are
+  refused as invalid resource ARNs (DynamoDB takes a policy on a stream);
+  and a document that isn't a JSON object gets `One or more parameter values
+  were invalid: Invalid policy document`. `PolicyNotFoundException` is a new
+  `DynoxideError` variant. Each operation has a `Database` method and an MCP
+  tool. The wasm engine answers them as operations it doesn't serve.
 - **DescribeContributorInsights, UpdateContributorInsights and
   ListContributorInsights.** These used to get `UnknownOperationException`.
   Dynoxide has no CloudWatch, so it keeps the switch and publishes nothing.

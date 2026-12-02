@@ -186,7 +186,11 @@ fn test_tools_list() {
     assert!(tool_names.contains(&"describe_contributor_insights"));
     assert!(tool_names.contains(&"update_contributor_insights"));
     assert!(tool_names.contains(&"list_contributor_insights"));
-    assert_eq!(tool_names.len(), 40);
+    // Resource policies
+    assert!(tool_names.contains(&"put_resource_policy"));
+    assert!(tool_names.contains(&"get_resource_policy"));
+    assert!(tool_names.contains(&"delete_resource_policy"));
+    assert_eq!(tool_names.len(), 43);
 
     drop(child.stdin.take());
     let _ = child.wait();

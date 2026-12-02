@@ -144,7 +144,7 @@ Dynoxide implements the DynamoDB API across tables, items, query and scan, batch
 
 Dynoxide is built for local development, testing and CI. It isn't a production DynamoDB replacement, so two kinds of thing are missing on purpose.
 
-The first is cloud-only operations with no local equivalent: backups and point-in-time restore, global tables, Kinesis streaming, resource policies, and capacity management. Call one and you get an `UnknownOperationException`.
+The first is cloud-only operations with no local equivalent: backups and point-in-time restore, global tables, Kinesis streaming, and capacity management. Call one and you get an `UnknownOperationException`.
 
 The second is a few behaviours that differ from DynamoDB, which are worth knowing when you test against Dynoxide:
 

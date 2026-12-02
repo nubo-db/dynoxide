@@ -884,6 +884,37 @@ pub struct ListContributorInsightsParams {
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct PutResourcePolicyParams {
+    #[schemars(description = "ARN of the table (from describe_table's TableArn)")]
+    pub resource_arn: String,
+
+    #[schemars(description = "The policy document, as JSON text of at most 20,480 bytes")]
+    pub policy: String,
+
+    #[schemars(
+        description = "Replace only the policy with this revision; NO_POLICY attaches only when the table has none"
+    )]
+    pub expected_revision_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct ResourceArnParams {
+    #[schemars(description = "ARN of the table (from describe_table's TableArn)")]
+    pub resource_arn: String,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct DeleteResourcePolicyParams {
+    #[schemars(description = "ARN of the table (from describe_table's TableArn)")]
+    pub resource_arn: String,
+
+    #[schemars(
+        description = "Remove only the policy with this revision; NO_POLICY succeeds only when the table has none"
+    )]
+    pub expected_revision_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct ListStreamsParams {
     #[schemars(description = "Filter streams by table name")]
     pub table_name: Option<String>,
@@ -2819,6 +2850,68 @@ impl McpServer {
     }
 
     // -----------------------------------------------------------------------
+    // Resource policies
+    // -----------------------------------------------------------------------
+
+    #[tool(
+        description = "[WRITE] Attach a resource-based policy to a table, or replace the one it has (PutResourcePolicy). Returns the new revision; putting the attached document again returns its revision. Dynoxide keeps the policy and enforces nothing."
+    )]
+    fn put_resource_policy(
+        &self,
+        Parameters(params): Parameters<PutResourcePolicyParams>,
+    ) -> Result<CallToolResult, McpError> {
+        if let Some(err) = self.reject_if_read_only("put_resource_policy") {
+            return Ok(err);
+        }
+        let request = crate::actions::resource_policy::PutResourcePolicyRequest {
+            resource_arn: params.resource_arn,
+            policy: params.policy,
+            expected_revision_id: params.expected_revision_id,
+            confirm_remove_self_resource_access: None,
+        };
+        match self.db.put_resource_policy(request) {
+            Ok(resp) => json_result(&resp),
+            Err(err) => Ok(to_tool_error(err)),
+        }
+    }
+
+    #[tool(
+        description = "Get the resource-based policy attached to a table and its revision (GetResourcePolicy). A table with none answers PolicyNotFoundException."
+    )]
+    fn get_resource_policy(
+        &self,
+        Parameters(params): Parameters<ResourceArnParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let request = crate::actions::resource_policy::GetResourcePolicyRequest {
+            resource_arn: params.resource_arn,
+        };
+        match self.db.get_resource_policy(request) {
+            Ok(resp) => json_result(&resp),
+            Err(err) => Ok(to_tool_error(err)),
+        }
+    }
+
+    #[tool(
+        description = "[WRITE] Remove the resource-based policy attached to a table (DeleteResourcePolicy). Returns the revision removed, or none when the table had no policy."
+    )]
+    fn delete_resource_policy(
+        &self,
+        Parameters(params): Parameters<DeleteResourcePolicyParams>,
+    ) -> Result<CallToolResult, McpError> {
+        if let Some(err) = self.reject_if_read_only("delete_resource_policy") {
+            return Ok(err);
+        }
+        let request = crate::actions::resource_policy::DeleteResourcePolicyRequest {
+            resource_arn: params.resource_arn,
+            expected_revision_id: params.expected_revision_id,
+        };
+        match self.db.delete_resource_policy(request) {
+            Ok(resp) => json_result(&resp),
+            Err(err) => Ok(to_tool_error(err)),
+        }
+    }
+
+    // -----------------------------------------------------------------------
     // Account
     // -----------------------------------------------------------------------
 
@@ -3047,6 +3140,9 @@ fn tool_operation(tool: &str) -> Option<&'static str> {
         "describe_contributor_insights" => "DescribeContributorInsights",
         "update_contributor_insights" => "UpdateContributorInsights",
         "list_contributor_insights" => "ListContributorInsights",
+        "put_resource_policy" => "PutResourcePolicy",
+        "get_resource_policy" => "GetResourcePolicy",
+        "delete_resource_policy" => "DeleteResourcePolicy",
         _ => return None,
     })
 }
@@ -3132,6 +3228,7 @@ impl ServerHandler for McpServer {
             Streams: list_streams, describe_stream, get_shard_iterator, get_records\n\
             Contributor insights: describe_contributor_insights, update_contributor_insights, \
             list_contributor_insights\n\
+            Resource policies: put_resource_policy, get_resource_policy, delete_resource_policy\n\
             Account: describe_limits, describe_endpoints\n\
             Snapshots: create_snapshot, restore_snapshot, list_snapshots, delete_snapshot\n\
             Info: get_database_info";
@@ -3591,7 +3688,7 @@ mod tool_operation_tests {
     /// Each tool's operation, spelt as `ValueLayer::for_operation` and the
     /// HTTP dispatch spell it. A misspelt name would read on the current layer
     /// without a word, so the whole map is pinned.
-    const OPERATIONS: [(&str, &str); 33] = [
+    const OPERATIONS: [(&str, &str); 36] = [
         ("list_tables", "ListTables"),
         ("describe_table", "DescribeTable"),
         ("create_table", "CreateTable"),
@@ -3628,6 +3725,9 @@ mod tool_operation_tests {
         ),
         ("update_contributor_insights", "UpdateContributorInsights"),
         ("list_contributor_insights", "ListContributorInsights"),
+        ("put_resource_policy", "PutResourcePolicy"),
+        ("get_resource_policy", "GetResourcePolicy"),
+        ("delete_resource_policy", "DeleteResourcePolicy"),
     ];
 
     /// The tools whose operation reads values on the older layer.

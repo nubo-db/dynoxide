@@ -870,6 +870,21 @@ fn dispatch_operation(db: &Database, operation: &str, body: &str) -> crate::Resu
             let resp = db.list_contributor_insights(req)?;
             serialize(&resp)
         }
+        "PutResourcePolicy" => {
+            let req = deserialize(body)?;
+            let resp = db.put_resource_policy(req)?;
+            serialize(&resp)
+        }
+        "GetResourcePolicy" => {
+            let req = deserialize(body)?;
+            let resp = db.get_resource_policy(req)?;
+            serialize(&resp)
+        }
+        "DeleteResourcePolicy" => {
+            let req = deserialize(body)?;
+            let resp = db.delete_resource_policy(req)?;
+            serialize(&resp)
+        }
         _ => {
             // This should not be reachable because the dynamo_ops::is_known_operation
             // gate on the target match filters first, but handle it defensively.

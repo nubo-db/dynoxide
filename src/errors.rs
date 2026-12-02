@@ -111,6 +111,10 @@ pub enum DynoxideError {
     #[error("{0}")]
     IdempotentParameterMismatchException(String),
 
+    /// No resource-based policy, or not the revision a write expected, on the resource.
+    #[error("{0}")]
+    PolicyNotFoundException(String),
+
     /// Catch-all for internal / unexpected errors (SQLite failures, etc.).
     #[error("{0}")]
     InternalServerError(String),
@@ -228,6 +232,9 @@ impl DynoxideError {
             DynoxideError::IdempotentParameterMismatchException(_) => {
                 "com.amazonaws.dynamodb.v20120810#IdempotentParameterMismatchException"
             }
+            DynoxideError::PolicyNotFoundException(_) => {
+                "com.amazonaws.dynamodb.v20120810#PolicyNotFoundException"
+            }
             DynoxideError::ConversionError(_) => "com.amazon.coral.validate#ValidationException",
             DynoxideError::InternalServerError(_) => {
                 "com.amazonaws.dynamodb.v20120810#InternalServerError"
@@ -266,6 +273,7 @@ impl DynoxideError {
             }
             DynoxideError::AccessDeniedException(_) => "AccessDenied",
             DynoxideError::IdempotentParameterMismatchException(_) => "IdempotentParameterMismatch",
+            DynoxideError::PolicyNotFoundException(_) => "PolicyNotFound",
             DynoxideError::SerializationException(_) => "SerializationError",
             DynoxideError::LimitExceededException(_) => "RequestLimitExceeded",
             DynoxideError::InternalServerError(_) => "InternalServerError",

@@ -35,6 +35,7 @@ fn short_error_type(err: &DynoxideError) -> &'static str {
         DynoxideError::IdempotentParameterMismatchException(_) => {
             "IdempotentParameterMismatchException"
         }
+        DynoxideError::PolicyNotFoundException(_) => "PolicyNotFoundException",
         DynoxideError::UnsupportedCapability(_) => "UnsupportedOperation",
     }
 }

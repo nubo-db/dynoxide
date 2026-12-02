@@ -10,8 +10,8 @@ detail behind each one.
 
 Dynoxide serves every DynamoDB operation that makes sense on one machine. The
 rest are cloud infrastructure: backups and point-in-time restore, global
-tables, Kinesis streaming, table import and export, reserved capacity, resource
-policies and a few more. Calling one returns `UnknownOperationException`. The
+tables, Kinesis streaming, table import and export, reserved capacity and a
+few more. Calling one returns `UnknownOperationException`. The
 [full list](compatibility-summary.md#not-implemented) is in the compatibility
 summary.
 

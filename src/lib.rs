@@ -1058,6 +1058,35 @@ impl Database<RusqliteBackend> {
         self.with_storage(|s| pollster::block_on(actions::contributor_insights::list(s, request)))
     }
 
+    // -------------------------------------------------------------------
+    // Resource policies
+    // -------------------------------------------------------------------
+
+    /// Attach a resource-based policy to a table, or replace the one it has.
+    /// Dynoxide keeps the policy and enforces nothing.
+    pub fn put_resource_policy(
+        &self,
+        request: actions::resource_policy::PutResourcePolicyRequest,
+    ) -> Result<actions::resource_policy::PutResourcePolicyResponse> {
+        self.with_storage(|s| pollster::block_on(actions::resource_policy::put(s, request)))
+    }
+
+    /// The resource-based policy attached to a table, and its revision.
+    pub fn get_resource_policy(
+        &self,
+        request: actions::resource_policy::GetResourcePolicyRequest,
+    ) -> Result<actions::resource_policy::GetResourcePolicyResponse> {
+        self.with_storage(|s| pollster::block_on(actions::resource_policy::get(s, request)))
+    }
+
+    /// Remove the resource-based policy attached to a table.
+    pub fn delete_resource_policy(
+        &self,
+        request: actions::resource_policy::DeleteResourcePolicyRequest,
+    ) -> Result<actions::resource_policy::DeleteResourcePolicyResponse> {
+        self.with_storage(|s| pollster::block_on(actions::resource_policy::delete(s, request)))
+    }
+
     /// List tags for a DynamoDB table.
     pub fn list_tags_of_resource(
         &self,

@@ -44,6 +44,9 @@ pub const KNOWN_OPERATIONS: &[&str] = &[
     "DescribeContributorInsights",
     "UpdateContributorInsights",
     "ListContributorInsights",
+    "PutResourcePolicy",
+    "GetResourcePolicy",
+    "DeleteResourcePolicy",
 ];
 
 /// Whether `op` is a DynamoDB operation dynoxide recognises.

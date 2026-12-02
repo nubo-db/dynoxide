@@ -938,7 +938,11 @@ you upgrade. See the second entry under Behaviour changes. The crate moves to
   DynamoDB answered in eu-west-2 and us-west-2 on 30 November 2026. Set
   `BillingMode` to `PAY_PER_REQUEST` for an on-demand table, or give a
   `ProvisionedThroughput`. `Database::create_table` refuses it too, so Rust
-  code that builds a `CreateTableRequest` needs `billing_mode` set. The
+  code that builds a `CreateTableRequest` needs `billing_mode` set. A
+  `ProvisionedThroughput` built in code, or sent to the MCP `create_table`
+  tool, now needs both units, each at least 1, as one in a client's JSON
+  does, and gets the same `validation error detected` answer. One without
+  them used to make a table provisioned at 0 and 0. The
   missing throughput is reported ahead of a key attribute the definitions
   don't have, as DynamoDB did in eu-west-2 on 29 November 2026, and ahead of
   the faults checked after that, as it is for a request naming

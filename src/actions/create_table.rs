@@ -547,6 +547,20 @@ fn validate_typed_request(request: &CreateTableRequest) -> Result<()> {
         )));
     }
 
+    // A throughput's units must be given and at least 1, as the JSON path
+    // requires, so one built in code can't make a table with 0/0.
+    if let Some(ref pt) = request.provisioned_throughput {
+        let errors = capacity_unit_errors(pt);
+        if !errors.is_empty() {
+            let plural = if errors.len() == 1 { "" } else { "s" };
+            return Err(DynoxideError::ValidationException(format!(
+                "{} validation error{plural} detected: {}",
+                errors.len(),
+                errors.join("; ")
+            )));
+        }
+    }
+
     // BillingMode + ProvisionedThroughput consistency
     let billing_mode_str = request.billing_mode.as_deref().unwrap_or("PROVISIONED");
     if billing_mode_str == "PAY_PER_REQUEST" && request.provisioned_throughput.is_some() {
@@ -1166,23 +1180,50 @@ fn collect_pt_errors(pt_val: &Option<serde_json::Value>, errors: &mut Vec<String
     if let Some(v) = pt_val
         && let Some(obj) = v.as_object()
     {
-        let wcu = obj.get("WriteCapacityUnits");
-        let rcu = obj.get("ReadCapacityUnits");
-        if wcu.is_none() || wcu == Some(&serde_json::Value::Null) {
-            errors.push("Value null at 'provisionedThroughput.writeCapacityUnits' failed to satisfy constraint: Member must not be null".to_string());
-        } else if let Some(w) = wcu.and_then(|v| v.as_i64())
-            && w < 1
-        {
-            errors.push(format!("Value '{}' at 'provisionedThroughput.writeCapacityUnits' failed to satisfy constraint: Member must have value greater than or equal to 1", w));
-        }
-        if rcu.is_none() || rcu == Some(&serde_json::Value::Null) {
-            errors.push("Value null at 'provisionedThroughput.readCapacityUnits' failed to satisfy constraint: Member must not be null".to_string());
-        } else if let Some(r) = rcu.and_then(|v| v.as_i64())
-            && r < 1
-        {
-            errors.push(format!("Value '{}' at 'provisionedThroughput.readCapacityUnits' failed to satisfy constraint: Member must have value greater than or equal to 1", r));
+        for (key, member) in [
+            ("WriteCapacityUnits", "writeCapacityUnits"),
+            ("ReadCapacityUnits", "readCapacityUnits"),
+        ] {
+            let error = match obj.get(key) {
+                None | Some(serde_json::Value::Null) => Some(capacity_unit_null(member)),
+                Some(value) => value
+                    .as_i64()
+                    .and_then(|units| capacity_unit_below_one(member, units)),
+            };
+            errors.extend(error);
         }
     }
+}
+
+/// The faults in a typed `ProvisionedThroughput`'s units, write first, as the
+/// JSON path lists them.
+fn capacity_unit_errors(pt: &ProvisionedThroughput) -> Vec<String> {
+    [
+        ("writeCapacityUnits", pt.write_capacity_units),
+        ("readCapacityUnits", pt.read_capacity_units),
+    ]
+    .into_iter()
+    .filter_map(|(member, units)| match units {
+        None => Some(capacity_unit_null(member)),
+        Some(units) => capacity_unit_below_one(member, units),
+    })
+    .collect()
+}
+
+fn capacity_unit_null(member: &str) -> String {
+    format!(
+        "Value null at 'provisionedThroughput.{member}' failed to satisfy constraint: Member \
+         must not be null"
+    )
+}
+
+fn capacity_unit_below_one(member: &str, units: i64) -> Option<String> {
+    (units < 1).then(|| {
+        format!(
+            "Value '{units}' at 'provisionedThroughput.{member}' failed to satisfy constraint: \
+             Member must have value greater than or equal to 1"
+        )
+    })
 }
 
 fn collect_ks_errors(ks_val: &Option<serde_json::Value>, errors: &mut Vec<String>) {

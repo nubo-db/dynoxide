@@ -602,6 +602,103 @@ fn a_request_with_no_throughput_and_another_fault_is_refused() {
     assert!(!exists(&db, "Faulty"));
 }
 
+/// A throughput built in code is held to the units a client's JSON must give:
+/// each present and at least 1, with the same answer. It used to make a table
+/// provisioned at 0 and 0.
+#[test]
+fn a_throughput_built_in_code_needs_both_units_of_at_least_one() {
+    let db = Database::memory().unwrap();
+    let null = |member: &str| {
+        format!(
+            "Value null at 'provisionedThroughput.{member}' failed to satisfy constraint: \
+             Member must not be null"
+        )
+    };
+    let below = |units: i64, member: &str| {
+        format!(
+            "Value '{units}' at 'provisionedThroughput.{member}' failed to satisfy \
+             constraint: Member must have value greater than or equal to 1"
+        )
+    };
+    let rows = [
+        (
+            None,
+            None,
+            format!(
+                "2 validation errors detected: {}; {}",
+                null("writeCapacityUnits"),
+                null("readCapacityUnits")
+            ),
+        ),
+        (
+            Some(0),
+            Some(0),
+            format!(
+                "2 validation errors detected: {}; {}",
+                below(0, "writeCapacityUnits"),
+                below(0, "readCapacityUnits")
+            ),
+        ),
+        (
+            Some(5),
+            None,
+            format!(
+                "1 validation error detected: {}",
+                null("writeCapacityUnits")
+            ),
+        ),
+        (
+            Some(-1),
+            Some(5),
+            format!(
+                "1 validation error detected: {}",
+                below(-1, "readCapacityUnits")
+            ),
+        ),
+    ];
+    for (read, write, message) in rows {
+        for billing in [None, Some("PROVISIONED")] {
+            let built = CreateTableRequest {
+                billing_mode: billing.map(str::to_string),
+                provisioned_throughput: Some(ProvisionedThroughput {
+                    read_capacity_units: read,
+                    write_capacity_units: write,
+                }),
+                ..built("Units", "pk")
+            };
+            assert_eq!(
+                create_built(&db, built),
+                Err(validation(&message)),
+                "{read:?} {write:?} {billing:?}"
+            );
+
+            // A client's JSON gets the same answer.
+            let mut units = serde_json::Map::new();
+            if let Some(read) = read {
+                units.insert("ReadCapacityUnits".into(), json!(read));
+            }
+            if let Some(write) = write {
+                units.insert("WriteCapacityUnits".into(), json!(write));
+            }
+            let mut request = json!({
+                "TableName": "Units",
+                "AttributeDefinitions": string_attribute("pk"),
+                "KeySchema": hash_key("pk"),
+                "ProvisionedThroughput": units
+            });
+            if let Some(mode) = billing {
+                request["BillingMode"] = json!(mode);
+            }
+            assert_eq!(
+                create(&db, request),
+                Err(validation(&message)),
+                "JSON {read:?} {write:?} {billing:?}"
+            );
+        }
+    }
+    assert!(!exists(&db, "Units"));
+}
+
 // --- A stream view type or an encryption type ----------------------------
 
 const STREAM_VIEW_TYPE_OUTSIDE: &str = "Value 'BOGUS' at 'streamSpecification.streamViewType' \

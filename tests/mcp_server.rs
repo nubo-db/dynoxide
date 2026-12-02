@@ -1491,6 +1491,35 @@ fn test_create_table_tool_defaults_to_on_demand_without_a_throughput() {
     );
 }
 
+/// An empty `provisioned_throughput` is a throughput with neither unit, so the
+/// tool doesn't default the table to on demand, and the table is refused for
+/// the missing units rather than made provisioned at 0 and 0.
+#[test]
+fn test_create_table_tool_refuses_a_throughput_with_no_units() {
+    let mut child = spawn_mcp();
+    init_mcp(&mut child);
+    let resp = call_tool(
+        &mut child,
+        1,
+        "create_table",
+        json!({
+            "table_name": "Empty",
+            "key_schema": [{"attribute_name": "pk", "key_type": "HASH"}],
+            "attribute_definitions": [{"attribute_name": "pk", "attribute_type": "S"}],
+            "provisioned_throughput": {}
+        }),
+    );
+    assert_validation_tool_error(
+        &resp,
+        "2 validation errors detected: Value null at 'provisionedThroughput.writeCapacityUnits' \
+         failed to satisfy constraint: Member must not be null; Value null at \
+         'provisionedThroughput.readCapacityUnits' failed to satisfy constraint: Member must \
+         not be null",
+    );
+    let resp = call_tool(&mut child, 2, "list_tables", json!({}));
+    assert!(!resp.to_string().contains("Empty"), "{resp}");
+}
+
 #[test]
 fn test_on_demand_throughput_semantics_over_mcp() {
     // Wire-level pin of the engine semantics captured from real DynamoDB

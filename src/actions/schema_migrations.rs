@@ -2851,6 +2851,7 @@ mod tests {
             .unwrap();
         drop(Database::new(&path).unwrap());
         assert_eq!(tables_with_tie_digest(&path), TIE_INDEXES.len());
+        assert_eq!(recorded(&path), current());
     }
 
     /// A read-only open refuses a file only for an index a writable open

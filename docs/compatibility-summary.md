@@ -28,8 +28,17 @@ Conformance fixes ship as patch releases (minor releases up to 1.8.0), so behavi
   Dynoxide's own tables (`_tables`, `_config`, `_stream_records`) in any case,
   or starting `sqlite_`, is a valid DynamoDB table name, and CreateTable now
   makes the table like any other.
-- **Database files move to schema version 14**, which 1.3.0 to 1.8.x refuse.
+- **Database files move to schema version 16**, which 1.3.0 to 1.8.x refuse.
   [installation.md](installation.md#upgrading-to-190) has the steps.
+- **A Scan returns rows in DynamoDB's order** (captured in eu-west-2 and
+  us-east-1 on 6 November 2026). A Scan of a table, a GSI or an LSI, and a
+  PartiQL SELECT that reads a whole table or index, used to return rows in
+  key order. They now come back ordered by `MD5("Outliers" + key bytes)` of
+  the partition key they're read by, then by sort key, so the first page of
+  a `Limit`ed Scan holds different rows. A parallel Scan's segments hold the
+  rows DynamoDB's did, and a parallel Scan refuses an `ExclusiveStartKey`
+  from another segment, on tables and indexes alike. Rows sharing an index
+  key come back in the order recorded from DynamoDB too.
 - **Streams keep their history**, matching DynamoDB (captured against
   eu-west-2 on 26 and 29 November 2026):
   - a disabled stream is still described, as `DISABLED` with a closed shard,
@@ -601,7 +610,11 @@ Some read-side gaps remain. A page of a `Scan` that a `Limit` or 1 MB cuts, a
 parallel `Scan`, one resumed from an `ExclusiveStartKey`, a `Scan` of a global
 index, and a PartiQL read of a global index with no key condition, are charged
 on the rows they read alone, rounded once and without the unit for an empty
-partition; nothing captured shows what DynamoDB charges for them. Other clauses
+partition. Each segment of the four-segment Scans captured on 6 November 2026
+cost DynamoDB what that gives, on tables and indexes. A whole Scan of an
+on-demand global index didn't: DynamoDB charged it as four partitions, 2.0 for
+60 small rows and 38.5 for 300, where Dynoxide charges 0.5 and 37.5. Nothing
+captured shows what DynamoDB charges for the rest. Other clauses
 DynamoDB scans beside a partition key, such as `contains(sk, ...)` and
 `size(sk) = 5`, are read and charged by key here.
 
@@ -890,17 +903,10 @@ DynamoDB Local fails a share of the suite that real DynamoDB passes, clustered i
 
 ### Where AWS answers the same request differently
 
-These three come from inside AWS, so Dynoxide picks one answer and keeps to it.
+These two come from inside AWS, so Dynoxide picks one answer and keeps to it.
 Captured in eu-west-2 and us-east-1 on 2026-10-09.
 
-**1. Scan order across partitions.** AWS walks partitions in the order of an
-internal hash of the partition key: the same six items came back with partition
-`b` ahead of `a` in both regions. Dynoxide walks them in key order. Within a
-partition both return sort key order.
-
-*What to do:* never depend on which partition a Scan reaches first.
-
-**2. `LastEvaluatedKey` on a page that ends at the last matching item.** When a
+**1. `LastEvaluatedKey` on a page that ends at the last matching item.** When a
 Query or Scan fills its `Limit` with the last item there is, AWS sometimes
 returns a `LastEvaluatedKey` and sometimes does not. The same request answered
 one way in eu-west-2 and the other in us-east-1, and two requests that differed
@@ -961,7 +967,7 @@ small, and it is charged for them.
 *What to do:* page until `LastEvaluatedKey` is absent, and treat an empty page
 as the end.
 
-**3. How a refused key schema is printed.** A request-model error that quotes a
+**2. How a refused key schema is printed.** A request-model error that quotes a
 key schema, such as a table key with three attributes, usually lists each
 element as `KeySchemaElement(attributeName=pk, keyType=HASH)`. Some AWS hosts
 print `com.amazonaws.dynamodb.v20120810.KeySchemaElement@ad28e71d` instead; both

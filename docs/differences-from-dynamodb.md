@@ -134,8 +134,6 @@ Some answers vary between AWS regions, or between two hosts in the same
 region. For these Dynoxide picks one answer and keeps to it, so a test
 shouldn't depend on either:
 
-- **Scan order across partitions.** Don't depend on which partition a `Scan`
-  reaches first.
 - **`LastEvaluatedKey` on a page that ends exactly at the last item.** Page
   until `LastEvaluatedKey` is absent, and treat an empty page as the end.
 - **How a refused key schema is printed in an error message.** Match the

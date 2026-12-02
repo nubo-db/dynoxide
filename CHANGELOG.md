@@ -8,8 +8,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 The first writable open by this release moves a database to schema version
-15, which 1.3.0 to 1.8.x refuse, and copies its secondary index tables, which
-takes a while on a large file. Stop every other process using the file before
+16, which 1.3.0 to 1.8.x refuse, copies its secondary index tables and writes
+every item again, which takes a while on a large file. Stop every other process using the file before
 you upgrade. See the second entry under Behaviour changes. The crate moves to
 `dynoxide-rs` 5.0.0: see Breaking (Rust API).
 
@@ -49,15 +49,20 @@ you upgrade. See the second entry under Behaviour changes. The crate moves to
   otherwise gets `ResourceInUseException`, which the SDKs retry. Both get
   `ResourceNotFoundException` only when the table has gone.
 
-- **Database files move to schema version 15 on their first writable open,
-  which copies their secondary index tables.** 1.3.0 to 1.8.x refuse a file
-  once this release has opened it, and leave it as it is. A healthy file
-  gains two columns in `_tables` and one table, `_dynoxide::streams`, which
-  records each table's stream (see the entry on disabled streams below). Each
-  index row now stores the digest it is ordered by (see the entry on rows
-  sharing an index key below), so the open also copies every GSI and LSI
-  table an earlier release made into a table keyed on the digest. Base tables
-  aren't touched, and an index row keeps every other column as it was. The
+- **Database files move to schema version 16 on their first writable open,
+  which copies their secondary index tables and writes every item again.**
+  1.3.0 to 1.8.x refuse a file once this release has opened it, and leave it
+  as it is. A healthy file gains two columns in `_tables` and one table,
+  `_dynoxide::streams`, which records each table's stream (see the entry on
+  disabled streams below). Each index row now stores the digest it is
+  ordered by among rows sharing its index key, and the digest of its
+  partition key (see the entries on rows sharing an index key and on Scan
+  order below), so the open also copies every GSI and LSI table an earlier
+  release made into a table keyed on the first and holding the second. Each
+  item is then written again with the whole digest of its partition key,
+  where earlier releases stored its first six hex digits, and each table,
+  GSI and LSI gets an index in the order a Scan reads it. An item and an
+  index row keep every other column as they were. The
   one exception is a multi-attribute GSI in a file recorded below schema
   version 10, which that version's own step rebuilds first, as it has since
   1.3.0. A file with a table that a CreateTable before 1.8.1 left listed
@@ -72,17 +77,20 @@ you upgrade. See the second entry under Behaviour changes. The crate moves to
     still running on the file once this one has opened it fails every write
     that puts an entry into a secondary index, with a raw SQLite error. An
     index it creates there is in the old layout, and this release can't read
-    it until its next start, which copies it.
+    it until its next start, which copies it. An item it writes keeps the
+    shorter key digest, and a Scan can return that item out of DynamoDB's
+    order.
   - **The first open can take a while.** Each index is copied in a
-    transaction of its own. On one laptop that took about a second for
-    180,000 index rows in a 157 MB file, and 10 to 18 seconds for 1,200,000
-    in a 1,051 MB one, and on a busy machine two to three times as long. The
-    server answers nothing until it is done. It prints
+    transaction of its own, and each table's items are written again in
+    another. On one laptop that took about 3 seconds for a 255 MB file
+    holding 200,000 items with a GSI and an LSI, and longer on a busy
+    machine. The server answers nothing until it is done. It prints
     a line to stderr that starts `Dynoxide is upgrading this database` before
     the steps from schema version 10 on, which a file recorded below version
     10 runs only after its older steps, and one that starts `Dynoxide
-    finished upgrading this database` at the end, with the time taken and the
-    number of index tables and rows it copied.
+    finished upgrading this database` at the end, with the time taken, the
+    number of index tables and rows it copied and the number of items it
+    wrote again.
   - **The npm and Python launchers wait for it.** `start()` stops counting
     `readyTimeoutMs` (`ready_timeout` in Python) when it sees the first of
     those lines, and waits for the server to be ready or to exit. A launcher
@@ -93,19 +101,23 @@ you upgrade. See the second entry under Behaviour changes. The crate moves to
     process is killed, stopped by a launcher or fails, every index table is
     left whole, in the old layout or the new, and the next open copies the
     ones still in the old. Only the index being copied at the time is done
-    again.
+    again. Each table's items are written again whole or not at all, and the
+    next open carries on from the first table not yet done.
   - **It needs room.** At its peak the copy takes free space of about 3.1
     times the size of the largest index, beside the database: 289 MB for a
     255 MB file whose two indexes are 95 MB each, with 200,000 rows. It also
     writes temporary files of about 207 bytes for each row of that index
     between them, wherever SQLite keeps temporary files (the directory
     `SQLITE_TMPDIR` or `TMPDIR` names, or else the system's temporary
-    directory). Builds with encryption keep those in memory instead. The
-    database ends up larger than it began, 412 MB in that case, part of the
-    difference being free pages that later writes reuse. If either place fills, the open fails with an
-    error that names the index it was copying and the room the copy needs in
-    each, and the `-wal` file can stay at the size of that index until the
-    next open.
+    directory). Builds with encryption keep those in memory instead. Writing
+    a table's items again takes free space of about 1.7 times the size of
+    the table, 106 MB for that file's table of 66 MB, and temporary files of
+    about 75 bytes for each item. The database ends up larger than it began,
+    412 MB in that case, part of the difference being free pages that later
+    writes reuse. If either place fills, the open fails with an error that
+    names the index or table it was working on and the room it needs in
+    each, and the `-wal` file can stay at the size of that index or table
+    until the next open.
   - **It is one way.** Dynoxide 1.3.0 to 1.8.x read no further than version
     12 and refuse the file afterwards, so copy it first if you might go back.
     The open records versions 13 and 14 before it copies any index, so they
@@ -121,15 +133,18 @@ you upgrade. See the second entry under Behaviour changes. The crate moves to
     entry.
 
 - **A read-only open of a file an earlier release wrote is refused when the
-  upgrade has something to change.** That is a file with a secondary index an
-  earlier release made, one with a table that has or had a stream, and one
-  damaged by a CreateTable before 1.8.1. The open leaves the file as it was
-  and says to open it writable once to upgrade it, with its `-wal` and `-shm`
-  files writable too, naming the tables whose indexes need copying. After that
-  it opens read-only as it is. A healthy file with no stream and no secondary
-  index an earlier release made opens read-only as it is from the start. A
-  file shipped read-only, such as one bundled with an app or kept as a CI
-  fixture, needs that writable open before it is used with this release.
+  upgrade has something to change.** That is any file holding an item, since
+  every item an earlier release wrote needs its key digest written in full,
+  as well as one with a secondary index an earlier release made, one with a
+  table that has or had a stream, and one damaged by a CreateTable before
+  1.8.1. The open leaves the file as it was and says to open it writable once
+  to upgrade it, with its `-wal` and `-shm` files writable too, naming the
+  tables whose indexes need copying or whose items need writing again. After
+  that it opens read-only as it is. A healthy file with no item, no stream
+  and no secondary index an earlier release made opens read-only as it is
+  from the start. A file shipped read-only, such as one bundled with an app
+  or kept as a CI fixture, needs that writable open before it is used with
+  this release.
 
 - **Rows that share a secondary index key come back in the order recorded
   from DynamoDB.** A Query or Scan of a local or global secondary index, and
@@ -166,6 +181,44 @@ you upgrade. See the second entry under Behaviour changes. The crate moves to
   skip or repeat rows inside a group sharing an index key, because its two
   halves follow different orders.
   ([#285](https://github.com/nubo-db/dynoxide/issues/285))
+- **A Scan returns rows in DynamoDB's order, and a parallel Scan splits them
+  into DynamoDB's segments.** A Scan of a table, a GSI or an LSI, and a
+  PartiQL SELECT that reads a whole table or index, used to return rows in
+  key order. DynamoDB orders them by `MD5("Outliers" + key bytes)` of the
+  partition key it reads by, then by sort key, then, on an index, as rows
+  sharing an index key are ordered in the entry above. A GSI is read by its
+  own partition key and an LSI by the table's. A partition key of two or
+  more attributes gives, for each attribute in key order, its length in
+  bytes as a 4-byte big-endian number and then its bytes. Dynoxide now
+  returns rows in that order, and `Limit`, `LastEvaluatedKey`,
+  `ExclusiveStartKey` and `NextToken` page through it. A Scan given the key
+  of an item that has since been deleted carries on from where that item
+  was.
+  - **Segments.** Segment `s` of `N` holds the rows whose digest, read as a
+    128-bit number, lies from `s * floor((2^128 - 1) / N)` up to the next
+    segment's start, the last segment running to the top. Rows used to be
+    placed by a hash of a shorter digest, so the same row could be in a
+    different segment from DynamoDB's.
+  - **A parallel Scan of a GSI or an LSI refuses an `ExclusiveStartKey` from
+    another segment**, as a table Scan already did, with the same message.
+  - **Captured** in eu-west-2 and us-east-1 on 6 November 2026, the same in
+    both regions, with string keys: the order of a 46-item table, by Scan
+    and by PartiQL, and the rows of each of its four segments; a 60-item
+    table's order by Scan, its GSI's by Scan and PartiQL and its LSI's by
+    Scan, and the four segments of the GSI and the LSI; the four segments of
+    a 300-item GSI; a GSI keyed on a string and a number, in order and in
+    four segments; and the refusal of a start key from another segment, on
+    a table, a GSI and an LSI.
+  - **Not captured, and following the same rule:** a PartiQL read of a whole
+    LSI, a number or binary partition key of a table, and string keys
+    outside ASCII.
+  - **Not changed:** a whole Scan of an on-demand GSI is still charged on
+    the rows it read, rounded once. DynamoDB charged one as the sum of four
+    partitions, as it charges a table: 2.0 on the 60-item table, where
+    Dynoxide charges 0.5, and 38.5 on the 300-item one, where Dynoxide
+    charges 37.5. A whole Scan of an LSI is charged by partition already.
+  - Internal walks, such as a new index's backfill and the time to live
+    sweep, still read in key order.
 - **A Query or Scan page cut by the 1 MB limit ends on the item that takes it
   to 1 MB.** The page used to stop one item short while `ScannedCount` still
   counted that item, so an unfiltered page reported a `ScannedCount` one above
@@ -327,8 +380,9 @@ you upgrade. See the second entry under Behaviour changes. The crate moves to
   Dynoxide used to return the rest of the named segment from the key's place.
   It now answers `The provided starting key is invalid: Invalid
   ExclusiveStartKey. Please use ExclusiveStartKey with correct Segment.
-  TotalSegments: 2 Segment: 1`. This holds for the keys Dynoxide hands out on
-  a table Scan. An index Scan is left as it was.
+  TotalSegments: 2 Segment: 1`. This holds on a table, a GSI and an LSI
+  (captured eu-west-2 and us-east-1, 6 November 2026), and the segment is
+  the one the key's digest falls in, as the entry on Scan order describes.
 - **A SET value in an `UpdateExpression` may nest 300 levels deep.** Deeper
   is refused with `Invalid UpdateExpression: The expression is nested too
   deeply; maximum depth: 300`. The limit and its message are Dynoxide's own
@@ -595,8 +649,11 @@ you upgrade. See the second entry under Behaviour changes. The crate moves to
   table of six rows 0.5 and 1; on 100 rows of 1 KB 13.5 and 27, where it was
   12.5 and 25 (captured eu-west-2 and us-east-1, 13 November 2026). A page a
   `Limit` or 1 MB cuts, a parallel Scan, one resumed from an
-  `ExclusiveStartKey`, and a Scan of a global index are charged as they were:
-  nothing captured shows what those cost. (#288)
+  `ExclusiveStartKey`, and a Scan of a GSI are charged as they were, on the
+  rows they read. Each segment of the four-segment Scans captured on 6
+  November 2026 cost what that gives, on tables and indexes, now that a
+  segment holds DynamoDB's rows. A whole Scan of an on-demand GSI didn't:
+  see the entry on Scan order. (#288)
 
 - **A PartiQL SELECT that names no partition is charged as a scan.**
   `SELECT * FROM T`, and a SELECT whose clause names no partition, such as
@@ -1663,7 +1720,7 @@ The next crate release is `dynoxide-rs` 5.0.0.
 - `sql_builders::escape_table_name` and `sql_builders::TABLE_NAME_TAKEN` are
   removed, `sql_builders::get_table_metadata` takes a second argument,
   `physical_names: bool`, saying whether to select the two new columns, and
-  `sql_builders::SCHEMA_VERSION` is 15.
+  `sql_builders::SCHEMA_VERSION` is 16.
 - `sql_builders::INIT_SCHEMA` creates `_dynoxide::streams` as well, and is
   what an open runs on a new database. An open of an existing one runs the
   new `sql_builders::METADATA_SCHEMA`, which leaves that table to the step to
@@ -1682,6 +1739,42 @@ The next crate release is `dynoxide-rs` 5.0.0.
   compiles unchanged.
 - The GSI and LSI tables have a `tie_hash` column in their primary key, so
   SQL run against them through `Storage::conn()` needs it on an insert.
+- The GSI and LSI tables also have a `partition_hash` column, the digest of
+  the entry's partition key that a Scan orders it by
+  (`sql_builders::INDEX_PARTITION_HASH_COLUMN`). `IndexWriteOp::InsertGsi`,
+  `IndexWriteOp::InsertLsi` and `GsiItemRow` gain a `partition_hash` field,
+  and `Storage::insert_gsi_item`, `Storage::insert_lsi_item` and the
+  `StorageBackend` methods of the same names take it as their last argument.
+  Work it out with `IndexDef::partition_hash` or
+  `storage::index_partition_hash`.
+- A base row's `hash_prefix` holds the whole digest of its partition key, 32
+  hex characters, where it held the first 6. `storage::compute_hash_prefix`
+  returns the whole digest. Storage works it out from the key it writes, so
+  `Storage::put_item_with_hash`, the `StorageBackend` method of the same
+  name, `sql_builders::put_item_with_hash` and `BaseItemRow::hash_prefix` are
+  removed: use `put_item`, which no longer writes an empty digest, and
+  `sql_builders::put_item`.
+- `storage::hash_in_segment` takes a whole digest and places it by the rule
+  DynamoDB splits a parallel Scan by, with the new
+  `storage::segment_bounds`. `storage::hash_bucket` is removed, and the
+  native and wasm backends no longer register the `fnv1a_hash` SQL function.
+- `ScanParams` gains `exclusive_start_digest`, the stored digest of the
+  partition key a parallel scan's cursor names. Code that fills the params
+  with `..Default::default()` compiles unchanged.
+- A parallel scan through `Storage::scan_items`, `scan_gsi_items` or
+  `scan_lsi_items` returns its segment's rows in Scan order rather than key
+  order. The signatures are unchanged.
+- `sql_builders::scan_items`, `scan_gsi_items` and `scan_lsi_items` select a
+  fourth column, the row's digest, and take their order from the new
+  `sql_builders::ScanOrder` through `scan_items_in`, `scan_gsi_items_in` and
+  `scan_lsi_items_in`. `sql_builders::create_data_table` makes the table's
+  Scan-order index beside the table, as two statements.
+- `StorageBackend::rekey_index_rows` takes and returns each row's partition
+  key digest as well (`storage_backend::IndexRowKeys`), and the trait gains
+  `rewrite_key_digests`, `create_scan_order_index`, `scan_items_by_digest`,
+  `scan_gsi_items_by_digest` and `scan_lsi_items_by_digest`
+  (`storage_backend::ScannedRow`), which the open and a Scan call. The trait
+  is sealed, so only Dynoxide's own backends implement it.
 - `StorageBackend` gains `table_has_column`, `begin_index_rekey`,
   `rekey_index_rows`, `finish_index_rekey`, `count_index_rows`,
   `page_cache_size`, `set_page_cache_size` and `truncate_log`, which the open

@@ -476,19 +476,6 @@ impl StorageBackend for Storage {
             .map_err(|e| self.backend_error(e))
     }
 
-    async fn put_item_with_hash(
-        &self,
-        table: DataTable<'_>,
-        pk: &str,
-        sk: &str,
-        item_json: &str,
-        item_size: usize,
-        hash_prefix: &str,
-    ) -> Result<Option<String>, BackendError> {
-        Storage::put_item_with_hash(self, table, pk, sk, item_json, item_size, hash_prefix)
-            .map_err(|e| self.backend_error(e))
-    }
-
     async fn put_base_items(
         &self,
         table: DataTable<'_>,

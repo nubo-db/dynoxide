@@ -534,23 +534,16 @@ async fn execute_inner<S: StorageBackend>(
             let item_json = serde_json::to_string(&request.item)
                 .map_err(|e| DynoxideError::InternalServerError(e.to_string()))?;
 
-            // Compute hash prefix for parallel scan ordering
-            let hash_prefix = request
-                .item
-                .get(&key_schema.partition_key)
-                .map(crate::storage::compute_hash_prefix)
-                .unwrap_or_default();
-
             // Store item (returns old item if it existed)
             // If we already fetched old_json for condition check, use put_item but ignore its return
             let old_json = if old_json.is_some() {
                 storage
-                    .put_item_with_hash(meta.data_table(), &pk, &sk, &item_json, size, &hash_prefix)
+                    .put_item(meta.data_table(), &pk, &sk, &item_json, size)
                     .await?;
                 old_json
             } else {
                 storage
-                    .put_item_with_hash(meta.data_table(), &pk, &sk, &item_json, size, &hash_prefix)
+                    .put_item(meta.data_table(), &pk, &sk, &item_json, size)
                     .await?
             };
 

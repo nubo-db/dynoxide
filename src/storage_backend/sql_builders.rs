@@ -987,14 +987,15 @@ pub fn drop_data_table(table: DataTable<'_>) -> (String, Vec<SqlParam<'static>>)
 
 // --- Item CRUD -----------------------------------------------------------
 
-/// Insert-or-replace one item, preserving any existing `cached_at`.
-pub fn put_item_with_hash<'a>(
+/// Insert-or-replace one item, preserving any existing `cached_at`, with the
+/// digest of its partition key worked out from `pk` (see
+/// [`crate::storage::compute_hash_prefix`]).
+pub fn put_item<'a>(
     table: DataTable<'_>,
     pk: &'a str,
     sk: &'a str,
     item_json: &'a str,
     item_size: usize,
-    hash_prefix: &'a str,
 ) -> (String, Vec<SqlParam<'a>>) {
     let escaped = table.escaped();
     let sql = format!(
@@ -1007,7 +1008,7 @@ pub fn put_item_with_hash<'a>(
         SqlParam::text(sk),
         SqlParam::text(item_json),
         SqlParam::Integer(item_size as i64),
-        SqlParam::text(hash_prefix),
+        SqlParam::text(crate::storage::base_row_digest(pk)),
     ];
     (sql, params)
 }
@@ -2271,20 +2272,26 @@ mod tests {
     }
 
     #[test]
-    fn put_item_with_hash_binds_five_params_in_order() {
-        let (sql, params) = put_item_with_hash(DataTable::named("T"), "p", "s", "{}", 42, "ab");
+    fn put_item_binds_five_params_in_order() {
+        let (sql, params) = put_item(DataTable::named("T"), "S:p", "s", "{}", 42);
         assert!(sql.contains("INSERT OR REPLACE INTO \"T\""));
         assert!(sql.contains("(SELECT cached_at FROM \"T\" WHERE pk = ?1 AND sk = ?2)"));
         assert_eq!(
             params,
             vec![
-                SqlParam::text("p"),
+                SqlParam::text("S:p"),
                 SqlParam::text("s"),
                 SqlParam::text("{}"),
                 SqlParam::Integer(42),
-                SqlParam::text("ab"),
+                SqlParam::text(crate::storage::compute_hash_prefix(
+                    &crate::types::AttributeValue::S("p".into())
+                )),
             ]
         );
+        // A partition key string that does not read back as a key stores no
+        // digest.
+        let (_, params) = put_item(DataTable::named("T"), "X:p", "s", "{}", 42);
+        assert_eq!(params[4], SqlParam::text(""));
     }
 
     #[test]

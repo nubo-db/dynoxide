@@ -3723,14 +3723,13 @@ mod tests {
             let key_schema = super::parse_key_schema(&meta).unwrap();
             let typed: crate::types::Item = from(item.clone());
             let (pk, sk) = super::extract_key_strings(&typed, &key_schema).unwrap();
-            pollster::block_on(StorageBackend::put_item_with_hash(
+            pollster::block_on(StorageBackend::put_item(
                 &storage,
                 meta.data_table(),
                 &pk,
                 &sk,
                 &item.to_string(),
                 crate::types::item_size(&typed),
-                &crate::storage::compute_hash_prefix(&typed["pk"]),
             ))
             .unwrap();
             storage

@@ -4883,19 +4883,8 @@ async fn execute_insert<S: StorageBackend>(
     let vector_defs = crate::actions::vector_index::parse_vector_defs(meta)?;
     let item_size = crate::types::billed_item_size(&item, &vector_defs);
 
-    let hash_prefix = item
-        .get(&key_schema.partition_key)
-        .map(crate::storage::compute_hash_prefix)
-        .unwrap_or_default();
     let old_json = storage
-        .put_item_with_hash(
-            meta.data_table(),
-            &pk,
-            &sk,
-            &item_json,
-            item_size,
-            &hash_prefix,
-        )
+        .put_item(meta.data_table(), &pk, &sk, &item_json, item_size)
         .await?;
 
     let old_item: Option<Item> = old_json.as_ref().and_then(|j| serde_json::from_str(j).ok());
@@ -5179,19 +5168,8 @@ async fn execute_update<S: StorageBackend>(
     let vector_defs = crate::actions::vector_index::parse_vector_defs(meta)?;
     let item_size = crate::types::billed_item_size(&item, &vector_defs);
 
-    let hash_prefix = item
-        .get(&key_schema.partition_key)
-        .map(crate::storage::compute_hash_prefix)
-        .unwrap_or_default();
     storage
-        .put_item_with_hash(
-            meta.data_table(),
-            &pk_str,
-            &sk_str,
-            &item_json,
-            item_size,
-            &hash_prefix,
-        )
+        .put_item(meta.data_table(), &pk_str, &sk_str, &item_json, item_size)
         .await?;
 
     // `old_item` carries injected key attributes on a create-through-update, so

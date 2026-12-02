@@ -787,11 +787,6 @@ async fn execute_by_name<S: StorageBackend>(
                 let (pk, sk) = helpers::extract_key_strings(&put_req.item, &key_schema)?;
                 let item_json = serde_json::to_string(&put_req.item)
                     .map_err(|e| DynoxideError::InternalServerError(e.to_string()))?;
-                let hash_prefix = put_req
-                    .item
-                    .get(&key_schema.partition_key)
-                    .map(crate::storage::compute_hash_prefix)
-                    .unwrap_or_default();
                 // Base write + index fan-out + stream are one atomic unit per
                 // item: a mid-fan-out failure rolls this item's write back.
                 // BatchWriteItem items are independent, so this is one
@@ -799,14 +794,7 @@ async fn execute_by_name<S: StorageBackend>(
                 let (old_size, gsi_units, lsi_units, vector_bytes) =
                     helpers::with_write_transaction(storage, async {
                         let old_json = storage
-                            .put_item_with_hash(
-                                meta.data_table(),
-                                &pk,
-                                &sk,
-                                &item_json,
-                                size,
-                                &hash_prefix,
-                            )
+                            .put_item(meta.data_table(), &pk, &sk, &item_json, size)
                             .await?;
                         let old_item: Option<Item> =
                             old_json.and_then(|j| serde_json::from_str(&j).ok());

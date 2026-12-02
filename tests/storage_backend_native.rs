@@ -243,7 +243,6 @@ async fn put_base_items_bulk_insert_via_trait() {
                 item_json,
                 // First row carries a cache timestamp; the rest leave it NULL.
                 cached_at: if i == 0 { Some(123.0) } else { None },
-                hash_prefix: String::new(),
             }
         })
         .collect();
@@ -353,7 +352,6 @@ async fn put_base_items_to_missing_table_is_resource_not_found() {
         item_json: r#"{"pk":{"S":"x"}}"#.to_string(),
         item_size: 1,
         cached_at: None,
-        hash_prefix: String::new(),
     }];
 
     let err = <Storage as StorageBackend>::put_base_items(&storage, table.data_table(), &rows)

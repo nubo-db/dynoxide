@@ -1031,13 +1031,8 @@ async fn execute_inner<S: StorageBackend>(
             // Serialize and store
             let item_json = serde_json::to_string(&item)
                 .map_err(|e| DynoxideError::InternalServerError(e.to_string()))?;
-            let hash_prefix = request
-                .key
-                .get(&key_schema.partition_key)
-                .map(crate::storage::compute_hash_prefix)
-                .unwrap_or_default();
             storage
-                .put_item_with_hash(meta.data_table(), &pk, &sk, &item_json, size, &hash_prefix)
+                .put_item(meta.data_table(), &pk, &sk, &item_json, size)
                 .await?;
 
             // `old_item` is cloned after the key attributes are injected for the

@@ -84,19 +84,33 @@ fn salted_key_digest(bytes: &[u8]) -> String {
     lower_hex_digest(context.compute())
 }
 
-/// Compute the 6-character hex hash prefix for a partition key value.
+/// The digest of a partition key value that a Scan orders its item by, as
+/// 32 lowercase hex characters: the `hash_prefix` a base row stores.
 ///
 /// Uses `MD5("Outliers" + key_bytes)` where `key_bytes` depends on the
 /// attribute type:
 /// - `S`: UTF-8 bytes of the string
 /// - `N`: Oracle packed BCD encoding via `num_to_buffer`
 /// - `B`: raw binary bytes
-///
-/// This matches dynalite's `hashPrefix` function.
 pub fn compute_hash_prefix(pk_value: &AttributeValue) -> String {
-    let mut digest = salted_key_digest(&key_digest_bytes(pk_value));
-    digest.truncate(6);
-    digest
+    salted_key_digest(&key_digest_bytes(pk_value))
+}
+
+/// The `hash_prefix` a base row whose stored partition key string is `pk`
+/// holds: [`compute_hash_prefix`] of the value it holds, or empty for a
+/// string that does not read back as a key.
+pub(crate) fn base_row_digest(pk: &str) -> String {
+    stored_key_digest(pk).unwrap_or_default()
+}
+
+/// [`partition_key_digest`] of the one key value a stored key string holds,
+/// or `None` for a string that does not read back as a key.
+pub(crate) fn stored_key_digest(key_string: &str) -> Option<String> {
+    if let Some(string) = key_string.strip_prefix("S:") {
+        return Some(salted_key_digest(string.as_bytes()));
+    }
+    crate::types::key_value_from_key_string(key_string)
+        .map(|value| salted_key_digest(&key_digest_bytes(&value)))
 }
 
 /// The digest that orders index rows sharing a full index key: the salted key
@@ -2106,7 +2120,9 @@ impl Storage {
     // Item CRUD
     // -----------------------------------------------------------------------
 
-    /// Insert or replace an item.
+    /// Insert or replace an item, returning the item it replaced. The row
+    /// stores the digest of its partition key that a Scan orders it by,
+    /// worked out from `pk`.
     pub fn put_item(
         &self,
         table: DataTable<'_>,
@@ -2115,24 +2131,10 @@ impl Storage {
         item_json: &str,
         item_size: usize,
     ) -> Result<Option<String>> {
-        self.put_item_with_hash(table, pk, sk, item_json, item_size, "")
-    }
-
-    /// Put an item with an explicit hash prefix for parallel scan ordering.
-    pub fn put_item_with_hash(
-        &self,
-        table: DataTable<'_>,
-        pk: &str,
-        sk: &str,
-        item_json: &str,
-        item_size: usize,
-        hash_prefix: &str,
-    ) -> Result<Option<String>> {
         // First, try to get the old item for return value
         let old_item = self.get_item(table, pk, sk)?;
 
-        let (sql, params) =
-            sql_builders::put_item_with_hash(table, pk, sk, item_json, item_size, hash_prefix);
+        let (sql, params) = sql_builders::put_item(table, pk, sk, item_json, item_size);
         self.conn
             .execute(&sql, rusqlite::params_from_iter(params.iter()))?;
 
@@ -2140,9 +2142,10 @@ impl Storage {
     }
 
     /// Bulk-insert many base-table rows using a single cached prepared
-    /// statement (`INSERT OR REPLACE`). Unlike [`Self::put_item_with_hash`],
-    /// which preserves any existing `cached_at`, this writes `cached_at`
-    /// verbatim from each row, matching the import flow's semantics.
+    /// statement (`INSERT OR REPLACE`). Unlike [`Self::put_item`], which
+    /// preserves any existing `cached_at`, this writes `cached_at` verbatim
+    /// from each row, matching the import flow's semantics. Each row stores
+    /// the digest of its partition key, as [`Self::put_item`] stores it.
     pub fn put_base_items(
         &self,
         table: DataTable<'_>,
@@ -2161,7 +2164,7 @@ impl Storage {
                 row.item_json,
                 row.item_size as i64,
                 row.cached_at,
-                row.hash_prefix
+                base_row_digest(&row.pk)
             ])?;
         }
         Ok(())
@@ -7241,7 +7244,7 @@ mod tests {
     }
 
     #[test]
-    fn the_hash_prefix_is_the_start_of_the_tie_digest() {
+    fn the_hash_prefix_is_the_tie_digest_of_a_key_of_one_attribute() {
         for key in [
             AttributeValue::S("item-0042".into()),
             AttributeValue::N("-12.50".into()),
@@ -7250,8 +7253,49 @@ mod tests {
             let stored = key.to_key_string().unwrap();
             let digest = index_tie_hash(&[&stored]);
             assert_eq!(digest.len(), 32, "{key:?}");
-            assert_eq!(&digest[..6], compute_hash_prefix(&key), "{key:?}");
+            assert_eq!(digest, compute_hash_prefix(&key), "{key:?}");
         }
+    }
+
+    /// A base row's digest is worked out from its stored key string, and a
+    /// request's from the value it sends: the two agree, a number in any of
+    /// the forms that name it included.
+    #[test]
+    fn a_stored_key_string_gives_the_digest_of_the_value_it_holds() {
+        let numbers = [
+            ("1", vec!["1.0", "01", "1e0", "10E-1", "1.000"]),
+            ("-12.5", vec!["-12.50", "-1.25e1", "-0012.5"]),
+            ("0", vec!["0.0", "-0", "0e5"]),
+        ];
+        let mut checked = 0;
+        for (canonical, forms) in numbers {
+            let expected = compute_hash_prefix(&AttributeValue::N(canonical.into()));
+            for form in forms {
+                let value = AttributeValue::N(form.into());
+                assert_eq!(compute_hash_prefix(&value), expected, "{form}");
+                let stored = value.to_key_string().unwrap();
+                assert_eq!(base_row_digest(&stored), expected, "{form}");
+                checked += 1;
+            }
+        }
+        for value in [
+            AttributeValue::S("p37".into()),
+            AttributeValue::S("S:".into()),
+            AttributeValue::B(vec![0xaa, 0x01]),
+            AttributeValue::B(vec![0]),
+        ] {
+            let stored = value.to_key_string().unwrap();
+            assert_eq!(
+                base_row_digest(&stored),
+                compute_hash_prefix(&value),
+                "{value:?}"
+            );
+            assert_eq!(base_row_digest(&stored), partition_key_digest(&[&value]));
+            checked += 1;
+        }
+        assert_eq!(checked, 15);
+        assert_eq!(base_row_digest("X:1"), "");
+        assert_eq!(stored_key_digest("X:1"), None);
     }
 
     #[test]

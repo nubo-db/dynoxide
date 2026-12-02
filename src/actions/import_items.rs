@@ -298,12 +298,6 @@ async fn execute_inner<S: StorageBackend>(
             let size = billed_item_size(item, &vector_defs);
             total_bytes += size;
 
-            // Compute hash prefix for parallel scan ordering
-            let hash_prefix = item
-                .get(&key_schema.partition_key)
-                .map(crate::storage::compute_hash_prefix)
-                .unwrap_or_default();
-
             // On the fresh-import path, only the last occurrence of a key
             // fans out to the indexes (see `last_occurrence` above); with
             // deletes enabled every occurrence fans out and the deletes keep
@@ -504,7 +498,6 @@ async fn execute_inner<S: StorageBackend>(
                 item_json,
                 item_size: size,
                 cached_at: cached_at_val,
-                hash_prefix,
             });
             if base_rows.len() >= FLUSH_BATCH {
                 storage.put_base_items(data, &base_rows).await?;

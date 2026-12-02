@@ -232,9 +232,15 @@ fn write_table(conn: &Connection, table: &OldTable, tie_digests: bool) {
         let item_json = serde_json::to_string(&item).unwrap();
         let size = crate::types::billed_item_size(&item, &vixs);
         let prefix = crate::storage::compute_hash_prefix(pk_value);
-        let (sql, values) =
-            sql_builders::put_item_with_hash(data, &pk, &sk, &item_json, size, &prefix);
-        conn.execute(&sql, params_from_iter(values.iter())).unwrap();
+        conn.execute(
+            &format!(
+                "INSERT OR REPLACE INTO \"{}\" (pk, sk, item_json, item_size, hash_prefix) \
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                data.escaped()
+            ),
+            params![pk, sk, item_json, size as i64, prefix],
+        )
+        .unwrap();
         for def in &gsi_defs {
             let Some((gsi_pk, gsi_sk)) = def.index_key_strings(&item) else {
                 continue;

@@ -64,10 +64,11 @@ pub use wasm_backend::WasmBridgeBackend;
 
 /// One base-table row for a bulk insert via [`StorageBackend::put_base_items`].
 ///
-/// Unlike [`StorageBackend::put_item_with_hash`], which preserves any existing
+/// Unlike [`StorageBackend::put_item`], which preserves any existing
 /// `cached_at` value, the bulk path writes `cached_at` verbatim: this mirrors
 /// the import flow, which sets the timestamp explicitly (or clears it) for
-/// every row it loads.
+/// every row it loads. The digest of the row's partition key is worked out
+/// from `pk`, as `put_item` works it out.
 #[derive(Debug, Clone)]
 pub struct BaseItemRow {
     /// Partition key string.
@@ -80,8 +81,6 @@ pub struct BaseItemRow {
     pub item_size: usize,
     /// Cache timestamp written verbatim; `None` clears the column.
     pub cached_at: Option<f64>,
-    /// Hash prefix used for parallel-scan ordering.
-    pub hash_prefix: String,
 }
 
 /// The `(rowid, base table pk, base table sk, index pk)` of a row of an index
@@ -777,6 +776,9 @@ pub trait StorageBackend: private::Sealed {
     // Item CRUD
     // -----------------------------------------------------------------------
 
+    /// Insert or replace an item, returning the item it replaced. The row
+    /// stores the digest of its partition key that a Scan orders it by,
+    /// worked out from `pk`.
     async fn put_item(
         &self,
         table: DataTable<'_>,
@@ -786,24 +788,13 @@ pub trait StorageBackend: private::Sealed {
         item_size: usize,
     ) -> Result<Option<String>, BackendError>;
 
-    #[allow(clippy::too_many_arguments)]
-    async fn put_item_with_hash(
-        &self,
-        table: DataTable<'_>,
-        pk: &str,
-        sk: &str,
-        item_json: &str,
-        item_size: usize,
-        hash_prefix: &str,
-    ) -> Result<Option<String>, BackendError>;
-
     /// Bulk-insert many base-table rows in one call (`INSERT OR REPLACE`).
     ///
     /// Batch-shaped so a backend can amortise per-row round-trips (the native
     /// backend reuses a single cached prepared statement). Used by the import
     /// path. Writes `cached_at` verbatim from each [`BaseItemRow`]; see the
     /// note there for how this differs from
-    /// [`put_item_with_hash`](Self::put_item_with_hash).
+    /// [`put_item`](Self::put_item).
     async fn put_base_items(
         &self,
         table: DataTable<'_>,

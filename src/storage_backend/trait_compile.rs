@@ -385,18 +385,6 @@ impl StorageBackend for TestBackend {
         unimplemented!()
     }
 
-    async fn put_item_with_hash(
-        &self,
-        _table: DataTable<'_>,
-        _pk: &str,
-        _sk: &str,
-        _item_json: &str,
-        _item_size: usize,
-        _hash_prefix: &str,
-    ) -> Result<Option<String>, BackendError> {
-        unimplemented!()
-    }
-
     async fn get_item(
         &self,
         _table: DataTable<'_>,

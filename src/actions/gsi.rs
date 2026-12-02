@@ -884,7 +884,7 @@ mod tests {
         let one = AttributeValue::N("1".into()).to_key_string().unwrap();
         let number = hash_only.tie_hash("pk", None, &one, "");
         assert_eq!(
-            &number[..6],
+            number,
             crate::storage::compute_hash_prefix(&AttributeValue::N("1".into()))
         );
         assert_ne!(number, salted_md5(b"1"));

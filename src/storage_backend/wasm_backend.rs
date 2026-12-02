@@ -382,11 +382,9 @@ impl WasmBridgeBackend {
         sk: &str,
         item_json: &str,
         item_size: usize,
-        hash_prefix: &str,
     ) -> Result<Option<String>, BackendError> {
         let old_item = self.get_item(table, pk, sk).await?;
-        let (sql, params) =
-            sql_builders::put_item_with_hash(table, pk, sk, item_json, item_size, hash_prefix);
+        let (sql, params) = sql_builders::put_item(table, pk, sk, item_json, item_size);
         self.exec(&sql, params).await?;
         Ok(old_item)
     }
@@ -1320,20 +1318,7 @@ impl StorageBackend for WasmBridgeBackend {
         item_json: &str,
         item_size: usize,
     ) -> Result<Option<String>, BackendError> {
-        self.put(table, pk, sk, item_json, item_size, "").await
-    }
-
-    async fn put_item_with_hash(
-        &self,
-        table: DataTable<'_>,
-        pk: &str,
-        sk: &str,
-        item_json: &str,
-        item_size: usize,
-        hash_prefix: &str,
-    ) -> Result<Option<String>, BackendError> {
-        self.put(table, pk, sk, item_json, item_size, hash_prefix)
-            .await
+        self.put(table, pk, sk, item_json, item_size).await
     }
 
     async fn put_base_items(

@@ -1590,12 +1590,8 @@ async fn execute_put<S: StorageBackend>(
 
     let item_json = serde_json::to_string(&item)
         .map_err(|e| DynoxideError::InternalServerError(e.to_string()))?;
-    let hash_prefix = item
-        .get(&key_schema.partition_key)
-        .map(crate::storage::compute_hash_prefix)
-        .unwrap_or_default();
     let old_json = storage
-        .put_item_with_hash(meta.data_table(), &pk, &sk, &item_json, size, &hash_prefix)
+        .put_item(meta.data_table(), &pk, &sk, &item_json, size)
         .await?;
 
     let old_item: Option<Item> = old_json.and_then(|j| serde_json::from_str(&j).ok());
@@ -1797,13 +1793,8 @@ async fn execute_update<S: StorageBackend>(
 
     let item_json = serde_json::to_string(&item)
         .map_err(|e| DynoxideError::InternalServerError(e.to_string()))?;
-    let hash_prefix = update
-        .key
-        .get(&key_schema.partition_key)
-        .map(crate::storage::compute_hash_prefix)
-        .unwrap_or_default();
     storage
-        .put_item_with_hash(meta.data_table(), &pk, &sk, &item_json, size, &hash_prefix)
+        .put_item(meta.data_table(), &pk, &sk, &item_json, size)
         .await?;
 
     let old_item: Option<Item> = old_for_stream.and_then(|j| serde_json::from_str(&j).ok());

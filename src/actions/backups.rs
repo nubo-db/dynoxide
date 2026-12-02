@@ -1014,7 +1014,9 @@ impl OverridesRaw {
 }
 
 /// The overrides named in `wire`, an object of the request's override
-/// members as the wire spells them, read as a request's are.
+/// members as the wire spells them, read as a request's are. The MCP restore
+/// tool builds its overrides this way.
+#[cfg(feature = "mcp-server")]
 pub(crate) fn overrides_from_wire(wire: serde_json::Value) -> Result<RestoreOverrides> {
     let fault = |e: serde_json::Error| {
         let msg = e.to_string();

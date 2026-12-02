@@ -212,13 +212,22 @@ async fn run_index() -> std::result::Result<String, String> {
         .await
         .map_err(|e| e.to_string())?;
 
+    // The table and the GSI each got the index a scan reads them by, which
+    // their creation sends over the bridge beside the table itself.
+    let names = be.schema_object_names().await.map_err(|e| e.to_string())?;
+    let scan_order_indexes = [data.name(), gsi.name()]
+        .iter()
+        .filter(|table| names.contains(&format!("{table}::scan_order")))
+        .count();
+
     Ok(format!(
-        "{{\"base_scan\":{},\"gsi_query\":{},\"seg0\":{},\"seg1\":{},\"seg_union\":{}}}",
+        "{{\"base_scan\":{},\"gsi_query\":{},\"seg0\":{},\"seg1\":{},\"seg_union\":{},\"scan_order_indexes\":{}}}",
         base_scan.len(),
         gsi_query.len(),
         seg0.len(),
         seg1.len(),
-        seg0.len() + seg1.len()
+        seg0.len() + seg1.len(),
+        scan_order_indexes
     ))
 }
 

@@ -1247,6 +1247,29 @@ test("a listed table whose SQLite table is gone is not found, and the reply name
   expect(JSON.stringify(result.error)).not.toContain("t::");
 });
 
+test("a table and its GSI made over the bridge each get the index a scan reads them by (OPFS)", async ({ page }) => {
+  // Creating a table or an index table sends two statements over the bridge:
+  // the table, then the index a Scan reads it in order by. A scan works
+  // without that index, only sorting as it reads, so this checks that both
+  // landed. The `index` op (a --harness op) makes the table and a GSI through
+  // the backend and reports what it finds. Skips against the shipping build.
+  const result = await page.evaluate(async () => {
+    const raw = globalThis.dynoxide.makeRawWorker();
+    try {
+      return JSON.parse(await raw.call("index"));
+    } catch (e) {
+      if (/UnsupportedOperation/.test(e.message)) return { skipped: true };
+      throw e;
+    } finally {
+      raw.terminate();
+    }
+  });
+
+  test.skip(result.skipped === true, "needs a --harness build (npm run build:wasm:harness)");
+  expect(result.seg_union).toBe(result.base_scan);
+  expect(result.scan_order_indexes).toBe(2);
+});
+
 test("index tables an earlier version wrote gain the tie digest when the database opens (OPFS)", async ({ page }) => {
   // The fixture (a --harness op) leaves a table whose local and global index
   // tables are laid out as versions before the tie digest made them: no

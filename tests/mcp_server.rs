@@ -9594,3 +9594,80 @@ fn the_stream_tools_follow_a_stream_once_it_is_disabled_and_replaced() {
     drop(child.stdin.take());
     let _ = child.wait();
 }
+
+/// The restore tool takes the overrides in snake_case, as create_table takes
+/// a table, and applies them as a wire restore does. The overrides follow
+/// DynamoDB's documentation, not a capture.
+#[test]
+fn the_restore_tool_applies_its_overrides() {
+    let mut child = spawn_mcp();
+    init_mcp(&mut child);
+    let gsi = json!({
+        "index_name": "by_g",
+        "key_schema": [{"attribute_name": "g", "key_type": "HASH"}],
+        "projection": {"projection_type": "ALL"}
+    });
+    let resp = call_tool(
+        &mut child,
+        1,
+        "create_table",
+        json!({
+            "table_name": "source",
+            "key_schema": [{"attribute_name": "pk", "key_type": "HASH"}],
+            "attribute_definitions": [
+                {"attribute_name": "pk", "attribute_type": "S"},
+                {"attribute_name": "g", "attribute_type": "S"}
+            ],
+            "global_secondary_indexes": [gsi.clone()]
+        }),
+    );
+    assert!(!is_tool_error(&resp), "{resp}");
+    let resp = call_tool(
+        &mut child,
+        2,
+        "create_backup",
+        json!({"table_name": "source", "backup_name": "nightly"}),
+    );
+    let arn = tool_content(&resp)["BackupDetails"]["BackupArn"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let resp = call_tool(
+        &mut child,
+        3,
+        "restore_table_from_backup",
+        json!({
+            "target_table_name": "plain",
+            "backup_arn": arn,
+            "global_secondary_index_override": [],
+            "on_demand_throughput_override": {"max_read_request_units": 40}
+        }),
+    );
+    assert!(!is_tool_error(&resp), "{resp}");
+    let table = &tool_content(&resp)["TableDescription"];
+    assert_eq!(table["GlobalSecondaryIndexes"], Value::Null, "{table}");
+    assert_eq!(table["OnDemandThroughput"]["MaxReadRequestUnits"], 40);
+
+    let mut warm = gsi;
+    warm["warm_throughput"] = json!({"read_units_per_second": 12000});
+    let resp = call_tool(
+        &mut child,
+        4,
+        "restore_table_from_backup",
+        json!({
+            "target_table_name": "warm",
+            "backup_arn": arn,
+            "global_secondary_index_override": [warm]
+        }),
+    );
+    assert!(is_tool_error(&resp), "{resp}");
+    assert_eq!(
+        tool_content(&resp)["message"],
+        "One or more parameter values were invalid: GlobalSecondaryIndexOverride can't set \
+         WarmThroughput: by_g"
+    );
+
+    drop(child.stdin.take());
+    let _ = child.wait();
+}

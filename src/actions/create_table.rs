@@ -110,6 +110,38 @@ pub async fn execute<S: StorageBackend>(
     // A table named by its ARN is created under its bare name, and
     // described by that name in the answer.
     crate::table_arn::resolve(&mut request.table_name, crate::table_arn::Plane::Control)?;
+    check_request(&mut request)?;
+
+    // With strict timing on, a name whose table is still DELETING is taken:
+    // DynamoDB refuses the create in the same words, and the old table goes
+    // on being DELETING (eu-west-2 and us-west-2, 30 November 2026). Asking
+    // doesn't count against the deleted table.
+    if storage.table_exists(&request.table_name).await?
+        || crate::actions::pending_changes::table_is_deleting(&request.table_name)
+    {
+        return Err(table_already_exists(&request.table_name));
+    }
+
+    // Checked after everything an earlier release checked, the table lookup
+    // included, so that a request with one of these faults and a fault that
+    // was already reported still reports that one: no capture orders them.
+    validate_added_checks(&request)?;
+
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64;
+
+    let schema = stored_schema(&request)?;
+    create_checked(storage, request, now, schema).await
+}
+
+/// The checks CreateTable makes of a request before it looks the table up,
+/// in DynamoDB's order: the structure, the billing mode, the table class and
+/// the on-demand throughput. An `OnDemandThroughput` with no members is taken
+/// out first, as DynamoDB takes it. Shared with a restore, which checks the
+/// table its overrides make as CreateTable would check it.
+pub(crate) fn check_request(request: &mut CreateTableRequest) -> Result<()> {
     // An OnDemandThroughput object with no members is equivalent to omitting
     // it: real DynamoDB accepts it at creation and stores nothing (eu-west-2
     // capture, 2026-07-24), so normalise before any gate looks at it.
@@ -120,7 +152,7 @@ pub async fn execute<S: StorageBackend>(
     }
 
     // Structural validation (runs for both programmatic and JSON paths)
-    validate_typed_request(&request)?;
+    validate_typed_request(request)?;
 
     if let Some(ref bm) = request.billing_mode
         && bm != "PROVISIONED"
@@ -152,7 +184,7 @@ pub async fn execute<S: StorageBackend>(
     // removal marker). Both messages captured from real DynamoDB (eu-west-2,
     // 2026-07-24); the gate names the first present member, read checked
     // first, and the create wording drops "the" and carries a full stop.
-    if let Some(gate) = on_demand_gate(&request) {
+    if let Some(gate) = on_demand_gate(request) {
         return Err(gate);
     }
     if let Some(ref odt) = request.on_demand_throughput {
@@ -169,55 +201,93 @@ pub async fn execute<S: StorageBackend>(
             }
         }
     }
+    Ok(())
+}
 
-    // With strict timing on, a name whose table is still DELETING is taken:
-    // DynamoDB refuses the create in the same words, and the old table goes
-    // on being DELETING (eu-west-2 and us-west-2, 30 November 2026). Asking
-    // doesn't count against the deleted table.
-    if storage.table_exists(&request.table_name).await?
-        || crate::actions::pending_changes::table_is_deleting(&request.table_name)
-    {
-        return Err(table_already_exists(&request.table_name));
+/// A checked request's schema as the table's metadata row stores it.
+pub(crate) struct StoredSchema {
+    pub(crate) key_schema: String,
+    pub(crate) attribute_definitions: String,
+    pub(crate) gsi_definitions: Option<String>,
+    pub(crate) lsi_definitions: Option<String>,
+    pub(crate) vector_index_definitions: Option<String>,
+    pub(crate) provisioned_throughput: Option<String>,
+    pub(crate) on_demand_throughput: Option<String>,
+}
+
+/// `request`'s schema as CreateTable stores it.
+pub(crate) fn stored_schema(request: &CreateTableRequest) -> Result<StoredSchema> {
+    fn json<T: Serialize>(value: &T) -> Result<String> {
+        serde_json::to_string(value).map_err(|e| DynoxideError::InternalServerError(e.to_string()))
     }
+    Ok(StoredSchema {
+        key_schema: json(&request.key_schema)?,
+        attribute_definitions: json(&request.attribute_definitions)?,
+        gsi_definitions: request
+            .global_secondary_indexes
+            .as_ref()
+            .map(json)
+            .transpose()?,
+        lsi_definitions: request
+            .local_secondary_indexes
+            .as_ref()
+            .map(json)
+            .transpose()?,
+        vector_index_definitions: request.vector_indexes.as_ref().map(json).transpose()?,
+        provisioned_throughput: request
+            .provisioned_throughput
+            .as_ref()
+            .map(json)
+            .transpose()?,
+        on_demand_throughput: request
+            .on_demand_throughput
+            .as_ref()
+            .map(json)
+            .transpose()?,
+    })
+}
 
-    // Checked after everything an earlier release checked, the table lookup
-    // included, so that a request with one of these faults and a fault that
-    // was already reported still reports that one: no capture orders them.
-    validate_added_checks(&request)?;
-
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs() as i64;
-
-    let key_schema_json = serde_json::to_string(&request.key_schema)
-        .map_err(|e| DynoxideError::InternalServerError(e.to_string()))?;
-    let attr_defs_json = serde_json::to_string(&request.attribute_definitions)
-        .map_err(|e| DynoxideError::InternalServerError(e.to_string()))?;
-    let gsi_json = request
+/// Each index `request` names, by kind, in the order its tables are made.
+pub(crate) fn named_indexes(request: &CreateTableRequest) -> Vec<(IndexKind, &str)> {
+    request
         .global_secondary_indexes
-        .as_ref()
-        .map(serde_json::to_string)
-        .transpose()
-        .map_err(|e| DynoxideError::InternalServerError(e.to_string()))?;
-    let lsi_json = request
-        .local_secondary_indexes
-        .as_ref()
-        .map(serde_json::to_string)
-        .transpose()
-        .map_err(|e| DynoxideError::InternalServerError(e.to_string()))?;
-    let vector_json = request
-        .vector_indexes
-        .as_ref()
-        .map(serde_json::to_string)
-        .transpose()
-        .map_err(|e| DynoxideError::InternalServerError(e.to_string()))?;
-    let pt_json = request
-        .provisioned_throughput
-        .as_ref()
-        .map(serde_json::to_string)
-        .transpose()
-        .map_err(|e| DynoxideError::InternalServerError(e.to_string()))?;
+        .iter()
+        .flatten()
+        .map(|gsi| (IndexKind::Gsi, gsi.index_name.as_str()))
+        .chain(
+            request
+                .local_secondary_indexes
+                .iter()
+                .flatten()
+                .map(|lsi| (IndexKind::Lsi, lsi.index_name.as_str())),
+        )
+        .chain(
+            request
+                .vector_indexes
+                .iter()
+                .flatten()
+                .map(|vix| (IndexKind::Vector, vix.index_name.as_str())),
+        )
+        .collect()
+}
+
+/// The rest of CreateTable, after the request is checked and its schema
+/// prepared.
+async fn create_checked<S: StorageBackend>(
+    storage: &S,
+    request: CreateTableRequest,
+    now: i64,
+    schema: StoredSchema,
+) -> Result<CreateTableResponse> {
+    let StoredSchema {
+        key_schema: key_schema_json,
+        attribute_definitions: attr_defs_json,
+        gsi_definitions: gsi_json,
+        lsi_definitions: lsi_json,
+        vector_index_definitions: vector_json,
+        provisioned_throughput: pt_json,
+        on_demand_throughput: on_demand_json,
+    } = schema;
     // Normalise the SSE spec so a DescribeTable round-trip matches AWS: when
     // encryption is enabled without an explicit type/key, AWS reports SSEType=KMS
     // and a KMS key ARN (the AWS-managed `aws/dynamodb` key). Persisting the
@@ -239,12 +309,6 @@ pub async fn execute<S: StorageBackend>(
         }
     });
     let sse_json = normalized_sse
-        .as_ref()
-        .map(serde_json::to_string)
-        .transpose()
-        .map_err(|e| DynoxideError::InternalServerError(e.to_string()))?;
-    let on_demand_json = request
-        .on_demand_throughput
         .as_ref()
         .map(serde_json::to_string)
         .transpose()
@@ -280,26 +344,7 @@ pub async fn execute<S: StorageBackend>(
         if storage.table_exists(&request.table_name).await? {
             return Err(table_already_exists(&request.table_name));
         }
-        let indexes: Vec<(IndexKind, &str)> = request
-            .global_secondary_indexes
-            .iter()
-            .flatten()
-            .map(|gsi| (IndexKind::Gsi, gsi.index_name.as_str()))
-            .chain(
-                request
-                    .local_secondary_indexes
-                    .iter()
-                    .flatten()
-                    .map(|lsi| (IndexKind::Lsi, lsi.index_name.as_str())),
-            )
-            .chain(
-                request
-                    .vector_indexes
-                    .iter()
-                    .flatten()
-                    .map(|vix| (IndexKind::Vector, vix.index_name.as_str())),
-            )
-            .collect();
+        let indexes = named_indexes(&request);
         let stream_view_type = request
             .stream_specification
             .as_ref()
@@ -346,11 +391,10 @@ pub async fn execute<S: StorageBackend>(
         })?;
 
     // With strict timing on, the table stays CREATING until it has been
-    // described twice or asked about eight times. Armed here, once the create has committed, so a refused
-    // create leaves nothing claiming to be creating. A deleted table of this
-    // name that was still held as DELETING is let go: what DynamoDB answers
-    // to a CreateTable of a name that is being deleted was not captured, so
-    // the create is accepted as it is with strict timing off.
+    // described twice or asked about eight times. Armed here, once the create
+    // has committed, so a refused create leaves nothing claiming to be
+    // creating. A name still held as DELETING never gets this far: it is
+    // refused above.
     crate::actions::pending_changes::arm_table_creation(&meta);
 
     // An index created with its table is never armed: measured in eu-west-2 on
@@ -846,7 +890,7 @@ fn enum_faults(request: &CreateTableRequest) -> Option<DynoxideError> {
 /// says otherwise). The order between them, and between them and the checks
 /// before the lookup, is Dynoxide's: an earlier release reported the other
 /// fault, and still does.
-fn validate_added_checks(request: &CreateTableRequest) -> Result<()> {
+pub(crate) fn validate_added_checks(request: &CreateTableRequest) -> Result<()> {
     // An `SSEType` or a `StreamViewType` outside its enum.
     if let Some(fault) = enum_faults(request) {
         return Err(fault);
@@ -1237,7 +1281,6 @@ fn collect_pt_errors(pt_val: &Option<serde_json::Value>, errors: &mut Vec<String
 /// since DescribeTable gives an on-demand table's indexes 0 and 0. An index
 /// with units means a provisioned table was meant, so the request is left to
 /// be refused for its missing throughput.
-#[cfg(any(feature = "mcp-server", feature = "import"))]
 pub(crate) fn defaults_to_on_demand<'a>(
     billing_mode_given: bool,
     throughput_given: bool,

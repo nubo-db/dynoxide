@@ -49,10 +49,14 @@ summary.
   writes the whole table, its items and its index entries in one write
   transaction, so nothing else writes to the database file until it has
   finished. Backups are kept in the same file, so a large one makes the file
-  larger by about the size of its table. The restore overrides
-  (`BillingModeOverride`, the index and throughput overrides and
-  `SSESpecificationOverride`) are refused with `ValidationException`; restore
-  without them and change the table with `UpdateTable`.
+  larger by about the size of its table.
+- **Restore overrides follow the documentation.** The billing mode,
+  throughput and index overrides are applied as DynamoDB's API reference
+  describes them and checked as CreateTable checks a table, but haven't been
+  compared with DynamoDB. The refusals particular to a restore, an index
+  override naming an index the backup doesn't have and a `WarmThroughput` in
+  a global index override, use Dynoxide's own wording.
+  `SSESpecificationOverride` is accepted and has no effect.
 
 ## Strict timing
 

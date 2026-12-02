@@ -1451,8 +1451,18 @@ you upgrade. See the second entry under Behaviour changes. The crate moves to
   `LastEvaluatedBackupArn` and `ExclusiveStartBackupArn`, the two time
   bounds (the lower inclusive, the upper exclusive) and `BackupType`
   (`USER` when absent; `SYSTEM` and `AWS_BACKUP` list nothing). The restore
-  overrides are refused with `ValidationException` rather than ignored. A
-  restore writes the table in one write transaction and holds the write lock
+  overrides are applied as the API reference describes them, untested
+  against DynamoDB: `BillingModeOverride`, `ProvisionedThroughputOverride`
+  and `OnDemandThroughputOverride` replace the source's settings, and
+  `GlobalSecondaryIndexOverride`, `LocalSecondaryIndexOverride` and
+  `VectorIndexOverride` list the source's indexes to keep, an empty list
+  keeping none. The table they make is checked as CreateTable checks one and
+  refused in CreateTable's words. An index the source doesn't have and a
+  `WarmThroughput` in a global index override are refused with
+  `ValidationException` in Dynoxide's own words. `SSESpecificationOverride`
+  is accepted and ignored. A source whose row stores no throughput, which
+  only a release from before CreateTable required one can have made, is
+  restored on demand. A restore writes the table in one write transaction and holds the write lock
   until it has finished; a restored table's rows are stored as writes store
   them, so every Scan, parallel Scan segment and index Query returns what it
   returns from the source, in the same order. `TableInUseException`,

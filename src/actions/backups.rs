@@ -38,19 +38,30 @@
 //!   inclusive and `TimeRangeUpperBound` as exclusive, reads `BackupType`
 //!   `USER` when it is absent, and lists nothing for `SYSTEM` and
 //!   `AWS_BACKUP`, which Dynoxide never makes.
-//! - The restore overrides (billing mode, throughput, indexes and encryption)
-//!   are refused, so a restore never quietly ignores one.
+//! - The restore overrides: `BillingModeOverride`,
+//!   `ProvisionedThroughputOverride`, `OnDemandThroughputOverride` and the
+//!   three index overrides are applied, and the table they make is checked as
+//!   CreateTable checks one (see [`restore::restored_request`]). A
+//!   `WarmThroughput` in a `GlobalSecondaryIndexOverride` is refused.
+//!   `SSESpecificationOverride` is accepted and ignored, as Dynoxide keeps no
+//!   encryption settings. The wording of each refusal particular to a
+//!   restore is Dynoxide's.
+//! - A table whose row stores no throughput, which only a release from before
+//!   CreateTable required a billing mode or a throughput can have made, is
+//!   restored on demand.
 
 use serde::{Deserialize, Serialize};
 
-use super::create_table::{NewTable, create_in_transaction};
 use super::helpers::with_write_transaction;
 use super::pending_changes;
-use super::restore::Restored;
+use super::restore::{self, Restored, SourceSchema};
 use crate::errors::{DynoxideError, Result};
-use crate::storage::{CreateTableMetadata, TableMetadata};
-use crate::storage_backend::{BackupTable, BaseItemRow, IndexKind, StorageBackend, sql_builders};
-use crate::types::KeySchemaElement;
+use crate::storage::TableMetadata;
+use crate::storage_backend::{BackupTable, BaseItemRow, StorageBackend, sql_builders};
+use crate::types::{
+    GlobalSecondaryIndex, KeySchemaElement, LocalSecondaryIndex, OnDemandThroughput,
+    ProvisionedThroughput, SseSpecification, VectorIndex,
+};
 
 /// The word a backup's `_config` key starts with.
 const KIND: &str = "backup";
@@ -143,6 +154,20 @@ impl Source {
 
     fn billing_mode(&self) -> &str {
         self.billing_mode.as_deref().unwrap_or("PROVISIONED")
+    }
+
+    /// The schema a restore of the backup starts from.
+    fn schema(&self) -> SourceSchema<'_> {
+        SourceSchema {
+            key_schema: &self.key_schema,
+            attribute_definitions: &self.attribute_definitions,
+            gsi_definitions: self.gsi_definitions.as_deref(),
+            lsi_definitions: self.lsi_definitions.as_deref(),
+            vector_index_definitions: self.vector_index_definitions.as_deref(),
+            billing_mode: self.billing_mode.as_deref(),
+            provisioned_throughput: self.provisioned_throughput.as_deref(),
+            on_demand_throughput: self.on_demand_throughput.as_deref(),
+        }
     }
 }
 
@@ -858,15 +883,150 @@ pub async fn list<S: StorageBackend>(
 // RestoreTableFromBackup
 // ---------------------------------------------------------------------------
 
-/// The overrides a restore can name, none of which Dynoxide applies.
-const OVERRIDES: [&str; 6] = [
-    "BillingModeOverride",
-    "GlobalSecondaryIndexOverride",
-    "LocalSecondaryIndexOverride",
-    "ProvisionedThroughputOverride",
-    "OnDemandThroughputOverride",
-    "SSESpecificationOverride",
-];
+/// What a restore can change about the table it makes. Each member left
+/// `None` keeps the source's setting. Following DynamoDB's documentation, not
+/// a capture (see [`restore::restored_request`]).
+#[derive(Debug, Clone, Default)]
+pub struct RestoreOverrides {
+    /// `PROVISIONED` or `PAY_PER_REQUEST`.
+    pub billing_mode: Option<String>,
+    pub provisioned_throughput: Option<ProvisionedThroughput>,
+    pub on_demand_throughput: Option<OnDemandThroughput>,
+    /// The source's global secondary indexes to keep; an empty list keeps
+    /// none.
+    pub global_secondary_indexes: Option<Vec<GlobalSecondaryIndex>>,
+    /// The source's local secondary indexes to keep; an empty list keeps
+    /// none.
+    pub local_secondary_indexes: Option<Vec<LocalSecondaryIndex>>,
+    /// The source's vector indexes to keep; an empty list keeps none.
+    pub vector_indexes: Option<Vec<VectorIndex>>,
+    /// Accepted and ignored: Dynoxide keeps no encryption settings.
+    pub sse_specification: Option<SseSpecification>,
+}
+
+impl RestoreOverrides {
+    /// Whether the request overrides nothing that changes the table.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.billing_mode.is_none()
+            && self.provisioned_throughput.is_none()
+            && self.on_demand_throughput.is_none()
+            && self.global_secondary_indexes.is_none()
+            && self.local_secondary_indexes.is_none()
+            && self.vector_indexes.is_none()
+    }
+}
+
+/// The override members of a restore request, as sent.
+#[derive(Deserialize, Default)]
+pub(crate) struct OverridesRaw {
+    #[serde(rename = "BillingModeOverride", default)]
+    billing_mode: Option<String>,
+    #[serde(rename = "ProvisionedThroughputOverride", default)]
+    provisioned_throughput: Option<serde_json::Value>,
+    #[serde(rename = "OnDemandThroughputOverride", default)]
+    on_demand_throughput: Option<serde_json::Value>,
+    #[serde(rename = "GlobalSecondaryIndexOverride", default)]
+    global_secondary_indexes: Option<Vec<serde_json::Value>>,
+    #[serde(rename = "LocalSecondaryIndexOverride", default)]
+    local_secondary_indexes: Option<Vec<LocalSecondaryIndex>>,
+    #[serde(rename = "VectorIndexOverride", default)]
+    vector_indexes: Option<serde_json::Value>,
+    #[serde(rename = "SSESpecificationOverride", default)]
+    sse_specification: Option<SseSpecification>,
+}
+
+impl OverridesRaw {
+    /// The overrides, read as CreateTable reads the members they stand for. A
+    /// billing mode outside its enum is refused as the member's constraint,
+    /// and a `WarmThroughput` in a global secondary index override is
+    /// refused; neither wording is captured.
+    pub(crate) fn read<E: serde::de::Error>(self) -> std::result::Result<RestoreOverrides, E> {
+        if let Some(ref mode) = self.billing_mode
+            && mode != "PROVISIONED"
+            && mode != "PAY_PER_REQUEST"
+        {
+            return Err(E::custom(format!(
+                "VALIDATION:1 validation error detected: Value '{mode}' at 'billingModeOverride' \
+                 failed to satisfy constraint: Member must satisfy enum value set: \
+                 [PROVISIONED, PAY_PER_REQUEST]"
+            )));
+        }
+        let provisioned_throughput = match self.provisioned_throughput {
+            Some(mut throughput) => {
+                crate::number_tokens::read_units_in(&mut throughput)?;
+                Some(serde_json::from_value(throughput).map_err(E::custom)?)
+            }
+            None => None,
+        };
+        let global_secondary_indexes = match self.global_secondary_indexes {
+            Some(indexes) => {
+                let mut read = Vec::with_capacity(indexes.len());
+                for mut index in indexes {
+                    let warm = ["WarmThroughput", "warm_throughput"]
+                        .iter()
+                        .any(|member| index.get(member).is_some_and(|w| !w.is_null()));
+                    if warm {
+                        let name = ["IndexName", "index_name"]
+                            .iter()
+                            .find_map(|member| index.get(member).and_then(|n| n.as_str()))
+                            .unwrap_or("");
+                        return Err(E::custom(format!(
+                            "VALIDATION:One or more parameter values were invalid: \
+                             GlobalSecondaryIndexOverride can't set WarmThroughput: {name}"
+                        )));
+                    }
+                    if let Some(throughput) = index.get_mut("ProvisionedThroughput") {
+                        crate::number_tokens::read_units_in(throughput)?;
+                    }
+                    read.push(serde_json::from_value(index).map_err(E::custom)?);
+                }
+                Some(read)
+            }
+            None => None,
+        };
+        let on_demand_throughput = self
+            .on_demand_throughput
+            .map(serde_json::from_value)
+            .transpose()
+            .map_err(E::custom)?;
+        if let Some(msg) =
+            super::create_table::vector_indexes_request_model_error(&self.vector_indexes)
+        {
+            return Err(E::custom(format!("VALIDATION:{msg}")));
+        }
+        let vector_indexes = match self.vector_indexes {
+            Some(indexes) => Some(
+                serde_json::from_value(super::create_table::normalise_vix_dimensions(&indexes))
+                    .map_err(E::custom)?,
+            ),
+            None => None,
+        };
+        Ok(RestoreOverrides {
+            billing_mode: self.billing_mode,
+            provisioned_throughput,
+            on_demand_throughput,
+            global_secondary_indexes,
+            local_secondary_indexes: self.local_secondary_indexes,
+            vector_indexes,
+            sse_specification: self.sse_specification,
+        })
+    }
+}
+
+/// The overrides named in `wire`, an object of the request's override
+/// members as the wire spells them, read as a request's are.
+pub(crate) fn overrides_from_wire(wire: serde_json::Value) -> Result<RestoreOverrides> {
+    let fault = |e: serde_json::Error| {
+        let msg = e.to_string();
+        DynoxideError::ValidationException(
+            msg.strip_prefix("VALIDATION:").unwrap_or(&msg).to_string(),
+        )
+    };
+    OverridesRaw::deserialize(wire)
+        .map_err(fault)?
+        .read()
+        .map_err(fault)
+}
 
 #[derive(Deserialize)]
 struct RestoreRaw {
@@ -875,7 +1035,7 @@ struct RestoreRaw {
     #[serde(rename = "BackupArn", default)]
     backup_arn: Option<String>,
     #[serde(flatten)]
-    rest: serde_json::Map<String, serde_json::Value>,
+    overrides: OverridesRaw,
 }
 
 #[derive(Debug, Default)]
@@ -883,14 +1043,8 @@ pub struct RestoreTableFromBackupRequest {
     /// The name of the table to create. A table of the name must not exist.
     pub target_table_name: String,
     pub backup_arn: String,
-}
-
-fn override_refused(member: &str) -> String {
-    format!(
-        "One or more parameter values were invalid: Dynoxide restores a backup with the \
-         settings it was taken with and doesn't apply {member}. Restore without it, then \
-         change the table with UpdateTable."
-    )
+    /// What the restored table changes from the backup's.
+    pub overrides: RestoreOverrides,
 }
 
 impl<'de> Deserialize<'de> for RestoreTableFromBackupRequest {
@@ -908,18 +1062,10 @@ impl<'de> Deserialize<'de> for RestoreTableFromBackupRequest {
         if let Some(e) = de_fault(&backup_arn_faults(&backup_arn, "backupArn")) {
             return Err(e);
         }
-        if let Some(member) = OVERRIDES
-            .iter()
-            .find(|member| raw.rest.get(**member).is_some_and(|v| !v.is_null()))
-        {
-            return Err(serde::de::Error::custom(format!(
-                "VALIDATION:{}",
-                override_refused(member)
-            )));
-        }
         Ok(Self {
             target_table_name,
             backup_arn,
+            overrides: raw.overrides.read()?,
         })
     }
 }
@@ -949,6 +1095,7 @@ pub async fn restore<S: StorageBackend>(
         let backup = find(storage, arn)
             .await?
             .ok_or_else(|| backup_not_found(arn))?;
+        let table = restore::restored_request(target, &backup.source.schema(), &request.overrides)?;
         // With strict timing on, a table still being restored is held as
         // being created, and names what it is being restored from.
         if let Some(found) = storage.get_table_metadata(target).await?
@@ -961,7 +1108,7 @@ pub async fn restore<S: StorageBackend>(
         if storage.table_exists(target).await? || pending_changes::table_is_deleting(target) {
             return Err(table_already_exists(target));
         }
-        let meta = write_restored_table(storage, target, &backup).await?;
+        let meta = write_restored_table(storage, &table, &backup).await?;
         Ok((meta, backup))
     })
     .await?;
@@ -999,67 +1146,15 @@ fn restored_from(backup: &Backup) -> Restored {
     }
 }
 
-/// Create `target` from `backup` and fill it, inside the restore's write
-/// transaction: the table and its index tables, then the items, then each
-/// index built from them, then the record of the restore.
+/// Create the table `table` describes and fill it from `backup`, inside the
+/// restore's write transaction: the table and its index tables, then the
+/// items, then each index built from them, then the record of the restore.
 async fn write_restored_table<S: StorageBackend>(
     storage: &S,
-    target: &str,
+    table: &super::create_table::CreateTableRequest,
     backup: &Backup,
 ) -> Result<TableMetadata> {
-    let source = &backup.source;
-    let index_names = |definitions: Option<&str>| -> Vec<String> {
-        definitions
-            .and_then(|json| serde_json::from_str::<Vec<serde_json::Value>>(json).ok())
-            .unwrap_or_default()
-            .iter()
-            .filter_map(|index| index.get("IndexName")?.as_str().map(str::to_string))
-            .collect()
-    };
-    let named: Vec<(IndexKind, String)> = [
-        (IndexKind::Gsi, source.gsi_definitions.as_deref()),
-        (IndexKind::Lsi, source.lsi_definitions.as_deref()),
-        (
-            IndexKind::Vector,
-            source.vector_index_definitions.as_deref(),
-        ),
-    ]
-    .into_iter()
-    .flat_map(|(kind, definitions)| {
-        index_names(definitions)
-            .into_iter()
-            .map(move |name| (kind, name))
-    })
-    .collect();
-    let now = storage.clock().now_unix_secs() as i64;
-    let meta = create_in_transaction(
-        storage,
-        &NewTable {
-            metadata: CreateTableMetadata {
-                table_name: target,
-                key_schema: &source.key_schema,
-                attribute_definitions: &source.attribute_definitions,
-                gsi_definitions: source.gsi_definitions.as_deref(),
-                lsi_definitions: source.lsi_definitions.as_deref(),
-                provisioned_throughput: source.provisioned_throughput.as_deref(),
-                created_at: now,
-                sse_specification: None,
-                table_class: None,
-                deletion_protection_enabled: false,
-                billing_mode: Some(source.billing_mode()),
-                on_demand_throughput: source.on_demand_throughput.as_deref(),
-                vector_index_definitions: source.vector_index_definitions.as_deref(),
-            },
-            indexes: named
-                .iter()
-                .map(|(kind, name)| (*kind, name.as_str()))
-                .collect(),
-            stream_view_type: None,
-            tags: None,
-        },
-    )
-    .await?;
-
+    let meta = restore::create_restored(storage, table).await?;
     let from = BackupTable::for_backup(backup_id(&backup.arn).unwrap_or_default());
     let data = meta.data_table();
     let mut after = 0;
@@ -1083,32 +1178,7 @@ async fn write_restored_table<S: StorageBackend>(
             .collect();
         storage.put_base_items(data, &rows).await?;
     }
-
-    let key_schema = super::helpers::parse_key_schema(&meta)?;
-    for def in super::gsi::parse_gsi_defs(&meta)? {
-        let into = meta.index_table(IndexKind::Gsi, &def.index_name)?;
-        super::gsi::backfill_gsi_into(storage, data, &key_schema, &def, &into).await?;
-    }
-    for def in super::lsi::parse_lsi_defs(&meta)? {
-        let into = meta.index_table(IndexKind::Lsi, &def.index_name)?;
-        super::lsi::backfill_lsi_into(storage, data, &key_schema, &def, &into).await?;
-    }
-    let vectors = super::vector_index::parse_vector_defs(&meta)?;
-    if !vectors.is_empty() {
-        let attr_defs = super::vector_index::parse_attr_defs(&meta)?;
-        for def in &vectors {
-            let into = meta.index_table(IndexKind::Vector, &def.index_name)?;
-            super::update_table::backfill_vector_index(
-                storage,
-                data,
-                &key_schema,
-                def,
-                &attr_defs,
-                &into,
-            )
-            .await?;
-        }
-    }
+    restore::build_indexes(storage, &meta).await?;
 
     super::table_records::store(
         storage,

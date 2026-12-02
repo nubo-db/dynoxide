@@ -1,4 +1,12 @@
-//! What a restored table keeps of its restore.
+//! What the two restores share: the table they make, and what it keeps of
+//! its restore.
+//!
+//! A restore makes the table CreateTable would make from the source's schema
+//! with the request's overrides applied ([`restored_request`]), creates it
+//! through CreateTable's own storage function, writes the items, and builds
+//! every index from them with the functions that build an index added to a
+//! table with items ([`build_indexes`]), all inside the restore's write
+//! transaction.
 //!
 //! A table a restore made says so in its description for the rest of its
 //! life: `RestoreSummary` names the backup (or the source table) and the time
@@ -13,11 +21,288 @@
 use serde::{Deserialize, Serialize};
 
 use super::RestoreSummary;
+use super::backups::RestoreOverrides;
+use super::create_table::{self, CreateTableRequest, NewTable};
 use super::pending_changes::PendingOn;
 use super::table_records::{self, Kind};
-use crate::errors::Result;
-use crate::storage::TableMetadata;
-use crate::storage_backend::StorageBackend;
+use crate::errors::{DynoxideError, Result};
+use crate::storage::{CreateTableMetadata, TableMetadata};
+use crate::storage_backend::{IndexKind, StorageBackend};
+use crate::types::{GlobalSecondaryIndex, LocalSecondaryIndex, ProvisionedThroughput, VectorIndex};
+
+const PROVISIONED: &str = "PROVISIONED";
+const PAY_PER_REQUEST: &str = "PAY_PER_REQUEST";
+
+/// The schema a restore starts from, each member as a table's metadata row
+/// stores it: a backup's copy of its table's row, or the source table's own.
+pub(crate) struct SourceSchema<'a> {
+    pub(crate) key_schema: &'a str,
+    pub(crate) attribute_definitions: &'a str,
+    pub(crate) gsi_definitions: Option<&'a str>,
+    pub(crate) lsi_definitions: Option<&'a str>,
+    pub(crate) vector_index_definitions: Option<&'a str>,
+    pub(crate) billing_mode: Option<&'a str>,
+    pub(crate) provisioned_throughput: Option<&'a str>,
+    pub(crate) on_demand_throughput: Option<&'a str>,
+}
+
+impl<'a> SourceSchema<'a> {
+    /// The billing mode the restored table takes when the request doesn't
+    /// override it: the source's. A source with no throughput stored and no
+    /// index with units, which only a table made by a release from before
+    /// CreateTable required one or the other can be, is restored on demand,
+    /// by the rule schema files and the MCP tool apply to a table that names
+    /// neither ([`create_table::defaults_to_on_demand`]). Its row says
+    /// PROVISIONED only because those releases stored that by default.
+    pub(crate) fn billing_mode(&self) -> Result<&'static str> {
+        if self.billing_mode == Some(PAY_PER_REQUEST) {
+            return Ok(PAY_PER_REQUEST);
+        }
+        if self.provisioned_throughput.is_some() {
+            return Ok(PROVISIONED);
+        }
+        let gsis: Vec<GlobalSecondaryIndex> = parsed(self.gsi_definitions)?.unwrap_or_default();
+        let index_throughputs = gsis
+            .iter()
+            .filter_map(|g| g.provisioned_throughput.as_ref());
+        Ok(
+            if create_table::defaults_to_on_demand(false, false, index_throughputs) {
+                PAY_PER_REQUEST
+            } else {
+                PROVISIONED
+            },
+        )
+    }
+}
+
+fn parsed<T: serde::de::DeserializeOwned>(json: Option<&str>) -> Result<Option<T>> {
+    json.map(serde_json::from_str)
+        .transpose()
+        .map_err(|e| DynoxideError::InternalServerError(format!("stored schema: {e}")))
+}
+
+/// The refusal of an index override naming an index the source doesn't
+/// have. DynamoDB's documentation says the indexes given must match the
+/// source's; its wording for one that doesn't was not captured.
+fn not_the_sources(member: &str, index: &str) -> DynoxideError {
+    DynoxideError::ValidationException(format!(
+        "One or more parameter values were invalid: {member} names an index the source \
+         doesn't have: {index}"
+    ))
+}
+
+/// `overriding`, the indexes an override keeps, each of which must be one of
+/// the source's `names`. An empty list keeps none.
+fn kept<T>(
+    member: &str,
+    overriding: &[T],
+    names: &[String],
+    name_of: impl Fn(&T) -> &str,
+) -> Result<Option<Vec<T>>>
+where
+    T: Clone,
+{
+    if let Some(stray) = overriding
+        .iter()
+        .find(|i| !names.iter().any(|n| n == name_of(i)))
+    {
+        return Err(not_the_sources(member, name_of(stray)));
+    }
+    Ok((!overriding.is_empty()).then(|| overriding.to_vec()))
+}
+
+/// The CreateTable request for the table a restore of `source` to `target`
+/// makes, with `overrides` applied and checked as CreateTable checks a
+/// request. With no override the source's schema is taken as it is: it was
+/// checked when its table was made.
+///
+/// Following DynamoDB's documentation, not a capture: each override replaces
+/// the source's setting; an index override lists the indexes kept, each one
+/// of the source's, and an empty list keeps none; a table switched to on
+/// demand drops its throughputs, and one switched to provisioned takes its
+/// throughputs from the overrides; `SSESpecificationOverride` is accepted
+/// and ignored, as encryption settings are everywhere.
+pub(crate) fn restored_request(
+    target: &str,
+    source: &SourceSchema<'_>,
+    overrides: &RestoreOverrides,
+) -> Result<CreateTableRequest> {
+    let gsis: Option<Vec<GlobalSecondaryIndex>> = parsed(source.gsi_definitions)?;
+    let lsis: Option<Vec<LocalSecondaryIndex>> = parsed(source.lsi_definitions)?;
+    let vectors: Option<Vec<VectorIndex>> = parsed(source.vector_index_definitions)?;
+    let billing_mode = match overrides.billing_mode.as_deref() {
+        Some(mode) => mode.to_string(),
+        None => source.billing_mode()?.to_string(),
+    };
+    let provisioned = billing_mode == PROVISIONED;
+    let mut request = CreateTableRequest {
+        table_name: target.to_string(),
+        key_schema: parsed(Some(source.key_schema))?.unwrap_or_default(),
+        attribute_definitions: parsed(Some(source.attribute_definitions))?.unwrap_or_default(),
+        local_secondary_indexes: lsis.clone(),
+        vector_indexes: vectors.clone(),
+        provisioned_throughput: if provisioned {
+            parsed::<ProvisionedThroughput>(source.provisioned_throughput)?
+        } else {
+            None
+        },
+        on_demand_throughput: if provisioned {
+            None
+        } else {
+            parsed(source.on_demand_throughput)?
+        },
+        global_secondary_indexes: gsis.clone().map(|mut gsis| {
+            if !provisioned {
+                for gsi in &mut gsis {
+                    gsi.provisioned_throughput = None;
+                }
+            }
+            gsis
+        }),
+        billing_mode: Some(billing_mode),
+        ..Default::default()
+    };
+    if overrides.is_empty() {
+        return Ok(request);
+    }
+
+    let names = |indexes: Option<Vec<String>>| indexes.unwrap_or_default();
+    if let Some(ref kept_gsis) = overrides.global_secondary_indexes {
+        let source_names = names(gsis.map(|g| g.into_iter().map(|g| g.index_name).collect()));
+        request.global_secondary_indexes = kept(
+            "GlobalSecondaryIndexOverride",
+            kept_gsis,
+            &source_names,
+            |g| &g.index_name,
+        )?;
+    }
+    if let Some(ref kept_lsis) = overrides.local_secondary_indexes {
+        let source_names = names(lsis.map(|l| l.into_iter().map(|l| l.index_name).collect()));
+        request.local_secondary_indexes = kept(
+            "LocalSecondaryIndexOverride",
+            kept_lsis,
+            &source_names,
+            |l| &l.index_name,
+        )?;
+    }
+    if let Some(ref kept_vectors) = overrides.vector_indexes {
+        let source_names = names(vectors.map(|v| v.into_iter().map(|v| v.index_name).collect()));
+        request.vector_indexes = kept("VectorIndexOverride", kept_vectors, &source_names, |v| {
+            &v.index_name
+        })?;
+    }
+    if let Some(ref throughput) = overrides.provisioned_throughput {
+        request.provisioned_throughput = Some(throughput.clone());
+    }
+    if let Some(ref throughput) = overrides.on_demand_throughput {
+        request.on_demand_throughput = Some(throughput.clone());
+    }
+    keep_used_definitions(&mut request);
+    create_table::check_request(&mut request)?;
+    create_table::validate_added_checks(&request)?;
+    Ok(request)
+}
+
+/// Drop the attribute definitions only an index the overrides left out used,
+/// so that leaving one out doesn't leave a definition CreateTable refuses as
+/// unused. A definition an index the overrides name uses but the source
+/// doesn't define is left for CreateTable's checks to refuse.
+fn keep_used_definitions(request: &mut CreateTableRequest) {
+    let mut used: Vec<&str> = request
+        .key_schema
+        .iter()
+        .map(|k| k.attribute_name.as_str())
+        .collect();
+    for gsi in request.global_secondary_indexes.iter().flatten() {
+        used.extend(gsi.key_schema.iter().map(|k| k.attribute_name.as_str()));
+    }
+    for lsi in request.local_secondary_indexes.iter().flatten() {
+        used.extend(lsi.key_schema.iter().map(|k| k.attribute_name.as_str()));
+    }
+    for vector in request.vector_indexes.iter().flatten() {
+        used.extend(
+            vector
+                .search_schema
+                .iter()
+                .flatten()
+                .map(|e| e.attribute_name.as_str()),
+        );
+    }
+    let used: std::collections::HashSet<String> = used.into_iter().map(str::to_string).collect();
+    request
+        .attribute_definitions
+        .retain(|d| used.contains(&d.attribute_name));
+}
+
+/// Create the table `request` describes, inside the restore's write
+/// transaction, with no stream, tags, table class, encryption settings or
+/// deletion protection. Returns its metadata as stored.
+pub(crate) async fn create_restored<S: StorageBackend>(
+    storage: &S,
+    request: &CreateTableRequest,
+) -> Result<TableMetadata> {
+    let schema = create_table::stored_schema(request)?;
+    let now = storage.clock().now_unix_secs() as i64;
+    create_table::create_in_transaction(
+        storage,
+        &NewTable {
+            metadata: CreateTableMetadata {
+                table_name: &request.table_name,
+                key_schema: &schema.key_schema,
+                attribute_definitions: &schema.attribute_definitions,
+                gsi_definitions: schema.gsi_definitions.as_deref(),
+                lsi_definitions: schema.lsi_definitions.as_deref(),
+                provisioned_throughput: schema.provisioned_throughput.as_deref(),
+                created_at: now,
+                sse_specification: None,
+                table_class: None,
+                deletion_protection_enabled: false,
+                billing_mode: request.billing_mode.as_deref(),
+                on_demand_throughput: schema.on_demand_throughput.as_deref(),
+                vector_index_definitions: schema.vector_index_definitions.as_deref(),
+            },
+            indexes: create_table::named_indexes(request),
+            stream_view_type: None,
+            tags: None,
+        },
+    )
+    .await
+}
+
+/// Build each of `meta`'s indexes from the items its data table holds, as an
+/// index added to a table with items is built.
+pub(crate) async fn build_indexes<S: StorageBackend>(
+    storage: &S,
+    meta: &TableMetadata,
+) -> Result<()> {
+    let data = meta.data_table();
+    let key_schema = super::helpers::parse_key_schema(meta)?;
+    for def in super::gsi::parse_gsi_defs(meta)? {
+        let into = meta.index_table(IndexKind::Gsi, &def.index_name)?;
+        super::gsi::backfill_gsi_into(storage, data, &key_schema, &def, &into).await?;
+    }
+    for def in super::lsi::parse_lsi_defs(meta)? {
+        let into = meta.index_table(IndexKind::Lsi, &def.index_name)?;
+        super::lsi::backfill_lsi_into(storage, data, &key_schema, &def, &into).await?;
+    }
+    let vectors = super::vector_index::parse_vector_defs(meta)?;
+    if !vectors.is_empty() {
+        let attr_defs = super::vector_index::parse_attr_defs(meta)?;
+        for def in &vectors {
+            let into = meta.index_table(IndexKind::Vector, &def.index_name)?;
+            super::update_table::backfill_vector_index(
+                storage,
+                data,
+                &key_schema,
+                def,
+                &attr_defs,
+                &into,
+            )
+            .await?;
+        }
+    }
+    Ok(())
+}
 
 /// A restore as stored.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -131,6 +416,61 @@ mod tests {
                 "RestoreDateTime": 1_700_000_000.5,
                 "RestoreInProgress": false
             })
+        );
+    }
+
+    const KEY: &str = r#"[{"AttributeName":"pk","KeyType":"HASH"}]"#;
+    const DEFS: &str = r#"[{"AttributeName":"pk","AttributeType":"S"}]"#;
+
+    fn schema<'a>(
+        billing_mode: Option<&'a str>,
+        throughput: Option<&'a str>,
+        gsis: Option<&'a str>,
+    ) -> SourceSchema<'a> {
+        SourceSchema {
+            key_schema: KEY,
+            attribute_definitions: DEFS,
+            gsi_definitions: gsis,
+            lsi_definitions: None,
+            vector_index_definitions: None,
+            billing_mode,
+            provisioned_throughput: throughput,
+            on_demand_throughput: None,
+        }
+    }
+
+    /// A table a release from before CreateTable required a billing mode or
+    /// a throughput made stores PROVISIONED and no throughput. It is restored
+    /// on demand, by the rule schema files and the MCP tool apply, not as a
+    /// provisioned table with no throughput.
+    #[test]
+    fn a_source_with_no_throughput_is_restored_on_demand() {
+        let gsi_with_no_units = r#"[{"IndexName":"g","KeySchema":[{"AttributeName":"pk","KeyType":"HASH"}],"Projection":{"ProjectionType":"ALL"},"ProvisionedThroughput":{"ReadCapacityUnits":0,"WriteCapacityUnits":0}}]"#;
+        for source in [
+            schema(None, None, None),
+            schema(Some("PROVISIONED"), None, None),
+            schema(Some("PROVISIONED"), None, Some(gsi_with_no_units)),
+        ] {
+            assert_eq!(source.billing_mode().unwrap(), "PAY_PER_REQUEST");
+            let request = restored_request("copy", &source, &RestoreOverrides::default()).unwrap();
+            assert_eq!(request.billing_mode.as_deref(), Some("PAY_PER_REQUEST"));
+            assert_eq!(request.provisioned_throughput, None);
+            for gsi in request.global_secondary_indexes.iter().flatten() {
+                assert_eq!(gsi.provisioned_throughput, None);
+            }
+        }
+        let units = r#"{"ReadCapacityUnits":1,"WriteCapacityUnits":2}"#;
+        assert_eq!(
+            schema(Some("PROVISIONED"), Some(units), None)
+                .billing_mode()
+                .unwrap(),
+            "PROVISIONED"
+        );
+        assert_eq!(
+            schema(Some("PAY_PER_REQUEST"), None, None)
+                .billing_mode()
+                .unwrap(),
+            "PAY_PER_REQUEST"
         );
     }
 

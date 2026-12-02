@@ -959,6 +959,41 @@ pub struct RestoreTableFromBackupParams {
 
     #[schemars(description = "ARN of the backup to restore")]
     pub backup_arn: String,
+
+    #[schemars(
+        description = "Optional billing mode for the new table: PROVISIONED or PAY_PER_REQUEST. Defaults to the backup's"
+    )]
+    pub billing_mode_override: Option<String>,
+
+    #[schemars(
+        description = "Optional provisioned throughput {read_capacity_units, write_capacity_units} for the new table, in place of the backup's"
+    )]
+    pub provisioned_throughput_override: Option<serde_json::Value>,
+
+    #[schemars(
+        description = "Optional on-demand throughput ceilings {max_read_request_units, max_write_request_units} for the new table, in place of the backup's"
+    )]
+    pub on_demand_throughput_override: Option<serde_json::Value>,
+
+    #[schemars(
+        description = "Optional list of the backup's global secondary indexes to keep, each as create_table takes one; an empty list keeps none. A warm throughput is refused"
+    )]
+    pub global_secondary_index_override: Option<serde_json::Value>,
+
+    #[schemars(
+        description = "Optional list of the backup's local secondary indexes to keep, each as create_table takes one; an empty list keeps none"
+    )]
+    pub local_secondary_index_override: Option<serde_json::Value>,
+
+    #[schemars(
+        description = "Optional list of the backup's vector indexes to keep, each as create_table takes one; an empty list keeps none"
+    )]
+    pub vector_index_override: Option<serde_json::Value>,
+
+    #[schemars(
+        description = "Optional SSE specification. Accepted for compatibility; has no effect in dynoxide."
+    )]
+    pub sse_specification_override: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -2974,7 +3009,7 @@ impl McpServer {
     }
 
     #[tool(
-        description = "[WRITE] Create a table from a backup (RestoreTableFromBackup): the key schema, attribute definitions, billing mode, throughput, indexes and items it was made with. Tags, the stream, the TTL setting and deletion protection are not restored."
+        description = "[WRITE] Create a table from a backup (RestoreTableFromBackup): the key schema, attribute definitions, billing mode, throughput, indexes and items it was made with, less anything an override changes. The overrides follow DynamoDB's documentation and are checked as create_table checks a table. Tags, the stream, the TTL setting and deletion protection are not restored."
     )]
     fn restore_table_from_backup(
         &self,
@@ -2983,9 +3018,48 @@ impl McpServer {
         if let Some(err) = self.reject_if_read_only("restore_table_from_backup") {
             return Ok(err);
         }
+        let mut wire = serde_json::Map::new();
+        let members = [
+            (
+                "BillingModeOverride",
+                params.billing_mode_override.map(serde_json::Value::from),
+            ),
+            (
+                "ProvisionedThroughputOverride",
+                params.provisioned_throughput_override,
+            ),
+            (
+                "OnDemandThroughputOverride",
+                params.on_demand_throughput_override,
+            ),
+            (
+                "GlobalSecondaryIndexOverride",
+                params.global_secondary_index_override,
+            ),
+            (
+                "LocalSecondaryIndexOverride",
+                params.local_secondary_index_override,
+            ),
+            ("VectorIndexOverride", params.vector_index_override),
+            (
+                "SSESpecificationOverride",
+                params.sse_specification_override,
+            ),
+        ];
+        for (member, value) in members {
+            if let Some(value) = value {
+                wire.insert(member.to_string(), canonicalise_member_names(&value));
+            }
+        }
+        let overrides =
+            match crate::actions::backups::overrides_from_wire(serde_json::Value::Object(wire)) {
+                Ok(overrides) => overrides,
+                Err(err) => return Ok(to_tool_error(err)),
+            };
         let request = crate::actions::backups::RestoreTableFromBackupRequest {
             target_table_name: params.target_table_name,
             backup_arn: params.backup_arn,
+            overrides,
         };
         match self.db.restore_table_from_backup(request) {
             Ok(resp) => json_result(&resp),

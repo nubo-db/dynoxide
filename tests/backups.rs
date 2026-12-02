@@ -3,8 +3,8 @@
 //!
 //! The statuses, errors and messages, and what a restored table keeps of its
 //! source, follow the conformance suite's on-demand backup file, which was run
-//! on DynamoDB. The ListBackups filters, the refused restore overrides and the
-//! way a restored table stores its rows follow DynamoDB's API reference and
+//! on DynamoDB. The ListBackups filters, the restore overrides and the way a
+//! restored table stores its rows follow DynamoDB's API reference and
 //! Dynoxide's own write path, and say so where they are tested.
 
 #![cfg(feature = "http-server")]
@@ -530,26 +530,219 @@ async fn with_strict_timing_a_restore_holds_its_table_and_backup_until_active() 
     ok(&url, "DeleteBackup", json!({"BackupArn": arn})).await;
 }
 
-/// Refused rather than ignored: Dynoxide restores a backup as it was taken.
+/// What CreateTable answers `table` with, to compare a restore's refusal
+/// with.
+async fn create_refusal(url: &str, table: Value) -> (Value, Value) {
+    let (status, answer) = call(url, "CreateTable", table).await;
+    assert_eq!(status, 400, "{answer}");
+    (answer["__type"].clone(), answer["message"].clone())
+}
+
+/// The overrides follow DynamoDB's API reference, not a capture: each
+/// replaces the backup's setting, and the table they make is checked as
+/// CreateTable checks one.
 #[tokio::test]
-async fn a_restore_override_is_refused() {
+async fn restore_overrides_change_the_table_as_documented() {
     let url = start_server().await;
-    hash_table(&url, "source").await;
-    let arn = backup(&url, "source", "plain").await;
-    refused(
+    indexed_source(&url).await;
+    let arn = backup(&url, "indexed", "indexed").await;
+
+    // On demand: the throughputs go, the indexes and items stay.
+    ok(
         &url,
         "RestoreTableFromBackup",
         json!({
-            "TargetTableName": "restored",
+            "TargetTableName": "on_demand",
             "BackupArn": arn,
-            "BillingModeOverride": "PROVISIONED"
+            "BillingModeOverride": "PAY_PER_REQUEST",
+            "OnDemandThroughputOverride": {"MaxReadRequestUnits": 50},
+            "SSESpecificationOverride": {"Enabled": true, "SSEType": "KMS"}
         }),
-        "ValidationException",
-        "One or more parameter values were invalid: Dynoxide restores a backup with the \
-         settings it was taken with and doesn't apply BillingModeOverride. Restore without \
-         it, then change the table with UpdateTable.",
     )
     .await;
+    let table = describe_table(&url, "on_demand").await;
+    assert_eq!(
+        table["BillingModeSummary"]["BillingMode"],
+        "PAY_PER_REQUEST"
+    );
+    assert_eq!(table["OnDemandThroughput"]["MaxReadRequestUnits"], 50);
+    assert_eq!(table["SSEDescription"], Value::Null, "{table}");
+    assert_eq!(table["GlobalSecondaryIndexes"][0]["IndexName"], "by_g");
+    assert_eq!(table["LocalSecondaryIndexes"][0]["IndexName"], "by_l");
+    assert_eq!(reads(&url, "on_demand").await, reads(&url, "indexed").await);
+
+    // Provisioned at other units, keeping the local index and no global one:
+    // the definition only the global index used goes with it.
+    ok(
+        &url,
+        "RestoreTableFromBackup",
+        json!({
+            "TargetTableName": "narrowed",
+            "BackupArn": arn,
+            "ProvisionedThroughputOverride": {"ReadCapacityUnits": 7, "WriteCapacityUnits": 8},
+            "GlobalSecondaryIndexOverride": [],
+            "LocalSecondaryIndexOverride": [{
+                "IndexName": "by_l",
+                "KeySchema": [
+                    {"AttributeName": "pk", "KeyType": "HASH"},
+                    {"AttributeName": "l", "KeyType": "RANGE"}
+                ],
+                "Projection": {"ProjectionType": "KEYS_ONLY"}
+            }]
+        }),
+    )
+    .await;
+    let table = describe_table(&url, "narrowed").await;
+    assert_eq!(table["ProvisionedThroughput"]["ReadCapacityUnits"], 7);
+    assert_eq!(table["ProvisionedThroughput"]["WriteCapacityUnits"], 8);
+    assert_eq!(table["GlobalSecondaryIndexes"], Value::Null, "{table}");
+    let defined: Vec<&str> = table["AttributeDefinitions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d["AttributeName"].as_str().unwrap())
+        .collect();
+    assert!(!defined.contains(&"g"), "{defined:?}");
+    let by_l = |table: &str| {
+        json!({
+            "TableName": table,
+            "IndexName": "by_l",
+            "KeyConditionExpression": "pk = :p",
+            "ExpressionAttributeValues": {":p": {"S": "p3"}}
+        })
+    };
+    assert_eq!(
+        ok(&url, "Query", by_l("narrowed")).await["Items"],
+        ok(&url, "Query", by_l("indexed")).await["Items"]
+    );
+
+    // A global index with its own units, as a provisioned table needs.
+    ok(
+        &url,
+        "RestoreTableFromBackup",
+        json!({
+            "TargetTableName": "regeared",
+            "BackupArn": arn,
+            "GlobalSecondaryIndexOverride": [{
+                "IndexName": "by_g",
+                "KeySchema": [{"AttributeName": "g", "KeyType": "HASH"}],
+                "Projection": {"ProjectionType": "KEYS_ONLY"},
+                "ProvisionedThroughput": {"ReadCapacityUnits": 9, "WriteCapacityUnits": 10}
+            }]
+        }),
+    )
+    .await;
+    let gsi = &describe_table(&url, "regeared").await["GlobalSecondaryIndexes"][0];
+    assert_eq!(gsi["ProvisionedThroughput"]["ReadCapacityUnits"], 9);
+    assert_eq!(gsi["Projection"]["ProjectionType"], "KEYS_ONLY");
+}
+
+/// A table an override makes is refused where CreateTable would refuse it,
+/// in CreateTable's words. The refusals particular to a restore are
+/// Dynoxide's wording: DynamoDB's were not captured.
+#[tokio::test]
+async fn a_restore_override_is_refused_as_createtable_or_the_reference_refuses_it() {
+    let url = start_server().await;
+    hash_table(&url, "source").await;
+    let arn = backup(&url, "source", "plain").await;
+    let restore = |overrides: Value| {
+        let mut body = json!({"TargetTableName": "restored", "BackupArn": arn});
+        body.as_object_mut()
+            .unwrap()
+            .extend(overrides.as_object().unwrap().clone());
+        body
+    };
+
+    // Provisioned with no throughput, as CreateTable refuses it.
+    let (error, message) = create_refusal(
+        &url,
+        json!({
+            "TableName": "restored",
+            "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
+            "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}],
+            "BillingMode": "PROVISIONED"
+        }),
+    )
+    .await;
+    let (status, answer) = call(
+        &url,
+        "RestoreTableFromBackup",
+        restore(json!({"BillingModeOverride": "PROVISIONED"})),
+    )
+    .await;
+    assert_eq!(status, 400, "{answer}");
+    assert_eq!(
+        (answer["__type"].clone(), answer["message"].clone()),
+        (error, message)
+    );
+
+    // A throughput on an on-demand table, as CreateTable refuses it.
+    let (error, message) = create_refusal(
+        &url,
+        json!({
+            "TableName": "restored",
+            "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
+            "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}],
+            "BillingMode": "PAY_PER_REQUEST",
+            "ProvisionedThroughput": {"ReadCapacityUnits": 1, "WriteCapacityUnits": 1}
+        }),
+    )
+    .await;
+    let (_, answer) = call(
+        &url,
+        "RestoreTableFromBackup",
+        restore(json!({
+            "ProvisionedThroughputOverride": {"ReadCapacityUnits": 1, "WriteCapacityUnits": 1}
+        })),
+    )
+    .await;
+    assert_eq!(
+        (answer["__type"].clone(), answer["message"].clone()),
+        (error, message)
+    );
+
+    refused(
+        &url,
+        "RestoreTableFromBackup",
+        restore(json!({"BillingModeOverride": "FREE"})),
+        "ValidationException",
+        "1 validation error detected: Value 'FREE' at 'billingModeOverride' failed to satisfy \
+         constraint: Member must satisfy enum value set: [PROVISIONED, PAY_PER_REQUEST]",
+    )
+    .await;
+    refused(
+        &url,
+        "RestoreTableFromBackup",
+        restore(json!({"LocalSecondaryIndexOverride": [{
+            "IndexName": "invented",
+            "KeySchema": [
+                {"AttributeName": "pk", "KeyType": "HASH"},
+                {"AttributeName": "pk", "KeyType": "RANGE"}
+            ],
+            "Projection": {"ProjectionType": "ALL"}
+        }]})),
+        "ValidationException",
+        "One or more parameter values were invalid: LocalSecondaryIndexOverride names an \
+         index the source doesn't have: invented",
+    )
+    .await;
+    refused(
+        &url,
+        "RestoreTableFromBackup",
+        restore(json!({"GlobalSecondaryIndexOverride": [{
+            "IndexName": "warm",
+            "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
+            "Projection": {"ProjectionType": "ALL"},
+            "WarmThroughput": {"ReadUnitsPerSecond": 12000}
+        }]})),
+        "ValidationException",
+        "One or more parameter values were invalid: GlobalSecondaryIndexOverride can't set \
+         WarmThroughput: warm",
+    )
+    .await;
+    // Nothing refused left a table behind.
+    let (status, _) = call(&url, "DescribeTable", json!({"TableName": "restored"})).await;
+    assert_eq!(status, 400);
 }
 
 /// How many partitions the indexed source's items are spread over.

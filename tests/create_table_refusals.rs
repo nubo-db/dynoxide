@@ -419,20 +419,31 @@ fn a_request_built_in_code_reports_the_throughput_fault_first_too() {
 
 /// With no throughput, a table is refused for it ahead of a later fault,
 /// whether the request names PROVISIONED or no billing mode at all, which is
-/// PROVISIONED. On demand, each fault is reported for itself.
+/// PROVISIONED. That order was seen for an empty list of global or local
+/// secondary indexes, an attribute definition no key or index uses, and a
+/// disabled stream given a view type (eu-west-2 and us-west-2, 2 December
+/// 2026), and for a key attribute with no definition, sent as no definitions
+/// and one attribute named twice (eu-west-2, 29 November 2026). The rows
+/// marked as going beyond those requests weren't seen. On demand, each fault
+/// is reported for itself.
 #[test]
 fn the_missing_throughput_is_reported_ahead_of_a_later_fault() {
     let db = Database::memory().unwrap();
     let rows = [
         (
+            json!({"AttributeDefinitions": [], "KeySchema": doubled_hash_key()}),
+            KEY_NOT_DEFINED,
+        ),
+        // Beyond those requests: a key attribute with no definition among
+        // the definitions given.
+        (
             json!({"KeySchema": hash_key("other")}),
             "One or more parameter values were invalid: Some index key attributes are not \
              defined in AttributeDefinitions. Keys: [other], AttributeDefinitions: [pk]",
         ),
-        (
-            json!({"KeySchema": doubled_hash_key()}),
-            "Invalid KeySchema: Some index key attribute have no definition",
-        ),
+        // Beyond those requests: one attribute named twice, with its
+        // definition given.
+        (json!({"KeySchema": doubled_hash_key()}), KEY_NOT_DEFINED),
         (
             json!({"LocalSecondaryIndexes": []}),
             "One or more parameter values were invalid: List of LocalSecondaryIndexes is empty",
@@ -450,7 +461,7 @@ fn the_missing_throughput_is_reported_ahead_of_a_later_fault() {
              not exactly match number of attributes defined in AttributeDefinitions",
         ),
         (
-            json!({"StreamSpecification": {"StreamEnabled": false, "StreamViewType": "KEYS_ONLY"}}),
+            json!({"StreamSpecification": {"StreamEnabled": false, "StreamViewType": "NEW_IMAGE"}}),
             "One or more parameter values were invalid: Table is being created with a stream \
              disabled, UpdateViewType should not be specified",
         ),

@@ -2,7 +2,6 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 
 import { open, exec, query, close, exec_batch, exec_script } from "./sqlite-wasm-bridge.js";
-import { fnv1aHash } from "./fnv1a.js";
 
 // Off-browser proof of the bridge's SQL contract against the official
 // @sqlite.org/sqlite-wasm engine. The official core wasm and `:memory:`
@@ -110,22 +109,6 @@ test("a small integer round-trips as a plain JS number", async () => {
     const [[readBack]] = await query(handle, "SELECT id FROM small", []);
     assert.equal(typeof readBack, "number");
     assert.equal(readBack, 42);
-  });
-});
-
-test("fnv1a_hash scalar matches js/fnv1a.js byte-for-byte", async () => {
-  // The scalar drives parallel-scan segment assignment (fnv1a_hash(pk) % total),
-  // so the in-engine function and the JS reference must agree. Reuses the same
-  // inputs the native parity test covers (src/storage.rs / js/fnv1a.test.js).
-  await withMemoryDb(async (handle) => {
-    for (const input of ["", "a", "u#1", "artist#42", "café", "tenant#9007199254740993"]) {
-      const [[hashed]] = await query(handle, "SELECT fnv1a_hash(?)", [input]);
-      assert.equal(
-        Number(hashed),
-        fnv1aHash(input),
-        `fnv1a_hash(${JSON.stringify(input)})`,
-      );
-    }
   });
 });
 

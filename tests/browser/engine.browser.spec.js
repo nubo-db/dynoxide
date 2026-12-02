@@ -477,10 +477,11 @@ const SEGMENTED = {
   BillingMode: "PAY_PER_REQUEST",
 };
 
-test("a segmented parallel scan over a GSI matches a full scan, proving the fnv1a scalar", async ({ page }) => {
-  // GSI scans filter by `fnv1a_hash(table_pk) % totalSegments` in SQL, so this
-  // exercises the bridge's registered scalar end to end. The union of all
-  // segments must equal a full scan exactly, with no item in two segments.
+test("a segmented parallel scan over a GSI returns a full scan's rows in its order", async ({ page }) => {
+  // A segment of a parallel scan is a range of the digest a scan orders an
+  // index by, the digest of each entry's partition key, which the index rows
+  // store. So the segments, one after another, are a full scan exactly: every
+  // item once, and in the same order.
   const result = await page.evaluate(async (table) => {
     const client = globalThis.dynoxide.makeClient({ name: `seg-${crypto.randomUUID()}` });
     await client.ready();
@@ -494,7 +495,8 @@ test("a segmented parallel scan over a GSI matches a full scan, proving the fnv1
     const keyOf = (it) => `${it.pk.S}|${it.sk.S}`;
 
     const full = await client.execute("Scan", { TableName: table.TableName, IndexName: "byG" });
-    const fullKeys = full.Items.map(keyOf).sort();
+    const fullOrder = full.Items.map(keyOf);
+    const fullKeys = fullOrder.slice().sort();
 
     const SEG = 4;
     const segKeys = [];
@@ -511,6 +513,7 @@ test("a segmented parallel scan over a GSI matches a full scan, proving the fnv1
       fullCount: fullKeys.length,
       dupes: segKeys.length !== new Set(segKeys).size,
       unionMatches: JSON.stringify(segKeys.slice().sort()) === JSON.stringify(fullKeys),
+      orderMatches: JSON.stringify(segKeys) === JSON.stringify(fullOrder),
     };
     client.terminate();
     return out;
@@ -519,6 +522,7 @@ test("a segmented parallel scan over a GSI matches a full scan, proving the fnv1
   expect(result.fullCount).toBe(24);
   expect(result.dupes).toBe(false); // no item is assigned to two segments
   expect(result.unionMatches).toBe(true); // the segments partition the full scan exactly
+  expect(result.orderMatches).toBe(true); // and follow one another in its order
 });
 
 test("a heavy multi-table workload stays within the SAH pool without exhausting capacity", async ({ page }) => {

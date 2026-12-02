@@ -97,7 +97,8 @@ async fn run() -> crate::Result<String> {
 }
 
 /// Backend-level index/scan round-trip: exercises GSI write, query, and
-/// parallel scan (which drives `fnv1a_hash`) directly through
+/// parallel scan (whose segments are ranges of each row's stored partition
+/// key digest) directly through
 /// [`WasmBridgeBackend`] on a separate OPFS database. The two scan segments
 /// must together cover every GSI row exactly once.
 #[wasm_bindgen]
@@ -186,7 +187,8 @@ async fn run_index() -> std::result::Result<String, String> {
         .await
         .map_err(|e| e.to_string())?;
 
-    // Two-segment parallel scan exercises fnv1a_hash; the union covers all rows.
+    // A two-segment parallel scan, each a range of the stored digests; the
+    // union covers all rows.
     let seg0 = be
         .scan_gsi_items(
             &gsi,

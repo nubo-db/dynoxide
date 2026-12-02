@@ -48,7 +48,6 @@
  */
 
 import sqlite3InitModule from "@sqlite.org/sqlite-wasm";
-import { fnv1aHash } from "./fnv1a.js";
 
 /** Persistent OPFS-backed session: survives reload. */
 const PERSISTENT = "opfs";
@@ -120,10 +119,10 @@ function isBusyLock(err) {
 }
 
 // FNV-1a (32-bit) over the raw name so two names that sanitise alike (e.g. "a.b"
-// and "a_b") still get distinct pools. Deliberately NOT fnv1aHash from fnv1a.js:
-// this hashes UTF-16 code units and returns base-36 for a filesystem-safe slug.
-// Do not consolidate them - the output feeds every OPFS pool path, so changing
-// the hash would relocate persisted databases and lose their data.
+// and "a_b") still get distinct pools. It hashes UTF-16 code units and returns
+// base-36 for a filesystem-safe slug. Do not change it: the output feeds every
+// OPFS pool path, so changing the hash would relocate persisted databases and
+// lose their data.
 function nameHash(name) {
   let hash = 0x811c9dc5;
   for (let i = 0; i < name.length; i += 1) {
@@ -174,24 +173,10 @@ function opfsSyncAvailable() {
   }
 }
 
-// Register fnv1a_hash for GSI/LSI parallel-scan segment filtering, matching the
-// native scalar function: FNV-1a (32-bit) over the value's UTF-8 bytes. The
-// value is returned as a BigInt so it is stored as an INTEGER, exactly like the
-// native i64 scalar, keeping `fnv1a_hash(col) % total` integer modulo on both
-// backends. fnv1aHash matches the native scalar (src/storage.rs); see fnv1a.js.
-function registerFnv1a(db) {
-  db.createFunction("fnv1a_hash", {
-    xFunc: (_ctxPtr, value) => BigInt(fnv1aHash(value)),
-    arity: 1,
-    deterministic: true,
-  });
-}
-
 // Open an ephemeral in-memory database. Used for the explicit ephemeral path
 // and as the degraded fallback when OPFS is advertised but unusable.
 function openMemory(sqlite3) {
   const db = new sqlite3.oo1.DB(":memory:");
-  registerFnv1a(db);
   return { db, persistenceMode: EPHEMERAL, name: null };
 }
 
@@ -274,7 +259,6 @@ export async function open(name, ephemeral = false) {
 
   const db = new entry.poolUtil.OpfsSAHPoolDb(MAIN_DB_PATH);
   entry.refs += 1; // count a live connection on this pool; close releases it
-  registerFnv1a(db);
   return { db, persistenceMode: PERSISTENT, name };
 }
 

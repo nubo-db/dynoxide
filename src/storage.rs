@@ -2114,9 +2114,12 @@ impl Storage {
         // First, try to get the old item for return value
         let old_item = self.get_item(table, pk, sk)?;
 
+        // Cached: SQLite compiles the upkeep of every index on the table into
+        // the statement, so preparing it on each write costs more than running it.
         let (sql, params) = sql_builders::put_item(table, pk, sk, item_json, item_size);
         self.conn
-            .execute(&sql, rusqlite::params_from_iter(params.iter()))?;
+            .prepare_cached(&sql)?
+            .execute(rusqlite::params_from_iter(params.iter()))?;
 
         Ok(old_item)
     }
@@ -2155,9 +2158,8 @@ impl Storage {
         let (sql, params) = sql_builders::get_item(table, pk, sk);
         let result = self
             .conn
-            .query_row(&sql, rusqlite::params_from_iter(params.iter()), |row| {
-                row.get(0)
-            });
+            .prepare_cached(&sql)?
+            .query_row(rusqlite::params_from_iter(params.iter()), |row| row.get(0));
 
         match result {
             Ok(json) => Ok(Some(json)),
@@ -2195,7 +2197,8 @@ impl Storage {
 
         let (sql, params) = sql_builders::delete_item(table, pk, sk);
         self.conn
-            .execute(&sql, rusqlite::params_from_iter(params.iter()))?;
+            .prepare_cached(&sql)?
+            .execute(rusqlite::params_from_iter(params.iter()))?;
 
         Ok(old_item)
     }

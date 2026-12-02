@@ -259,6 +259,68 @@ async fn serve_schema_makes_a_table_with_no_billing_mode_on_demand() {
     );
 }
 
+/// A table already in the `--db-path` file is skipped before its schema is
+/// checked, so the server starts with a schema file CreateTable would now
+/// refuse, here one with neither a billing mode nor a throughput whose index
+/// has a throughput, as an earlier release made such a table.
+#[tokio::test]
+async fn serve_schema_starts_with_a_table_already_in_the_database() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db_path = tmp.path().join("data.db");
+    {
+        let db = dynoxide::Database::new(db_path.to_str().unwrap()).unwrap();
+        db.create_table(
+            serde_json::from_value(serde_json::json!({
+                "TableName": "Old",
+                "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
+                "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}],
+                "BillingMode": "PAY_PER_REQUEST"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    }
+    let schema_file = tmp.path().join("schema.json");
+    let schema = serde_json::json!([{
+        "Table": {
+            "TableName": "Old",
+            "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
+            "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}],
+            "GlobalSecondaryIndexes": [{
+                "IndexName": "byPk",
+                "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
+                "Projection": {"ProjectionType": "ALL"},
+                "ProvisionedThroughput": {"ReadCapacityUnits": 1, "WriteCapacityUnits": 1}
+            }]
+        }
+    }]);
+    std::fs::write(&schema_file, serde_json::to_string_pretty(&schema).unwrap()).unwrap();
+
+    let server = Server::spawn(dynoxide(&[
+        "serve",
+        "--port",
+        "0",
+        "--db-path",
+        db_path.to_str().unwrap(),
+        "--schema",
+        schema_file.to_str().unwrap(),
+    ]));
+    let scaffolded = server
+        .wait_for_line(
+            |line| line.contains("Scaffolded 0 table(s) from schema"),
+            Duration::from_secs(10),
+        )
+        .is_ok();
+    assert!(scaffolded, "server did not start: {}", server.stderr());
+
+    let port = server.port(Listener::Http);
+    let body = describe_table(port, "Old")
+        .await
+        .unwrap_or_else(|e| panic!("DescribeTable failed ({e}); stderr:\n{}", server.stderr()));
+    drop(server);
+    assert_eq!(body["Table"]["TableName"], "Old", "{body}");
+}
+
 #[tokio::test]
 async fn serve_schema_scaffolds_lsi_with_orphaned_attribute() {
     let tmp = tempfile::tempdir().unwrap();

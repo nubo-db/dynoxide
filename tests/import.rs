@@ -891,6 +891,39 @@ fields = ["email"]
     }
 
     #[test]
+    fn test_scaffold_skips_a_table_that_exists_before_checking_its_schema() {
+        // A table already in the database is skipped before its schema is
+        // checked, so a file CreateTable would now refuse, here one whose
+        // index alone has a throughput, still scaffolds the rest.
+        let tmp = tempfile::tempdir().unwrap();
+        let schema_file = tmp.path().join("schema.json");
+        let mut old = unbilled_table_schema("Old");
+        old["Table"]["GlobalSecondaryIndexes"] = serde_json::json!([{
+            "IndexName": "bySk",
+            "KeySchema": [{"AttributeName": "sk", "KeyType": "HASH"}],
+            "Projection": {"ProjectionType": "ALL"},
+            "ProvisionedThroughput": {"ReadCapacityUnits": 1, "WriteCapacityUnits": 1}
+        }]);
+        create_schema_file(&schema_file, &[old, simple_table_schema("New")]);
+
+        let db = dynoxide::Database::memory().unwrap();
+        db.create_table(
+            serde_json::from_value(serde_json::json!({
+                "TableName": "Old",
+                "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
+                "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}],
+                "BillingMode": "PAY_PER_REQUEST"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        assert_eq!(import::scaffold_from_schema(&db, &schema_file).unwrap(), 1);
+        let tables = db.list_tables(Default::default()).unwrap().table_names;
+        assert_eq!(tables, ["New", "Old"]);
+    }
+
+    #[test]
     fn test_scaffold_reads_an_index_s_units_written_as_decimals() {
         // `5.0` is 5, as CreateTable reads it, so the index has units and the
         // table is refused for its missing throughput rather than made on

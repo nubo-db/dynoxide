@@ -149,11 +149,23 @@ pub struct TableImportResult {
 /// Reads the schema file, creates each table defined in it, and skips any
 /// tables that already exist. Returns the number of tables created.
 ///
+/// A table that already exists is skipped before its schema is checked, so a
+/// database file made by an earlier release still starts with the schema file
+/// that made it, though CreateTable would refuse that schema now. Every other
+/// table's schema is checked before any table is made.
+///
 /// The schema file format is identical to `import --schema`: a JSON file
 /// containing a single `aws dynamodb describe-table` response or an array
 /// of them.
 pub fn scaffold_from_schema(db: &Database, path: &std::path::Path) -> Result<usize, ImportError> {
-    let (schemas, schema_json) = schema::load_schemas(path).map_err(ImportError::Config)?;
+    let exists = |name: &str| {
+        let request = crate::actions::describe_table::DescribeTableRequest {
+            table_name: name.to_string(),
+        };
+        db.describe_table(request).is_ok()
+    };
+    let (schemas, schema_json) =
+        schema::load_schemas_except(path, exists).map_err(ImportError::Config)?;
     let mut created = 0;
     for table_schema in &schemas {
         let create_request = build_create_request(&schema_json, &table_schema.table_name)?;

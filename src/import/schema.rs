@@ -27,6 +27,15 @@ pub struct TableSchema {
 /// Returns both the parsed schemas and the raw JSON value (for re-serialization
 /// into CreateTableRequests without re-reading the file).
 pub fn load_schemas(path: &Path) -> Result<(Vec<TableSchema>, serde_json::Value), String> {
+    load_schemas_except(path, |_| false)
+}
+
+/// [`load_schemas`], leaving out each table `skip` names before its schema is
+/// checked.
+pub(crate) fn load_schemas_except(
+    path: &Path,
+    skip: impl Fn(&str) -> bool,
+) -> Result<(Vec<TableSchema>, serde_json::Value), String> {
     let content = std::fs::read_to_string(path)
         .map_err(|e| format!("Failed to read schema file {}: {e}", path.display()))?;
 
@@ -37,18 +46,29 @@ pub fn load_schemas(path: &Path) -> Result<(Vec<TableSchema>, serde_json::Value)
         serde_json::Value::Array(arr) => {
             let mut schemas = Vec::with_capacity(arr.len());
             for (i, item) in arr.iter().enumerate() {
-                schemas.push(
-                    parse_describe_table_response(item)
-                        .map_err(|e| format!("Schema {}: {e}", i + 1))?,
-                );
+                let schema = parse_unless_skipped(item, &skip)
+                    .map_err(|e| format!("Schema {}: {e}", i + 1))?;
+                schemas.extend(schema);
             }
             schemas
         }
-        serde_json::Value::Object(_) => vec![parse_describe_table_response(&value)?],
+        serde_json::Value::Object(_) => parse_unless_skipped(&value, &skip)?.into_iter().collect(),
         _ => return Err("Schema file must contain a JSON object or array".to_string()),
     };
 
     Ok((schemas, value))
+}
+
+fn parse_unless_skipped(
+    value: &serde_json::Value,
+    skip: impl Fn(&str) -> bool,
+) -> Result<Option<TableSchema>, String> {
+    let table = value.get("Table").unwrap_or(value);
+    let name = table.get("TableName").and_then(|v| v.as_str());
+    if name.is_some_and(skip) {
+        return Ok(None);
+    }
+    parse_describe_table_response(value).map(Some)
 }
 
 /// Parse a single DescribeTable response into a TableSchema.

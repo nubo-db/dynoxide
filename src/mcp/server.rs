@@ -253,7 +253,7 @@ pub struct CreateTableParams {
     pub sse_specification: Option<serde_json::Value>,
 
     #[schemars(
-        description = "Optional billing mode: PROVISIONED or PAY_PER_REQUEST. Defaults to PAY_PER_REQUEST when provisioned_throughput is omitted too and no index has a throughput, and to PROVISIONED otherwise."
+        description = "Optional billing mode: PROVISIONED or PAY_PER_REQUEST. Defaults to PAY_PER_REQUEST when provisioned_throughput is omitted too and no index has a throughput with units (an index's 0 and 0 is dropped), and to PROVISIONED when provisioned_throughput is given. A throughput on an index alone is refused, as the table's own is missing."
     )]
     pub billing_mode: Option<String>,
 
@@ -1564,19 +1564,12 @@ impl McpServer {
         };
 
         // DynamoDB refuses a table with neither a billing mode nor a
-        // throughput. The tool makes one on demand instead, so an agent asking
-        // for a plain table gets one. An index with a throughput means a
-        // provisioned table was meant, so the mode is left unset and the agent
-        // hears about the table's missing throughput, not about a
-        // PAY_PER_REQUEST it never sent.
-        let billing_mode = params.billing_mode.or_else(|| {
-            let index_throughput = (global_secondary_indexes.iter().flatten()).any(
-                |gsi: &crate::types::GlobalSecondaryIndex| gsi.provisioned_throughput.is_some(),
-            );
-            (provisioned_throughput.is_none() && !index_throughput)
-                .then(|| "PAY_PER_REQUEST".to_string())
-        });
-        let request = crate::actions::create_table::CreateTableRequest {
+        // throughput. The tool makes one on demand instead, by the rule schema
+        // files follow, so an agent asking for a plain table gets one. An index
+        // with units means a provisioned table was meant, so the agent hears
+        // about the table's missing throughput, not about a PAY_PER_REQUEST it
+        // never sent.
+        let mut request = crate::actions::create_table::CreateTableRequest {
             table_name: params.table_name,
             key_schema,
             attribute_definitions,
@@ -1585,13 +1578,14 @@ impl McpServer {
             vector_indexes,
             stream_specification,
             sse_specification,
-            billing_mode,
+            billing_mode: params.billing_mode,
             provisioned_throughput,
             on_demand_throughput,
             table_class: params.table_class,
             tags,
             deletion_protection_enabled: params.deletion_protection_enabled,
         };
+        crate::actions::create_table::default_to_on_demand(&mut request);
         match self.db.create_table(request) {
             Ok(resp) => json_result(&resp),
             Err(err) => Ok(to_tool_error(err)),

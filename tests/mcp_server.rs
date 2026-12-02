@@ -1491,22 +1491,24 @@ fn test_create_table_tool_defaults_to_on_demand_without_a_throughput() {
     );
 }
 
-/// An index with a throughput means a provisioned table was meant, so the
-/// tool doesn't default to on demand: the agent is told the table's own
-/// throughput is missing, not that the index can't have one under a
-/// PAY_PER_REQUEST it never sent. An index without one still gets the default.
+/// An index with units means a provisioned table was meant, so the tool
+/// doesn't default to on demand: the agent is told the table's own throughput
+/// is missing, not that the index can't have one under a PAY_PER_REQUEST it
+/// never sent. An index with no throughput still gets the default, and so does
+/// one at 0 and 0 or with no units, as a schema file's does, such as a GSI
+/// copied from an on-demand table's describe.
 #[test]
-fn test_create_table_tool_leaves_the_mode_unset_when_an_index_has_a_throughput() {
+fn test_create_table_tool_leaves_the_mode_unset_when_an_index_has_units() {
     let mut child = spawn_mcp();
     init_mcp(&mut child);
-    let table = |name: &str, index_throughput: bool| {
+    let table = |name: &str, index_throughput: Option<serde_json::Value>| {
         let mut gsi = json!({
             "IndexName": "byPk",
             "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
             "Projection": {"ProjectionType": "ALL"}
         });
-        if index_throughput {
-            gsi["ProvisionedThroughput"] = json!({"ReadCapacityUnits": 1, "WriteCapacityUnits": 1});
+        if let Some(throughput) = index_throughput {
+            gsi["ProvisionedThroughput"] = throughput;
         }
         json!({
             "table_name": name,
@@ -1516,25 +1518,35 @@ fn test_create_table_tool_leaves_the_mode_unset_when_an_index_has_a_throughput()
         })
     };
 
-    let resp = call_tool(&mut child, 1, "create_table", table("Indexed", true));
+    let units = json!({"ReadCapacityUnits": 1, "WriteCapacityUnits": 1});
+    let resp = call_tool(&mut child, 1, "create_table", table("Indexed", Some(units)));
     assert_validation_tool_error(
         &resp,
         "One or more parameter values were invalid: ReadCapacityUnits and \
          WriteCapacityUnits must both be specified when BillingMode is PROVISIONED",
     );
 
-    let resp = call_tool(&mut child, 2, "create_table", table("Plain", false));
-    assert!(!is_tool_error(&resp), "{resp}");
-    let resp = call_tool(
-        &mut child,
-        3,
-        "describe_table",
-        json!({"table_name": "Plain", "raw": true}),
-    );
-    assert_eq!(
-        tool_content(&resp)["Table"]["BillingModeSummary"]["BillingMode"],
-        "PAY_PER_REQUEST"
-    );
+    let zeroed = json!({"ReadCapacityUnits": 0, "WriteCapacityUnits": 0});
+    let rows = [
+        ("Plain", None),
+        ("Zeroed", Some(zeroed)),
+        ("Empty", Some(json!({}))),
+    ];
+    for (id, (name, throughput)) in (2..).step_by(2).zip(rows) {
+        let resp = call_tool(&mut child, id, "create_table", table(name, throughput));
+        assert!(!is_tool_error(&resp), "{name}: {resp}");
+        let resp = call_tool(
+            &mut child,
+            id + 1,
+            "describe_table",
+            json!({"table_name": name, "raw": true}),
+        );
+        assert_eq!(
+            tool_content(&resp)["Table"]["BillingModeSummary"]["BillingMode"],
+            "PAY_PER_REQUEST",
+            "{name}"
+        );
+    }
 }
 
 /// An empty `provisioned_throughput` is a throughput with neither unit, so the

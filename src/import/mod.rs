@@ -1130,8 +1130,10 @@ fn find_table_json(schema_json: &serde_json::Value, table_name: &str) -> Option<
 /// A table with no billing mode, no summary and no throughput is made on
 /// demand, though CreateTable refuses one with neither: a hand-written schema
 /// often leaves both out, and Dynoxide describes a table an earlier release
-/// made with neither that way. A GSI's throughput of 0 and 0, as DescribeTable
-/// gives an index with none, is dropped with it. A GSI with units of its own
+/// made with neither that way. The rule is the MCP tool's,
+/// [`defaults_to_on_demand`](crate::actions::create_table::defaults_to_on_demand):
+/// a GSI's throughput of 0 and 0, as DescribeTable gives an index with none,
+/// counts as none and is dropped with it, and a GSI with units of its own
 /// means a provisioned table was meant, so the table is left as it is and
 /// refused for its missing throughput.
 pub(super) fn unwrap_describe_table_shapes(table: &mut serde_json::Value) {
@@ -1154,22 +1156,31 @@ pub(super) fn unwrap_describe_table_shapes(table: &mut serde_json::Value) {
     }
 
     let present = |value: Option<&serde_json::Value>| value.is_some_and(|v| !v.is_null());
-    let has_units = |gsi: &serde_json::Value| {
-        let pt = gsi.get("ProvisionedThroughput");
-        ["ReadCapacityUnits", "WriteCapacityUnits"]
-            .iter()
-            .any(|member| {
-                pt.and_then(|pt| pt.get(member))
-                    .and_then(|v| v.as_i64())
-                    .is_some_and(|units| units != 0)
-            })
-    };
-    let index_units = (obj.get("GlobalSecondaryIndexes").and_then(|v| v.as_array()))
-        .is_some_and(|gsis| gsis.iter().any(has_units));
-    if !present(obj.get("BillingMode"))
-        && !present(obj.get("ProvisionedThroughput"))
-        && !index_units
-    {
+    // Each index's units are read as CreateTable reads them, so `5.0` is 5. One
+    // CreateTable refuses as a bad number counts as units, leaving the table
+    // alone for CreateTable to refuse.
+    let index_throughputs = (obj.get("GlobalSecondaryIndexes").and_then(|v| v.as_array()))
+        .into_iter()
+        .flatten()
+        .filter_map(|gsi| gsi.get("ProvisionedThroughput"))
+        .map(|pt| {
+            let mut pt = pt.clone();
+            let read = crate::number_tokens::read_units_in::<serde_json::Error>(&mut pt);
+            let units = |member: &str| match read {
+                Ok(()) => pt.get(member).and_then(|v| v.as_i64()),
+                Err(_) => Some(1),
+            };
+            crate::types::ProvisionedThroughput {
+                read_capacity_units: units("ReadCapacityUnits"),
+                write_capacity_units: units("WriteCapacityUnits"),
+            }
+        })
+        .collect::<Vec<_>>();
+    if crate::actions::create_table::defaults_to_on_demand(
+        present(obj.get("BillingMode")),
+        present(obj.get("ProvisionedThroughput")),
+        &index_throughputs,
+    ) {
         obj.insert(
             "BillingMode".to_string(),
             serde_json::Value::String("PAY_PER_REQUEST".to_string()),

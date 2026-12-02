@@ -891,6 +891,44 @@ fields = ["email"]
     }
 
     #[test]
+    fn test_scaffold_reads_an_index_s_units_written_as_decimals() {
+        // `5.0` is 5, as CreateTable reads it, so the index has units and the
+        // table is refused for its missing throughput rather than made on
+        // demand with the index's throughput dropped. `0.0` is 0, so an index
+        // at 0.0 and 0.0 has none and its table is made on demand.
+        let tmp = tempfile::tempdir().unwrap();
+        let schema_file = tmp.path().join("schema.json");
+        let with_units = |name: &str, units: f64| {
+            let mut schema = unbilled_table_schema(name);
+            schema["Table"]["GlobalSecondaryIndexes"] = serde_json::json!([{
+                "IndexName": "bySk",
+                "KeySchema": [{"AttributeName": "sk", "KeyType": "HASH"}],
+                "Projection": {"ProjectionType": "ALL"},
+                "ProvisionedThroughput": {"ReadCapacityUnits": units, "WriteCapacityUnits": units}
+            }]);
+            schema
+        };
+
+        create_schema_file(&schema_file, &[with_units("Zeroed", 0.0)]);
+        let db = dynoxide::Database::memory().unwrap();
+        assert_eq!(import::scaffold_from_schema(&db, &schema_file).unwrap(), 1);
+        assert_eq!(billing_mode_of(&db, "Zeroed"), "PAY_PER_REQUEST");
+
+        create_schema_file(&schema_file, &[with_units("Decimal", 5.0)]);
+        let message = import::scaffold_from_schema(&db, &schema_file)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            message.contains("table 'Decimal'")
+                && message.contains(
+                    "ReadCapacityUnits and WriteCapacityUnits must both be specified \
+                     when BillingMode is PROVISIONED"
+                ),
+            "expected the table's missing throughput, naming it, got: {message}"
+        );
+    }
+
+    #[test]
     fn test_scaffold_loads_a_saved_describe_of_a_table_made_with_neither() {
         // An earlier release made a table with neither a billing mode nor a
         // throughput, which Dynoxide describes with neither, and its GSI at 0

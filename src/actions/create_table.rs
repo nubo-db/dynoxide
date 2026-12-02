@@ -1198,6 +1198,46 @@ fn collect_pt_errors(pt_val: &Option<serde_json::Value>, errors: &mut Vec<String
     }
 }
 
+/// Whether a request that names no billing mode is made on demand by the MCP
+/// tool and schema files, which make a plain table rather than refuse it as
+/// DynamoDB does: it must have no throughput of its own and no index with
+/// units. An index's throughput of 0 and 0, or with no units, counts as none,
+/// since DescribeTable gives an on-demand table's indexes 0 and 0. An index
+/// with units means a provisioned table was meant, so the request is left to
+/// be refused for its missing throughput.
+#[cfg(any(feature = "mcp-server", feature = "import"))]
+pub(crate) fn defaults_to_on_demand<'a>(
+    billing_mode_given: bool,
+    throughput_given: bool,
+    index_throughputs: impl IntoIterator<Item = &'a ProvisionedThroughput>,
+) -> bool {
+    let has_units = |pt: &ProvisionedThroughput| {
+        [pt.read_capacity_units, pt.write_capacity_units]
+            .into_iter()
+            .any(|units| units.is_some_and(|units| units != 0))
+    };
+    !billing_mode_given && !throughput_given && !index_throughputs.into_iter().any(has_units)
+}
+
+/// Make a request on demand by [`defaults_to_on_demand`]'s rule, dropping its
+/// indexes' throughputs, which all have no units.
+#[cfg(feature = "mcp-server")]
+pub(crate) fn default_to_on_demand(request: &mut CreateTableRequest) {
+    let index_throughputs = (request.global_secondary_indexes.iter().flatten())
+        .filter_map(|gsi| gsi.provisioned_throughput.as_ref());
+    if !defaults_to_on_demand(
+        request.billing_mode.is_some(),
+        request.provisioned_throughput.is_some(),
+        index_throughputs,
+    ) {
+        return;
+    }
+    request.billing_mode = Some("PAY_PER_REQUEST".to_string());
+    for gsi in request.global_secondary_indexes.iter_mut().flatten() {
+        gsi.provisioned_throughput = None;
+    }
+}
+
 /// [`capacity_unit_errors`] for a throughput held as JSON. A unit that isn't
 /// a whole number is left to the deserialisation that follows.
 fn json_capacity_unit_errors(

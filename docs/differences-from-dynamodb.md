@@ -9,7 +9,7 @@ detail behind each one.
 ## Operations it doesn't have
 
 Dynoxide serves every DynamoDB operation that makes sense on one machine. The
-rest are cloud infrastructure: point-in-time recovery, global
+rest are cloud infrastructure: global
 tables, Kinesis streaming, table import and export, reserved capacity and a
 few more. Calling one returns `UnknownOperationException`. The
 [full list](compatibility-summary.md#not-implemented) is in the compatibility
@@ -57,6 +57,21 @@ summary.
   override naming an index the backup doesn't have and a `WarmThroughput` in
   a global index override, use Dynoxide's own wording.
   `SSESpecificationOverride` is accepted and has no effect.
+- **Point-in-time recovery costs every write.** With it on for a table,
+  each write to the table also writes the item as it was before into a
+  journal in the database file, which took 20 to 25 µs longer a put in two
+  measurements on one laptop. The journal grows with every write, by the
+  item as it was, its key and about 120 bytes more, and rows older than the
+  recovery period are removed only when `UpdateContinuousBackups` or
+  `RestoreTableToPointInTime` runs for the table, so it can hold more than
+  the period. A point-in-time restore holds the database as a restore from
+  a backup does. Times are read from the database's clock: set it back and
+  a restore follows the order the writes were made in, holding every write
+  up to the last one stamped at or before the time asked for.
+- **Point-in-time recovery needs the native engine to write the file.** The
+  wasm engine doesn't serve the three operations, and it can't write a table
+  in a file where the native engine turned recovery on: the write fails with
+  `no such function: dynoxide_journal_ms`.
 
 ## Strict timing
 
@@ -89,6 +104,7 @@ setting on:
 | A table whose provisioned throughput was changed stays `UPDATING` | the table's next `DescribeTable`, or the eighth other request about it | another change of its throughput is refused, and so is `DeleteTable` |
 | A table's class has changed twice | 30 days after the earlier change, on the database's clock | a third change is refused |
 | A table restored from a backup is `CREATING`, with `RestoreInProgress` | the table's second `DescribeTable`, or the eighth other request about it | as for a new table, and another restore to its name is refused with `TableInUseException`, `DeleteBackup` of its backup with `BackupInUseException`, and `CreateBackup` of it with `TableNotFoundException` |
+| A table restored to a point in time is `CREATING`, with `RestoreInProgress` | the table's second `DescribeTable`, or the eighth other request about it | as for a new table, and another point-in-time restore to its name is refused with `TableInUseException`, and `UpdateContinuousBackups` and `DescribeContinuousBackups` of it with `TableNotFoundException` |
 | A table's time to live has been turned on or off | an hour later, on the database's clock | another call to turn it on or off is refused |
 
 Even with the setting on, this isn't DynamoDB's timing:

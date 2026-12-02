@@ -8,7 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 The first writable open by this release moves a database to schema version
-16, which 1.3.0 to 1.8.x refuse, copies its secondary index tables and writes
+17, which 1.3.0 to 1.8.x refuse, copies its secondary index tables and writes
 every item again, which takes a while on a large file. Stop every other process using the file before
 you upgrade. See the second entry under Behaviour changes. The crate moves to
 `dynoxide-rs` 5.0.0: see Breaking (Rust API).
@@ -49,12 +49,14 @@ you upgrade. See the second entry under Behaviour changes. The crate moves to
   otherwise gets `ResourceInUseException`, which the SDKs retry. Both get
   `ResourceNotFoundException` only when the table has gone.
 
-- **Database files move to schema version 16 on their first writable open,
+- **Database files move to schema version 17 on their first writable open,
   which copies their secondary index tables and writes every item again.**
   1.3.0 to 1.8.x refuse a file once this release has opened it, and leave it
-  as it is. A healthy file gains two columns in `_tables` and one table,
+  as it is. A healthy file gains two columns in `_tables` and two tables:
   `_dynoxide::streams`, which records each table's stream (see the entry on
-  disabled streams below). Each index row now stores the digest it is
+  disabled streams below), and `_dynoxide::restore_journal`, which holds what
+  a point-in-time restore undoes and is empty until point-in-time recovery is
+  turned on for a table. Each index row now stores the digest it is
   ordered by among rows sharing its index key, and the digest of its
   partition key (see the entries on rows sharing an index key and on Scan
   order below), so the open also copies every GSI and LSI table an earlier
@@ -1470,6 +1472,66 @@ you upgrade. See the second entry under Behaviour changes. The crate moves to
   `BackupNotFoundException` and `TableNotFoundException` are new
   `DynoxideError` variants. Each operation has a `Database` method and an MCP
   tool. The wasm engine answers them as operations it doesn't serve.
+- **DescribeContinuousBackups, UpdateContinuousBackups and
+  RestoreTableToPointInTime.** These used to get `UnknownOperationException`.
+  With point-in-time recovery on, every write to a table is journalled in
+  the database file, and a restore makes a new table holding the items as
+  they were at any time in the window. As the conformance suite's continuous
+  backups file pins them, from runs on DynamoDB:
+  - A new table answers `ContinuousBackupsStatus` `ENABLED` and
+    `PointInTimeRecoveryStatus` `DISABLED`. Once UpdateContinuousBackups has
+    answered it is `ENABLED`, with `RecoveryPeriodInDays` 35 and both
+    restorable times. Enabling what is enabled is accepted.
+  - `EarliestRestorableDateTime` is the second recovery was turned on in.
+    `LatestRestorableDateTime` is that same second at first, and five
+    minutes behind the clock once that is later. A restore accepts any time
+    from the earliest to now, so a moment seconds old can be restored to at
+    once, and `UseLatestRestorableTime` restores to the latest time
+    reported.
+  - A restored table holds the source's items as they were at that time,
+    with its key schema, attribute definitions and billing mode, and
+    point-in-time recovery off. The answer says `CREATING`, with a
+    `RestoreSummary` naming the source's ARN and the time.
+  - A table that doesn't exist gets `TableNotFoundException` `Table not
+    found: <name>` from all three, and a source with recovery off
+    `PointInTimeRecoveryUnavailableException` `Point in time recovery is not
+    enabled for table '<name>'`. A restore with neither or both of
+    `RestoreDateTime` and `UseLatestRestorableTime` gets DynamoDB's
+    `ValidationException`, checked before the source. A time outside the
+    window gets `InvalidRestoreTimeException`, quoting the time asked for and
+    both ends of the window, before the target's name is checked; a target
+    that exists gets `TableAlreadyExistsException`.
+  - With strict timing on, a restored table is `CREATING` until its second
+    DescribeTable, and another restore to its name gets `TableInUseException`
+    `Table is in the process of being created: <name>`.
+
+  Beyond the file, following DynamoDB's API reference:
+  `RecoveryPeriodInDays` is 1 to 35 and 35 when left out, and the window
+  never reaches back further than the period. A shorter period moves the
+  window's start forward at once, and a longer one doesn't move it back over
+  writes the shorter one let go. `SourceTableArn` names the source as
+  `SourceTableName` does. The restore overrides are those of a restore from
+  a backup, applied and checked the same way. Turning recovery off, or
+  deleting the table, discards its journal.
+
+  The journal costs time and room. Triggers on each table with recovery on
+  write one row for every item written, holding the item as it was before,
+  so a put to such a table took 20 to 25 µs longer in two measurements on one
+  laptop, a third to a half as long again, and a table with recovery off
+  costs nothing. The journal grows with each write by the item as it was,
+  its key and about 120 bytes more: 179 bytes a write for an item of 16
+  bytes. Rows older than the period are removed only when
+  UpdateContinuousBackups or a restore from the table runs, so a busy
+  table's journal can hold more than the period between those. A restore
+  writes the table in one write transaction and holds the write lock until it
+  has finished. A time is placed by the database's clock; after the clock has
+  been set back, a restore holds every write made up to the last one stamped
+  at or before the time asked for. `PointInTimeRecoveryUnavailableException`
+  and `InvalidRestoreTimeException` are new `DynoxideError` variants. Each
+  operation has a `Database` method and an MCP tool. The wasm engine answers
+  them as operations it doesn't serve, and a file whose tables have recovery
+  on can't be written by it: such a write fails with SQLite's `no such
+  function: dynoxide_journal_ms`.
 - **PutResourcePolicy, GetResourcePolicy and DeleteResourcePolicy.** These
   used to get `UnknownOperationException`. A table's policy is kept with its
   revision and enforced nowhere, and goes when the table is deleted. As the
@@ -1936,11 +1998,13 @@ The next crate release is `dynoxide-rs` 5.0.0.
 - `sql_builders::escape_table_name` and `sql_builders::TABLE_NAME_TAKEN` are
   removed, `sql_builders::get_table_metadata` takes a second argument,
   `physical_names: bool`, saying whether to select the two new columns, and
-  `sql_builders::SCHEMA_VERSION` is 16.
+  `sql_builders::SCHEMA_VERSION` is 17.
 - `sql_builders::INIT_SCHEMA` creates `_dynoxide::streams` as well, and is
   what an open runs on a new database. An open of an existing one runs the
   new `sql_builders::METADATA_SCHEMA`, which leaves that table to the step to
-  schema version 14. `sql_builders::OWN_TABLES` has four entries.
+  schema version 14. `sql_builders::INIT_SCHEMA` creates
+  `_dynoxide::restore_journal` too, as the step to schema version 17 does
+  for an existing file. `sql_builders::OWN_TABLES` has five entries.
 - `IndexWriteOp::InsertGsi`, `IndexWriteOp::InsertLsi` and `GsiItemRow` gain
   a `tie_hash` field, and `Storage::insert_gsi_item`,
   `Storage::insert_lsi_item` and the `StorageBackend` methods of the same
@@ -2067,6 +2131,17 @@ The next crate release is `dynoxide-rs` 5.0.0.
   items are kept in an SQLite table named `b::<backup id>`, which no table a
   DynamoDB table is stored in can be named, and has none of a data table's
   columns past the item's. The schema version doesn't move.
+- Not breaking, but new: `StorageBackend` gains `data_items_page`,
+  `create_journal_triggers`, `stop_journal`, `journal_triggers_on`,
+  `journal_cut`, `trim_journal`, `journal_changes_page` and
+  `recreate_restore_journal`, with the new
+  `storage_backend::JournalChange` type, and `Storage` has methods of the
+  same names. Every connection Dynoxide opens to write a file registers the
+  SQL function `dynoxide_journal_ms`, which the journal's triggers call, so
+  SQL run through `Storage::conn()` that writes a table with point-in-time
+  recovery on is journalled too; a connection opened some other way can't
+  write such a table. `storage_backend::clock` gains `unix_millis` and
+  `now_unix_millis`.
 
 ### Fixed
 

@@ -28,7 +28,7 @@ Conformance fixes ship as patch releases (minor releases up to 1.8.0), so behavi
   Dynoxide's own tables (`_tables`, `_config`, `_stream_records`) in any case,
   or starting `sqlite_`, is a valid DynamoDB table name, and CreateTable now
   makes the table like any other.
-- **Database files move to schema version 16**, which 1.3.0 to 1.8.x refuse.
+- **Database files move to schema version 17**, which 1.3.0 to 1.8.x refuse.
   [installation.md](installation.md#upgrading-to-190) has the steps.
 - **A Scan returns rows in DynamoDB's order** (captured in eu-west-2 and
   us-east-1 on 6 November 2026). A Scan of a table, a GSI or an LSI, and a
@@ -295,19 +295,19 @@ the ones worth knowing.
 | **Contributor insights** | DescribeContributorInsights, UpdateContributorInsights, ListContributorInsights | The switch only: a change applies at once, and nothing is published to CloudWatch | Not compared |
 | **Resource policies** | PutResourcePolicy, GetResourcePolicy, DeleteResourcePolicy | Kept with their revisions on tables and their streams, and enforced nowhere; an index takes none | Not compared |
 | **On-demand backups** | CreateBackup, DescribeBackup, ListBackups, DeleteBackup, RestoreTableFromBackup | Backups are kept in the database file and outlive their table. A restore copies the schema, indexes and items, holds the write lock until it has written them, and applies the restore overrides as documented | Not compared |
+| **Point-in-time recovery** | DescribeContinuousBackups, UpdateContinuousBackups, RestoreTableToPointInTime | Every write to a table with it on is journalled in the database file, and a restore makes a table holding the items as they were at any time in the window. Rows older than the period are removed when the setting is updated or the table restored from | Not compared |
 | **Account** | DescribeLimits, DescribeEndpoints | DynamoDB's default quotas, which nothing is held to; the address the request was sent to | Not compared |
 
 ### Not Implemented
 
 | Category | Operations | Impact |
 |----------|-----------|--------|
-| **Point-in-time recovery** | DescribeContinuousBackups, UpdateContinuousBackups, RestoreTableToPointInTime (3 ops) | Not applicable |
 | **Global Tables** | CreateGlobalTable, DescribeGlobalTable, etc. (6 ops) | Not applicable |
 | **Kinesis** | Enable/Disable/Describe/UpdateKinesisStreamingDestination (4 ops) | Not applicable |
 | **Import/Export** | ImportTable, ExportTableToPointInTime, etc. (6 ops) | Not applicable |
 | **Other** | TableReplicas (2 ops) | Not applicable |
 
-**41 DynamoDB operations are implemented**, including `SearchVectors` and the vector index surface on `CreateTable`, `UpdateTable` and `DescribeTable`. The 41 include the four DynamoDB Streams operations. The remaining 21 DynamoDB operations are cloud-infrastructure features with no meaningful local equivalent.
+**44 DynamoDB operations are implemented**, including `SearchVectors` and the vector index surface on `CreateTable`, `UpdateTable` and `DescribeTable`. The 44 include the four DynamoDB Streams operations. The remaining 18 DynamoDB operations are cloud-infrastructure features with no meaningful local equivalent.
 
 ---
 

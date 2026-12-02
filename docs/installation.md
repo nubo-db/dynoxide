@@ -85,7 +85,7 @@ dynoxide-rs = { version = "4.2", default-features = false, features = ["native-s
 
 ## Upgrading to 1.9.0
 
-**Database files move to schema version 16 when 1.9.0 first opens them
+**Database files move to schema version 17 when 1.9.0 first opens them
 writable, and the open copies their secondary index tables into a new
 layout and writes every item again.** After that, 1.3.0 to 1.8.x refuse
 them and leave them as they are. 1.2.x and earlier don't check a file's

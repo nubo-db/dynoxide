@@ -530,9 +530,18 @@ async fn handle_request(
     // that run before dispatch included, and nothing inside it awaits, so the
     // region can't reach another request this thread goes on to answer.
     let region = auth::signing_region(&headers, &uri);
+    // The address the client sent the request to, which DescribeEndpoints
+    // gives back.
+    let address = headers
+        .get(axum::http::header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string)
+        .or_else(|| uri.authority().map(|a| a.to_string()));
     crate::region::with_region(region, || {
-        crate::number_tokens::with_stand_ins(stand_ins, || {
-            answer(&uri, &db, &headers, body, response_ct)
+        crate::request_address::with_address(address, || {
+            crate::number_tokens::with_stand_ins(stand_ins, || {
+                answer(&uri, &db, &headers, body, response_ct)
+            })
         })
     })
 }
@@ -834,6 +843,16 @@ fn dispatch_operation(db: &Database, operation: &str, body: &str) -> crate::Resu
         "ListTagsOfResource" => {
             let req = deserialize(body)?;
             let resp = db.list_tags_of_resource(req)?;
+            serialize(&resp)
+        }
+        "DescribeLimits" => {
+            let req = deserialize(body)?;
+            let resp = db.describe_limits(req)?;
+            serialize(&resp)
+        }
+        "DescribeEndpoints" => {
+            let req = deserialize(body)?;
+            let resp = db.describe_endpoints(req)?;
             serialize(&resp)
         }
         _ => {

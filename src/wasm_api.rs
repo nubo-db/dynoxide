@@ -1875,6 +1875,7 @@ mod tests {
             "UntagResource",
             "ListTagsOfResource",
             "DescribeLimits",
+            "DescribeEndpoints",
             "ListStreams",
         ] {
             let target = format!("DynamoDB_20120810.{op}");

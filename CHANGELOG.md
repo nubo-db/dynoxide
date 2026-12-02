@@ -1413,6 +1413,19 @@ you upgrade. See the second entry under Behaviour changes. The crate moves to
 
 ### Added
 
+- **DescribeLimits and DescribeEndpoints.** Both used to get
+  `UnknownOperationException`. DescribeLimits answers with DynamoDB's
+  initial default quotas, from the quotas page of its developer guide:
+  40,000 read and 40,000 write capacity units per table, and 80,000 of each
+  per account. Nothing in Dynoxide is held to them: CreateTable and
+  UpdateTable still accept more. DescribeEndpoints answers with one
+  endpoint, the host and port the request was sent to (its `Host` header),
+  with a `CachePeriodInMinutes` of 1,440. DynamoDB gives its regional
+  endpoint there, which would send a client that follows the answer to AWS.
+  Through the Rust API and the MCP tools, which have no request address, the
+  address is `localhost`. Both have a `Database` method and an MCP tool,
+  `describe_limits` and `describe_endpoints`. The wasm engine answers both
+  as operations it doesn't serve.
 - **Strict timing: a setting that makes tables and indexes take time to be
   ready. It is off by default.** DynamoDB answers CreateTable, DeleteTable and
   some UpdateTable requests before the work is done, and reports a transient

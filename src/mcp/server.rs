@@ -2720,6 +2720,35 @@ impl McpServer {
     }
 
     // -----------------------------------------------------------------------
+    // Account
+    // -----------------------------------------------------------------------
+
+    #[tool(
+        description = "Get the account's capacity quotas (DescribeLimits): DynamoDB's initial default per-table and per-account read and write capacity units. Nothing in Dynoxide is held to them."
+    )]
+    fn describe_limits(&self) -> Result<CallToolResult, McpError> {
+        match self
+            .db
+            .describe_limits(crate::actions::describe_limits::DescribeLimitsRequest::default())
+        {
+            Ok(resp) => json_result(&resp),
+            Err(err) => Ok(to_tool_error(err)),
+        }
+    }
+
+    #[tool(
+        description = "Get the endpoint to send requests to (DescribeEndpoints). Over HTTP Dynoxide answers with the host and port the request came in on; through this tool, which has no request address, it answers localhost."
+    )]
+    fn describe_endpoints(&self) -> Result<CallToolResult, McpError> {
+        match self.db.describe_endpoints(
+            crate::actions::describe_endpoints::DescribeEndpointsRequest::default(),
+        ) {
+            Ok(resp) => json_result(&resp),
+            Err(err) => Ok(to_tool_error(err)),
+        }
+    }
+
+    // -----------------------------------------------------------------------
     // Streams
     // -----------------------------------------------------------------------
 
@@ -2914,6 +2943,8 @@ fn tool_operation(tool: &str) -> Option<&'static str> {
         "describe_stream" => "DescribeStream",
         "get_shard_iterator" => "GetShardIterator",
         "get_records" => "GetRecords",
+        "describe_limits" => "DescribeLimits",
+        "describe_endpoints" => "DescribeEndpoints",
         _ => return None,
     })
 }
@@ -2997,6 +3028,7 @@ impl ServerHandler for McpServer {
             TTL: update_time_to_live, describe_time_to_live, sweep_ttl\n\
             Tags: tag_resource, untag_resource, list_tags_of_resource\n\
             Streams: list_streams, describe_stream, get_shard_iterator, get_records\n\
+            Account: describe_limits, describe_endpoints\n\
             Snapshots: create_snapshot, restore_snapshot, list_snapshots, delete_snapshot\n\
             Info: get_database_info";
 
@@ -3455,7 +3487,7 @@ mod tool_operation_tests {
     /// Each tool's operation, spelt as `ValueLayer::for_operation` and the
     /// HTTP dispatch spell it. A misspelt name would read on the current layer
     /// without a word, so the whole map is pinned.
-    const OPERATIONS: [(&str, &str); 28] = [
+    const OPERATIONS: [(&str, &str); 30] = [
         ("list_tables", "ListTables"),
         ("describe_table", "DescribeTable"),
         ("create_table", "CreateTable"),
@@ -3484,6 +3516,8 @@ mod tool_operation_tests {
         ("describe_stream", "DescribeStream"),
         ("get_shard_iterator", "GetShardIterator"),
         ("get_records", "GetRecords"),
+        ("describe_limits", "DescribeLimits"),
+        ("describe_endpoints", "DescribeEndpoints"),
     ];
 
     /// The tools whose operation reads values on the older layer.

@@ -78,6 +78,7 @@ pub(crate) mod net;
 pub(crate) mod partiql;
 // The region a request is answered for: its SigV4 credential scope's.
 pub(crate) mod region;
+pub(crate) mod request_address;
 pub mod schema;
 // A table's ARN given in place of its name, read and resolved in one place.
 pub(crate) mod table_arn;
@@ -1000,6 +1001,28 @@ impl Database<RusqliteBackend> {
         request: actions::untag_resource::UntagResourceRequest,
     ) -> Result<actions::untag_resource::UntagResourceResponse> {
         self.with_storage(|s| pollster::block_on(actions::untag_resource::execute(s, request)))
+    }
+
+    // -------------------------------------------------------------------
+    // Account
+    // -------------------------------------------------------------------
+
+    /// The account's capacity quotas: DynamoDB's initial defaults, which
+    /// nothing in Dynoxide is held to.
+    pub fn describe_limits(
+        &self,
+        request: actions::describe_limits::DescribeLimitsRequest,
+    ) -> Result<actions::describe_limits::DescribeLimitsResponse> {
+        actions::describe_limits::execute(request)
+    }
+
+    /// The address to send requests to: the host and port the request came
+    /// in on over HTTP, and `localhost` from here.
+    pub fn describe_endpoints(
+        &self,
+        request: actions::describe_endpoints::DescribeEndpointsRequest,
+    ) -> Result<actions::describe_endpoints::DescribeEndpointsResponse> {
+        actions::describe_endpoints::execute(request)
     }
 
     /// List tags for a DynamoDB table.

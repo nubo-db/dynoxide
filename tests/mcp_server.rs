@@ -179,7 +179,10 @@ fn test_tools_list() {
     assert!(tool_names.contains(&"bulk_put_items"));
     // Vector search
     assert!(tool_names.contains(&"search_vectors"));
-    assert_eq!(tool_names.len(), 35);
+    // Account
+    assert!(tool_names.contains(&"describe_limits"));
+    assert!(tool_names.contains(&"describe_endpoints"));
+    assert_eq!(tool_names.len(), 37);
 
     drop(child.stdin.take());
     let _ = child.wait();

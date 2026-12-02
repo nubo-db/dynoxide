@@ -39,6 +39,8 @@ pub const KNOWN_OPERATIONS: &[&str] = &[
     "UntagResource",
     "ListTagsOfResource",
     "SearchVectors",
+    "DescribeLimits",
+    "DescribeEndpoints",
 ];
 
 /// Whether `op` is a DynamoDB operation dynoxide recognises.

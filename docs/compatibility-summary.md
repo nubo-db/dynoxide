@@ -292,6 +292,7 @@ the ones worth knowing.
 | **Streams** | ListStreams, DescribeStream, GetShardIterator, GetRecords | Full | Full (single-shard) |
 | **PartiQL** | ExecuteStatement, BatchExecuteStatement, ExecuteTransaction | Full | Partial - wrong error code for duplicate INSERT |
 | **Vector search** | SearchVectors | Full (native and wasm) | Not supported |
+| **Account** | DescribeLimits, DescribeEndpoints | DynamoDB's default quotas, which nothing is held to; the address the request was sent to | Not compared |
 
 ### Not Implemented
 
@@ -301,10 +302,9 @@ the ones worth knowing.
 | **Global Tables** | CreateGlobalTable, DescribeGlobalTable, etc. (6 ops) | Not applicable |
 | **Kinesis** | Enable/Disable/Describe/UpdateKinesisStreamingDestination (4 ops) | Not applicable |
 | **Import/Export** | ImportTable, ExportTableToPointInTime, etc. (6 ops) | Not applicable |
-| **Capacity** | DescribeLimits (1 op) | Not applicable |
-| **Other** | ContributorInsights, ResourcePolicy, TableReplicas, DescribeEndpoints (9 ops) | Not applicable |
+| **Other** | ContributorInsights, ResourcePolicy, TableReplicas (8 ops) | Not applicable |
 
-**28 of 28 applicable DynamoDB operations are implemented**, including `SearchVectors` and the vector index surface on `CreateTable`, `UpdateTable` and `DescribeTable`. The 28 include the four DynamoDB Streams operations. The remaining 34 DynamoDB operations are cloud-infrastructure features with no meaningful local equivalent.
+**30 DynamoDB operations are implemented**, including `SearchVectors` and the vector index surface on `CreateTable`, `UpdateTable` and `DescribeTable`. The 30 include the four DynamoDB Streams operations. The remaining 32 DynamoDB operations are cloud-infrastructure features with no meaningful local equivalent.
 
 ---
 
@@ -888,7 +888,7 @@ DynamoDB Local fails a share of the suite that real DynamoDB passes, clustered i
 
 | Capability | Notes |
 |---|---|
-| MCP server (35 tools, stdio + HTTP) | Exposes all DynamoDB operations as tools for coding agents |
+| MCP server (37 tools, stdio + HTTP) | Exposes all DynamoDB operations as tools for coding agents |
 | Embedded mode (direct Rust API) | `Database::memory()` - no HTTP, no serialisation overhead |
 | Snapshots + auto-snapshot before destructive ops | Point-in-time save/restore for safe experimentation |
 | OneTable data model integration | `--data-model` loads entity schemas for agent context |

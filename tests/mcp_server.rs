@@ -1491,6 +1491,52 @@ fn test_create_table_tool_defaults_to_on_demand_without_a_throughput() {
     );
 }
 
+/// An index with a throughput means a provisioned table was meant, so the
+/// tool doesn't default to on demand: the agent is told the table's own
+/// throughput is missing, not that the index can't have one under a
+/// PAY_PER_REQUEST it never sent. An index without one still gets the default.
+#[test]
+fn test_create_table_tool_leaves_the_mode_unset_when_an_index_has_a_throughput() {
+    let mut child = spawn_mcp();
+    init_mcp(&mut child);
+    let table = |name: &str, index_throughput: bool| {
+        let mut gsi = json!({
+            "IndexName": "byPk",
+            "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
+            "Projection": {"ProjectionType": "ALL"}
+        });
+        if index_throughput {
+            gsi["ProvisionedThroughput"] = json!({"ReadCapacityUnits": 1, "WriteCapacityUnits": 1});
+        }
+        json!({
+            "table_name": name,
+            "key_schema": [{"attribute_name": "pk", "key_type": "HASH"}],
+            "attribute_definitions": [{"attribute_name": "pk", "attribute_type": "S"}],
+            "global_secondary_indexes": [gsi]
+        })
+    };
+
+    let resp = call_tool(&mut child, 1, "create_table", table("Indexed", true));
+    assert_validation_tool_error(
+        &resp,
+        "One or more parameter values were invalid: ReadCapacityUnits and \
+         WriteCapacityUnits must both be specified when BillingMode is PROVISIONED",
+    );
+
+    let resp = call_tool(&mut child, 2, "create_table", table("Plain", false));
+    assert!(!is_tool_error(&resp), "{resp}");
+    let resp = call_tool(
+        &mut child,
+        3,
+        "describe_table",
+        json!({"table_name": "Plain", "raw": true}),
+    );
+    assert_eq!(
+        tool_content(&resp)["Table"]["BillingModeSummary"]["BillingMode"],
+        "PAY_PER_REQUEST"
+    );
+}
+
 /// An empty `provisioned_throughput` is a throughput with neither unit, so the
 /// tool doesn't default the table to on demand, and the table is refused for
 /// the missing units rather than made provisioned at 0 and 0.

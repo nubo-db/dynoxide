@@ -253,7 +253,7 @@ pub struct CreateTableParams {
     pub sse_specification: Option<serde_json::Value>,
 
     #[schemars(
-        description = "Optional billing mode: PROVISIONED or PAY_PER_REQUEST. Defaults to PAY_PER_REQUEST when provisioned_throughput is omitted too, and to PROVISIONED when it is given."
+        description = "Optional billing mode: PROVISIONED or PAY_PER_REQUEST. Defaults to PAY_PER_REQUEST when provisioned_throughput is omitted too and no index has a throughput, and to PROVISIONED otherwise."
     )]
     pub billing_mode: Option<String>,
 
@@ -1563,6 +1563,19 @@ impl McpServer {
             Err(e) => return Ok(e),
         };
 
+        // DynamoDB refuses a table with neither a billing mode nor a
+        // throughput. The tool makes one on demand instead, so an agent asking
+        // for a plain table gets one. An index with a throughput means a
+        // provisioned table was meant, so the mode is left unset and the agent
+        // hears about the table's missing throughput, not about a
+        // PAY_PER_REQUEST it never sent.
+        let billing_mode = params.billing_mode.or_else(|| {
+            let index_throughput = (global_secondary_indexes.iter().flatten()).any(
+                |gsi: &crate::types::GlobalSecondaryIndex| gsi.provisioned_throughput.is_some(),
+            );
+            (provisioned_throughput.is_none() && !index_throughput)
+                .then(|| "PAY_PER_REQUEST".to_string())
+        });
         let request = crate::actions::create_table::CreateTableRequest {
             table_name: params.table_name,
             key_schema,
@@ -1572,14 +1585,7 @@ impl McpServer {
             vector_indexes,
             stream_specification,
             sse_specification,
-            // DynamoDB refuses a table with neither a billing mode nor a
-            // throughput. The tool makes one on demand instead, so an agent
-            // asking for a plain table gets one.
-            billing_mode: params.billing_mode.or_else(|| {
-                provisioned_throughput
-                    .is_none()
-                    .then(|| "PAY_PER_REQUEST".to_string())
-            }),
+            billing_mode,
             provisioned_throughput,
             on_demand_throughput,
             table_class: params.table_class,

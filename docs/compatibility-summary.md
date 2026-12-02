@@ -71,7 +71,8 @@ Conformance fixes ship as patch releases (minor releases up to 1.8.0), so behavi
   - CreateTable with neither `BillingMode` nor `ProvisionedThroughput`
     (captured against eu-west-2 and us-west-2 on 30 November 2026). Set
     `BillingMode` to `PAY_PER_REQUEST` for an on-demand table. The MCP
-    `create_table` tool still makes one on demand when given neither;
+    `create_table` tool, which used to make such a table provisioned with no
+    throughput, now makes it on demand;
   - CreateTable with more than 100 projected attributes across its indexes,
     with a key attribute name longer than 255 characters, with a
     `StreamViewType` or an `SSEType` outside its enum, with an enabled

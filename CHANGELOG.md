@@ -951,8 +951,12 @@ you upgrade. See the second entry under Behaviour changes. The crate moves to
   of it, as they were before. No capture orders those against the missing
   throughput. The MCP
   `create_table` tool makes the table on demand when given neither
-  `billing_mode` nor `provisioned_throughput`, so an agent asking for a plain
-  table still gets one. A `--schema` file is held to the CreateTable rule: a
+  `billing_mode` nor `provisioned_throughput` and no index has a throughput,
+  so an agent asking for a plain table still gets one. It used to make such a
+  table provisioned with no throughput, so a table made through the tool
+  with no billing mode now describes as `PAY_PER_REQUEST`, and an
+  `on_demand_throughput` sent with no `billing_mode`, which was refused, is
+  now taken for an on-demand table. A `--schema` file is held to the CreateTable rule: a
   table in it with no `BillingModeSummary`, `BillingMode` or
   `ProvisionedThroughput` stops the server at startup, and the error now
   names the table. Output from `aws dynamodb describe-table` always has one

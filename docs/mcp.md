@@ -119,9 +119,9 @@ With a OneTable data model for single-table designs:
 | Info | `get_database_info` |
 
 `create_table` makes the table on demand when it is given neither
-`billing_mode` nor `provisioned_throughput`, and provisioned when it is given
-only a throughput. DynamoDB, and Dynoxide's own API, refuse a CreateTable
-with neither.
+`billing_mode` nor `provisioned_throughput` and no index has a throughput,
+and provisioned otherwise. DynamoDB, and Dynoxide's own API, refuse a
+CreateTable with neither.
 
 ## Strict timing
 

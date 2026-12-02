@@ -59,29 +59,25 @@ pub(crate) fn partition_count(meta: &crate::storage::TableMetadata, gsi: Option<
 /// What a read took from each partition of a table or index, in bytes.
 pub(crate) struct PartitionTally {
     partitions: u32,
-    width: u32,
     held: HashMap<u32, usize>,
 }
 
 impl PartitionTally {
     pub(crate) fn new(partitions: u32) -> Self {
-        // The hash a segment is placed by, as far as it is stored: 24 bits.
-        const HASH_SPACE: u32 = (1 << 24) - 1;
-        let partitions = partitions.max(1);
         Self {
-            partitions,
-            width: (HASH_SPACE / partitions).max(1),
+            partitions: partitions.max(1),
             held: HashMap::new(),
         }
     }
 
-    /// Count `bytes` read from the partition `partition_key` falls in.
+    /// Count `bytes` read from the partition `partition_key` falls in, placed
+    /// by the full 128-bit digest of the key.
     pub(crate) fn add(&mut self, partition_key: Option<&AttributeValue>, bytes: usize) {
-        let hash = partition_key
-            .map(crate::storage::compute_hash_prefix)
-            .and_then(|prefix| u32::from_str_radix(&prefix, 16).ok())
+        let digest = partition_key
+            .map(|key| crate::storage::partition_key_digest(&[key]))
+            .and_then(|digest| crate::storage::digest_value(&digest))
             .unwrap_or(0);
-        let partition = (hash / self.width).min(self.partitions - 1);
+        let partition = crate::storage::partition_of(digest, self.partitions);
         *self.held.entry(partition).or_default() += bytes;
     }
 
@@ -101,5 +97,30 @@ impl PartitionTally {
                 .values()
                 .map(|&bytes| crate::types::read_capacity_units(bytes))
                 .sum::<f64>()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rows_fall_in_the_partitions_a_parallel_scan_of_four_found_them_in() {
+        // The 46 rows of an on-demand table by partition key, and how many of
+        // them each of four segments returned, which on an on-demand table are
+        // its four partitions. Captured eu-west-2 and us-east-1, 2026-11-06.
+        let mut tally = PartitionTally::new(4);
+        let keys = ["k"; 4]
+            .into_iter()
+            .map(String::from)
+            .chain((0..39).map(|i| format!("p{i:02}")))
+            .chain(["big"; 3].into_iter().map(String::from));
+        for key in keys {
+            tally.add(Some(&AttributeValue::S(key)), 1);
+        }
+        let held: Vec<usize> = (0..4)
+            .map(|p| tally.held.get(&p).copied().unwrap_or(0))
+            .collect();
+        assert_eq!(held, [9, 11, 14, 12]);
     }
 }

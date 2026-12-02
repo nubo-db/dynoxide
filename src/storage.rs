@@ -81,7 +81,7 @@ fn salted_key_digest(bytes: &[u8]) -> String {
     let mut context = md5::Context::new();
     context.consume(KEY_DIGEST_SALT);
     context.consume(bytes);
-    format!("{:x}", context.compute())
+    lower_hex_digest(context.compute())
 }
 
 /// Compute the 6-character hex hash prefix for a partition key value.
@@ -137,6 +137,68 @@ fn lower_hex_digest(digest: md5::Digest) -> String {
         hex.push(char::from(HEX_DIGITS[usize::from(byte & 0x0f)]));
     }
     hex
+}
+
+/// The digest DynamoDB places a partition key by, whose order a Scan walks
+/// the partitions in and whose value decides a parallel Scan's segment, as 32
+/// lower-case hex characters. One value is the salted key digest of its bytes.
+/// A key of several attributes, as a multi-attribute global index has, takes
+/// for each value in key schema order its byte length as a four-byte
+/// big-endian number and then its bytes (captured eu-west-2 and us-east-1,
+/// 2026-11-06: the only encoding of 1,120 tried that gave both the scan order
+/// and the segments of all twelve key combinations).
+pub(crate) fn partition_key_digest(values: &[&AttributeValue]) -> String {
+    let mut context = md5::Context::new();
+    context.consume(KEY_DIGEST_SALT);
+    if let [value] = values {
+        context.consume(key_digest_bytes(value));
+    } else {
+        for value in values {
+            let bytes = key_digest_bytes(value);
+            let length = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
+            context.consume(length.to_be_bytes());
+            context.consume(&bytes);
+        }
+    }
+    lower_hex_digest(context.compute())
+}
+
+/// The value a stored digest stands for, or `None` for anything but 32 hex
+/// characters.
+pub(crate) fn digest_value(digest: &str) -> Option<u128> {
+    if digest.len() != 32 {
+        return None;
+    }
+    u128::from_str_radix(digest, 16).ok()
+}
+
+/// The digests, first and last inclusive, segment `segment` of
+/// `total_segments` holds. With `H = 2^128 - 1`, segment `s` of `N` runs from
+/// `s * floor(H / N)` to `(s + 1) * floor(H / N) - 1`, and the last runs to
+/// `H`. Captured eu-west-2 and us-east-1, 2026-11-06: it fits all 70 charges
+/// of empty tables split 1 to 64 ways, where the same rule over `2^128` fits
+/// 43.
+pub fn segment_bounds(segment: u32, total_segments: u32) -> (u128, u128) {
+    let total = total_segments.max(1);
+    let width = u128::MAX / u128::from(total);
+    let start = width * u128::from(segment.min(total - 1));
+    let end = if segment + 1 >= total {
+        u128::MAX
+    } else {
+        start + width - 1
+    };
+    (start, end)
+}
+
+/// The partition of `partitions` a digest falls in: partition `j` of `P`
+/// starts at `j * floor(H / P)`, and the last runs to `H`, as the segments
+/// do (see [`segment_bounds`]).
+pub(crate) fn partition_of(digest: u128, partitions: u32) -> u32 {
+    let partitions = partitions.max(1);
+    let width = u128::MAX / u128::from(partitions);
+    u32::try_from(digest / width)
+        .unwrap_or(u32::MAX)
+        .min(partitions - 1)
 }
 
 /// Compute the hash bucket (0..4095) from a 6-character hex hash prefix.
@@ -6779,6 +6841,360 @@ mod tests {
             assert_eq!(hex, format!("{digest:x}"));
             assert_eq!(hex.len(), 32);
         }
+    }
+
+    /// Charges of segments of empty tables, in half units, by partitions and
+    /// segments: an empty segment costs half a unit for each partition its
+    /// digests reach. Captured eu-west-2 and us-east-1, 2026-11-06, on demand
+    /// (four partitions) and provisioned 3000/1000, 3000/2000, 3000/3000 and
+    /// 12000/4000.
+    const EMPTY_SEGMENT_HALF_UNITS: [(u32, u32, &[u32]); 70] = [
+        (4, 1, &[4]),
+        (4, 2, &[3, 2]),
+        (4, 3, &[2, 2, 2]),
+        (4, 4, &[1, 1, 1, 1]),
+        (4, 5, &[1, 2, 2, 2, 1]),
+        (4, 6, &[1, 2, 1, 1, 2, 1]),
+        (4, 7, &[1, 2, 1, 2, 1, 2, 1]),
+        (4, 8, &[1, 1, 2, 1, 2, 1, 2, 1]),
+        (4, 10, &[1, 1, 2, 1, 1, 2, 1, 2, 1, 1]),
+        (4, 12, &[1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1]),
+        (4, 16, &[1, 1, 1, 1, 2, 1, 1, 1, 2, 1, 1, 1, 2, 1, 1, 1]),
+        (
+            4,
+            24,
+            &[
+                1, 1, 1, 1, 1, 1, 2, 1, 1, 1, 1, 1, 2, 1, 1, 1, 1, 1, 2, 1, 1, 1, 1, 1,
+            ],
+        ),
+        (
+            4,
+            32,
+            &[
+                1, 1, 1, 1, 1, 1, 1, 1, 2, 1, 1, 1, 1, 1, 1, 1, 2, 1, 1, 1, 1, 1, 1, 1, 2, 1, 1, 1,
+                1, 1, 1, 1,
+            ],
+        ),
+        (
+            4,
+            64,
+            &[
+                1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+                1, 1, 1, 1, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 1, 1, 1, 1, 1, 1, 1,
+                1, 1, 1, 1, 1, 1, 1, 1,
+            ],
+        ),
+        (2, 1, &[2]),
+        (2, 2, &[1, 1]),
+        (2, 3, &[1, 2, 1]),
+        (2, 4, &[1, 1, 2, 1]),
+        (2, 5, &[1, 1, 2, 1, 1]),
+        (2, 6, &[1, 1, 1, 2, 1, 1]),
+        (2, 7, &[1, 1, 1, 2, 1, 1, 1]),
+        (2, 8, &[1, 1, 1, 1, 2, 1, 1, 1]),
+        (2, 10, &[1, 1, 1, 1, 1, 2, 1, 1, 1, 1]),
+        (2, 12, &[1, 1, 1, 1, 1, 1, 2, 1, 1, 1, 1, 1]),
+        (2, 16, &[1, 1, 1, 1, 1, 1, 1, 1, 2, 1, 1, 1, 1, 1, 1, 1]),
+        (
+            2,
+            24,
+            &[
+                1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+            ],
+        ),
+        (
+            2,
+            32,
+            &[
+                1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+                1, 1, 1, 1,
+            ],
+        ),
+        (
+            2,
+            64,
+            &[
+                1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+                1, 1, 1, 1, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+                1, 1, 1, 1, 1, 1, 1, 1,
+            ],
+        ),
+        (3, 1, &[3]),
+        (3, 2, &[2, 2]),
+        (3, 3, &[1, 1, 1]),
+        (3, 4, &[1, 2, 2, 1]),
+        (3, 5, &[1, 2, 1, 2, 1]),
+        (3, 6, &[1, 1, 2, 1, 2, 1]),
+        (3, 7, &[1, 1, 2, 1, 2, 1, 1]),
+        (3, 8, &[1, 1, 2, 1, 1, 2, 1, 1]),
+        (3, 10, &[1, 1, 1, 2, 1, 1, 2, 1, 1, 1]),
+        (3, 12, &[1, 1, 1, 1, 2, 1, 1, 1, 2, 1, 1, 1]),
+        (3, 16, &[1, 1, 1, 1, 1, 2, 1, 1, 1, 1, 2, 1, 1, 1, 1, 1]),
+        (
+            3,
+            24,
+            &[
+                1, 1, 1, 1, 1, 1, 1, 1, 2, 1, 1, 1, 1, 1, 1, 1, 2, 1, 1, 1, 1, 1, 1, 1,
+            ],
+        ),
+        (
+            3,
+            32,
+            &[
+                1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 1, 1, 1, 1, 1, 1,
+                1, 1, 1, 1,
+            ],
+        ),
+        (
+            3,
+            64,
+            &[
+                1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 1, 1, 1, 1, 1, 1,
+                1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+                1, 1, 1, 1, 1, 1, 1, 1,
+            ],
+        ),
+        (4, 1, &[4]),
+        (4, 2, &[3, 2]),
+        (4, 3, &[2, 2, 2]),
+        (4, 4, &[1, 1, 1, 1]),
+        (4, 5, &[1, 2, 2, 2, 1]),
+        (4, 6, &[1, 2, 1, 1, 2, 1]),
+        (4, 7, &[1, 2, 1, 2, 1, 2, 1]),
+        (4, 8, &[1, 1, 2, 1, 2, 1, 2, 1]),
+        (4, 10, &[1, 1, 2, 1, 1, 2, 1, 2, 1, 1]),
+        (4, 12, &[1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1]),
+        (4, 16, &[1, 1, 1, 1, 2, 1, 1, 1, 2, 1, 1, 1, 2, 1, 1, 1]),
+        (
+            4,
+            24,
+            &[
+                1, 1, 1, 1, 1, 1, 2, 1, 1, 1, 1, 1, 2, 1, 1, 1, 1, 1, 2, 1, 1, 1, 1, 1,
+            ],
+        ),
+        (
+            4,
+            32,
+            &[
+                1, 1, 1, 1, 1, 1, 1, 1, 2, 1, 1, 1, 1, 1, 1, 1, 2, 1, 1, 1, 1, 1, 1, 1, 2, 1, 1, 1,
+                1, 1, 1, 1,
+            ],
+        ),
+        (
+            4,
+            64,
+            &[
+                1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+                1, 1, 1, 1, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 1, 1, 1, 1, 1, 1, 1,
+                1, 1, 1, 1, 1, 1, 1, 1,
+            ],
+        ),
+        (8, 1, &[8]),
+        (8, 2, &[5, 4]),
+        (8, 3, &[3, 4, 3]),
+        (8, 4, &[3, 3, 3, 2]),
+        (8, 5, &[2, 3, 2, 3, 2]),
+        (8, 6, &[2, 2, 3, 2, 2, 2]),
+        (8, 7, &[2, 2, 2, 2, 2, 2, 2]),
+        (8, 8, &[1, 1, 1, 1, 1, 1, 1, 1]),
+        (8, 10, &[1, 2, 2, 2, 2, 1, 2, 2, 2, 1]),
+        (8, 12, &[1, 2, 2, 1, 2, 2, 1, 2, 2, 1, 2, 1]),
+        (8, 16, &[1, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1]),
+        (
+            8,
+            24,
+            &[
+                1, 1, 1, 2, 1, 1, 2, 1, 1, 2, 1, 1, 2, 1, 1, 2, 1, 1, 2, 1, 1, 2, 1, 1,
+            ],
+        ),
+        (
+            8,
+            32,
+            &[
+                1, 1, 1, 1, 2, 1, 1, 1, 2, 1, 1, 1, 2, 1, 1, 1, 2, 1, 1, 1, 2, 1, 1, 1, 2, 1, 1, 1,
+                2, 1, 1, 1,
+            ],
+        ),
+        (
+            8,
+            64,
+            &[
+                1, 1, 1, 1, 1, 1, 1, 1, 2, 1, 1, 1, 1, 1, 1, 1, 2, 1, 1, 1, 1, 1, 1, 1, 2, 1, 1, 1,
+                1, 1, 1, 1, 2, 1, 1, 1, 1, 1, 1, 1, 2, 1, 1, 1, 1, 1, 1, 1, 2, 1, 1, 1, 1, 1, 1, 1,
+                2, 1, 1, 1, 1, 1, 1, 1,
+            ],
+        ),
+    ];
+
+    /// The half units [`EMPTY_SEGMENT_HALF_UNITS`] holds for one segment, as
+    /// a model whose segments are `width` wide and whose partitions are
+    /// `partition_width` wide gives them.
+    fn empty_segment_half_units(
+        segment: u32,
+        total: u32,
+        width: u128,
+        partitions: u32,
+        partition_width: u128,
+    ) -> u32 {
+        let start = width * u128::from(segment);
+        let end = if segment + 1 == total {
+            u128::MAX
+        } else {
+            start + width - 1
+        };
+        let partition = |digest: u128| {
+            u32::try_from(digest / partition_width)
+                .unwrap_or(u32::MAX)
+                .min(partitions - 1)
+        };
+        partition(end) - partition(start) + 1
+    }
+
+    #[test]
+    fn segments_and_partitions_split_the_digests_as_empty_tables_were_charged() {
+        let mut checked = 0;
+        for (partitions, total, half_units) in EMPTY_SEGMENT_HALF_UNITS {
+            for (segment, &want) in (0..total).zip(half_units) {
+                let (start, end) = segment_bounds(segment, total);
+                let got = partition_of(end, partitions) - partition_of(start, partitions) + 1;
+                assert_eq!(
+                    got, want,
+                    "segment {segment} of {total} over {partitions} partitions"
+                );
+                checked += 1;
+            }
+        }
+        assert_eq!(checked, 970);
+    }
+
+    #[test]
+    fn a_hash_space_of_two_to_the_128_misses_charges_that_were_captured() {
+        // floor(2^128 / n), which is one more than floor((2^128 - 1) / n) when
+        // n divides 2^128. One segment or partition covers every digest either
+        // way.
+        let width = |n: u32| {
+            let n = u128::from(n);
+            (u128::MAX / n).saturating_add(u128::from(u128::MAX % n == n - 1))
+        };
+        let fits = EMPTY_SEGMENT_HALF_UNITS
+            .iter()
+            .filter(|(partitions, total, half_units)| {
+                (0..*total).zip(half_units.iter()).all(|(segment, &want)| {
+                    empty_segment_half_units(
+                        segment,
+                        *total,
+                        width(*total),
+                        *partitions,
+                        width(*partitions),
+                    ) == want
+                })
+            })
+            .count();
+        assert_eq!(fits, 43);
+        let fits_h = EMPTY_SEGMENT_HALF_UNITS
+            .iter()
+            .filter(|(partitions, total, half_units)| {
+                (0..*total).zip(half_units.iter()).all(|(segment, &want)| {
+                    empty_segment_half_units(
+                        segment,
+                        *total,
+                        u128::MAX / u128::from(*total),
+                        *partitions,
+                        u128::MAX / u128::from(*partitions),
+                    ) == want
+                })
+            })
+            .count();
+        assert_eq!(fits_h, 70);
+    }
+
+    #[test]
+    fn the_last_segment_of_a_million_ends_at_the_top_of_the_digests() {
+        assert_eq!(segment_bounds(999_999, 1_000_000).1, u128::MAX);
+        assert_eq!(segment_bounds(0, 1), (0, u128::MAX));
+        let (_, end) = segment_bounds(999_998, 1_000_000);
+        assert_eq!(segment_bounds(999_999, 1_000_000).0, end + 1);
+    }
+
+    #[test]
+    fn a_scan_walks_partitions_in_the_order_dynamodb_walked_them() {
+        // The 46 rows of an on-demand table, as a Scan returned them, and the
+        // four segments a parallel Scan split them into. Captured eu-west-2
+        // and us-east-1, 2026-11-06.
+        const SCANNED: &str = "p37|row-1 big|row-1 big|row-2 big|row-3 p08|row-1 p22|row-1 p01|row-1 \
+            p06|row-1 p38|row-1 p02|row-1 p19|row-1 p25|row-1 p35|row-1 p17|row-1 p13|row-1 p29|row-1 \
+            p21|row-1 p30|row-1 p32|row-1 p16|row-1 p11|row-1 p36|row-1 p23|row-1 p27|row-1 p04|row-1 \
+            p18|row-1 p09|row-1 p20|row-1 p34|row-1 p28|row-1 p15|row-1 p24|row-1 p00|row-1 p14|row-1 \
+            p26|row-1 p31|row-1 p12|row-1 p33|row-1 p05|row-1 k|row-1 k|row-2 k|row-3 k|row-4 p03|row-1 \
+            p07|row-1 p10|row-1";
+        const SEGMENT_SIZES: [usize; 4] = [9, 11, 14, 12];
+        let scanned: Vec<(&str, &str)> = SCANNED
+            .split_whitespace()
+            .map(|key| key.split_once('|').unwrap())
+            .collect();
+        assert_eq!(scanned.len(), 46);
+        let digest = |pk: &str| partition_key_digest(&[&AttributeValue::S(pk.into())]);
+        let mut sorted = scanned.clone();
+        sorted.sort_by_key(|&(pk, sk)| (digest(pk), sk));
+        assert_eq!(sorted, scanned);
+        let mut rows = scanned.iter();
+        for (segment, size) in (0..4).zip(SEGMENT_SIZES) {
+            let (start, end) = segment_bounds(segment, 4);
+            for &(pk, sk) in rows.by_ref().take(size) {
+                let value = digest_value(&digest(pk)).unwrap();
+                assert!(
+                    (start..=end).contains(&value),
+                    "{pk}|{sk} in segment {segment}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_key_of_several_attributes_is_placed_by_each_values_length_and_bytes() {
+        // A global index keyed on h1 (S) and h2 (N): the twelve keys in the
+        // order a Scan of the index returned them, and the segments of four a
+        // parallel Scan placed them in. Captured eu-west-2 and us-east-1,
+        // 2026-11-06.
+        const SCANNED: [(&str, &str, u32); 12] = [
+            ("b", "1", 0),
+            ("a", "3", 0),
+            ("b", "3", 0),
+            ("a", "2", 0),
+            ("c", "2", 1),
+            ("c", "0", 1),
+            ("a", "0", 2),
+            ("a", "1", 2),
+            ("b", "0", 2),
+            ("c", "1", 2),
+            ("c", "3", 3),
+            ("b", "2", 3),
+        ];
+        let digest = |h1: &str, h2: &str| {
+            partition_key_digest(&[&AttributeValue::S(h1.into()), &AttributeValue::N(h2.into())])
+        };
+        let mut sorted = SCANNED.to_vec();
+        sorted.sort_by_key(|&(h1, h2, _)| digest(h1, h2));
+        assert_eq!(sorted, SCANNED);
+        for (h1, h2, segment) in SCANNED {
+            let (start, end) = segment_bounds(segment, 4);
+            assert!(
+                (start..=end).contains(&digest_value(&digest(h1, h2)).unwrap()),
+                "{h1}/{h2}"
+            );
+        }
+        // One value takes no length.
+        assert_eq!(
+            partition_key_digest(&[&AttributeValue::S("a".into())]),
+            index_tie_hash(&["S:a"])
+        );
+    }
+
+    #[test]
+    fn a_digest_is_read_only_from_32_hex_characters() {
+        assert_eq!(digest_value("abc"), None);
+        assert_eq!(digest_value(&"f".repeat(32)), Some(u128::MAX));
+        assert_eq!(digest_value(&"0".repeat(32)), Some(0));
     }
 
     #[test]

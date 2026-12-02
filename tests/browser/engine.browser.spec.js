@@ -721,10 +721,10 @@ test("UpdateTable switches billing mode to provisioned with its throughput, refl
     });
     const d = await client.execute("DescribeTable", { TableName: table.TableName });
     const out = {
-      // BillingModeSummary is absent for PROVISIONED tables (matches AWS and the
-      // native conformance suite); the persisted switch shows up as the
-      // provisioned throughput now being present with the values we set.
-      hasBillingModeSummary: !!d.Table.BillingModeSummary,
+      // After a switch to PROVISIONED, DynamoDB describes the table with a
+      // BillingModeSummary of PROVISIONED beside the throughput it was given
+      // (tests/billing_mode_summary.rs has the observation).
+      summaryMode: d.Table.BillingModeSummary && d.Table.BillingModeSummary.BillingMode,
       rcu: d.Table.ProvisionedThroughput && d.Table.ProvisionedThroughput.ReadCapacityUnits,
       wcu: d.Table.ProvisionedThroughput && d.Table.ProvisionedThroughput.WriteCapacityUnits,
     };
@@ -732,7 +732,7 @@ test("UpdateTable switches billing mode to provisioned with its throughput, refl
     return out;
   }, MUSIC);
 
-  expect(result.hasBillingModeSummary).toBe(false); // absent for PROVISIONED, per AWS and conformance
+  expect(result.summaryMode).toBe("PROVISIONED"); // the summary names the mode switched to
   expect(result.rcu).toBe(5); // the switch persisted: provisioned throughput now reflects it
   expect(result.wcu).toBe(5);
 });

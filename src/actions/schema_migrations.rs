@@ -16,14 +16,17 @@ use crate::storage_backend::{DataTable, IndexTable, StorageBackend};
 /// its multi-attribute GSIs, recompute the stored sizes of its vector tables,
 /// fill in the hash prefixes its oldest items lack, give each table and index
 /// whose name SQLite could confuse with another's a name of its own, record
-/// each table's stream in the stream history, then give the rows of its index
-/// tables their tie digest. A database a newer build wrote is refused.
+/// each table's stream in the stream history, give the rows of its index
+/// tables their tie digest and the digest of their partition key, then write
+/// each item's whole key digest. A database a newer build wrote is refused.
 ///
-/// Each step but the last is one write transaction that records the step's
-/// version as it commits, so an open that fails part way leaves the database
-/// as the last finished step left it, and the next open carries on from
-/// there. The last step commits once for each index table (see
-/// [`rekey_indexes_for_tie_order`]).
+/// Each step but the last two is one write transaction that records the
+/// step's version as it commits, so an open that fails part way leaves the
+/// database as the last finished step left it, and the next open carries on
+/// from there. The index step commits once for each index table (see
+/// [`rekey_indexes_for_tie_order`]), and the key digest step once for each
+/// table, recording its version in a transaction of its own after the last
+/// (see [`rewrite_key_digests`]).
 ///
 /// An open that has something to change in a database with tables in it
 /// says so on stderr before it starts, and again once it is done: the steps
@@ -365,8 +368,7 @@ async fn index_tables_before_tie_order<S: StorageBackend>(
 
 /// Give the rows of each index table in `old` the digest that orders rows
 /// sharing an index key, and record [`schema::INDEX_TIE_ORDER`]. Returns how
-/// many tables were copied, how many rows they held, and when the copy was
-/// done.
+/// many tables were copied and how many rows they held.
 ///
 /// Each table is copied in its own write transaction (see
 /// [`rekey_index_table`]), so an open that is stopped loses the work on one
@@ -670,6 +672,12 @@ async fn key_digests_of_table<S: StorageBackend>(
             let recorded = storage.recorded_schema_version().await?;
             schema::refuse_newer_mid_migration(recorded)
                 .map_err(DynoxideError::InternalServerError)?;
+            // Another process may have dropped the table while this open
+            // waited for the write lock. One that finished the step left
+            // nothing here to write, so the walk below finds nothing.
+            if !storage.data_table_exists(data).await? {
+                return Ok(0);
+            }
         }
         let mut items = 0;
         // Each call writes the digests worked out from the last page, then
@@ -1493,6 +1501,33 @@ mod tests {
         assert_eq!(rows(&path), fresh);
         assert_eq!(key_digest_lengths(&path), BTreeMap::from([(32, aged[&6])]));
         assert_eq!(recorded(&path), current());
+    }
+
+    /// A table another process dropped while this open waited for the write
+    /// lock is passed over, rather than failing the open on a table that is
+    /// no longer there.
+    #[test]
+    fn a_table_dropped_before_its_key_digests_are_written_is_passed_over() {
+        let (_tmp, path, _, _) = fresh_fixture();
+        age_key_digests(&path);
+        set_version(&Connection::open(&path).unwrap(), schema::INDEX_TIE_ORDER);
+        let storage = crate::storage::Storage::unmigrated(&path).unwrap();
+        let written = pollster::block_on(super::key_digests_of_table(
+            &storage,
+            "Gone",
+            super::DataTable::named("Gone"),
+            true,
+        ))
+        .unwrap();
+        assert_eq!(written, 0);
+        let written = pollster::block_on(super::key_digests_of_table(
+            &storage,
+            "Num",
+            super::DataTable::named("Num"),
+            true,
+        ))
+        .unwrap();
+        assert!(written > 0, "a table that is there is written");
     }
 
     /// An open stopped part way through the key digests keeps the tables it

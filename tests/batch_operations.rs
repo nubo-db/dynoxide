@@ -844,6 +844,7 @@ const BATCH_EMPTY_BINARY_MSG: &str = "One or more parameter values are not valid
 fn create_binary_key_table(db: &Database, name: &str) {
     let req: CreateTableRequest = serde_json::from_value(serde_json::json!({
         "TableName": name,
+        "BillingMode": "PAY_PER_REQUEST",
         "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
         "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "B"}]
     }))

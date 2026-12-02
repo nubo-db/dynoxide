@@ -19,6 +19,7 @@ use std::collections::HashMap;
 fn create_pk_sk_table(db: &Database, name: &str) {
     let req: serde_json::Value = serde_json::json!({
         "TableName": name,
+        "BillingMode": "PAY_PER_REQUEST",
         "KeySchema": [
             {"AttributeName": "pk", "KeyType": "HASH"},
             {"AttributeName": "sk", "KeyType": "RANGE"}
@@ -349,6 +350,7 @@ fn test_size_on_string_type_still_works() {
 fn create_table_with_gsi(db: &Database) {
     let req: serde_json::Value = serde_json::json!({
         "TableName": "Orders",
+        "BillingMode": "PAY_PER_REQUEST",
         "KeySchema": [
             {"AttributeName": "UserId", "KeyType": "HASH"},
             {"AttributeName": "OrderId", "KeyType": "RANGE"}

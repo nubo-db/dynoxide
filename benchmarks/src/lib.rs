@@ -457,7 +457,7 @@ pub fn create_table_request(table_name: &str) -> CreateTableRequest {
             },
             provisioned_throughput: None,
         }]),
-        billing_mode: None,
+        billing_mode: Some("PAY_PER_REQUEST".to_string()),
         provisioned_throughput: None,
         stream_specification: None,
         ..Default::default()

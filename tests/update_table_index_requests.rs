@@ -315,19 +315,41 @@ fn throughput_for_a_new_index_on_an_on_demand_table_is_refused() {
     assert!(index_names(&db, ON_DEMAND).is_empty());
 }
 
-/// A table created through the typed API with neither a billing mode nor
+/// A file holding a table named `NoThroughput` the way a release before
+/// CreateTable refused one with neither a billing mode nor a throughput
+/// stored it: provisioned, with no throughput.
+fn database_with_a_table_made_without_throughput() -> (tempfile::TempDir, Database) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("no-throughput.db");
+    let path = path.to_str().unwrap();
+    {
+        let db = Database::new(path).unwrap();
+        create(
+            &db,
+            json!({
+                "TableName": "NoThroughput",
+                "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}],
+                "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
+                "ProvisionedThroughput": {"ReadCapacityUnits": 1, "WriteCapacityUnits": 1}
+            }),
+        );
+    }
+    rusqlite::Connection::open(path)
+        .unwrap()
+        .execute(
+            "UPDATE _tables SET provisioned_throughput = NULL WHERE table_name = 'NoThroughput'",
+            [],
+        )
+        .unwrap();
+    let db = Database::new(path).unwrap();
+    (dir, db)
+}
+
+/// A table an earlier release created with neither a billing mode nor
 /// throughput has no capacity to match, so an index added to it needs none.
 #[test]
 fn a_table_created_without_throughput_takes_a_new_index_without_any() {
-    let db = database();
-    create(
-        &db,
-        json!({
-            "TableName": "NoThroughput",
-            "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}],
-            "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}]
-        }),
-    );
+    let (_dir, db) = database_with_a_table_made_without_throughput();
     update(
         &db,
         json!({
@@ -347,15 +369,7 @@ fn a_table_created_without_throughput_takes_a_new_index_without_any() {
 /// of this is its behaviour.
 #[test]
 fn a_table_created_without_throughput_stores_an_index_throughput_only_when_it_is_whole() {
-    let db = database();
-    create(
-        &db,
-        json!({
-            "TableName": "NoThroughput",
-            "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}],
-            "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}]
-        }),
-    );
+    let (_dir, db) = database_with_a_table_made_without_throughput();
     let cases = [
         ("read-only", json!({"ReadCapacityUnits": 1}), (0, 0)),
         ("write-only", json!({"WriteCapacityUnits": 1}), (0, 0)),

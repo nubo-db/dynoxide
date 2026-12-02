@@ -55,6 +55,7 @@ async fn test_create_table_via_http() {
         "CreateTable",
         json!({
             "TableName": "TestTable",
+            "BillingMode": "PAY_PER_REQUEST",
             "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
             "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}]
         }),
@@ -87,6 +88,7 @@ async fn test_put_get_roundtrip() {
         "CreateTable",
         json!({
             "TableName": "Users",
+            "BillingMode": "PAY_PER_REQUEST",
             "KeySchema": [{"AttributeName": "id", "KeyType": "HASH"}],
             "AttributeDefinitions": [{"AttributeName": "id", "AttributeType": "S"}]
         }),
@@ -365,6 +367,7 @@ async fn test_query_via_http() {
         "CreateTable",
         json!({
             "TableName": "Events",
+            "BillingMode": "PAY_PER_REQUEST",
             "KeySchema": [
                 {"AttributeName": "pk", "KeyType": "HASH"},
                 {"AttributeName": "sk", "KeyType": "RANGE"}
@@ -432,6 +435,7 @@ async fn create_items_table(url: &str) {
         "CreateTable",
         json!({
             "TableName": "Items",
+            "BillingMode": "PAY_PER_REQUEST",
             "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
             "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}]
         }),

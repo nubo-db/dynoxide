@@ -2191,6 +2191,7 @@ mod tests {
 
         db.create_table(actions::create_table::CreateTableRequest {
             table_name: "tbl".to_string(),
+            billing_mode: Some("PAY_PER_REQUEST".to_string()),
             key_schema: vec![types::KeySchemaElement {
                 attribute_name: "pk".to_string(),
                 key_type: types::KeyType::HASH,

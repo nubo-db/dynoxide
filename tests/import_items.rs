@@ -12,6 +12,7 @@ fn create_table(db: &Database, table_name: &str) {
 
     let request = CreateTableRequest {
         table_name: table_name.to_string(),
+        billing_mode: Some("PAY_PER_REQUEST".to_string()),
         key_schema: vec![
             KeySchemaElement {
                 attribute_name: "pk".to_string(),
@@ -46,6 +47,7 @@ fn create_table_with_gsi(db: &Database, table_name: &str) {
 
     let request = CreateTableRequest {
         table_name: table_name.to_string(),
+        billing_mode: Some("PAY_PER_REQUEST".to_string()),
         key_schema: vec![
             KeySchemaElement {
                 attribute_name: "pk".to_string(),
@@ -256,6 +258,7 @@ fn create_table_with_composite_gsi(db: &Database, table_name: &str) {
 
     let request = CreateTableRequest {
         table_name: table_name.to_string(),
+        billing_mode: Some("PAY_PER_REQUEST".to_string()),
         key_schema: vec![
             KeySchemaElement {
                 attribute_name: "pk".to_string(),
@@ -480,6 +483,7 @@ fn import_one_and_read_its_record(view_type: &str) -> dynoxide::actions::get_rec
     let db = create_test_db();
     db.create_table(CreateTableRequest {
         table_name: "Viewed".to_string(),
+        billing_mode: Some("PAY_PER_REQUEST".to_string()),
         key_schema: vec![KeySchemaElement {
             attribute_name: "pk".to_string(),
             key_type: KeyType::HASH,
@@ -602,6 +606,7 @@ fn an_import_over_an_existing_key_records_a_modify() {
     let db = create_test_db();
     db.create_table(CreateTableRequest {
         table_name: "Replaced".to_string(),
+        billing_mode: Some("PAY_PER_REQUEST".to_string()),
         key_schema: vec![KeySchemaElement {
             attribute_name: "pk".to_string(),
             key_type: KeyType::HASH,
@@ -659,6 +664,7 @@ fn import_with_record_streams() {
     // Create table with streams enabled
     let request = CreateTableRequest {
         table_name: "StreamTable".to_string(),
+        billing_mode: Some("PAY_PER_REQUEST".to_string()),
         key_schema: vec![
             KeySchemaElement {
                 attribute_name: "pk".to_string(),

@@ -10,6 +10,7 @@ use dynoxide::types::{
 fn create_test_table(db: &Database, table_name: &str) {
     let request = CreateTableRequest {
         table_name: table_name.to_string(),
+        billing_mode: Some("PAY_PER_REQUEST".to_string()),
         key_schema: vec![KeySchemaElement {
             attribute_name: "pk".to_string(),
             key_type: KeyType::HASH,

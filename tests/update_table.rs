@@ -18,6 +18,7 @@ fn make_strict_db() -> Database {
 fn create_simple_table(db: &Database, name: &str) {
     let req = CreateTableRequest {
         table_name: name.to_string(),
+        billing_mode: Some("PAY_PER_REQUEST".to_string()),
         key_schema: vec![
             KeySchemaElement {
                 attribute_name: "PK".to_string(),
@@ -312,6 +313,7 @@ fn test_update_table_delete_gsi() {
     // Create table with a GSI
     let req: CreateTableRequest = serde_json::from_value(json!({
         "TableName": "TestTable",
+        "BillingMode": "PAY_PER_REQUEST",
         "KeySchema": [
             {"AttributeName": "PK", "KeyType": "HASH"},
             {"AttributeName": "SK", "KeyType": "RANGE"},
@@ -367,6 +369,7 @@ fn test_update_table_create_duplicate_gsi_fails() {
 
     let req: CreateTableRequest = serde_json::from_value(json!({
         "TableName": "TestTable",
+        "BillingMode": "PAY_PER_REQUEST",
         "KeySchema": [{"AttributeName": "PK", "KeyType": "HASH"}],
         "AttributeDefinitions": [
             {"AttributeName": "PK", "AttributeType": "S"},
@@ -649,6 +652,7 @@ fn test_update_table_delete_gsi_prunes_orphaned_attributes() {
     let db = make_db();
     let req: CreateTableRequest = serde_json::from_value(json!({
         "TableName": "TestTable",
+        "BillingMode": "PAY_PER_REQUEST",
         "KeySchema": [
             {"AttributeName": "PK", "KeyType": "HASH"},
             {"AttributeName": "SK", "KeyType": "RANGE"},
@@ -742,6 +746,7 @@ fn test_update_table_delete_gsi_keeps_lsi_attributes() {
     let db = make_db();
     let req: CreateTableRequest = serde_json::from_value(json!({
         "TableName": "TestTable",
+        "BillingMode": "PAY_PER_REQUEST",
         "KeySchema": [
             {"AttributeName": "PK", "KeyType": "HASH"},
             {"AttributeName": "SK", "KeyType": "RANGE"},
@@ -803,6 +808,7 @@ fn test_update_table_non_index_update_preserves_attribute_definitions() {
     let db = make_db();
     let req: CreateTableRequest = serde_json::from_value(json!({
         "TableName": "TestTable",
+        "BillingMode": "PAY_PER_REQUEST",
         "KeySchema": [
             {"AttributeName": "PK", "KeyType": "HASH"},
             {"AttributeName": "SK", "KeyType": "RANGE"},
@@ -863,6 +869,7 @@ fn test_update_table_delete_gsi_keeps_shared_attribute() {
     let db = make_db();
     let req: CreateTableRequest = serde_json::from_value(json!({
         "TableName": "TestTable",
+        "BillingMode": "PAY_PER_REQUEST",
         "KeySchema": [
             {"AttributeName": "PK", "KeyType": "HASH"},
             {"AttributeName": "SK", "KeyType": "RANGE"},
@@ -1581,7 +1588,7 @@ fn test_update_table_rejects_on_demand_throughput_on_provisioned_table() {
     // OnDemandThroughput on a provisioned table is rejected, and the update
     // wording differs from CreateTable's ("the table", no full stop).
     let db = make_db();
-    create_simple_table(&db, "OdtGate");
+    create_provisioned_table(&db, "OdtGate", 5, 5);
 
     let req: UpdateTableRequest = serde_json::from_value(json!({
         "TableName": "OdtGate",
@@ -1736,7 +1743,7 @@ fn test_update_table_gate_beats_bounds() {
     // Captured: a PROVISIONED table with an out-of-range member gets the
     // billing-mode gate error, not the range error.
     let db = make_db();
-    create_simple_table(&db, "OdtOrder");
+    create_provisioned_table(&db, "OdtOrder", 5, 5);
 
     let req: UpdateTableRequest = serde_json::from_value(json!({
         "TableName": "OdtOrder",

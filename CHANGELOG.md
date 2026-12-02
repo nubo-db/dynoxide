@@ -930,6 +930,29 @@ you upgrade. See the second entry under Behaviour changes. The crate moves to
   `SSEType` outside its enum is reported ahead of it. UpdateTable enabling a
   stream with no view type wasn't captured and still defaults to
   `NEW_AND_OLD_IMAGES`.
+- **Breaking: CreateTable refuses a table given neither `BillingMode` nor
+  `ProvisionedThroughput`.** Such a request made a provisioned table with no
+  throughput. It is now a `ValidationException`, `One or more parameter values
+  were invalid: ReadCapacityUnits and WriteCapacityUnits must both be
+  specified when BillingMode is PROVISIONED`, and no table is created, as
+  DynamoDB answered in eu-west-2 and us-west-2 on 30 November 2026. Set
+  `BillingMode` to `PAY_PER_REQUEST` for an on-demand table, or give a
+  `ProvisionedThroughput`. `Database::create_table` refuses it too, so Rust
+  code that builds a `CreateTableRequest` needs `billing_mode` set. The
+  missing throughput is reported ahead of a key schema fault and the other
+  faults after it, as it is for a request naming `PROVISIONED`. An
+  `OnDemandThroughput`, an `SSEType` or `StreamViewType` outside its enum, and
+  `Tags` TagResource would refuse are still reported instead of it, as they
+  were before. A request naming `PROVISIONED` still reports the missing
+  throughput ahead of them. The MCP
+  `create_table` tool makes the table on demand when given neither
+  `billing_mode` nor `provisioned_throughput`, so an agent asking for a plain
+  table still gets one. A `--schema` file is held to the CreateTable rule: a
+  table in it with no `BillingModeSummary`, `BillingMode` or
+  `ProvisionedThroughput` stops the server at startup, and the error now
+  names the table. Output from `aws dynamodb describe-table` always has one
+  of them. Tables an earlier release created this way stay in the file as
+  they are.
 - **UpdateTable refuses to disable a stream the table doesn't have.**
   `StreamEnabled: false` on a table with no enabled stream was accepted and
   did nothing. It is now a `ValidationException`, `Table has no stream to
@@ -1325,9 +1348,9 @@ you upgrade. See the second entry under Behaviour changes. The crate moves to
     with `Neither ReadCapacityUnits nor WriteCapacityUnits can be specified
     for index: <name> when BillingMode is PAY_PER_REQUEST`. DynamoDB was sent
     an index with no throughput at all. One naming a single unit, or
-    neither, gets the same message by extension. A table created with
-    neither a billing mode nor throughput, which Dynoxide still accepts,
-    takes an index without any, and keeps an index's throughput only when it
+    neither, gets the same message by extension. A table an earlier
+    release created with neither a billing mode nor throughput, which
+    CreateTable now refuses, takes an index without any, and keeps an index's throughput only when it
     names both units. A capacity above 1,000,000,000,000 is still accepted
     for an index, as it is on CreateTable, where the table's own is refused.
   - A new index's `ProvisionedThroughput` with a unit below 1 gets
@@ -1720,6 +1743,10 @@ you upgrade. See the second entry under Behaviour changes. The crate moves to
 
 The next crate release is `dynoxide-rs` 5.0.0.
 
+- `Database::create_table` refuses a `CreateTableRequest` with neither
+  `billing_mode` nor `provisioned_throughput`, as CreateTable over the wire
+  now does: see Behaviour changes. Set `billing_mode` to
+  `Some("PAY_PER_REQUEST".into())` for an on-demand table.
 - Every `StorageBackend` method that reads or writes a data or index table
   takes a `DataTable` or `IndexTable` (from the new `storage_backend::names`
   module, also re-exported from `storage_backend`) in place of a table name and
@@ -2258,17 +2285,11 @@ The next crate release is `dynoxide-rs` 5.0.0.
     invalid: ReadCapacityUnits and WriteCapacityUnits must both be specified
     when BillingMode is PROVISIONED`. It used to answer `Invalid KeySchema:
     Some index key attribute have no definition`. The capture was of a key
-    schema naming one attribute twice. Any other fault is still reported for
-    itself, as no capture orders it against the throughput: a key the
-    definitions don't have when some are given, a fault in the indexes, the
-    count of attribute definitions or the stream specification, a
-    `TableClass` DynamoDB doesn't have, a fault in `OnDemandThroughput`, a
-    table that already exists and the faults CreateTable now checks after the
-    table lookup. More than 50 tags and a stream view type outside its
-    enum were each reported ahead of the missing throughput in eu-west-2 and
-    us-west-2 on 30 November 2026. Dynoxide still creates the table when the
-    missing throughput is the request's only fault, though DynamoDB refused
-    such a request that day.
+    schema naming one attribute twice. More than 50 tags and a stream view
+    type outside its enum were each reported ahead of the missing throughput
+    in eu-west-2 and us-west-2 on 30 November 2026, and still are. A request
+    with neither a billing mode nor throughput is now refused whatever else
+    it holds: see Behaviour changes.
 - **`TableClassSummary` carries `LastUpdateDateTime` after a class change.**
   DescribeTable gave `TableClass` alone. Once UpdateTable has changed the
   class it gives the time of the last change as well, as eu-west-2 did on 29

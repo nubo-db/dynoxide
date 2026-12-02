@@ -2038,6 +2038,7 @@ mod tests {
     fn request() -> CreateTableRequest {
         serde_json::from_value(serde_json::json!({
             "TableName": "App",
+            "BillingMode": "PAY_PER_REQUEST",
             "KeySchema": [
                 {"AttributeName": "pk", "KeyType": "HASH"},
                 {"AttributeName": "sk", "KeyType": "RANGE"}
@@ -2063,6 +2064,7 @@ mod tests {
     fn two_index_request() -> CreateTableRequest {
         serde_json::from_value(serde_json::json!({
             "TableName": "App",
+            "BillingMode": "PAY_PER_REQUEST",
             "KeySchema": [
                 {"AttributeName": "pk", "KeyType": "HASH"},
                 {"AttributeName": "sk", "KeyType": "RANGE"}
@@ -3485,6 +3487,7 @@ mod tests {
         // every LSI table exit 3 was not.
         let request: CreateTableRequest = serde_json::from_value(serde_json::json!({
             "TableName": "App",
+            "BillingMode": "PAY_PER_REQUEST",
             "KeySchema": [
                 {"AttributeName": "pk", "KeyType": "HASH"},
                 {"AttributeName": "sk", "KeyType": "RANGE"}

@@ -51,6 +51,7 @@ fn provisioned(read: u64, write: u64) -> Value {
 fn table(extra: Value, items: Vec<Value>) -> Database {
     let mut definition = json!({
         "TableName": TABLE,
+        "BillingMode": "PAY_PER_REQUEST",
         "KeySchema": [
             {"AttributeName": "pk", "KeyType": "HASH"},
             {"AttributeName": "sk", "KeyType": "RANGE"}

@@ -375,6 +375,7 @@ fn tables_from_a_schema_exist_once_the_ready_line_arrives() {
     let tables = serde_json::json!([{
         "Table": {
             "TableName": "Launched",
+            "BillingModeSummary": {"BillingMode": "PAY_PER_REQUEST"},
             "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
             "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}]
         }

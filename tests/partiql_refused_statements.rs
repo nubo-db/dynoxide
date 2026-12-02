@@ -66,6 +66,7 @@ fn db() -> Database {
     let db = Database::memory().unwrap();
     db.create_table(CreateTableRequest {
         table_name: "Things".to_string(),
+        billing_mode: Some("PAY_PER_REQUEST".to_string()),
         key_schema: vec![key("pk", KeyType::HASH)],
         attribute_definitions: vec![string_attribute("pk")],
         ..Default::default()
@@ -73,6 +74,7 @@ fn db() -> Database {
     .unwrap();
     db.create_table(CreateTableRequest {
         table_name: "Pairs".to_string(),
+        billing_mode: Some("PAY_PER_REQUEST".to_string()),
         key_schema: vec![key("pk", KeyType::HASH), key("sk", KeyType::RANGE)],
         attribute_definitions: vec![string_attribute("pk"), string_attribute("sk")],
         ..Default::default()

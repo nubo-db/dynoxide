@@ -253,12 +253,12 @@ pub struct CreateTableParams {
     pub sse_specification: Option<serde_json::Value>,
 
     #[schemars(
-        description = "Optional billing mode: PROVISIONED or PAY_PER_REQUEST. Defaults to PROVISIONED."
+        description = "Optional billing mode: PROVISIONED or PAY_PER_REQUEST. Defaults to PAY_PER_REQUEST when provisioned_throughput is omitted too, and to PROVISIONED when it is given."
     )]
     pub billing_mode: Option<String>,
 
     #[schemars(
-        description = "Optional provisioned throughput {read_capacity_units, write_capacity_units}. Required when billing_mode is explicitly PROVISIONED; must be omitted for PAY_PER_REQUEST."
+        description = "Optional provisioned throughput {read_capacity_units, write_capacity_units}. Required when billing_mode is PROVISIONED; must be omitted for PAY_PER_REQUEST."
     )]
     pub provisioned_throughput: Option<serde_json::Value>,
 
@@ -1572,7 +1572,14 @@ impl McpServer {
             vector_indexes,
             stream_specification,
             sse_specification,
-            billing_mode: params.billing_mode,
+            // DynamoDB refuses a table with neither a billing mode nor a
+            // throughput. The tool makes one on demand instead, so an agent
+            // asking for a plain table gets one.
+            billing_mode: params.billing_mode.or_else(|| {
+                provisioned_throughput
+                    .is_none()
+                    .then(|| "PAY_PER_REQUEST".to_string())
+            }),
             provisioned_throughput,
             on_demand_throughput,
             table_class: params.table_class,

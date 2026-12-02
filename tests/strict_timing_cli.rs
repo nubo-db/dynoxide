@@ -135,6 +135,7 @@ async fn tables_scaffolded_at_startup_are_active_from_the_first_describe() {
     let schema = json!([{
         "Table": {
             "TableName": "Scaffolded",
+            "BillingModeSummary": {"BillingMode": "PAY_PER_REQUEST"},
             "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
             "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}]
         }

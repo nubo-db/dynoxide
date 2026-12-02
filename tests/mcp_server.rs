@@ -1434,6 +1434,63 @@ fn test_on_demand_throughput_create_and_update() {
     let _ = child.wait();
 }
 
+/// DynamoDB refuses a CreateTable with neither a billing mode nor a
+/// throughput. The tool makes such a table on demand instead, so an agent
+/// asking for a plain table gets one; given a throughput alone, it makes the
+/// table provisioned, as DynamoDB does.
+#[test]
+fn test_create_table_tool_defaults_to_on_demand_without_a_throughput() {
+    let mut child = spawn_mcp();
+    init_mcp(&mut child);
+    let key = json!({
+        "key_schema": [{"attribute_name": "pk", "key_type": "HASH"}],
+        "attribute_definitions": [{"attribute_name": "pk", "attribute_type": "S"}]
+    });
+
+    let mut plain = key.clone();
+    plain["table_name"] = json!("Plain");
+    let resp = call_tool(&mut child, 1, "create_table", plain);
+    assert!(!is_tool_error(&resp), "{resp}");
+    let resp = call_tool(
+        &mut child,
+        2,
+        "describe_table",
+        json!({"table_name": "Plain", "raw": true}),
+    );
+    assert_eq!(
+        tool_content(&resp)["Table"]["BillingModeSummary"]["BillingMode"],
+        "PAY_PER_REQUEST"
+    );
+
+    let mut provisioned = key.clone();
+    provisioned["table_name"] = json!("Provisioned");
+    provisioned["provisioned_throughput"] =
+        json!({"read_capacity_units": 2, "write_capacity_units": 3});
+    let resp = call_tool(&mut child, 3, "create_table", provisioned);
+    assert!(!is_tool_error(&resp), "{resp}");
+    let resp = call_tool(
+        &mut child,
+        4,
+        "describe_table",
+        json!({"table_name": "Provisioned", "raw": true}),
+    );
+    let table = &tool_content(&resp)["Table"];
+    assert!(table["BillingModeSummary"].is_null(), "{table}");
+    assert_eq!(table["ProvisionedThroughput"]["ReadCapacityUnits"], 2);
+    assert_eq!(table["ProvisionedThroughput"]["WriteCapacityUnits"], 3);
+
+    // Naming PROVISIONED without a throughput is refused, as DynamoDB does.
+    let mut named = key;
+    named["table_name"] = json!("Named");
+    named["billing_mode"] = json!("PROVISIONED");
+    let resp = call_tool(&mut child, 5, "create_table", named);
+    assert_validation_tool_error(
+        &resp,
+        "One or more parameter values were invalid: ReadCapacityUnits and \
+         WriteCapacityUnits must both be specified when BillingMode is PROVISIONED",
+    );
+}
+
 #[test]
 fn test_on_demand_throughput_semantics_over_mcp() {
     // Wire-level pin of the engine semantics captured from real DynamoDB
@@ -1443,18 +1500,17 @@ fn test_on_demand_throughput_semantics_over_mcp() {
     let mut child = spawn_mcp();
     init_mcp(&mut child);
 
-    // Create-side gate, on the default (PROVISIONED) billing mode.
-    let resp = call_tool(
-        &mut child,
-        1,
-        "create_table",
-        json!({
-            "table_name": "Gated",
-            "key_schema": [{"attribute_name": "pk", "key_type": "HASH"}],
-            "attribute_definitions": [{"attribute_name": "pk", "attribute_type": "S"}],
-            "on_demand_throughput": {"max_read_request_units": 10}
-        }),
-    );
+    // Create-side gate, on a PROVISIONED table.
+    let provisioned = json!({
+        "table_name": "Gated",
+        "key_schema": [{"attribute_name": "pk", "key_type": "HASH"}],
+        "attribute_definitions": [{"attribute_name": "pk", "attribute_type": "S"}],
+        "billing_mode": "PROVISIONED",
+        "provisioned_throughput": {"read_capacity_units": 1, "write_capacity_units": 1}
+    });
+    let mut gated = provisioned.clone();
+    gated["on_demand_throughput"] = json!({"max_read_request_units": 10});
+    let resp = call_tool(&mut child, 1, "create_table", gated);
     assert_validation_tool_error(
         &resp,
         "One or more parameter values were invalid: MaxReadRequestUnits for \
@@ -1462,16 +1518,7 @@ fn test_on_demand_throughput_semantics_over_mcp() {
     );
 
     // Update-side gate, with its own wording.
-    call_tool(
-        &mut child,
-        2,
-        "create_table",
-        json!({
-            "table_name": "Gated",
-            "key_schema": [{"attribute_name": "pk", "key_type": "HASH"}],
-            "attribute_definitions": [{"attribute_name": "pk", "attribute_type": "S"}]
-        }),
-    );
+    call_tool(&mut child, 2, "create_table", provisioned);
     let resp = call_tool(
         &mut child,
         3,
@@ -5224,6 +5271,7 @@ fn write_exposed_export(
         json!([{
             "Table": {
                 "TableName": "Users",
+                "BillingModeSummary": {"BillingMode": "PAY_PER_REQUEST"},
                 "KeySchema": [
                     {"AttributeName": "pk", "KeyType": "HASH"},
                     {"AttributeName": "sk", "KeyType": "RANGE"}
@@ -5336,6 +5384,7 @@ fn test_import_mcp_read_only_rejects_writes() {
         json!([{
             "Table": {
                 "TableName": "Users",
+                "BillingModeSummary": {"BillingMode": "PAY_PER_REQUEST"},
                 "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
                 "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}]
             }

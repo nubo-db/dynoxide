@@ -13,6 +13,7 @@ fn make_db() -> Database {
     let db = Database::memory().unwrap();
     db.create_table(CreateTableRequest {
         table_name: "Tbl".to_string(),
+        billing_mode: Some("PAY_PER_REQUEST".to_string()),
         key_schema: vec![KeySchemaElement {
             attribute_name: "pk".to_string(),
             key_type: KeyType::HASH,
@@ -254,6 +255,7 @@ fn test_leading_plus_numeric_sort_key_round_trips() {
     let db = Database::memory().unwrap();
     db.create_table(CreateTableRequest {
         table_name: "Tbl2".to_string(),
+        billing_mode: Some("PAY_PER_REQUEST".to_string()),
         key_schema: vec![
             KeySchemaElement {
                 attribute_name: "pk".to_string(),

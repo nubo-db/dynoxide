@@ -547,6 +547,7 @@ mod tests {
 
         let create = serde_json::from_value(serde_json::json!({
             "TableName": "Orders",
+            "BillingMode": "PAY_PER_REQUEST",
             "KeySchema": [{"AttributeName": "UserId", "KeyType": "HASH"}],
             "AttributeDefinitions": [
                 {"AttributeName": "UserId", "AttributeType": "S"},

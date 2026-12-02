@@ -14,6 +14,7 @@ use serde_json::json;
 fn idx_table() -> serde_json::Value {
     json!({
         "TableName": "IdxT",
+        "BillingMode": "PAY_PER_REQUEST",
         "KeySchema": [
             {"AttributeName": "pk", "KeyType": "HASH"},
             {"AttributeName": "sk", "KeyType": "RANGE"}
@@ -164,6 +165,7 @@ fn put_names_alphabetically_first_index_for_shared_attribute() {
     // Two GSIs on the same attribute, created z-before-a; AWS names the alphabetically first.
     db.create_table(serde_json::from_value(json!({
         "TableName": "MultiIdx",
+        "BillingMode": "PAY_PER_REQUEST",
         "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
         "AttributeDefinitions": [
             {"AttributeName": "pk", "AttributeType": "S"},
@@ -224,6 +226,7 @@ fn gsi_sort_key_validated_when_partition_key_is_the_table_key() {
     // GSI partition key IS the table pk; only its own sort key (gsk) is index-specific.
     db.create_table(serde_json::from_value(json!({
         "TableName": "SparseG",
+        "BillingMode": "PAY_PER_REQUEST",
         "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}, {"AttributeName": "sk", "KeyType": "RANGE"}],
         "AttributeDefinitions": [
             {"AttributeName": "pk", "AttributeType": "S"},
@@ -336,6 +339,7 @@ fn update_unrelated_set_is_refused_for_a_legacy_mistyped_index_key() {
     let db = Database::memory().unwrap();
     db.create_table(serde_json::from_value(json!({
         "TableName": "IdxT",
+        "BillingMode": "PAY_PER_REQUEST",
         "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}, {"AttributeName": "sk", "KeyType": "RANGE"}],
         "AttributeDefinitions": [
             {"AttributeName": "pk", "AttributeType": "S"},

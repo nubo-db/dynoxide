@@ -44,6 +44,7 @@ mod tests {
         serde_json::json!({
             "Table": {
                 "TableName": table_name,
+                "BillingModeSummary": {"BillingMode": "PAY_PER_REQUEST"},
                 "KeySchema": [
                     {"AttributeName": "pk", "KeyType": "HASH"},
                     {"AttributeName": "sk", "KeyType": "RANGE"}
@@ -605,6 +606,7 @@ fields = ["email"]
         let schema = serde_json::json!({
             "Table": {
                 "TableName": "Events",
+                "BillingModeSummary": {"BillingMode": "PAY_PER_REQUEST"},
                 "KeySchema": [
                     {"AttributeName": "pk", "KeyType": "HASH"},
                     {"AttributeName": "sk", "KeyType": "RANGE"}
@@ -646,6 +648,7 @@ fields = ["email"]
         let schema = serde_json::json!({
             "Table": {
                 "TableName": "Orders",
+                "BillingModeSummary": {"BillingMode": "PAY_PER_REQUEST"},
                 "KeySchema": [
                     {"AttributeName": "pk", "KeyType": "HASH"},
                     {"AttributeName": "sk", "KeyType": "RANGE"}
@@ -821,6 +824,38 @@ fields = ["email"]
         assert!(
             err.to_string().contains("PAY_PER_REQUEST"),
             "expected the CreateTable validation error, got: {err}"
+        );
+    }
+
+    #[test]
+    fn test_scaffold_refuses_a_table_with_neither_a_billing_mode_nor_a_throughput() {
+        // Output from describe-table always has one or the other. A schema
+        // with neither is refused as CreateTable refuses it, naming the table.
+        let tmp = tempfile::tempdir().unwrap();
+        let schema_file = tmp.path().join("schema.json");
+        let mut schema = simple_table_schema("Unbilled");
+        schema["Table"]
+            .as_object_mut()
+            .unwrap()
+            .remove("BillingModeSummary");
+        create_schema_file(&schema_file, &[simple_table_schema("Billed"), schema]);
+
+        let db = dynoxide::Database::memory().unwrap();
+        let err = import::scaffold_from_schema(&db, &schema_file).unwrap_err();
+        let message = err.to_string();
+        assert!(
+            message.contains("table 'Unbilled'")
+                && message.contains(
+                    "ReadCapacityUnits and WriteCapacityUnits must both be specified \
+                     when BillingMode is PROVISIONED"
+                ),
+            "expected the CreateTable refusal naming the table, got: {message}"
+        );
+        assert!(
+            !db.list_tables(Default::default())
+                .unwrap()
+                .table_names
+                .contains(&"Unbilled".to_string())
         );
     }
 
@@ -1064,6 +1099,7 @@ fields = ["email"]
         serde_json::json!({
             "Table": {
                 "TableName": table_name,
+                "BillingModeSummary": {"BillingMode": "PAY_PER_REQUEST"},
                 "KeySchema": [
                     {"AttributeName": "pk", "KeyType": "HASH"},
                     {"AttributeName": "sk", "KeyType": "RANGE"}
@@ -1420,6 +1456,7 @@ action = { type = "fake", generator = "safe_email" }
                     serde_json::json!({
                         "Table": {
                             "TableName": "Orders",
+                            "BillingModeSummary": {"BillingMode": "PAY_PER_REQUEST"},
                             "KeySchema": [
                                 {"AttributeName": "pk", "KeyType": "HASH"},
                                 {"AttributeName": "sk", "KeyType": "RANGE"}
@@ -1439,6 +1476,7 @@ action = { type = "fake", generator = "safe_email" }
                     serde_json::json!({
                         "Table": {
                             "TableName": "Customers",
+                            "BillingModeSummary": {"BillingMode": "PAY_PER_REQUEST"},
                             "KeySchema": [{"AttributeName": "email", "KeyType": "HASH"}],
                             "AttributeDefinitions": [
                                 {"AttributeName": "email", "AttributeType": "S"}
@@ -3627,6 +3665,7 @@ action = { type = "fake", generator = "safe_email" }
             &[serde_json::json!({
                 "Table": {
                     "TableName": "Indexed",
+                    "BillingModeSummary": {"BillingMode": "PAY_PER_REQUEST"},
                     "KeySchema": [
                         {"AttributeName": "pk", "KeyType": "HASH"},
                         {"AttributeName": "sk", "KeyType": "RANGE"}
@@ -3747,6 +3786,7 @@ action = { type = "fake", generator = "safe_email" }
             &[serde_json::json!({
                 "Table": {
                     "TableName": "Indexed",
+                    "BillingModeSummary": {"BillingMode": "PAY_PER_REQUEST"},
                     "KeySchema": [
                         {"AttributeName": "pk", "KeyType": "HASH"},
                         {"AttributeName": "sk", "KeyType": "RANGE"}

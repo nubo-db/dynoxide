@@ -118,6 +118,11 @@ With a OneTable data model for single-table designs:
 | Snapshots | `create_snapshot`, `restore_snapshot`, `list_snapshots`, `delete_snapshot` |
 | Info | `get_database_info` |
 
+`create_table` makes the table on demand when it is given neither
+`billing_mode` nor `provisioned_throughput`, and provisioned when it is given
+only a throughput. DynamoDB, and Dynoxide's own API, refuse a CreateTable
+with neither.
+
 ## Strict timing
 
 By default a table is ready as soon as `create_table` returns and a GSI as soon as the `update_table` that adds it returns, so an agent can use either in its next call. Start the server with `--strict-timing`, or with `DYNOXIDE_STRICT_TIMING=1` in its environment, and both pass through DynamoDB's transient states instead, with the refusals DynamoDB gives meanwhile. That is for checking that code waits where it has to. The rest of this section applies only with the setting on.

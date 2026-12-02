@@ -20,6 +20,7 @@ use std::collections::HashMap;
 fn create_pk_sk_table(db: &Database, name: &str) {
     db.create_table(CreateTableRequest {
         table_name: name.to_string(),
+        billing_mode: Some("PAY_PER_REQUEST".to_string()),
         key_schema: vec![
             KeySchemaElement {
                 attribute_name: "pk".to_string(),
@@ -48,6 +49,7 @@ fn create_pk_sk_table(db: &Database, name: &str) {
 fn create_pk_only_table(db: &Database, name: &str) {
     db.create_table(CreateTableRequest {
         table_name: name.to_string(),
+        billing_mode: Some("PAY_PER_REQUEST".to_string()),
         key_schema: vec![KeySchemaElement {
             attribute_name: "pk".to_string(),
             key_type: KeyType::HASH,
@@ -747,6 +749,7 @@ fn test_ne_on_missing_attribute_returns_true() {
     let db = Database::memory().unwrap();
     let req: serde_json::Value = serde_json::json!({
         "TableName": "ne-missing",
+        "BillingMode": "PAY_PER_REQUEST",
         "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
         "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}]
     });

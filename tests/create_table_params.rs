@@ -9,9 +9,11 @@ fn make_db() -> Database {
     Database::memory().unwrap()
 }
 
+/// An on-demand table keyed on `pk`.
 fn basic_request(name: &str) -> CreateTableRequest {
     CreateTableRequest {
         table_name: name.to_string(),
+        billing_mode: Some("PAY_PER_REQUEST".to_string()),
         key_schema: vec![KeySchemaElement {
             attribute_name: "pk".to_string(),
             key_type: KeyType::HASH,
@@ -248,7 +250,6 @@ fn test_create_table_on_demand_throughput_round_trips() {
     let db = make_db();
 
     let mut req = basic_request("OnDemandTable");
-    req.billing_mode = Some("PAY_PER_REQUEST".to_string());
     req.on_demand_throughput = Some(OnDemandThroughput {
         max_read_request_units: Some(10),
         max_write_request_units: Some(5),
@@ -284,8 +285,10 @@ fn test_create_table_rejects_on_demand_throughput_when_provisioned() {
     // read checked first.
     let db = make_db();
 
-    // Default billing mode (PROVISIONED), read member present.
+    // Default billing mode (PROVISIONED), read member present. The table has
+    // no throughput either, which would be refused for that otherwise.
     let mut req = basic_request("OdtGateDefault");
+    req.billing_mode = None;
     req.on_demand_throughput = Some(OnDemandThroughput {
         max_read_request_units: Some(10),
         max_write_request_units: Some(10),
@@ -324,7 +327,6 @@ fn test_create_table_rejects_out_of_range_on_demand_throughput() {
 
     for bad in [0i64, -1] {
         let mut req = basic_request("OdtRange");
-        req.billing_mode = Some("PAY_PER_REQUEST".to_string());
         req.on_demand_throughput = Some(OnDemandThroughput {
             max_read_request_units: Some(bad),
             max_write_request_units: None,
@@ -346,7 +348,6 @@ fn test_create_table_empty_on_demand_throughput_treated_as_absent() {
     let db = make_db();
 
     let mut req = basic_request("OdtEmptyCreate");
-    req.billing_mode = Some("PAY_PER_REQUEST".to_string());
     req.on_demand_throughput = Some(OnDemandThroughput {
         max_read_request_units: None,
         max_write_request_units: None,
@@ -363,6 +364,11 @@ fn test_create_table_empty_on_demand_throughput_treated_as_absent() {
 
     // The empty object slips past no gate on a provisioned table either.
     let mut req = basic_request("OdtEmptyProvisioned");
+    req.billing_mode = Some("PROVISIONED".to_string());
+    req.provisioned_throughput = Some(ProvisionedThroughput {
+        read_capacity_units: Some(5),
+        write_capacity_units: Some(5),
+    });
     req.on_demand_throughput = Some(OnDemandThroughput {
         max_read_request_units: None,
         max_write_request_units: None,

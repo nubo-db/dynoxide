@@ -20,6 +20,7 @@ fn write_schema_file(path: &std::path::Path, table_name: &str) {
     let schema = serde_json::json!([{
         "Table": {
             "TableName": table_name,
+            "BillingModeSummary": {"BillingMode": "PAY_PER_REQUEST"},
             "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
             "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}]
         }
@@ -220,6 +221,7 @@ async fn serve_schema_scaffolds_lsi_with_orphaned_attribute() {
     let schema = serde_json::json!([{
         "Table": {
             "TableName": "Orders",
+            "BillingModeSummary": {"BillingMode": "PAY_PER_REQUEST"},
             "KeySchema": [
                 {"AttributeName": "pk", "KeyType": "HASH"},
                 {"AttributeName": "sk", "KeyType": "RANGE"}

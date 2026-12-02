@@ -71,6 +71,7 @@ fn db() -> Database {
     let db = Database::memory().unwrap();
     db.create_table(CreateTableRequest {
         table_name: "Things".to_string(),
+        billing_mode: Some("PAY_PER_REQUEST".to_string()),
         key_schema: vec![KeySchemaElement {
             attribute_name: "pk".to_string(),
             key_type: KeyType::HASH,
@@ -1005,6 +1006,7 @@ fn a_value_before_the_sort_key_means_what_it_says() {
     let db = Database::memory().unwrap();
     db.create_table(CreateTableRequest {
         table_name: "Sorted".to_string(),
+        billing_mode: Some("PAY_PER_REQUEST".to_string()),
         key_schema: vec![
             KeySchemaElement {
                 attribute_name: "pk".to_string(),

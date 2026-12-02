@@ -1,8 +1,8 @@
 //! CreateTable requests DynamoDB refuses: a key attribute name longer than
-//! 255 characters, a table class it doesn't have, a key schema fault in a
-//! request that also lacks its throughput, a stream view type or an
-//! encryption type it doesn't have or doesn't take, and tags TagResource
-//! would refuse.
+//! 255 characters, a table class it doesn't have, a table with neither a
+//! billing mode nor a throughput, a key schema fault in a request that also
+//! lacks its throughput, a stream view type or an encryption type it doesn't
+//! have or doesn't take, and tags TagResource would refuse.
 //!
 //! The name, the class and the key schema fault were observed in eu-west-2 on
 //! 29 November 2026, and the rest in eu-west-2 and us-west-2 on 30 November
@@ -417,12 +417,11 @@ fn a_request_built_in_code_reports_the_throughput_fault_first_too() {
     assert!(!exists(&db, "Faulty"));
 }
 
-/// With no billing mode and no throughput, a fault other than the captured one
-/// (a key schema with no attribute definitions at all) is still reported for
-/// itself, as it was before: no capture orders one against the missing
-/// throughput.
+/// With no throughput, a table is refused for it ahead of a later fault,
+/// whether the request names PROVISIONED or no billing mode at all, which is
+/// PROVISIONED. On demand, each fault is reported for itself.
 #[test]
-fn a_later_fault_is_reported_for_itself_when_the_throughput_is_missing() {
+fn the_missing_throughput_is_reported_ahead_of_a_later_fault() {
     let db = Database::memory().unwrap();
     let rows = [
         (
@@ -457,36 +456,157 @@ fn a_later_fault_is_reported_for_itself_when_the_throughput_is_missing() {
         ),
     ];
     for (extra, message) in rows {
-        let mut request = json!({
-            "TableName": "Later",
-            "KeySchema": hash_key("pk"),
-            "AttributeDefinitions": string_attribute("pk")
-        });
-        for (member, value) in extra.as_object().unwrap() {
-            request[member] = value.clone();
+        for billing in [None, Some("PROVISIONED"), Some("PAY_PER_REQUEST")] {
+            let mut request = json!({
+                "TableName": "Later",
+                "KeySchema": hash_key("pk"),
+                "AttributeDefinitions": string_attribute("pk")
+            });
+            if let Some(mode) = billing {
+                request["BillingMode"] = json!(mode);
+            }
+            for (member, value) in extra.as_object().unwrap() {
+                request[member] = value.clone();
+            }
+            let expected = match billing {
+                Some("PAY_PER_REQUEST") => message,
+                _ => THROUGHPUT_MISSING,
+            };
+            assert_eq!(
+                create(&db, request),
+                Err(validation(expected)),
+                "{extra} {billing:?}"
+            );
         }
-        assert_eq!(create(&db, request), Err(validation(message)), "{extra}");
     }
     assert!(!exists(&db, "Later"));
 }
 
-/// A request whose only fault is that it has no billing mode and no
-/// throughput. DynamoDB refuses it with the missing throughput (eu-west-2 and
-/// us-west-2, 30 November 2026). Dynoxide still takes it, as it did before,
-/// and stores the table as provisioned with no throughput.
+/// A request whose only fault is that it has neither a billing mode nor a
+/// throughput is refused as one naming PROVISIONED is: DynamoDB refused both
+/// in the same words (eu-west-2 and us-west-2, 30 November 2026). Neither
+/// leaves a table behind.
 #[test]
-fn a_request_in_order_apart_from_its_missing_throughput_is_still_taken() {
+fn a_table_with_neither_a_billing_mode_nor_a_throughput_is_refused() {
     let db = Database::memory().unwrap();
-    let created = create(
-        &db,
-        json!({
+    for billing in [None, Some("PROVISIONED")] {
+        let mut request = json!({
             "TableName": "NoThroughput",
             "AttributeDefinitions": string_attribute("pk"),
             "KeySchema": hash_key("pk")
-        }),
+        });
+        if let Some(mode) = billing {
+            request["BillingMode"] = json!(mode);
+        }
+        assert_eq!(
+            create(&db, request),
+            Err(validation(THROUGHPUT_MISSING)),
+            "{billing:?}"
+        );
+        assert!(!exists(&db, "NoThroughput"));
+    }
+
+    // Built in code, with every optional member left at its default.
+    assert_eq!(
+        create_built(
+            &db,
+            CreateTableRequest {
+                billing_mode: None,
+                ..built("NoThroughput", "pk")
+            }
+        ),
+        Err(validation(THROUGHPUT_MISSING))
     );
-    assert!(created.is_ok(), "{created:?}");
-    assert!(exists(&db, "NoThroughput"));
+    assert!(!exists(&db, "NoThroughput"));
+
+    // Either way of filling the gap is taken.
+    assert!(
+        create(
+            &db,
+            json!({
+                "TableName": "OnDemand",
+                "AttributeDefinitions": string_attribute("pk"),
+                "KeySchema": hash_key("pk"),
+                "BillingMode": "PAY_PER_REQUEST"
+            }),
+        )
+        .is_ok()
+    );
+    assert!(
+        create(
+            &db,
+            json!({
+                "TableName": "Provisioned",
+                "AttributeDefinitions": string_attribute("pk"),
+                "KeySchema": hash_key("pk"),
+                "ProvisionedThroughput": {"ReadCapacityUnits": 1, "WriteCapacityUnits": 1}
+            }),
+        )
+        .is_ok()
+    );
+}
+
+/// Some faults are reported ahead of the missing throughput when the request
+/// names no billing mode: more than 50 tags and a view type outside its enum
+/// as DynamoDB did (eu-west-2 and us-west-2, 30 November 2026), an
+/// `OnDemandThroughput` as it did on 24 July 2026, and the rest by extension.
+/// A request naming PROVISIONED reports the missing throughput ahead of them.
+#[test]
+fn a_request_naming_no_billing_mode_reports_some_faults_ahead_of_the_throughput() {
+    let db = Database::memory().unwrap();
+    let rows = [
+        (
+            json!({"OnDemandThroughput": {"MaxReadRequestUnits": 10}}),
+            "One or more parameter values were invalid: MaxReadRequestUnits for \
+             OnDemandThroughput cannot be specified when table BillingMode is PROVISIONED.",
+        ),
+        (
+            json!({"Tags": (0..51).map(|i| json!({"Key": format!("k{i}"), "Value": "v"})).collect::<Vec<_>>()}),
+            "Number of Tags exceed the current limit for the provided ResourceArn",
+        ),
+        (
+            json!({"Tags": [{"Key": "aws:x", "Value": "v"}]}),
+            "Tag Key cannot be prefixed with aws:, Key: aws:x",
+        ),
+        (
+            json!({"Tags": [{"Key": "a", "Value": "v"}, {"Key": "a", "Value": "w"}]}),
+            "Duplicate Tag Keys provided as input: Duplicate Tag Key found a",
+        ),
+        (
+            json!({"SSESpecification": {"Enabled": true, "SSEType": "BOGUS"}}),
+            &format!("1 validation error detected: {SSE_TYPE_OUTSIDE}"),
+        ),
+        (
+            json!({"StreamSpecification": {"StreamEnabled": true, "StreamViewType": "BOGUS"}}),
+            &format!("1 validation error detected: {STREAM_VIEW_TYPE_OUTSIDE}"),
+        ),
+    ];
+    for (extra, message) in rows {
+        for billing in [None, Some("PROVISIONED")] {
+            let mut request = json!({
+                "TableName": "Faulty",
+                "AttributeDefinitions": string_attribute("pk"),
+                "KeySchema": hash_key("pk")
+            });
+            for (member, value) in extra.as_object().unwrap() {
+                request[member] = value.clone();
+            }
+            if let Some(mode) = billing {
+                request["BillingMode"] = json!(mode);
+            }
+            let expected = if billing.is_none() {
+                message
+            } else {
+                THROUGHPUT_MISSING
+            };
+            assert_eq!(
+                create(&db, request),
+                Err(validation(expected)),
+                "{extra} {billing:?}"
+            );
+        }
+    }
+    assert!(!exists(&db, "Faulty"));
 }
 
 // --- A stream view type or an encryption type ----------------------------
@@ -761,15 +881,24 @@ fn tags_are_refused_as_tag_resource_refuses_them() {
         assert!(!exists(&db, "Tagged"));
     }
 
-    // With no billing mode and no throughput, the tags are reported.
-    let mut request = with("Tagged", json!({"Tags": numbered(51)}));
-    request.as_object_mut().unwrap().remove("BillingMode");
-    assert_eq!(
-        create(&db, request),
-        Err(validation(
-            "Number of Tags exceed the current limit for the provided ResourceArn"
-        ))
-    );
+    // With no billing mode and no throughput, the tags are reported ahead of
+    // the missing throughput: more than 50 as DynamoDB did, and a reserved
+    // key by extension.
+    for (tags, message) in [
+        (
+            json!(numbered(51)),
+            "Number of Tags exceed the current limit for the provided ResourceArn",
+        ),
+        (
+            json!([{"Key": "aws:reserved", "Value": "x"}]),
+            "Tag Key cannot be prefixed with aws:, Key: aws:reserved",
+        ),
+    ] {
+        let mut request = with("Tagged", json!({"Tags": tags}));
+        request.as_object_mut().unwrap().remove("BillingMode");
+        assert_eq!(create(&db, request), Err(validation(message)));
+    }
+    assert!(!exists(&db, "Tagged"));
 
     // Fifty are taken.
     assert!(create(&db, with("Tagged", json!({"Tags": numbered(50)}))).is_ok());

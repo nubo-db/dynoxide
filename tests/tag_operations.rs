@@ -13,6 +13,7 @@ fn make_db() -> Database {
 fn create_table(db: &Database, name: &str) {
     let req = CreateTableRequest {
         table_name: name.to_string(),
+        billing_mode: Some("PAY_PER_REQUEST".to_string()),
         key_schema: vec![KeySchemaElement {
             attribute_name: "PK".to_string(),
             key_type: KeyType::HASH,

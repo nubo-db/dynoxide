@@ -35,6 +35,7 @@ const AUTHORIZATION: &str = "AWS4-HMAC-SHA256 Credential=fakekey/20260101/us-eas
 fn create_table_body() -> String {
     json!({
         "TableName": "Served",
+        "BillingMode": "PAY_PER_REQUEST",
         "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
         "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}]
     })

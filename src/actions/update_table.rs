@@ -181,11 +181,11 @@ impl CreateGsiAction {
     ///
     /// The throughput is stored only when it names both units. Every table
     /// that has throughput of its own refuses a create that names one unit or
-    /// neither before this is asked. A table created with neither a billing
-    /// mode nor throughput, which only Dynoxide accepts, takes such a create,
-    /// and the index is then stored without throughput, as it was before
-    /// indexes kept theirs, where a half-filled pair would be described as
-    /// one unit beside a zero.
+    /// neither before this is asked. A table an earlier release created with
+    /// neither a billing mode nor throughput, as DynamoDB never did, takes
+    /// such a create, and the index is then stored without throughput, as it
+    /// was before indexes kept theirs, where a half-filled pair would be
+    /// described as one unit beside a zero.
     fn definition(&self) -> GlobalSecondaryIndex {
         GlobalSecondaryIndex {
             index_name: self.index_name.clone(),
@@ -820,9 +820,9 @@ pub async fn execute<S: StorageBackend>(
                 }
                 // A new index follows the billing mode the table ends up in:
                 // on demand it takes no throughput, provisioned it needs its
-                // own. A table created with neither a billing mode nor
-                // throughput has no capacity to match, so its indexes need
-                // none either.
+                // own. A table an earlier release created with neither a
+                // billing mode nor throughput has no capacity to match, so
+                // its indexes need none either.
                 //
                 // DynamoDB's two answers below were captured for an index
                 // sent with no throughput to a provisioned table, and with

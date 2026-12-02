@@ -8,6 +8,7 @@ use serde_json::json;
 fn create_test_table(db: &Database, name: &str) {
     let req: serde_json::Value = json!({
         "TableName": name,
+        "BillingMode": "PAY_PER_REQUEST",
         "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
         "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}]
     });
@@ -945,6 +946,7 @@ fn test_transact_get_empty_items_rejected() {
 fn create_pk_sk_table(db: &Database, name: &str) {
     let req: serde_json::Value = json!({
         "TableName": name,
+        "BillingMode": "PAY_PER_REQUEST",
         "KeySchema": [
             {"AttributeName": "PK", "KeyType": "HASH"},
             {"AttributeName": "SK", "KeyType": "RANGE"}
@@ -2035,6 +2037,7 @@ const EMPTY_BINARY_KEY_MSG: &str = "One or more parameter values are not valid. 
 fn create_binary_key_table(db: &Database, name: &str) {
     let req: serde_json::Value = json!({
         "TableName": name,
+        "BillingMode": "PAY_PER_REQUEST",
         "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
         "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "B"}]
     });
@@ -2126,6 +2129,7 @@ fn test_transact_update_empty_binary_sort_key_is_top_level_validation() {
     let db = Database::memory().unwrap();
     let create: serde_json::Value = json!({
         "TableName": "BinComposite",
+        "BillingMode": "PAY_PER_REQUEST",
         "KeySchema": [
             {"AttributeName": "pk", "KeyType": "HASH"},
             {"AttributeName": "sk", "KeyType": "RANGE"}
@@ -3238,6 +3242,7 @@ fn test_transact_every_key_schema_mismatch_blanks_the_other_reasons() {
 fn create_lsi_table(db: &Database, name: &str) {
     let req: serde_json::Value = json!({
         "TableName": name,
+        "BillingMode": "PAY_PER_REQUEST",
         "KeySchema": [
             {"AttributeName": "pk", "KeyType": "HASH"},
             {"AttributeName": "sk", "KeyType": "RANGE"}

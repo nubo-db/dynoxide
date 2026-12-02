@@ -88,6 +88,7 @@ mod tests {
         serde_json::json!({
             "Table": {
                 "TableName": "Users",
+                "BillingModeSummary": {"BillingMode": "PAY_PER_REQUEST"},
                 "KeySchema": [
                     {"AttributeName": "pk", "KeyType": "HASH"},
                     {"AttributeName": "sk", "KeyType": "RANGE"}
@@ -132,6 +133,7 @@ mod tests {
     fn test_parse_without_table_wrapper() {
         let json = serde_json::json!({
             "TableName": "Simple",
+            "BillingModeSummary": {"BillingMode": "PAY_PER_REQUEST"},
             "KeySchema": [
                 {"AttributeName": "id", "KeyType": "HASH"}
             ],
@@ -150,6 +152,7 @@ mod tests {
         // keeping real values could not fire.
         let json = serde_json::json!({"Table": {
             "TableName": "Orders",
+            "BillingModeSummary": {"BillingMode": "PAY_PER_REQUEST"},
             "KeySchema": [
                 {"AttributeName": "pk", "KeyType": "HASH"},
                 {"AttributeName": "sk", "KeyType": "RANGE"}

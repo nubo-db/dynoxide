@@ -37,6 +37,7 @@ fn db() -> Database {
     let db = Database::memory().unwrap();
     db.create_table(CreateTableRequest {
         table_name: "Things".to_string(),
+        billing_mode: Some("PAY_PER_REQUEST".to_string()),
         key_schema: vec![KeySchemaElement {
             attribute_name: "pk".to_string(),
             key_type: KeyType::HASH,
@@ -191,6 +192,7 @@ fn compared_db() -> Database {
     let db = Database::memory().unwrap();
     db.create_table(CreateTableRequest {
         table_name: "Compared".to_string(),
+        billing_mode: Some("PAY_PER_REQUEST".to_string()),
         key_schema: vec![KeySchemaElement {
             attribute_name: "pk".to_string(),
             key_type: KeyType::HASH,

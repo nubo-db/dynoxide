@@ -10,6 +10,7 @@ use std::collections::HashMap;
 fn create_table_with_gsi(db: &Database) {
     let req: serde_json::Value = serde_json::json!({
         "TableName": "Orders",
+        "BillingMode": "PAY_PER_REQUEST",
         "KeySchema": [
             {"AttributeName": "UserId", "KeyType": "HASH"},
             {"AttributeName": "Timestamp", "KeyType": "RANGE"}
@@ -413,6 +414,7 @@ fn test_gsi_keys_only_projection() {
     // Create table with KEYS_ONLY GSI
     let req: serde_json::Value = serde_json::json!({
         "TableName": "Items",
+        "BillingMode": "PAY_PER_REQUEST",
         "KeySchema": [
             {"AttributeName": "PK", "KeyType": "HASH"},
             {"AttributeName": "SK", "KeyType": "RANGE"}
@@ -478,6 +480,7 @@ fn test_gsi_include_projection() {
     // Create table with INCLUDE GSI
     let req: serde_json::Value = serde_json::json!({
         "TableName": "Items",
+        "BillingMode": "PAY_PER_REQUEST",
         "KeySchema": [
             {"AttributeName": "PK", "KeyType": "HASH"},
             {"AttributeName": "SK", "KeyType": "RANGE"}
@@ -576,6 +579,7 @@ fn test_gsi_scan_excludes_item_missing_sort_key() {
 
     let req: serde_json::Value = serde_json::json!({
         "TableName": "table",
+        "BillingMode": "PAY_PER_REQUEST",
         "KeySchema": [
             {"AttributeName": "pk", "KeyType": "HASH"},
             {"AttributeName": "sk", "KeyType": "RANGE"}
@@ -634,6 +638,7 @@ fn test_gsi_scan_excludes_item_missing_sort_key() {
 fn create_sparse_gsi_table(db: &Database) {
     let req: serde_json::Value = serde_json::json!({
         "TableName": "table",
+        "BillingMode": "PAY_PER_REQUEST",
         "KeySchema": [
             {"AttributeName": "pk", "KeyType": "HASH"},
             {"AttributeName": "sk", "KeyType": "RANGE"}
@@ -703,6 +708,7 @@ fn test_gsi_hash_only_index_includes_item() {
     let db = Database::memory().unwrap();
     let req: serde_json::Value = serde_json::json!({
         "TableName": "table",
+        "BillingMode": "PAY_PER_REQUEST",
         "KeySchema": [
             {"AttributeName": "pk", "KeyType": "HASH"},
             {"AttributeName": "sk", "KeyType": "RANGE"}
@@ -802,6 +808,7 @@ fn test_gsi_membership_is_per_index() {
     let db = Database::memory().unwrap();
     let req: serde_json::Value = serde_json::json!({
         "TableName": "table",
+        "BillingMode": "PAY_PER_REQUEST",
         "KeySchema": [
             {"AttributeName": "pk", "KeyType": "HASH"},
             {"AttributeName": "sk", "KeyType": "RANGE"}
@@ -852,6 +859,7 @@ fn test_gsi_keys_only_excludes_item_missing_sort_key() {
     let db = Database::memory().unwrap();
     let req: serde_json::Value = serde_json::json!({
         "TableName": "table",
+        "BillingMode": "PAY_PER_REQUEST",
         "KeySchema": [
             {"AttributeName": "pk", "KeyType": "HASH"},
             {"AttributeName": "sk", "KeyType": "RANGE"}
@@ -891,6 +899,7 @@ fn test_gsi_numeric_sort_key_sparse_membership() {
     let db = Database::memory().unwrap();
     let req: serde_json::Value = serde_json::json!({
         "TableName": "table",
+        "BillingMode": "PAY_PER_REQUEST",
         "KeySchema": [
             {"AttributeName": "pk", "KeyType": "HASH"},
             {"AttributeName": "sk", "KeyType": "RANGE"}
@@ -1042,6 +1051,7 @@ fn test_gsi_scan_pagination_returns_all_items() {
     // Table: pk=ID(S), GSI1: pk=Type(S) sk=ID(S), projection=ALL
     let req: serde_json::Value = serde_json::json!({
         "TableName": "Items",
+        "BillingMode": "PAY_PER_REQUEST",
         "KeySchema": [{"AttributeName": "ID", "KeyType": "HASH"}],
         "AttributeDefinitions": [
             {"AttributeName": "ID", "AttributeType": "S"},
@@ -1117,6 +1127,7 @@ fn test_gsi_scan_pagination_with_filter() {
 
     let req: serde_json::Value = serde_json::json!({
         "TableName": "Filtered",
+        "BillingMode": "PAY_PER_REQUEST",
         "KeySchema": [{"AttributeName": "ID", "KeyType": "HASH"}],
         "AttributeDefinitions": [
             {"AttributeName": "ID", "AttributeType": "S"},

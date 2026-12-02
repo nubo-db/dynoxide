@@ -641,6 +641,7 @@ mod import {
         let schema_json = serde_json::json!([{
             "Table": {
                 "TableName": "Users",
+                "BillingMode": "PAY_PER_REQUEST",
                 "KeySchema": [
                     {"AttributeName": "pk", "KeyType": "HASH"},
                     {"AttributeName": "sk", "KeyType": "RANGE"}

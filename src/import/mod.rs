@@ -161,7 +161,10 @@ pub fn scaffold_from_schema(db: &Database, path: &std::path::Path) -> Result<usi
             Ok(_) => created += 1,
             // Already there, so nothing to scaffold.
             Err(crate::errors::DynoxideError::ResourceInUseException(_)) => {}
-            Err(e) => return Err(ImportError::Database(e.to_string())),
+            Err(e) => {
+                let name = &table_schema.table_name;
+                return Err(ImportError::Database(format!("table '{name}': {e}")));
+            }
         }
     }
     Ok(created)

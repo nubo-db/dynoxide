@@ -15,6 +15,7 @@ use std::collections::HashMap;
 fn create_test_table(db: &Database, table_name: &str) {
     let request = CreateTableRequest {
         table_name: table_name.to_string(),
+        billing_mode: Some("PAY_PER_REQUEST".to_string()),
         key_schema: vec![KeySchemaElement {
             attribute_name: "pk".to_string(),
             key_type: KeyType::HASH,
@@ -41,7 +42,7 @@ fn create_test_table_with_streams(db: &Database, table_name: &str) {
         }],
         global_secondary_indexes: None,
         provisioned_throughput: None,
-        billing_mode: None,
+        billing_mode: Some("PAY_PER_REQUEST".to_string()),
         stream_specification: Some(StreamSpecification {
             stream_enabled: true,
             stream_view_type: Some("NEW_AND_OLD_IMAGES".to_string()),
@@ -490,7 +491,7 @@ fn test_ttl_deletion_removes_from_gsi() {
             provisioned_throughput: None,
         }]),
         provisioned_throughput: None,
-        billing_mode: None,
+        billing_mode: Some("PAY_PER_REQUEST".to_string()),
         stream_specification: None,
         ..Default::default()
     };
@@ -602,6 +603,7 @@ fn test_sweep_with_no_ttl_enabled_tables() {
 fn create_gsi_table(db: &Database, table_name: &str) {
     db.create_table(CreateTableRequest {
         table_name: table_name.to_string(),
+        billing_mode: Some("PAY_PER_REQUEST".to_string()),
         key_schema: vec![KeySchemaElement {
             attribute_name: "pk".to_string(),
             key_type: KeyType::HASH,

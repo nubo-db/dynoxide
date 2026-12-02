@@ -7,6 +7,7 @@ use serde_json::json;
 fn create_stream_table(db: &Database, name: &str, view_type: &str) {
     let req: serde_json::Value = json!({
         "TableName": name,
+        "BillingMode": "PAY_PER_REQUEST",
         "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
         "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}],
         "StreamSpecification": {
@@ -21,6 +22,7 @@ fn create_stream_table(db: &Database, name: &str, view_type: &str) {
 fn create_table_no_stream(db: &Database, name: &str) {
     let req: serde_json::Value = json!({
         "TableName": name,
+        "BillingMode": "PAY_PER_REQUEST",
         "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
         "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}]
     });

@@ -71,6 +71,7 @@ fn create_table_with_lsi(db: &Database, name: &str) {
 fn create_table_empty_table_name_returns_constraint_format() {
     let result = serde_json::from_value::<CreateTableRequest>(serde_json::json!({
         "TableName": "",
+        "BillingMode": "PAY_PER_REQUEST",
         "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
         "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}]
     }));
@@ -94,6 +95,7 @@ fn create_table_empty_table_name_returns_constraint_format() {
 fn create_table_invalid_pattern_returns_constraint_format() {
     let result = serde_json::from_value::<CreateTableRequest>(serde_json::json!({
         "TableName": "a!b",
+        "BillingMode": "PAY_PER_REQUEST",
         "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
         "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}]
     }));
@@ -113,6 +115,7 @@ fn create_table_short_name_returns_constraint_format() {
     // Table name "ab" is length 2: should get constraint format, not old flat message
     let result = serde_json::from_value::<CreateTableRequest>(serde_json::json!({
         "TableName": "ab",
+        "BillingMode": "PAY_PER_REQUEST",
         "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
         "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}]
     }));

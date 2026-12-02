@@ -14,6 +14,7 @@ fn setup_table_with_lsi() -> Database {
     let db = Database::memory().unwrap();
     let req: serde_json::Value = serde_json::json!({
         "TableName": "Orders",
+        "BillingMode": "PAY_PER_REQUEST",
         "KeySchema": [
             {"AttributeName": "UserId", "KeyType": "HASH"},
             {"AttributeName": "OrderId", "KeyType": "RANGE"}
@@ -44,6 +45,7 @@ fn setup_table_without_lsi() -> Database {
     let db = Database::memory().unwrap();
     db.create_table(CreateTableRequest {
         table_name: "Simple".to_string(),
+        billing_mode: Some("PAY_PER_REQUEST".to_string()),
         key_schema: vec![KeySchemaElement {
             attribute_name: "pk".to_string(),
             key_type: KeyType::HASH,
@@ -379,6 +381,7 @@ fn setup_table_with_gsi() -> Database {
     let db = Database::memory().unwrap();
     db.create_table(CreateTableRequest {
         table_name: "Products".to_string(),
+        billing_mode: Some("PAY_PER_REQUEST".to_string()),
         key_schema: vec![KeySchemaElement {
             attribute_name: "pk".to_string(),
             key_type: KeyType::HASH,

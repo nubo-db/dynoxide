@@ -23,6 +23,7 @@ fn batch_stmt(statement: String) -> BatchStatementRequest {
 fn create_test_table(db: &Database, table_name: &str) {
     let request = CreateTableRequest {
         table_name: table_name.to_string(),
+        billing_mode: Some("PAY_PER_REQUEST".to_string()),
         key_schema: vec![KeySchemaElement {
             attribute_name: "pk".to_string(),
             key_type: KeyType::HASH,
@@ -3640,6 +3641,7 @@ fn test_select_pagination_walks_a_partition_in_sort_key_order() {
     let db = Database::memory().unwrap();
     let request = CreateTableRequest {
         table_name: "Sorted".to_string(),
+        billing_mode: Some("PAY_PER_REQUEST".to_string()),
         key_schema: vec![
             KeySchemaElement {
                 attribute_name: "pk".to_string(),
@@ -3707,6 +3709,7 @@ fn test_select_pagination_walks_a_partition_in_sort_key_order() {
 fn create_ranged_table(db: &Database, table_name: &str) {
     let request = CreateTableRequest {
         table_name: table_name.to_string(),
+        billing_mode: Some("PAY_PER_REQUEST".to_string()),
         key_schema: vec![
             KeySchemaElement {
                 attribute_name: "pk".to_string(),

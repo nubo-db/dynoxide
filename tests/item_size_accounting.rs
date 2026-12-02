@@ -21,6 +21,7 @@ fn make_db() -> Database {
     let db = Database::memory().unwrap();
     db.create_table(CreateTableRequest {
         table_name: "Items".to_string(),
+        billing_mode: Some("PAY_PER_REQUEST".to_string()),
         key_schema: vec![KeySchemaElement {
             attribute_name: "pk".to_string(),
             key_type: KeyType::HASH,
@@ -561,6 +562,7 @@ fn an_update_can_never_store_an_item_over_the_hard_limit() {
     let db = Database::memory().unwrap();
     db.create_table(CreateTableRequest {
         table_name: "Big".to_string(),
+        billing_mode: Some("PAY_PER_REQUEST".to_string()),
         key_schema: vec![KeySchemaElement {
             attribute_name: "pk".to_string(),
             key_type: KeyType::HASH,

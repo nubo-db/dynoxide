@@ -152,21 +152,14 @@ pub async fn execute<S: StorageBackend>(
     // removal marker). Both messages captured from real DynamoDB (eu-west-2,
     // 2026-07-24); the gate names the first present member, read checked
     // first, and the create wording drops "the" and carries a full stop.
+    if let Some(gate) = on_demand_gate(&request) {
+        return Err(gate);
+    }
     if let Some(ref odt) = request.on_demand_throughput {
         let members = [
             ("MaxReadRequestUnits", odt.max_read_request_units),
             ("MaxWriteRequestUnits", odt.max_write_request_units),
         ];
-        if let Some((member, _)) = members.iter().find(|(_, v)| v.is_some()) {
-            let billing_mode_str = request.billing_mode.as_deref().unwrap_or("PROVISIONED");
-            if billing_mode_str == "PROVISIONED" {
-                return Err(DynoxideError::ValidationException(format!(
-                    "One or more parameter values were invalid: {member} for \
-                     OnDemandThroughput cannot be specified when table BillingMode \
-                     is PROVISIONED."
-                )));
-            }
-        }
         for (member, value) in members {
             if value.is_some_and(|v| v < 1) {
                 return Err(DynoxideError::ValidationException(format!(
@@ -469,6 +462,26 @@ pub async fn execute<S: StorageBackend>(
     })
 }
 
+/// The refusal of an `OnDemandThroughput` on a table whose billing mode is
+/// PROVISIONED, named or by default, naming its first member present, read
+/// first.
+fn on_demand_gate(request: &CreateTableRequest) -> Option<DynoxideError> {
+    let odt = request.on_demand_throughput.as_ref()?;
+    if request.billing_mode.as_deref().unwrap_or("PROVISIONED") != "PROVISIONED" {
+        return None;
+    }
+    let member = [
+        ("MaxReadRequestUnits", odt.max_read_request_units),
+        ("MaxWriteRequestUnits", odt.max_write_request_units),
+    ]
+    .into_iter()
+    .find_map(|(member, value)| value.map(|_| member))?;
+    Some(DynoxideError::ValidationException(format!(
+        "One or more parameter values were invalid: {member} for OnDemandThroughput cannot \
+         be specified when table BillingMode is PROVISIONED."
+    )))
+}
+
 /// Convert a String error to DynoxideError::ValidationException.
 fn ve(msg: String) -> DynoxideError {
     DynoxideError::ValidationException(msg)
@@ -482,10 +495,12 @@ fn ve(msg: String) -> DynoxideError {
 /// 1. Table name (missing, length, pattern)
 /// 2. BillingMode + ProvisionedThroughput consistency
 /// 3. ProvisionedThroughput out-of-bounds
-/// 4. Missing ProvisionedThroughput (default PROVISIONED billing)
+/// 4. Missing ProvisionedThroughput when the billing mode is PROVISIONED, which
+///    it is when the request names none. A request naming none reports an
+///    `OnDemandThroughput`, an `SSEType` or a `StreamViewType` outside its
+///    enum, or `Tags` TagResource would refuse instead
 /// 5. Key attribute definition checks ("Invalid KeySchema" / detailed missing-attr
-///    message), reported as the missing throughput when there is none and no
-///    attribute is defined
+///    message)
 /// 6. Key schema structure (duplicate names, wrong types)
 /// 7. Empty LSI/GSI/VectorIndexes lists
 /// 8. LSI/GSI structural validation (key schema, projections, duplicates, limits)
@@ -560,46 +575,40 @@ fn validate_typed_request(request: &CreateTableRequest) -> Result<()> {
         }
     }
 
-    // Missing ProvisionedThroughput when billing mode is explicitly PROVISIONED.
-    // For the programmatic API, when BillingMode is not specified we default to
-    // PAY_PER_REQUEST for convenience. The HTTP/JSON path (validate_raw_and_build)
-    // applies the stricter DynamoDB default of PROVISIONED.
-    let throughput_missing = || {
-        DynoxideError::ValidationException(
-            "One or more parameter values were invalid: ReadCapacityUnits and \
-             WriteCapacityUnits must both be specified when BillingMode is PROVISIONED"
-                .to_string(),
-        )
-    };
-    let no_throughput =
-        billing_mode_str == "PROVISIONED" && request.provisioned_throughput.is_none();
-    if request.billing_mode.is_some() && no_throughput {
-        return Err(throughput_missing());
+    // A PROVISIONED table needs its throughput, and a request that names no
+    // billing mode is PROVISIONED: DynamoDB refuses one with neither, with
+    // the same message as one naming PROVISIONED (eu-west-2 and us-west-2,
+    // 30 November 2026), and ahead of a key schema fault (eu-west-2, 29
+    // November 2026). A request naming no billing mode reports some faults
+    // instead, each in the order an earlier release reported them in:
+    // - an OnDemandThroughput, which DynamoDB refused on a table given no
+    //   billing mode (eu-west-2, 24 July 2026);
+    // - an `SSEType` or a `StreamViewType` outside its enum, as a view type
+    //   was ahead of the missing throughput (eu-west-2 and us-west-2, 30
+    //   November 2026), and the other faults in a value's shape, which the
+    //   JSON path has already reported;
+    // - `Tags` TagResource would refuse, as more than 50 were ahead of the
+    //   missing throughput on the same day. A reserved or repeated key is
+    //   reported there by extension.
+    // A request naming PROVISIONED reports the missing throughput ahead of
+    // all of these, as it always has.
+    if billing_mode_str == "PROVISIONED" && request.provisioned_throughput.is_none() {
+        let fault = request.billing_mode.is_none().then(|| {
+            on_demand_gate(request)
+                .or_else(|| enum_faults(request))
+                .or_else(|| (request.tags.as_deref()).and_then(super::tag_resource::tag_list_fault))
+        });
+        let fault = fault.flatten();
+        return Err(fault.unwrap_or_else(|| {
+            DynoxideError::ValidationException(
+                "One or more parameter values were invalid: ReadCapacityUnits and \
+                 WriteCapacityUnits must both be specified when BillingMode is PROVISIONED"
+                    .to_string(),
+            )
+        }));
     }
 
-    // A request with no BillingMode is PROVISIONED to DynamoDB, which refused
-    // it for its missing throughput ahead of a key schema when there were no
-    // attribute definitions at all (eu-west-2, 29 November 2026). Dynoxide
-    // takes such a request when the rest of it is in order, so the missing
-    // throughput is reported only for that captured fault: the refusal is
-    // then DynamoDB's. Every other fault is reported as before, since no
-    // capture orders it against the throughput. A view type outside the enum
-    // is reported as such, ahead of the missing throughput (eu-west-2 and
-    // us-west-2, 30 November 2026).
-    if let Err(fault) =
-        validate_key_attrs_in_defs(&request.key_schema, &request.attribute_definitions)
-    {
-        return Err(
-            if no_throughput
-                && request.attribute_definitions.is_empty()
-                && enum_faults(request).is_none()
-            {
-                throughput_missing()
-            } else {
-                ve(fault)
-            },
-        );
-    }
+    validate_key_attrs_in_defs(&request.key_schema, &request.attribute_definitions).map_err(ve)?;
     validate_keys_and_indexes(request)
 }
 
@@ -1070,14 +1079,8 @@ fn validate_raw_and_build(raw: RawRequest) -> std::result::Result<CreateTableReq
         }
     }
 
-    // Missing ProvisionedThroughput when BillingMode is explicitly PROVISIONED.
-    if raw.billing_mode.as_deref() == Some("PROVISIONED") && raw.provisioned_throughput.is_none() {
-        return Err(
-            "One or more parameter values were invalid: ReadCapacityUnits and \
-             WriteCapacityUnits must both be specified when BillingMode is PROVISIONED"
-                .to_string(),
-        );
-    }
+    // A missing throughput is reported by `validate_typed_request`, which
+    // reports a view type outside its enum ahead of it.
 
     // Parse typed structures
     let key_schema: Vec<KeySchemaElement> = raw

@@ -1225,10 +1225,12 @@ fn a_local_index_scan_that_fetches_nothing_is_charged_to_the_index() {
     }
 
     // A page a Limit cuts adds up its entries and rounds them once, with
-    // nothing for the partitions it didn't reach. A Scan walks partition
-    // `inc` first, as the digest of its key is the lower, so the three it read
-    // here are the small item and the sized items of 1,024 and 5,120 bytes:
-    // two blocks.
+    // nothing for the partitions it didn't reach. A Scan walks partitions in
+    // the order of the digest of their key, `MD5("Outliers" + key bytes)`, as
+    // DynamoDB walked an LSI's in eu-west-2 and us-east-1 on 2026-11-06 (see
+    // tests/index_scan_order.rs). Partition `inc`'s digest is the lower, so
+    // the three read here are the small item and the sized items of 1,024 and
+    // 5,120 bytes: two blocks.
     let cut = scan(&db, scan_of_local("lsi-all", json!({"Limit": 3})));
     let keys: Vec<Value> = cut["Items"]
         .as_array()

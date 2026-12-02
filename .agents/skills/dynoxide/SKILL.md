@@ -75,7 +75,7 @@ client explicitly.
   before changing the test. If the difference isn't listed, it's a Dynoxide
   bug: report it at <https://github.com/nubo-db/dynoxide/issues> with the
   request and both answers.
-- `UnknownOperationException` for an operation such as `CreateBackup` means it
+- `UnknownOperationException` for an operation such as `CreateGlobalTable` means it
   only exists in the cloud. Stub that call in tests.
 
 Don't change a test's assertions to match Dynoxide's answer without checking

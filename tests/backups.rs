@@ -728,3 +728,101 @@ async fn a_restored_table_reads_in_the_order_its_source_does() {
     assert_eq!(table["LocalSecondaryIndexes"][0]["IndexName"], "by_l");
     assert_eq!(table["ItemCount"], 40);
 }
+
+/// A backup is kept in the database file, and a database reopened with one
+/// opens as before and restores it.
+#[tokio::test]
+async fn a_backup_survives_reopening_the_file() {
+    let dir = std::env::temp_dir().join(format!(
+        "dynoxide-backups-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("backups.db");
+    let path = path.to_str().unwrap();
+
+    let first = Database::new(path).unwrap();
+    let url = start(first.clone()).await;
+    hash_table(&url, "source").await;
+    put(&url, "source", json!({"pk": {"S": "kept"}})).await;
+    let arn = backup(&url, "source", "on_disk").await;
+    ok(&url, "DeleteTable", json!({"TableName": "source"})).await;
+
+    // A second open of the file, as a restarted server makes.
+    let url = start(Database::new(path).unwrap()).await;
+    let listed = ok(&url, "ListBackups", json!({})).await;
+    assert_eq!(listed["BackupSummaries"][0]["BackupArn"], arn);
+    ok(
+        &url,
+        "RestoreTableFromBackup",
+        json!({"TargetTableName": "source", "BackupArn": arn}),
+    )
+    .await;
+    let scan = ok(&url, "Scan", json!({"TableName": "source"})).await;
+    assert_eq!(scan["Items"], json!([{"pk": {"S": "kept"}}]));
+    ok(&url, "DeleteBackup", json!({"BackupArn": arn})).await;
+    let listed = ok(&url, "ListBackups", json!({})).await;
+    assert_eq!(listed["BackupSummaries"], json!([]));
+    drop(first);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A vector index is rebuilt from the restored items, and a search of it
+/// answers as a search of the source's does.
+#[tokio::test]
+async fn a_restored_vector_index_searches_as_the_source_does() {
+    let url = start_server().await;
+    ok(
+        &url,
+        "CreateTable",
+        json!({
+            "TableName": "vectors",
+            "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
+            "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}],
+            "BillingMode": "PAY_PER_REQUEST",
+            "VectorIndexes": [{
+                "IndexName": "cosine",
+                "VectorAttribute": {"AttributeName": "embedding"},
+                "Dimensions": 3,
+                "DistanceFunction": "COSINE",
+                "Projection": {"ProjectionType": "ALL"}
+            }]
+        }),
+    )
+    .await;
+    for (pk, v) in [
+        ("a", ["1", "0", "0"]),
+        ("b", ["0", "1", "0"]),
+        ("c", ["1", "1", "0"]),
+    ] {
+        put(
+            &url,
+            "vectors",
+            json!({"pk": {"S": pk}, "embedding": {"L": v.map(|n| json!({"N": n})).to_vec()}}),
+        )
+        .await;
+    }
+    let arn = backup(&url, "vectors", "vectors").await;
+    ok(
+        &url,
+        "RestoreTableFromBackup",
+        json!({"TargetTableName": "vectors_copy", "BackupArn": arn}),
+    )
+    .await;
+    let search = |table: &str| {
+        json!({
+            "TableName": table,
+            "IndexName": "cosine",
+            "SearchVector": [{"N": "1"}, {"N": "0.5"}, {"N": "0"}],
+            "TopK": 10
+        })
+    };
+    let from = ok(&url, "SearchVectors", search("vectors")).await;
+    let copy = ok(&url, "SearchVectors", search("vectors_copy")).await;
+    assert_eq!(from["SearchResults"].as_array().unwrap().len(), 3, "{from}");
+    assert_eq!(from["SearchResults"], copy["SearchResults"]);
+}

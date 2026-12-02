@@ -1413,6 +1413,31 @@ you upgrade. See the second entry under Behaviour changes. The crate moves to
 
 ### Added
 
+- **DescribeContributorInsights, UpdateContributorInsights and
+  ListContributorInsights.** These used to get `UnknownOperationException`.
+  Dynoxide has no CloudWatch, so it keeps the switch and publishes nothing.
+  Each of the three refuses a table that doesn't exist with
+  `ResourceNotFoundException` `Requested resource not found: Table: <name>
+  not found`, ahead of anything else. The rest follows DynamoDB's API
+  reference rather than a capture:
+  - A table, and each of its global secondary indexes, starts `DISABLED`.
+  - ENABLE and DISABLE apply at once, so the answer and every describe after
+    it say `ENABLED` or `DISABLED`, never `ENABLING` or `DISABLING`.
+    DescribeContributorInsights gives `LastUpdateDateTime` once the switch
+    has been changed.
+  - `ContributorInsightsMode` is `ACCESSED_AND_THROTTLED_KEYS` unless the
+    ENABLE names `THROTTLED_KEYS`, and is reported only while enabled.
+  - An `IndexName` the table has no global secondary index of is refused
+    with `ResourceNotFoundException` `Requested resource not found: Index:
+    <name> not found`.
+  - ListContributorInsights with a `TableName` lists the table and each of
+    its global secondary indexes, whatever their status. Without one it lists
+    every table and index that is on. `MaxResults` runs up to 100.
+
+  The status is stored with the database, goes when the table is deleted,
+  and a table created again under the name starts `DISABLED`. Each operation
+  has a `Database` method and an MCP tool. The wasm engine answers them as
+  operations it doesn't serve.
 - **DescribeLimits and DescribeEndpoints.** Both used to get
   `UnknownOperationException`. DescribeLimits answers with DynamoDB's
   initial default quotas, from the quotas page of its developer guide:
@@ -1928,14 +1953,16 @@ The next crate release is `dynoxide-rs` 5.0.0.
   `global_secondary_indexes`, `local_secondary_indexes` and `vector_indexes`
   `None`, to match what the serialised answer leaves out. Read those from
   `describe_table` before deleting.
-- Not breaking, but new: `StorageBackend` gains `get_table_setting_changes`
-  and `set_table_setting_changes`, and `Storage` has methods of the same
-  names. They read and write when a table's settings last changed, as one
-  JSON value per table in the `_config` table under the key
-  `setting_changes:<table>`. `_config` has been in every database since the
-  first schema version, so the schema version doesn't move, a database
-  written by an earlier release needs nothing added to it, and an earlier
-  release opening a newer database ignores the rows.
+- Not breaking, but new: `StorageBackend` gains `get_record`, `set_record`,
+  `delete_records` and `list_records`, and `Storage` has methods of the same
+  names. They read and write what Dynoxide keeps about a table beyond its
+  schema (when its settings last changed, its contributor insights status,
+  its resource policy and the backup it was restored from) and the backup
+  catalogue, as one JSON value per record in the `_config` table, under a key
+  such as `setting_changes:<table>`. `_config` has been in every database
+  since the first schema version, so the schema version doesn't move, a
+  database written by an earlier release needs nothing added to it, and an
+  earlier release opening a newer database ignores the rows.
 
 ### Fixed
 

@@ -111,18 +111,19 @@ impl StorageBackend for TestBackend {
         unimplemented!()
     }
 
-    async fn get_table_setting_changes(
-        &self,
-        _table_name: &str,
-    ) -> Result<Option<String>, BackendError> {
+    async fn get_record(&self, _key: &str) -> Result<Option<String>, BackendError> {
         unimplemented!()
     }
 
-    async fn set_table_setting_changes(
-        &self,
-        _table_name: &str,
-        _changes: Option<&str>,
-    ) -> Result<(), BackendError> {
+    async fn set_record(&self, _key: &str, _value: Option<&str>) -> Result<(), BackendError> {
+        unimplemented!()
+    }
+
+    async fn delete_records(&self, _keys: &[String]) -> Result<(), BackendError> {
+        unimplemented!()
+    }
+
+    async fn list_records(&self, _kind: &str) -> Result<Vec<(String, String)>, BackendError> {
         unimplemented!()
     }
 

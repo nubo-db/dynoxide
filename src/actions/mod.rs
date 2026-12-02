@@ -1,6 +1,7 @@
 pub mod batch_execute_statement;
 pub mod batch_get_item;
 pub mod batch_write_item;
+pub mod contributor_insights;
 pub mod create_table;
 pub mod delete_item;
 pub mod delete_table;
@@ -38,6 +39,7 @@ pub mod search_vectors;
 pub(crate) mod setting_changes;
 #[cfg(all(test, any(feature = "native-sqlite", feature = "_has-encryption")))]
 mod stored_names_tests;
+pub(crate) mod table_records;
 pub mod tag_resource;
 pub mod transact_get_items;
 pub mod transact_write_items;

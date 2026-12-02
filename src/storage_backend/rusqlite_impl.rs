@@ -155,19 +155,20 @@ impl StorageBackend for Storage {
             .map_err(|e| self.backend_error(e))
     }
 
-    async fn get_table_setting_changes(
-        &self,
-        table_name: &str,
-    ) -> Result<Option<String>, BackendError> {
-        Storage::get_table_setting_changes(self, table_name).map_err(dyno_to_backend)
+    async fn get_record(&self, key: &str) -> Result<Option<String>, BackendError> {
+        Storage::get_record(self, key).map_err(dyno_to_backend)
     }
 
-    async fn set_table_setting_changes(
-        &self,
-        table_name: &str,
-        changes: Option<&str>,
-    ) -> Result<(), BackendError> {
-        Storage::set_table_setting_changes(self, table_name, changes).map_err(dyno_to_backend)
+    async fn set_record(&self, key: &str, value: Option<&str>) -> Result<(), BackendError> {
+        Storage::set_record(self, key, value).map_err(dyno_to_backend)
+    }
+
+    async fn delete_records(&self, keys: &[String]) -> Result<(), BackendError> {
+        Storage::delete_records(self, keys).map_err(dyno_to_backend)
+    }
+
+    async fn list_records(&self, kind: &str) -> Result<Vec<(String, String)>, BackendError> {
+        Storage::list_records(self, kind).map_err(dyno_to_backend)
     }
 
     async fn update_on_demand_throughput(

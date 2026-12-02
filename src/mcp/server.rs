@@ -846,6 +846,44 @@ pub struct DescribeTimeToLiveParams {
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct DescribeContributorInsightsParams {
+    #[schemars(description = "Name of the table")]
+    pub table_name: String,
+
+    #[schemars(description = "A global secondary index of the table, to describe it instead")]
+    pub index_name: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct UpdateContributorInsightsParams {
+    #[schemars(description = "Name of the table")]
+    pub table_name: String,
+
+    #[schemars(description = "A global secondary index of the table, to change it instead")]
+    pub index_name: Option<String>,
+
+    #[schemars(description = "ENABLE or DISABLE")]
+    pub contributor_insights_action: String,
+
+    #[schemars(description = "ACCESSED_AND_THROTTLED_KEYS (the default) or THROTTLED_KEYS")]
+    pub contributor_insights_mode: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct ListContributorInsightsParams {
+    #[schemars(
+        description = "List this table and its indexes, whatever their status. Without it, every table and index with contributor insights on is listed."
+    )]
+    pub table_name: Option<String>,
+
+    #[schemars(description = "The next_token of the page before, to list the page after it")]
+    pub next_token: Option<String>,
+
+    #[schemars(description = "How many to list on a page, at most 100")]
+    pub max_results: Option<i64>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct ListStreamsParams {
     #[schemars(description = "Filter streams by table name")]
     pub table_name: Option<String>,
@@ -2720,6 +2758,67 @@ impl McpServer {
     }
 
     // -----------------------------------------------------------------------
+    // Contributor insights
+    // -----------------------------------------------------------------------
+
+    #[tool(
+        description = "Get whether contributor insights is on for a table, or for one of its global secondary indexes (DescribeContributorInsights). Dynoxide keeps the switch and publishes nothing to CloudWatch."
+    )]
+    fn describe_contributor_insights(
+        &self,
+        Parameters(params): Parameters<DescribeContributorInsightsParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let request = crate::actions::contributor_insights::DescribeContributorInsightsRequest {
+            table_name: params.table_name,
+            index_name: params.index_name,
+        };
+        match self.db.describe_contributor_insights(request) {
+            Ok(resp) => json_result(&resp),
+            Err(err) => Ok(to_tool_error(err)),
+        }
+    }
+
+    #[tool(
+        description = "[WRITE] Turn contributor insights on or off for a table, or for one of its global secondary indexes (UpdateContributorInsights). The change takes effect at once."
+    )]
+    fn update_contributor_insights(
+        &self,
+        Parameters(params): Parameters<UpdateContributorInsightsParams>,
+    ) -> Result<CallToolResult, McpError> {
+        if let Some(err) = self.reject_if_read_only("update_contributor_insights") {
+            return Ok(err);
+        }
+        let request = crate::actions::contributor_insights::UpdateContributorInsightsRequest {
+            table_name: params.table_name,
+            index_name: params.index_name,
+            contributor_insights_action: params.contributor_insights_action,
+            contributor_insights_mode: params.contributor_insights_mode,
+        };
+        match self.db.update_contributor_insights(request) {
+            Ok(resp) => json_result(&resp),
+            Err(err) => Ok(to_tool_error(err)),
+        }
+    }
+
+    #[tool(
+        description = "List contributor insights (ListContributorInsights): a table and its global secondary indexes with their status, or, with no table named, every table and index that has it on."
+    )]
+    fn list_contributor_insights(
+        &self,
+        Parameters(params): Parameters<ListContributorInsightsParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let request = crate::actions::contributor_insights::ListContributorInsightsRequest {
+            table_name: params.table_name,
+            next_token: params.next_token,
+            max_results: params.max_results,
+        };
+        match self.db.list_contributor_insights(request) {
+            Ok(resp) => json_result(&resp),
+            Err(err) => Ok(to_tool_error(err)),
+        }
+    }
+
+    // -----------------------------------------------------------------------
     // Account
     // -----------------------------------------------------------------------
 
@@ -2945,6 +3044,9 @@ fn tool_operation(tool: &str) -> Option<&'static str> {
         "get_records" => "GetRecords",
         "describe_limits" => "DescribeLimits",
         "describe_endpoints" => "DescribeEndpoints",
+        "describe_contributor_insights" => "DescribeContributorInsights",
+        "update_contributor_insights" => "UpdateContributorInsights",
+        "list_contributor_insights" => "ListContributorInsights",
         _ => return None,
     })
 }
@@ -3028,6 +3130,8 @@ impl ServerHandler for McpServer {
             TTL: update_time_to_live, describe_time_to_live, sweep_ttl\n\
             Tags: tag_resource, untag_resource, list_tags_of_resource\n\
             Streams: list_streams, describe_stream, get_shard_iterator, get_records\n\
+            Contributor insights: describe_contributor_insights, update_contributor_insights, \
+            list_contributor_insights\n\
             Account: describe_limits, describe_endpoints\n\
             Snapshots: create_snapshot, restore_snapshot, list_snapshots, delete_snapshot\n\
             Info: get_database_info";
@@ -3487,7 +3591,7 @@ mod tool_operation_tests {
     /// Each tool's operation, spelt as `ValueLayer::for_operation` and the
     /// HTTP dispatch spell it. A misspelt name would read on the current layer
     /// without a word, so the whole map is pinned.
-    const OPERATIONS: [(&str, &str); 30] = [
+    const OPERATIONS: [(&str, &str); 33] = [
         ("list_tables", "ListTables"),
         ("describe_table", "DescribeTable"),
         ("create_table", "CreateTable"),
@@ -3518,6 +3622,12 @@ mod tool_operation_tests {
         ("get_records", "GetRecords"),
         ("describe_limits", "DescribeLimits"),
         ("describe_endpoints", "DescribeEndpoints"),
+        (
+            "describe_contributor_insights",
+            "DescribeContributorInsights",
+        ),
+        ("update_contributor_insights", "UpdateContributorInsights"),
+        ("list_contributor_insights", "ListContributorInsights"),
     ];
 
     /// The tools whose operation reads values on the older layer.

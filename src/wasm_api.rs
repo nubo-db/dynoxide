@@ -1876,6 +1876,9 @@ mod tests {
             "ListTagsOfResource",
             "DescribeLimits",
             "DescribeEndpoints",
+            "DescribeContributorInsights",
+            "UpdateContributorInsights",
+            "ListContributorInsights",
             "ListStreams",
         ] {
             let target = format!("DynamoDB_20120810.{op}");

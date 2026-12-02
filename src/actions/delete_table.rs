@@ -239,10 +239,11 @@ pub async fn execute<S: StorageBackend>(
             // Read before the table goes, for the description below.
             let changes = SettingChanges::load(storage, &current).await?;
             storage.delete_table_metadata(&request.table_name).await?;
-            // The table's record of setting changes goes with it, in the same
-            // transaction, so a delete that fails part way leaves the table its
-            // history.
-            SettingChanges::forget(storage, &request.table_name).await?;
+            // The table's records (its setting changes, contributor insights,
+            // resource policy and restore summary) go with it, in the same
+            // transaction, so a delete that fails part way leaves the table
+            // them. Its backups are kept, as DynamoDB keeps them.
+            super::table_records::forget_table(storage, &request.table_name).await?;
             Ok((current, vector_phases, changes))
         })
         .await?;

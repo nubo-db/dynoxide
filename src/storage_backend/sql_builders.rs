@@ -241,51 +241,71 @@ pub fn set_schema_version(version: u32) -> (String, Vec<SqlParam<'static>>) {
 /// The recorded schema version, if any.
 pub const GET_SCHEMA_VERSION: &str = "SELECT value FROM _config WHERE key = 'schema_version'";
 
-// --- Setting changes (`_config`) -----------------------------------------
+// --- Records (`_config`) --------------------------------------------------
 //
-// When a table's settings were last changed is kept as one JSON value per
-// table in `_config`, under a key made from the table's name. Every database
-// has had that table since its first schema version, so the record needs no
-// column and no migration: a file written before the record existed simply
-// has no row, and a read-only one opens untouched.
+// What Dynoxide keeps about a table beyond its schema (when its settings last
+// changed, its contributor insights status, its resource policy, the backup
+// it was restored from) is kept as one JSON value per table and kind of
+// record in `_config`, under a key made from the kind and the table's name.
+// The backup catalogue is kept there too, one row per backup. Every database
+// has had that table since its first schema version, so a record needs no
+// column and no migration: a file written before the records existed simply
+// has no rows, and a read-only one opens untouched.
 
-/// The `_config` key a table's setting changes are kept under. A table name
-/// holds no colon, so the key can't collide with another table's or with
-/// `schema_version`.
-fn setting_changes_key(table_name: &str) -> String {
-    format!("setting_changes:{table_name}")
+/// The `_config` key for `name`'s record of `kind`. A kind is a fixed word
+/// with no colon, and a table name holds no colon, so no two keys collide,
+/// and none collides with `schema_version`.
+pub fn record_key(kind: &str, name: &str) -> String {
+    debug_assert!(!kind.contains(':'), "a record kind holds no colon");
+    format!("{kind}:{name}")
 }
 
-/// The stored record of a table's setting changes, if it has one. Only a
-/// text value is a record: a row holding anything else, such as a BLOB put
-/// there by another tool, selects nothing, so both backends read it as a
-/// table with no record rather than failing to read the column.
-pub fn get_table_setting_changes(table_name: &str) -> (String, Vec<SqlParam<'static>>) {
+/// The stored record under `key`, if there is one. Only a text value is a
+/// record: a row holding anything else, such as a BLOB put there by another
+/// tool, selects nothing, so both backends read it as no record rather than
+/// failing to read the column.
+pub fn get_record(key: &str) -> (String, Vec<SqlParam<'static>>) {
     (
         "SELECT value FROM _config WHERE key = ?1 AND typeof(value) = 'text'".to_string(),
-        vec![SqlParam::text(setting_changes_key(table_name))],
+        vec![SqlParam::text(key.to_string())],
     )
 }
 
-/// Store a table's record of setting changes, replacing any it has.
-pub fn set_table_setting_changes<'a>(
-    table_name: &str,
-    changes: &'a str,
-) -> (String, Vec<SqlParam<'a>>) {
+/// Store a record under `key`, replacing any there.
+pub fn set_record<'a>(key: &str, value: &'a str) -> (String, Vec<SqlParam<'a>>) {
     (
         "INSERT OR REPLACE INTO _config (key, value) VALUES (?1, ?2)".to_string(),
-        vec![
-            SqlParam::text(setting_changes_key(table_name)),
-            SqlParam::text(changes),
-        ],
+        vec![SqlParam::text(key.to_string()), SqlParam::text(value)],
     )
 }
 
-/// Remove a table's record of setting changes.
-pub fn delete_table_setting_changes(table_name: &str) -> (String, Vec<SqlParam<'static>>) {
+/// Remove the records under each of `keys`. Keys with no record are passed
+/// over.
+pub fn delete_records(keys: &[String]) -> (String, Vec<SqlParam<'static>>) {
+    let marks = (1..=keys.len())
+        .map(|i| format!("?{i}"))
+        .collect::<Vec<_>>()
+        .join(", ");
     (
-        "DELETE FROM _config WHERE key = ?1".to_string(),
-        vec![SqlParam::text(setting_changes_key(table_name))],
+        format!("DELETE FROM _config WHERE key IN ({marks})"),
+        keys.iter().map(|k| SqlParam::text(k.clone())).collect(),
+    )
+}
+
+/// Every record of `kind`, as `(key, value)` in key order. The keys of a
+/// kind run from `kind:` up to `kind;` (the character after the colon), so
+/// the listing reads a range of the key's index rather than matching a
+/// pattern, and a `%` or `_` in a name means nothing to it.
+pub fn list_records(kind: &str) -> (String, Vec<SqlParam<'static>>) {
+    debug_assert!(!kind.contains(':'), "a record kind holds no colon");
+    (
+        "SELECT key, value FROM _config WHERE key >= ?1 AND key < ?2 \
+         AND typeof(value) = 'text' ORDER BY key"
+            .to_string(),
+        vec![
+            SqlParam::text(format!("{kind}:")),
+            SqlParam::text(format!("{kind};")),
+        ],
     )
 }
 
@@ -3476,16 +3496,17 @@ mod tests {
     }
 
     #[test]
-    fn setting_changes_are_kept_in_config_under_the_table_name() {
+    fn records_are_kept_in_config_under_their_kind_and_name() {
+        assert_eq!(record_key("setting_changes", "T"), "setting_changes:T");
         assert_eq!(
-            get_table_setting_changes("T"),
+            get_record("setting_changes:T"),
             (
                 "SELECT value FROM _config WHERE key = ?1 AND typeof(value) = 'text'".to_string(),
                 vec![SqlParam::text("setting_changes:T")],
             )
         );
         assert_eq!(
-            set_table_setting_changes("T", "{json}"),
+            set_record("setting_changes:T", "{json}"),
             (
                 "INSERT OR REPLACE INTO _config (key, value) VALUES (?1, ?2)".to_string(),
                 vec![
@@ -3495,11 +3516,17 @@ mod tests {
             )
         );
         assert_eq!(
-            delete_table_setting_changes("T"),
+            delete_records(&["a:T".to_string(), "b:T".to_string()]),
             (
-                "DELETE FROM _config WHERE key = ?1".to_string(),
-                vec![SqlParam::text("setting_changes:T")],
+                "DELETE FROM _config WHERE key IN (?1, ?2)".to_string(),
+                vec![SqlParam::text("a:T"), SqlParam::text("b:T")],
             )
+        );
+        let (sql, params) = list_records("backup");
+        assert!(sql.contains("key >= ?1 AND key < ?2"), "{sql}");
+        assert_eq!(
+            params,
+            vec![SqlParam::text("backup:"), SqlParam::text("backup;")]
         );
     }
 

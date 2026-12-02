@@ -1025,6 +1025,39 @@ impl Database<RusqliteBackend> {
         actions::describe_endpoints::execute(request)
     }
 
+    // -------------------------------------------------------------------
+    // Contributor insights
+    // -------------------------------------------------------------------
+
+    /// Whether contributor insights is on for a table or one of its global
+    /// secondary indexes. Dynoxide keeps the switch and publishes nothing.
+    pub fn describe_contributor_insights(
+        &self,
+        request: actions::contributor_insights::DescribeContributorInsightsRequest,
+    ) -> Result<actions::contributor_insights::DescribeContributorInsightsResponse> {
+        self.with_storage(|s| {
+            pollster::block_on(actions::contributor_insights::describe(s, request))
+        })
+    }
+
+    /// Turn contributor insights on or off for a table or one of its global
+    /// secondary indexes. The change takes effect at once.
+    pub fn update_contributor_insights(
+        &self,
+        request: actions::contributor_insights::UpdateContributorInsightsRequest,
+    ) -> Result<actions::contributor_insights::UpdateContributorInsightsResponse> {
+        self.with_storage(|s| pollster::block_on(actions::contributor_insights::update(s, request)))
+    }
+
+    /// List contributor insights: a table's and its indexes', or every table
+    /// and index that has it on.
+    pub fn list_contributor_insights(
+        &self,
+        request: actions::contributor_insights::ListContributorInsightsRequest,
+    ) -> Result<actions::contributor_insights::ListContributorInsightsResponse> {
+        self.with_storage(|s| pollster::block_on(actions::contributor_insights::list(s, request)))
+    }
+
     /// List tags for a DynamoDB table.
     pub fn list_tags_of_resource(
         &self,

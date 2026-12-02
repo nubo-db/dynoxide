@@ -7,11 +7,11 @@
 //! to outlive the process, so it is stored with the database rather than held
 //! in memory the way [`pending_changes`](super::pending_changes) is.
 //!
-//! The record is one JSON object per table, read and written through
-//! [`StorageBackend::get_table_setting_changes`] and its setter. It names the
-//! table it belongs to by `TableId`, so a table created under the name of a
-//! deleted one never inherits the old table's history, whether or not the old
-//! record was removed.
+//! The record is one JSON object per table, one of the table's records in
+//! [`table_records`](super::table_records). It names the table it belongs to
+//! by `TableId`, so a table created under the name of a deleted one never
+//! inherits the old table's history, whether or not the old record was
+//! removed.
 //!
 //! Times are the backend clock's, in seconds since the Unix epoch, which is
 //! what lets a test move them.
@@ -21,6 +21,8 @@ use serde::{Deserialize, Serialize};
 use crate::errors::Result;
 use crate::storage::TableMetadata;
 use crate::storage_backend::StorageBackend;
+
+use super::table_records::Kind;
 
 /// How many times a table's class can change inside the window.
 pub(crate) const TABLE_CLASS_CHANGES_ALLOWED: usize = 2;
@@ -88,7 +90,7 @@ impl SettingChanges {
     pub(crate) async fn load<S: StorageBackend>(storage: &S, meta: &TableMetadata) -> Result<Self> {
         let table_id = super::table_id_of(meta);
         let stored = storage
-            .get_table_setting_changes(&meta.table_name)
+            .get_record(&Kind::SettingChanges.key(&meta.table_name))
             .await?
             .and_then(|json| serde_json::from_str::<Self>(&json).ok())
             .filter(|changes| changes.table_id == table_id);
@@ -107,14 +109,8 @@ impl SettingChanges {
         let json = serde_json::to_string(self)
             .map_err(|e| crate::errors::DynoxideError::InternalServerError(e.to_string()))?;
         storage
-            .set_table_setting_changes(table_name, Some(&json))
+            .set_record(&Kind::SettingChanges.key(table_name), Some(&json))
             .await?;
-        Ok(())
-    }
-
-    /// Remove whatever is stored for `table_name`.
-    pub(crate) async fn forget<S: StorageBackend>(storage: &S, table_name: &str) -> Result<()> {
-        storage.set_table_setting_changes(table_name, None).await?;
         Ok(())
     }
 
@@ -239,12 +235,15 @@ mod tests {
 
         // So does one that will not parse.
         storage
-            .set_table_setting_changes("Mine", Some("not json"))
+            .set_record("setting_changes:Mine", Some("not json"))
             .unwrap();
         assert_eq!(load().table_class_last_update(), None);
 
-        block_on(SettingChanges::forget(&storage, "Mine")).unwrap();
-        assert_eq!(storage.get_table_setting_changes("Mine").unwrap(), None);
+        block_on(crate::actions::table_records::forget_table(
+            &storage, "Mine",
+        ))
+        .unwrap();
+        assert_eq!(storage.get_record("setting_changes:Mine").unwrap(), None);
     }
 
     #[test]

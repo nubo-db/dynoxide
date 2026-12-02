@@ -394,23 +394,23 @@ pub trait StorageBackend: private::Sealed {
         table_class: &str,
     ) -> Result<(), BackendError>;
 
-    /// The stored record of when a table's settings were last changed, or
-    /// `None` when the table has none. The payload is JSON the actions own
-    /// (`actions::setting_changes`), stored opaquely beside the schema
-    /// version rather than in the table's metadata row, so a database written
-    /// before the record existed needs nothing added to it.
-    async fn get_table_setting_changes(
-        &self,
-        table_name: &str,
-    ) -> Result<Option<String>, BackendError>;
+    /// The record stored under `key` in `_config`, or `None` when there is
+    /// none. Records are JSON the actions own (a table's setting changes,
+    /// contributor insights status, resource policy and restore summary, and
+    /// the backup catalogue), stored opaquely beside the schema version
+    /// rather than in the table's metadata row, so a database written before
+    /// a record existed needs nothing added to it. Keys come from
+    /// [`sql_builders::record_key`].
+    async fn get_record(&self, key: &str) -> Result<Option<String>, BackendError>;
 
-    /// Store a table's record of setting changes, replacing any it has.
-    /// `None` removes it.
-    async fn set_table_setting_changes(
-        &self,
-        table_name: &str,
-        changes: Option<&str>,
-    ) -> Result<(), BackendError>;
+    /// Store a record under `key`, replacing any there. `None` removes it.
+    async fn set_record(&self, key: &str, value: Option<&str>) -> Result<(), BackendError>;
+
+    /// Remove the records under each of `keys`, in one statement.
+    async fn delete_records(&self, keys: &[String]) -> Result<(), BackendError>;
+
+    /// Every record of `kind`, as `(key, value)` in key order.
+    async fn list_records(&self, kind: &str) -> Result<Vec<(String, String)>, BackendError>;
 
     /// Store the serialised on-demand throughput ceilings. Implementations
     /// must store the payload opaquely: the `clear_on_demand_throughput`

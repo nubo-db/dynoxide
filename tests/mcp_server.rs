@@ -182,7 +182,11 @@ fn test_tools_list() {
     // Account
     assert!(tool_names.contains(&"describe_limits"));
     assert!(tool_names.contains(&"describe_endpoints"));
-    assert_eq!(tool_names.len(), 37);
+    // Contributor insights
+    assert!(tool_names.contains(&"describe_contributor_insights"));
+    assert!(tool_names.contains(&"update_contributor_insights"));
+    assert!(tool_names.contains(&"list_contributor_insights"));
+    assert_eq!(tool_names.len(), 40);
 
     drop(child.stdin.take());
     let _ = child.wait();

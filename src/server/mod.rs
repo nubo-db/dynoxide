@@ -855,6 +855,21 @@ fn dispatch_operation(db: &Database, operation: &str, body: &str) -> crate::Resu
             let resp = db.describe_endpoints(req)?;
             serialize(&resp)
         }
+        "DescribeContributorInsights" => {
+            let req = deserialize(body)?;
+            let resp = db.describe_contributor_insights(req)?;
+            serialize(&resp)
+        }
+        "UpdateContributorInsights" => {
+            let req = deserialize(body)?;
+            let resp = db.update_contributor_insights(req)?;
+            serialize(&resp)
+        }
+        "ListContributorInsights" => {
+            let req = deserialize(body)?;
+            let resp = db.list_contributor_insights(req)?;
+            serialize(&resp)
+        }
         _ => {
             // This should not be reachable because the dynamo_ops::is_known_operation
             // gate on the target match filters first, but handle it defensively.

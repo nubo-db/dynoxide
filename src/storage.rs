@@ -1493,13 +1493,13 @@ impl Storage {
         Ok(())
     }
 
-    /// The stored record of when a table's settings were last changed, as
-    /// JSON. `None` when nothing has been recorded for the table, and when
-    /// what is stored can't be read as text: the query passes over a value
-    /// of another type, and text that isn't UTF-8 is passed over here.
-    pub fn get_table_setting_changes(&self, table_name: &str) -> Result<Option<String>> {
+    /// The record stored under `key` in `_config`, as JSON. `None` when there
+    /// is none, and when what is stored can't be read as text: the query
+    /// passes over a value of another type, and text that isn't UTF-8 is
+    /// passed over here. Keys come from [`sql_builders::record_key`].
+    pub fn get_record(&self, key: &str) -> Result<Option<String>> {
         use rusqlite::OptionalExtension;
-        let (sql, params) = sql_builders::get_table_setting_changes(table_name);
+        let (sql, params) = sql_builders::get_record(key);
         Ok(self
             .conn
             .query_row(&sql, rusqlite::params_from_iter(params.iter()), |row| {
@@ -1509,15 +1509,46 @@ impl Storage {
             .flatten())
     }
 
-    /// Store a table's record of setting changes, or remove it with `None`.
-    pub fn set_table_setting_changes(&self, table_name: &str, changes: Option<&str>) -> Result<()> {
-        let (sql, params) = match changes {
-            Some(changes) => sql_builders::set_table_setting_changes(table_name, changes),
-            None => sql_builders::delete_table_setting_changes(table_name),
+    /// Store a record under `key`, or remove it with `None`.
+    pub fn set_record(&self, key: &str, value: Option<&str>) -> Result<()> {
+        let (sql, params) = match value {
+            Some(value) => sql_builders::set_record(key, value),
+            None => sql_builders::delete_records(&[key.to_string()]),
         };
         self.conn
             .execute(&sql, rusqlite::params_from_iter(params.iter()))?;
         Ok(())
+    }
+
+    /// Remove the records under each of `keys` in one statement.
+    pub fn delete_records(&self, keys: &[String]) -> Result<()> {
+        if keys.is_empty() {
+            return Ok(());
+        }
+        let (sql, params) = sql_builders::delete_records(keys);
+        self.conn
+            .execute(&sql, rusqlite::params_from_iter(params.iter()))?;
+        Ok(())
+    }
+
+    /// Every record of `kind`, as `(key, JSON)` in key order. A value that
+    /// isn't UTF-8 text is passed over.
+    pub fn list_records(&self, kind: &str) -> Result<Vec<(String, String)>> {
+        let (sql, params) = sql_builders::list_records(kind);
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(params.iter()), |row| {
+            Ok((
+                row.get_ref(0)?.as_str().ok().map(str::to_owned),
+                row.get_ref(1)?.as_str().ok().map(str::to_owned),
+            ))
+        })?;
+        let mut records = Vec::new();
+        for row in rows {
+            if let (Some(key), Some(value)) = row? {
+                records.push((key, value));
+            }
+        }
+        Ok(records)
     }
 
     /// Update the on-demand throughput (stored as JSON) for a table.

@@ -828,11 +828,8 @@ impl StorageBackend for WasmBridgeBackend {
         self.exec(&sql, params).await
     }
 
-    async fn get_table_setting_changes(
-        &self,
-        table_name: &str,
-    ) -> Result<Option<String>, BackendError> {
-        let (sql, params) = sql_builders::get_table_setting_changes(table_name);
+    async fn get_record(&self, key: &str) -> Result<Option<String>, BackendError> {
+        let (sql, params) = sql_builders::get_record(key);
         let rows = self.query(&sql, params).await?;
         if rows.length() == 0 {
             return Ok(None);
@@ -841,16 +838,33 @@ impl StorageBackend for WasmBridgeBackend {
         Ok(col_text(&row, 0))
     }
 
-    async fn set_table_setting_changes(
-        &self,
-        table_name: &str,
-        changes: Option<&str>,
-    ) -> Result<(), BackendError> {
-        let (sql, params) = match changes {
-            Some(changes) => sql_builders::set_table_setting_changes(table_name, changes),
-            None => sql_builders::delete_table_setting_changes(table_name),
+    async fn set_record(&self, key: &str, value: Option<&str>) -> Result<(), BackendError> {
+        let (sql, params) = match value {
+            Some(value) => sql_builders::set_record(key, value),
+            None => sql_builders::delete_records(&[key.to_string()]),
         };
         self.exec(&sql, params).await
+    }
+
+    async fn delete_records(&self, keys: &[String]) -> Result<(), BackendError> {
+        if keys.is_empty() {
+            return Ok(());
+        }
+        let (sql, params) = sql_builders::delete_records(keys);
+        self.exec(&sql, params).await
+    }
+
+    async fn list_records(&self, kind: &str) -> Result<Vec<(String, String)>, BackendError> {
+        let (sql, params) = sql_builders::list_records(kind);
+        let rows = self.query(&sql, params).await?;
+        let mut records = Vec::with_capacity(rows.length() as usize);
+        for i in 0..rows.length() {
+            let row: js_sys::Array = rows.get(i).unchecked_into();
+            if let (Some(key), Some(value)) = (col_text(&row, 0), col_text(&row, 1)) {
+                records.push((key, value));
+            }
+        }
+        Ok(records)
     }
 
     async fn update_on_demand_throughput(

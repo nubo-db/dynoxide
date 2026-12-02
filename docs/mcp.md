@@ -101,7 +101,7 @@ With a OneTable data model for single-table designs:
 }
 ```
 
-## Available tools (37)
+## Available tools (40)
 
 | Category | Tools |
 |----------|-------|
@@ -115,6 +115,7 @@ With a OneTable data model for single-table designs:
 | TTL | `update_time_to_live`, `describe_time_to_live`, `sweep_ttl` |
 | Tags | `tag_resource`, `untag_resource`, `list_tags_of_resource` |
 | Streams | `list_streams`, `describe_stream`, `get_shard_iterator`, `get_records` |
+| Contributor insights | `describe_contributor_insights`, `update_contributor_insights`, `list_contributor_insights` |
 | Account | `describe_limits`, `describe_endpoints` |
 | Snapshots | `create_snapshot`, `restore_snapshot`, `list_snapshots`, `delete_snapshot` |
 | Info | `get_database_info` |

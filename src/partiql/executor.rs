@@ -2954,12 +2954,25 @@ async fn whole_read_tally<S: StorageBackend>(
 ) -> Result<crate::actions::partitions::PartitionTally> {
     let mut tally = partition_tally(meta, index);
     let params = crate::storage::ScanParams::default();
+    // Each row is placed by the digest it stores.
     let rows = match index {
-        Some(idx) if idx.is_lsi => storage.scan_lsi_items(&idx.table, &params).await?,
-        Some(idx) => storage.scan_gsi_items(&idx.table, &params).await?,
-        None => storage.scan_items(meta.data_table(), &params).await?,
+        Some(idx) if idx.is_lsi => {
+            storage
+                .scan_lsi_items_by_digest(&idx.table, &params)
+                .await?
+        }
+        Some(idx) => {
+            storage
+                .scan_gsi_items_by_digest(&idx.table, &params)
+                .await?
+        }
+        None => {
+            storage
+                .scan_items_by_digest(meta.data_table(), &params)
+                .await?
+        }
     };
-    for (_, _, json) in rows {
+    for (_, _, json, digest) in rows {
         let item: Item = serde_json::from_str(&json).map_err(|e| {
             DynoxideError::InternalServerError(format!("Bad item JSON in storage: {e}"))
         })?;
@@ -2968,7 +2981,7 @@ async fn whole_read_tally<S: StorageBackend>(
         } else {
             crate::types::item_size(&item)
         };
-        tally.add(item.get(read_pk), bytes);
+        tally.add_stored(&digest, item.get(read_pk), bytes);
     }
     Ok(tally)
 }
@@ -3150,6 +3163,13 @@ async fn evaluate_window<S: StorageBackend>(
             None => storage.query_items(table, &pk_str, &params).await?,
         }
     } else {
+        // A read of the whole table or index walks it as a Scan does, in the
+        // order of the digest of each row's partition key, worked out for the
+        // cursor from its key string as a write of the row stores it.
+        let cursor_digest = cursor.map(|c| match index {
+            Some(idx) => idx.def.partition_hash(&c.pk),
+            None => crate::storage::base_row_digest(&c.pk),
+        });
         let params = crate::storage::ScanParams {
             limit,
             exclusive_start_pk: cursor.map(|c| c.pk.as_str()),
@@ -3157,13 +3177,23 @@ async fn evaluate_window<S: StorageBackend>(
             exclusive_start_base_pk: cursor.and_then(|c| c.base_pk.as_deref()),
             exclusive_start_base_sk: cursor.and_then(|c| c.base_sk.as_deref()),
             exclusive_start_tie_hash: cursor_tie_hash.as_deref(),
+            exclusive_start_digest: cursor_digest.as_deref(),
             ..Default::default()
         };
-        match index {
-            Some(idx) if idx.is_lsi => storage.scan_lsi_items(&idx.table, &params).await?,
-            Some(idx) => storage.scan_gsi_items(&idx.table, &params).await?,
-            None => storage.scan_items(table, &params).await?,
-        }
+        let rows = match index {
+            Some(idx) if idx.is_lsi => {
+                storage
+                    .scan_lsi_items_by_digest(&idx.table, &params)
+                    .await?
+            }
+            Some(idx) => {
+                storage
+                    .scan_gsi_items_by_digest(&idx.table, &params)
+                    .await?
+            }
+            None => storage.scan_items_by_digest(table, &params).await?,
+        };
+        crate::storage_backend::without_digests(rows)
     };
 
     let more_rows = match limit {

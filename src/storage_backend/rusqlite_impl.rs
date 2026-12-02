@@ -22,6 +22,8 @@ use crate::storage::{
     CreateTableMetadata, DatabaseInfo, QueryParams, ScanParams, Storage, StreamRecord,
     TableMetadata, TableStats, TableStream,
 };
+use crate::storage_backend::ScannedRow;
+use crate::storage_backend::sql_builders::ScanOrder;
 use crate::storage_backend::{
     BackendError, BaseItemRow, Clock, DataTable, GsiItemRow, IndexKind, IndexTable, StorageBackend,
     error,
@@ -385,6 +387,15 @@ impl StorageBackend for Storage {
         Storage::scan_gsi_items(self, index, params).map_err(|e| self.backend_error(e))
     }
 
+    async fn scan_gsi_items_by_digest(
+        &self,
+        index: &IndexTable<'_>,
+        params: &ScanParams<'_>,
+    ) -> Result<Vec<ScannedRow>, BackendError> {
+        Storage::scan_gsi_items_in(self, index, params, ScanOrder::Digest)
+            .map_err(|e| self.backend_error(e))
+    }
+
     async fn insert_lsi_item(
         &self,
         index: &IndexTable<'_>,
@@ -434,6 +445,15 @@ impl StorageBackend for Storage {
         params: &ScanParams<'_>,
     ) -> Result<Vec<(String, String, String)>, BackendError> {
         Storage::scan_lsi_items(self, index, params).map_err(|e| self.backend_error(e))
+    }
+
+    async fn scan_lsi_items_by_digest(
+        &self,
+        index: &IndexTable<'_>,
+        params: &ScanParams<'_>,
+    ) -> Result<Vec<ScannedRow>, BackendError> {
+        Storage::scan_lsi_items_in(self, index, params, ScanOrder::Digest)
+            .map_err(|e| self.backend_error(e))
     }
 
     async fn begin_transaction(&self) -> Result<(), BackendError> {
@@ -533,6 +553,15 @@ impl StorageBackend for Storage {
         params: &ScanParams<'_>,
     ) -> Result<Vec<(String, String, String)>, BackendError> {
         Storage::scan_items(self, table, params).map_err(|e| self.backend_error(e))
+    }
+
+    async fn scan_items_by_digest(
+        &self,
+        table: DataTable<'_>,
+        params: &ScanParams<'_>,
+    ) -> Result<Vec<ScannedRow>, BackendError> {
+        Storage::scan_items_in(self, table, params, ScanOrder::Digest)
+            .map_err(|e| self.backend_error(e))
     }
 
     async fn count_items(&self, table: DataTable<'_>) -> Result<i64, BackendError> {

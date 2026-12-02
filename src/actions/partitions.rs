@@ -81,6 +81,25 @@ impl PartitionTally {
         *self.held.entry(partition).or_default() += bytes;
     }
 
+    /// Count `bytes` read from a row whose stored digest is `stored`, placed
+    /// by that digest without hashing the key again. A row whose stored
+    /// digest isn't one, which only a key that could not be read back leaves,
+    /// is placed by `partition_key` as [`add`](Self::add) places it.
+    pub(crate) fn add_stored(
+        &mut self,
+        stored: &str,
+        partition_key: Option<&AttributeValue>,
+        bytes: usize,
+    ) {
+        match crate::storage::digest_value(stored) {
+            Some(digest) => {
+                let partition = crate::storage::partition_of(digest, self.partitions);
+                *self.held.entry(partition).or_default() += bytes;
+            }
+            None => self.add(partition_key, bytes),
+        }
+    }
+
     /// How many partitions the read took nothing from.
     pub(crate) fn untouched(&self) -> u32 {
         self.partitions

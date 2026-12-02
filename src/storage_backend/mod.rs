@@ -30,6 +30,17 @@ pub mod names;
 // is not a stable API, hence `#[doc(hidden)]`.
 #[doc(hidden)]
 pub mod sql_builders;
+
+/// One row a scan in digest order reads: its key, its sort key, its item JSON
+/// and the digest of its partition key, which the row stores.
+pub type ScannedRow = (String, String, String, String);
+
+/// The `(key, sort key, item_json)` of scanned rows, their digests left out.
+pub(crate) fn without_digests(rows: Vec<ScannedRow>) -> Vec<(String, String, String)> {
+    rows.into_iter()
+        .map(|(pk, sk, item_json, _)| (pk, sk, item_json))
+        .collect()
+}
 // Schema versions and the migrations a recorded version calls for on open.
 pub(crate) mod schema;
 // The native rusqlite-backed `Storage` exists whenever either SQLite backend
@@ -611,6 +622,18 @@ pub trait StorageBackend: private::Sealed {
         params: &ScanParams<'_>,
     ) -> Result<Vec<(String, String, String)>, BackendError>;
 
+    /// Scan a GSI in the order a DynamoDB Scan reads it: by the digest of
+    /// each entry's partition key, then its index key, tie digest and base
+    /// key. Each row carries that digest, so a Scan places it in its
+    /// partition without hashing its key again. A cursor needs every part of
+    /// that order (see `ScanParams::exclusive_start_digest`).
+    #[doc(hidden)]
+    async fn scan_gsi_items_by_digest(
+        &self,
+        index: &IndexTable<'_>,
+        params: &ScanParams<'_>,
+    ) -> Result<Vec<ScannedRow>, BackendError>;
+
     // -----------------------------------------------------------------------
     // LSI item operations
     // -----------------------------------------------------------------------
@@ -647,6 +670,16 @@ pub trait StorageBackend: private::Sealed {
         index: &IndexTable<'_>,
         params: &ScanParams<'_>,
     ) -> Result<Vec<(String, String, String)>, BackendError>;
+
+    /// Scan an LSI in the order a DynamoDB Scan reads it, as
+    /// [`scan_gsi_items_by_digest`](Self::scan_gsi_items_by_digest) scans a
+    /// GSI. An LSI entry's partition key is its table's.
+    #[doc(hidden)]
+    async fn scan_lsi_items_by_digest(
+        &self,
+        index: &IndexTable<'_>,
+        params: &ScanParams<'_>,
+    ) -> Result<Vec<ScannedRow>, BackendError>;
 
     // -----------------------------------------------------------------------
     // Index write fan-out
@@ -836,6 +869,17 @@ pub trait StorageBackend: private::Sealed {
         table: DataTable<'_>,
         params: &ScanParams<'_>,
     ) -> Result<Vec<(String, String, String)>, BackendError>;
+
+    /// Scan a data table in the order a DynamoDB Scan reads it: by the
+    /// digest of each item's partition key, then its key. Each row carries
+    /// that digest. The walks Dynoxide makes of its own tables keep to
+    /// [`scan_items`](Self::scan_items) and key order.
+    #[doc(hidden)]
+    async fn scan_items_by_digest(
+        &self,
+        table: DataTable<'_>,
+        params: &ScanParams<'_>,
+    ) -> Result<Vec<ScannedRow>, BackendError>;
 
     async fn count_items(&self, table: DataTable<'_>) -> Result<i64, BackendError>;
 

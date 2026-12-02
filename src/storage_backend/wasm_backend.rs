@@ -37,7 +37,8 @@ use crate::storage::{
     CreateTableMetadata, DatabaseInfo, QueryParams, ScanParams, StreamRecord, TableMetadata,
     TableStats, TableStream,
 };
-use crate::storage_backend::sql_builders::{self, SqlParam};
+use crate::storage_backend::ScannedRow;
+use crate::storage_backend::sql_builders::{self, ScanOrder, SqlParam};
 use crate::storage_backend::{
     BackendError, BaseItemRow, Clock, DataTable, GsiItemRow, IndexKind, IndexTable, IndexWriteOp,
     StorageBackend, SystemClock, VectorCandidateRow, VectorItemRow,
@@ -622,6 +623,22 @@ fn col_i64(row: &js_sys::Array, i: u32) -> i64 {
 }
 
 /// Map query/scan result rows (each `[c0, c1, c2]`) to `(String, String, String)`.
+/// Map scan rows, `(key, sort key, item_json, digest)` each, to
+/// [`ScannedRow`]s.
+fn rows_to_scanned(rows: &js_sys::Array) -> Vec<ScannedRow> {
+    let mut out = Vec::with_capacity(rows.length() as usize);
+    for i in 0..rows.length() {
+        let row: js_sys::Array = rows.get(i).unchecked_into();
+        out.push((
+            col_text(&row, 0).unwrap_or_default(),
+            col_text(&row, 1).unwrap_or_default(),
+            col_text(&row, 2).unwrap_or_default(),
+            col_text(&row, 3).unwrap_or_default(),
+        ));
+    }
+    out
+}
+
 fn rows_to_triples(rows: &js_sys::Array) -> Vec<(String, String, String)> {
     let mut out = Vec::with_capacity(rows.length() as usize);
     for i in 0..rows.length() {
@@ -1204,15 +1221,23 @@ impl StorageBackend for WasmBridgeBackend {
         index: &IndexTable<'_>,
         params: &ScanParams<'_>,
     ) -> Result<Vec<(String, String, String)>, BackendError> {
-        sql_builders::check_index_cursor(
-            params.exclusive_start_tie_hash,
-            params.exclusive_start_base_pk,
-            params.exclusive_start_base_sk,
-        )
-        .map_err(BackendError::Other)?;
+        sql_builders::check_scan_cursor(params, ScanOrder::Key, true)
+            .map_err(BackendError::Other)?;
         let (sql, p) = sql_builders::scan_gsi_items(index, params);
         let rows = self.query(&sql, p).await?;
         Ok(rows_to_triples(&rows))
+    }
+
+    async fn scan_gsi_items_by_digest(
+        &self,
+        index: &IndexTable<'_>,
+        params: &ScanParams<'_>,
+    ) -> Result<Vec<ScannedRow>, BackendError> {
+        sql_builders::check_scan_cursor(params, ScanOrder::Digest, true)
+            .map_err(BackendError::Other)?;
+        let (sql, p) = sql_builders::scan_gsi_items_in(index, params, ScanOrder::Digest);
+        let rows = self.query(&sql, p).await?;
+        Ok(rows_to_scanned(&rows))
     }
 
     // --- LSI items -------------------------------------------------------
@@ -1273,15 +1298,23 @@ impl StorageBackend for WasmBridgeBackend {
         index: &IndexTable<'_>,
         params: &ScanParams<'_>,
     ) -> Result<Vec<(String, String, String)>, BackendError> {
-        sql_builders::check_index_cursor(
-            params.exclusive_start_tie_hash,
-            params.exclusive_start_base_pk,
-            params.exclusive_start_base_sk,
-        )
-        .map_err(BackendError::Other)?;
+        sql_builders::check_scan_cursor(params, ScanOrder::Key, true)
+            .map_err(BackendError::Other)?;
         let (sql, p) = sql_builders::scan_lsi_items(index, params);
         let rows = self.query(&sql, p).await?;
         Ok(rows_to_triples(&rows))
+    }
+
+    async fn scan_lsi_items_by_digest(
+        &self,
+        index: &IndexTable<'_>,
+        params: &ScanParams<'_>,
+    ) -> Result<Vec<ScannedRow>, BackendError> {
+        sql_builders::check_scan_cursor(params, ScanOrder::Digest, true)
+            .map_err(BackendError::Other)?;
+        let (sql, p) = sql_builders::scan_lsi_items_in(index, params, ScanOrder::Digest);
+        let rows = self.query(&sql, p).await?;
+        Ok(rows_to_scanned(&rows))
     }
 
     // --- Index write fan-out --------------------------------------------
@@ -1439,6 +1472,16 @@ impl StorageBackend for WasmBridgeBackend {
         let (sql, p) = sql_builders::scan_items(table, params);
         let rows = self.query(&sql, p).await?;
         Ok(rows_to_triples(&rows))
+    }
+
+    async fn scan_items_by_digest(
+        &self,
+        table: DataTable<'_>,
+        params: &ScanParams<'_>,
+    ) -> Result<Vec<ScannedRow>, BackendError> {
+        let (sql, p) = sql_builders::scan_items_in(table, params, ScanOrder::Digest);
+        let rows = self.query(&sql, p).await?;
+        Ok(rows_to_scanned(&rows))
     }
 
     async fn count_index_rows(&self, index: &IndexTable<'_>) -> Result<i64, BackendError> {

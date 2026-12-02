@@ -6,6 +6,10 @@ use crate::storage_backend::clock::{Clock, SystemClock};
 use crate::storage_backend::names::{DataTable, IndexKind, IndexTable};
 #[cfg(any(feature = "native-sqlite", feature = "_has-encryption"))]
 use crate::storage_backend::sql_builders;
+#[cfg(any(feature = "native-sqlite", feature = "_has-encryption"))]
+use crate::storage_backend::sql_builders::{ScanOrder, SqlParam};
+#[cfg(any(feature = "native-sqlite", feature = "_has-encryption"))]
+use crate::storage_backend::{ScannedRow, without_digests};
 use crate::types::AttributeValue;
 #[cfg(any(feature = "native-sqlite", feature = "_has-encryption"))]
 use rusqlite::{Connection, params};
@@ -45,10 +49,6 @@ thread_local! {
     static OPENED_WITH_BUSY_TIMEOUT_MS: std::cell::Cell<Option<i64>> =
         const { std::cell::Cell::new(None) };
 }
-
-/// Number of hash buckets used for parallel scan segment assignment.
-/// Matches dynalite's implementation.
-pub(crate) const HASH_BUCKETS: u32 = 4096;
 
 // ---------------------------------------------------------------------------
 // MD5-based hash prefix for parallel scan (dynalite-compatible)
@@ -237,12 +237,6 @@ pub(crate) fn partition_of(digest: u128, partitions: u32) -> u32 {
         .min(partitions - 1)
 }
 
-/// Compute the hash bucket (0..4095) from a 6-character hex hash prefix.
-pub fn hash_bucket(hash_prefix: &str) -> u32 {
-    let prefix_3 = &hash_prefix[..3.min(hash_prefix.len())];
-    u32::from_str_radix(prefix_3, 16).unwrap_or(0)
-}
-
 /// Convert a DynamoDB number string to Oracle-style packed BCD bytes.
 ///
 /// Faithfully ports dynalite's `numToBuffer` function from `db/index.js`.
@@ -368,21 +362,12 @@ fn extract_mantissa_and_exponent(bd: &bigdecimal::BigDecimal) -> (Vec<u8>, i64) 
     (digits, exponent)
 }
 
-/// Check whether a hash_prefix falls within the range for a given segment.
-///
-/// Uses dynalite's 4096-bucket scheme:
-/// - bucket = parseInt(hash_prefix[0..3], 16)
-/// - segment owns buckets from ceil(4096 * segment / total) to
-///   ceil(4096 * (segment+1) / total) - 1
-pub fn hash_in_segment(hash_prefix: &str, segment: u32, total_segments: u32) -> bool {
-    let bucket = hash_bucket(hash_prefix);
-    let start = ceiling_div(HASH_BUCKETS * segment, total_segments);
-    let end = ceiling_div(HASH_BUCKETS * (segment + 1), total_segments) - 1;
-    bucket >= start && bucket <= end
-}
-
-pub(crate) fn ceiling_div(a: u32, b: u32) -> u32 {
-    a.div_ceil(b)
+/// Whether a key digest, 32 hex characters as [`compute_hash_prefix`] gives
+/// it, falls in segment `segment` of `total_segments` (see
+/// [`segment_bounds`]). Anything else falls in none.
+pub fn hash_in_segment(digest: &str, segment: u32, total_segments: u32) -> bool {
+    let (start, end) = segment_bounds(segment, total_segments);
+    digest_value(digest).is_some_and(|value| (start..=end).contains(&value))
 }
 
 /// Parameters for scan operations (base table or GSI).
@@ -403,6 +388,13 @@ pub struct ScanParams<'a> {
     /// resume inside such a group. An index read given both base key fields
     /// and not this one is refused with an error.
     pub exclusive_start_tie_hash: Option<&'a str>,
+    /// For a parallel scan: the digest of the partition key the cursor names,
+    /// as the rows store it, which a parallel scan orders its segment by. A
+    /// table read works it out from `exclusive_start_pk` when it is missing.
+    /// An index read needs it, from `IndexDef::partition_hash`, with
+    /// `exclusive_start_tie_hash` and both base key fields, and is refused
+    /// without them.
+    pub exclusive_start_digest: Option<&'a str>,
 }
 
 /// Parameters for inserting table metadata.
@@ -759,7 +751,6 @@ impl Storage {
         refuse_newer_schema(&self.conn)?;
         // Enable WAL mode for better concurrency
         self.switch_to_wal()?;
-        Self::register_functions(&self.conn)?;
         self.migrate_to_current()?;
         #[cfg(test)]
         OPENED_WITH_BUSY_TIMEOUT_MS.set(Some(self.conn.query_row(
@@ -828,37 +819,6 @@ impl Storage {
                 result => return result,
             }
         }
-    }
-
-    /// Register the SQL functions every statement this layer runs may call.
-    fn register_functions(conn: &Connection) -> Result<()> {
-        // Register FNV-1a hash function for parallel scan segment assignment.
-        // Uses get_raw() to borrow directly from SQLite's buffer (zero-copy).
-        conn.create_scalar_function(
-            "fnv1a_hash",
-            1,
-            rusqlite::functions::FunctionFlags::SQLITE_DETERMINISTIC
-                | rusqlite::functions::FunctionFlags::SQLITE_UTF8,
-            |ctx: &mut rusqlite::functions::Context| -> rusqlite::Result<i64> {
-                let pk_ref = ctx.get_raw(0);
-                let pk_bytes = match pk_ref {
-                    rusqlite::types::ValueRef::Text(bytes) => bytes,
-                    _ => {
-                        return Err(rusqlite::Error::InvalidParameterType(
-                            0,
-                            rusqlite::types::Type::Text,
-                        ));
-                    }
-                };
-                let mut hash: u32 = 2166136261;
-                for &byte in pk_bytes {
-                    hash ^= byte as u32;
-                    hash = hash.wrapping_mul(16777619);
-                }
-                Ok(hash as i64)
-            },
-        )?;
-        Ok(())
     }
 
     /// Create the metadata tables if they are missing and run every migration
@@ -1795,26 +1755,39 @@ impl Storage {
         Ok(rows)
     }
 
-    /// Scan all items from a GSI table.
+    /// Scan all items from a GSI table, in index key order, or in the order
+    /// a DynamoDB Scan reads when parallel (see [`ScanOrder`]).
     pub fn scan_gsi_items(
         &self,
         index: &IndexTable<'_>,
         params: &ScanParams,
     ) -> Result<Vec<(String, String, String)>> {
-        sql_builders::check_index_cursor(
-            params.exclusive_start_tie_hash,
-            params.exclusive_start_base_pk,
-            params.exclusive_start_base_sk,
-        )
-        .map_err(DynoxideError::InternalServerError)?;
-        let (sql, params_vec) = sql_builders::scan_gsi_items(index, params);
+        self.scan_gsi_items_in(index, params, ScanOrder::Key)
+            .map(without_digests)
+    }
+
+    /// Scan a GSI table in `order`, each row with the digest of its partition
+    /// key (see `StorageBackend::scan_gsi_items_by_digest`).
+    pub(crate) fn scan_gsi_items_in(
+        &self,
+        index: &IndexTable<'_>,
+        params: &ScanParams,
+        order: ScanOrder,
+    ) -> Result<Vec<ScannedRow>> {
+        sql_builders::check_scan_cursor(params, order, true)
+            .map_err(DynoxideError::InternalServerError)?;
+        self.scanned_rows(sql_builders::scan_gsi_items_in(index, params, order))
+    }
+
+    /// The rows of a scan statement, each `(key, sort key, item_json,
+    /// digest)`.
+    fn scanned_rows(&self, (sql, params): (String, Vec<SqlParam<'_>>)) -> Result<Vec<ScannedRow>> {
         let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt
-            .query_map(rusqlite::params_from_iter(params_vec.iter()), |row| {
-                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            .query_map(rusqlite::params_from_iter(params.iter()), |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
             })?
             .collect::<std::result::Result<Vec<_>, _>>()?;
-
         Ok(rows)
     }
 
@@ -2006,27 +1979,28 @@ impl Storage {
         Ok(rows)
     }
 
-    /// Scan all items from an LSI table.
+    /// Scan all items from an LSI table, in index key order, or in the order
+    /// a DynamoDB Scan reads when parallel (see [`ScanOrder`]).
     pub fn scan_lsi_items(
         &self,
         index: &IndexTable<'_>,
         params: &ScanParams,
     ) -> Result<Vec<(String, String, String)>> {
-        sql_builders::check_index_cursor(
-            params.exclusive_start_tie_hash,
-            params.exclusive_start_base_pk,
-            params.exclusive_start_base_sk,
-        )
-        .map_err(DynoxideError::InternalServerError)?;
-        let (sql, params_vec) = sql_builders::scan_lsi_items(index, params);
-        let mut stmt = self.conn.prepare(&sql)?;
-        let rows = stmt
-            .query_map(rusqlite::params_from_iter(params_vec.iter()), |row| {
-                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
-            })?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
+        self.scan_lsi_items_in(index, params, ScanOrder::Key)
+            .map(without_digests)
+    }
 
-        Ok(rows)
+    /// Scan an LSI table in `order`, each row with the digest of its
+    /// partition key (see `StorageBackend::scan_lsi_items_by_digest`).
+    pub(crate) fn scan_lsi_items_in(
+        &self,
+        index: &IndexTable<'_>,
+        params: &ScanParams,
+        order: ScanOrder,
+    ) -> Result<Vec<ScannedRow>> {
+        sql_builders::check_scan_cursor(params, order, true)
+            .map_err(DynoxideError::InternalServerError)?;
+        self.scanned_rows(sql_builders::scan_lsi_items_in(index, params, order))
     }
 
     // -----------------------------------------------------------------------
@@ -2247,24 +2221,27 @@ impl Storage {
         Ok(rows)
     }
 
-    /// Scan items from a table with pagination.
-    ///
-    /// Returns `(pk, sk, item_json)` tuples ordered by hash_prefix for
-    /// dynalite-compatible parallel scan behaviour.
+    /// Scan items from a table with pagination, as `(pk, sk, item_json)`
+    /// tuples in key order, or in the order a DynamoDB Scan reads when
+    /// parallel (see [`ScanOrder`]).
     pub fn scan_items(
         &self,
         table: DataTable<'_>,
         params: &ScanParams,
     ) -> Result<Vec<(String, String, String)>> {
-        let (sql, params_vec) = sql_builders::scan_items(table, params);
-        let mut stmt = self.conn.prepare(&sql)?;
-        let rows = stmt
-            .query_map(rusqlite::params_from_iter(params_vec.iter()), |row| {
-                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
-            })?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
+        self.scan_items_in(table, params, ScanOrder::Key)
+            .map(without_digests)
+    }
 
-        Ok(rows)
+    /// Scan a data table in `order`, each row with the digest of its
+    /// partition key (see `StorageBackend::scan_items_by_digest`).
+    pub(crate) fn scan_items_in(
+        &self,
+        table: DataTable<'_>,
+        params: &ScanParams,
+        order: ScanOrder,
+    ) -> Result<Vec<ScannedRow>> {
+        self.scanned_rows(sql_builders::scan_items_in(table, params, order))
     }
 
     /// Count the rows of an index table.
@@ -2591,9 +2568,7 @@ impl Storage {
             Ok(backup) => run_backup(&backup),
             Err(e) => Err(e.into()),
         };
-        let migrated = copied
-            .and_then(|()| Self::register_functions(&staged.conn))
-            .and_then(|()| staged.migrate_to_current());
+        let migrated = copied.and_then(|()| staged.migrate_to_current());
         #[cfg(test)]
         {
             *self.gsi_insert_fault.borrow_mut() = staged.gsi_insert_fault.take();
@@ -6379,31 +6354,6 @@ mod tests {
         assert!(mode == "wal" || mode == "memory", "Got mode: {mode}");
     }
 
-    // FNV-1a parity contract. The wasm bridge hashes through js/fnv1a.js, which
-    // parallel-scan segment assignment relies on agreeing with this native
-    // scalar byte-for-byte. These vectors are the shared truth: the JS unit test
-    // js/fnv1a.test.js asserts the same inputs hash to the same values, pinning
-    // the two implementations together.
-    #[test]
-    fn fnv1a_hash_matches_known_vectors() {
-        let storage = test_storage();
-        let cases: [(&str, i64); 6] = [
-            ("", 2166136261),
-            ("a", 3826002220),
-            ("u#1", 2199603432),
-            ("artist#42", 2385694177),
-            ("café", 2821410889),
-            ("tenant#9007199254740993", 2022216178),
-        ];
-        for (input, expected) in cases {
-            let got: i64 = storage
-                .conn()
-                .query_row("SELECT fnv1a_hash(?1)", [input], |row| row.get(0))
-                .unwrap();
-            assert_eq!(got, expected, "fnv1a_hash({input:?})");
-        }
-    }
-
     #[test]
     fn test_table_metadata_crud() {
         let storage = test_storage();
@@ -6814,28 +6764,15 @@ mod tests {
         let h3 = compute_hash_prefix(&AttributeValue::S("1668".into()));
         let h4 = compute_hash_prefix(&AttributeValue::S("3435".into()));
 
-        // With TotalSegments=4096, segment 0 owns bucket 0 only.
-        // Items "3635" and "228" must be in segment 0 (bucket 0).
-        assert_eq!(
-            hash_bucket(&h1),
-            0,
-            "3635 should be bucket 0, got hash {h1}"
-        );
-        assert_eq!(hash_bucket(&h2), 0, "228 should be bucket 0, got hash {h2}");
-
-        // "1668" must be in segment 1 (bucket 1)
-        assert_eq!(
-            hash_bucket(&h3),
-            1,
-            "1668 should be bucket 1, got hash {h3}"
-        );
-
-        // "3435" must be in segment 4 (bucket 4)
-        assert_eq!(
-            hash_bucket(&h4),
-            4,
-            "3435 should be bucket 4, got hash {h4}"
-        );
+        // With TotalSegments=4096, "3635" and "228" are in segment 0, "1668"
+        // in segment 1 and "3435" in segment 4.
+        for (hash, segment) in [(&h1, 0), (&h2, 0), (&h3, 1), (&h4, 4)] {
+            assert!(
+                hash_in_segment(hash, segment, 4096),
+                "{hash} should be in segment {segment}"
+            );
+            assert!(!hash_in_segment(hash, segment + 1, 4096), "{hash}");
+        }
     }
 
     #[test]
@@ -6878,15 +6815,13 @@ mod tests {
         // Verify number key hash prefixes from scan tests.
         // "251" must be in segment 1 (bucket 1) with TotalSegments=4096
         let h1 = compute_hash_prefix(&AttributeValue::N("251".into()));
-        assert_eq!(hash_bucket(&h1), 1, "251 should be bucket 1, got hash {h1}");
+        assert!(hash_in_segment(&h1, 1, 4096), "251: {h1}");
+        assert!(!hash_in_segment(&h1, 0, 4096), "251: {h1}");
 
-        // "2388" must be in segment 4095 (bucket 4095)
+        // "2388" must be in segment 4095, the last
         let h2 = compute_hash_prefix(&AttributeValue::N("2388".into()));
-        assert_eq!(
-            hash_bucket(&h2),
-            4095,
-            "2388 should be bucket 4095, got hash {h2}"
-        );
+        assert!(hash_in_segment(&h2, 4095, 4096), "2388: {h2}");
+        assert!(!hash_in_segment(&h2, 4094, 4096), "2388: {h2}");
     }
 
     #[test]
@@ -7355,23 +7290,33 @@ mod tests {
     }
 
     #[test]
-    fn test_hash_in_segment() {
-        // bucket 0 should be in segment 0 of 4096
-        assert!(hash_in_segment("000000", 0, 4096));
-        assert!(!hash_in_segment("000000", 1, 4096));
-
-        // bucket 1 should be in segment 1 of 4096
-        assert!(hash_in_segment("001000", 1, 4096));
-        assert!(!hash_in_segment("001000", 0, 4096));
-
-        // bucket 4095 should be in segment 4095 of 4096
-        assert!(hash_in_segment("fff000", 4095, 4096));
-        assert!(!hash_in_segment("fff000", 0, 4096));
-
-        // With 2 segments: buckets 0-2047 in segment 0, 2048-4095 in segment 1
-        assert!(hash_in_segment("000000", 0, 2));
-        assert!(hash_in_segment("7ff000", 0, 2));
-        assert!(hash_in_segment("800000", 1, 2));
-        assert!(hash_in_segment("fff000", 1, 2));
+    fn a_digest_is_in_the_segment_whose_bounds_hold_it() {
+        let hex = |value: u128| format!("{value:032x}");
+        for total in [1u32, 2, 3, 4096, 1_000_000] {
+            let width = u128::MAX / u128::from(total);
+            for segment in [0, 1, total / 2, total.saturating_sub(1)] {
+                if segment >= total {
+                    continue;
+                }
+                let start = width * u128::from(segment);
+                let inside = |digest: u128| {
+                    (0..total)
+                        .filter(|&s| hash_in_segment(&hex(digest), s, total))
+                        .collect::<Vec<_>>()
+                };
+                // Each digest is in exactly one segment: a segment starts at
+                // s * floor(H / N), and the last runs to H.
+                assert_eq!(inside(start), [segment], "{segment} of {total}");
+                if segment + 1 < total {
+                    assert_eq!(inside(start + width - 1), [segment], "{segment} of {total}");
+                    assert_eq!(inside(start + width), [segment + 1], "{segment} of {total}");
+                } else {
+                    assert_eq!(inside(u128::MAX), [segment], "{segment} of {total}");
+                }
+            }
+        }
+        // Six characters, as an earlier release stored, are in no segment.
+        assert!(!hash_in_segment("000000", 0, 1));
+        assert!(!hash_in_segment("", 0, 1));
     }
 }

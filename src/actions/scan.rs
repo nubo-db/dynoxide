@@ -775,31 +775,6 @@ async fn execute_by_name<S: StorageBackend>(
             .map_err(super::query::bare_start_key_mismatch)?;
     }
 
-    // A parallel scan of a table resumes only from a key of its own segment.
-    // Dynoxide took a key from another segment and returned that segment's
-    // items from the key's place in hash order (captured with two segments on
-    // DynamoDB in eu-west-2, 2026-11-29). Which segment a key belongs to is
-    // Dynoxide's own split, so this agrees with the keys Dynoxide hands out,
-    // not with the split DynamoDB would make of the same table. An index scan
-    // is left as it was: nothing was captured for one.
-    if let (Some(esk), Some(segment), Some(total), None) = (
-        exclusive_start_key.as_ref(),
-        request.segment,
-        request.total_segments,
-        request.index_name.as_ref(),
-    ) && let Some(partition_key) = esk.get(&table_key_schema.partition_key)
-        && !crate::storage::hash_in_segment(
-            &crate::storage::compute_hash_prefix(partition_key),
-            segment,
-            total,
-        )
-    {
-        return Err(DynoxideError::ValidationException(format!(
-            "The provided starting key is invalid: Invalid ExclusiveStartKey. Please use \
-             ExclusiveStartKey with correct Segment. TotalSegments: {total} Segment: {segment}"
-        )));
-    }
-
     // Extract ExclusiveStartKey pk/sk using effective key names
     let (start_pk, start_sk) = if let Some(ref esk) = exclusive_start_key {
         let key_string = |attrs: &[String]| {
@@ -847,6 +822,39 @@ async fn execute_by_name<S: StorageBackend>(
         (None, None)
     };
 
+    // A Scan reads in the order of the digest of each row's partition key,
+    // the index's own on an index, and a parallel Scan's segment is a range
+    // of it (see `storage::segment_bounds`). The digest of the starting key's
+    // is worked out from its key string as a write of the row stores it.
+    let start_digest = match (&start_pk, &request.index_name) {
+        (Some(pk), None) => Some(crate::storage::base_row_digest(pk)),
+        (Some(pk), Some(index_name)) => {
+            let defs = if is_lsi {
+                super::lsi::parse_lsi_defs(&meta)?
+            } else {
+                super::gsi::parse_gsi_defs(&meta)?
+            };
+            defs.iter()
+                .find(|def| def.index_name == *index_name)
+                .map(|def| def.partition_hash(pk))
+        }
+        _ => None,
+    };
+
+    // A parallel Scan resumes only from a key of its own segment, of a table
+    // or of an index (captured with two segments in eu-west-2, 2026-11-29,
+    // and on indexes 2026-11-06). Dynoxide took a key from another segment
+    // and returned that segment's items from the key's place.
+    if let (Some(digest), Some(segment), Some(total)) =
+        (&start_digest, request.segment, request.total_segments)
+        && !crate::storage::hash_in_segment(digest, segment, total)
+    {
+        return Err(DynoxideError::ValidationException(format!(
+            "The provided starting key is invalid: Invalid ExclusiveStartKey. Please use \
+             ExclusiveStartKey with correct Segment. TotalSegments: {total} Segment: {segment}"
+        )));
+    }
+
     // The digest an index orders rows sharing an index key by, for the
     // starting key (see the Query path).
     let start_tie_hash = match (&start_base_pk, &start_base_sk) {
@@ -860,7 +868,10 @@ async fn execute_by_name<S: StorageBackend>(
         _ => None,
     };
 
-    // Scan either GSI table or base table
+    // Read the table or index in the order DynamoDB scans it: by the digest
+    // of each row's partition key, then its key, and on an index then the tie
+    // digest and the base key (captured eu-west-2 and us-east-1, 2026-11-06,
+    // on a table of 46 rows and indexes of 60).
     let scan_params = crate::storage::ScanParams {
         limit: request.limit,
         exclusive_start_pk: start_pk.as_deref(),
@@ -870,19 +881,28 @@ async fn execute_by_name<S: StorageBackend>(
         exclusive_start_base_pk: start_base_pk.as_deref(),
         exclusive_start_base_sk: start_base_sk.as_deref(),
         exclusive_start_tie_hash: start_tie_hash.as_deref(),
+        exclusive_start_digest: start_digest.as_deref(),
     };
     let rows = if let Some(ref index_name) = request.index_name {
         if is_lsi {
             storage
-                .scan_lsi_items(&meta.index_table(IndexKind::Lsi, index_name)?, &scan_params)
+                .scan_lsi_items_by_digest(
+                    &meta.index_table(IndexKind::Lsi, index_name)?,
+                    &scan_params,
+                )
                 .await?
         } else {
             storage
-                .scan_gsi_items(&meta.index_table(IndexKind::Gsi, index_name)?, &scan_params)
+                .scan_gsi_items_by_digest(
+                    &meta.index_table(IndexKind::Gsi, index_name)?,
+                    &scan_params,
+                )
                 .await?
         }
     } else {
-        storage.scan_items(meta.data_table(), &scan_params).await?
+        storage
+            .scan_items_by_digest(meta.data_table(), &scan_params)
+            .await?
     };
 
     // Parse filter expression if present
@@ -990,8 +1010,8 @@ async fn execute_by_name<S: StorageBackend>(
     // before: nothing captured shows what those cost.
     //
     // The partition tallies feed only the `ConsumedCapacity` the response
-    // carries, so a Scan that doesn't ask for one skips them: placing every
-    // item in its partition hashes its key again.
+    // carries, so a Scan that doesn't ask for one skips them. Each row is
+    // placed by the digest it stores.
     let charge_reported = matches!(
         request.return_consumed_capacity.as_deref(),
         Some("TOTAL" | "INDEXES")
@@ -1027,7 +1047,7 @@ async fn execute_by_name<S: StorageBackend>(
         super::partitions::PartitionTally::new(super::partitions::partition_count(&meta, None))
     });
 
-    for (_pk, _sk, item_json) in &rows {
+    for (_pk, _sk, item_json, digest) in &rows {
         // The page ends on the item that took the data read to 1MB, as
         // DynamoDB's does (captured eu-west-2 and us-west-2, 2026-11-29; the
         // exact byte was captured on Query and is extended to Scan). The row
@@ -1051,7 +1071,7 @@ async fn execute_by_name<S: StorageBackend>(
             let bytes = crate::types::item_size(&item);
             index_cumulative_size += bytes;
             if let Some(tally) = lsi_tally.as_mut() {
-                tally.add(item.get(&table_key_schema.partition_key), bytes);
+                tally.add_stored(digest, item.get(&table_key_schema.partition_key), bytes);
             }
         }
         let fetched: Option<Item> = if fetch_from_base_table {
@@ -1094,7 +1114,7 @@ async fn execute_by_name<S: StorageBackend>(
             let billed = crate::types::billed_item_size(&item, &vector_defs);
             billed_cumulative_size += billed;
             if let Some(tally) = table_tally.as_mut() {
-                tally.add(item.get(&table_key_schema.partition_key), billed);
+                tally.add_stored(digest, item.get(&table_key_schema.partition_key), billed);
             }
         }
 

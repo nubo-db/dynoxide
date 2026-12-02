@@ -309,6 +309,14 @@ impl StorageBackend for TestBackend {
         unimplemented!()
     }
 
+    async fn scan_gsi_items_by_digest(
+        &self,
+        _index: &IndexTable<'_>,
+        _params: &ScanParams<'_>,
+    ) -> Result<Vec<super::ScannedRow>, BackendError> {
+        unimplemented!()
+    }
+
     async fn insert_lsi_item(
         &self,
         _index: &IndexTable<'_>,
@@ -346,6 +354,14 @@ impl StorageBackend for TestBackend {
         _index: &IndexTable<'_>,
         _params: &ScanParams<'_>,
     ) -> Result<Vec<(String, String, String)>, BackendError> {
+        unimplemented!()
+    }
+
+    async fn scan_lsi_items_by_digest(
+        &self,
+        _index: &IndexTable<'_>,
+        _params: &ScanParams<'_>,
+    ) -> Result<Vec<super::ScannedRow>, BackendError> {
         unimplemented!()
     }
 
@@ -500,6 +516,14 @@ impl StorageBackend for TestBackend {
     }
 
     async fn create_scan_order_index(&self, _table: DataTable<'_>) -> Result<(), BackendError> {
+        unimplemented!()
+    }
+
+    async fn scan_items_by_digest(
+        &self,
+        _table: DataTable<'_>,
+        _params: &ScanParams<'_>,
+    ) -> Result<Vec<super::ScannedRow>, BackendError> {
         unimplemented!()
     }
 

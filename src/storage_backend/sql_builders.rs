@@ -17,7 +17,7 @@
 //! `#[doc(hidden)]` and carries no stability guarantee - treat it as a private
 //! contract between the rusqlite and wasm backends, not a public surface.
 
-use crate::storage::{CreateTableMetadata, HASH_BUCKETS, QueryParams, ScanParams, ceiling_div};
+use crate::storage::{CreateTableMetadata, QueryParams, ScanParams};
 use std::borrow::Cow;
 
 pub use super::names::{DataTable, IndexKind, IndexTable};
@@ -1939,107 +1939,264 @@ pub fn query_lsi_items<'a>(
 
 // --- Scans (pagination + parallel segments) -----------------------------
 
-/// Scan base-table items. Parallel scans (segment + total) filter and order by
-/// the stored `hash_prefix` column for dynalite-compatible behaviour; plain
-/// scans order by `(pk, sk)`.
-pub fn scan_items<'a>(
-    table: DataTable<'_>,
-    params: &ScanParams<'a>,
-) -> (String, Vec<SqlParam<'a>>) {
-    let escaped = table.escaped();
-    let mut sql = format!("SELECT pk, sk, item_json FROM \"{escaped}\"");
-    let mut out: Vec<SqlParam<'a>> = Vec::new();
-    let mut where_clauses: Vec<String> = Vec::new();
-    let mut param_idx = 1;
+/// The order a scan reads rows in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScanOrder {
+    /// The key the table or index is stored by. Dynoxide's walks of its own
+    /// tables read in it, as does a scan through the public `scan_*` methods
+    /// unless it is parallel.
+    Key,
+    /// The order a DynamoDB Scan reads in: by the digest of each row's
+    /// partition key (see [`crate::storage::partition_key_digest`]), then its
+    /// key, then, on an index, its tie digest and base key. A parallel scan
+    /// always reads in it.
+    Digest,
+}
 
-    let is_parallel = params.segment.is_some() && params.total_segments.is_some();
-
-    if let (Some(start_pk), Some(start_sk)) = (params.exclusive_start_pk, params.exclusive_start_sk)
-    {
-        // A parallel scan resumes from the starting key's hash. It is worked
-        // out from the key itself, so it holds after the item the key names is
-        // deleted: a scan that deletes as it goes still sees the rest of its
-        // segment. The lookup by key is only for a key string that cannot be
-        // read back.
-        let cursor_hash = is_parallel
-            .then(|| crate::types::key_value_from_key_string(start_pk))
-            .flatten()
-            .map(|key| crate::storage::compute_hash_prefix(&key));
-        if cursor_hash.is_some() {
-            where_clauses.push(format!(
-                "(hash_prefix, pk, sk) > (?{}, ?{}, ?{})",
-                param_idx + 2,
-                param_idx,
-                param_idx + 1
-            ));
-        } else if is_parallel {
-            where_clauses.push(format!(
-                "(hash_prefix, pk, sk) > ((SELECT hash_prefix FROM \"{escaped}\" WHERE pk = ?{} AND sk = ?{} LIMIT 1), ?{}, ?{})",
-                param_idx,
-                param_idx + 1,
-                param_idx,
-                param_idx + 1
-            ));
-        } else {
-            where_clauses.push(format!("(pk, sk) > (?{}, ?{})", param_idx, param_idx + 1));
-        }
-        out.push(SqlParam::text(start_pk));
-        out.push(SqlParam::text(start_sk));
-        param_idx += 2;
-        if let Some(hash) = cursor_hash {
-            out.push(SqlParam::text(hash));
-            param_idx += 1;
-        }
+/// The order a scan with `params` reads in: [`ScanOrder::Digest`] when it is
+/// parallel, as segments are ranges of digests, and `order` otherwise.
+pub(crate) fn scan_order_of(params: &ScanParams<'_>, order: ScanOrder) -> ScanOrder {
+    if params.segment.is_some() && params.total_segments.is_some() {
+        ScanOrder::Digest
+    } else {
+        order
     }
+}
 
-    if let (Some(seg), Some(total)) = (params.segment, params.total_segments) {
-        let start_bucket = ceiling_div(HASH_BUCKETS * seg, total);
-        let end_bucket = ceiling_div(HASH_BUCKETS * (seg + 1), total) - 1;
-        if start_bucket > end_bucket {
-            // With more segments than buckets, some segments hold no bucket
-            // at all and must return nothing. Comparing their bounds as text
-            // would not do: the first bucket past the end prints as "1000",
-            // which sorts below "fff".
-            where_clauses.push("0".to_string());
-        } else {
-            where_clauses.push(format!(
-                "substr(hash_prefix, 1, 3) >= ?{} AND substr(hash_prefix, 1, 3) <= ?{}",
-                param_idx,
-                param_idx + 1
-            ));
-            out.push(SqlParam::text(format!("{start_bucket:03x}")));
-            out.push(SqlParam::text(format!("{end_bucket:03x}")));
-        }
+/// Refuse a scan cursor the read can't resume from exactly. An index read
+/// that resumes after a base key needs that key's tie digest (see
+/// [`check_index_cursor`]). A read of an index in digest order needs the
+/// whole of its order to resume in: the digest of the partition key the
+/// cursor names in `exclusive_start_digest`, from `IndexDef::partition_hash`,
+/// beside the tie digest and the base key. A table read works its digest out
+/// from the key.
+pub(crate) fn check_scan_cursor(
+    params: &ScanParams<'_>,
+    order: ScanOrder,
+    index: bool,
+) -> Result<(), String> {
+    if !index {
+        return Ok(());
     }
+    check_index_cursor(
+        params.exclusive_start_tie_hash,
+        params.exclusive_start_base_pk,
+        params.exclusive_start_base_sk,
+    )?;
+    let resumes = params.exclusive_start_pk.is_some() && params.exclusive_start_sk.is_some();
+    let whole = params.exclusive_start_digest.is_some()
+        && params.exclusive_start_tie_hash.is_some()
+        && params.exclusive_start_base_pk.is_some()
+        && params.exclusive_start_base_sk.is_some();
+    if resumes && !whole && scan_order_of(params, order) == ScanOrder::Digest {
+        return Err(
+            "an index scan in digest order, as every parallel scan is, resumes only from \
+             a whole cursor: exclusive_start_digest (from IndexDef::partition_hash), \
+             exclusive_start_tie_hash, exclusive_start_base_pk and exclusive_start_base_sk \
+             beside the index key. Without them it would skip or repeat rows."
+                .to_string(),
+        );
+    }
+    Ok(())
+}
 
+/// The condition that keeps a parallel scan to the digests of its segment
+/// (see [`crate::storage::segment_bounds`]) in `column`, which holds them as
+/// 32 lower-case hex characters, so text order is their numeric order. The
+/// first segment has no lower bound, so an item stored with an empty digest,
+/// whose key could not be read back, still falls in one. The last has no
+/// upper bound, as it runs to the largest digest.
+fn segment_condition<'a>(
+    column: &str,
+    segment: u32,
+    total_segments: u32,
+    param_idx: &mut usize,
+    out: &mut Vec<SqlParam<'a>>,
+) -> String {
+    let (start, end) = crate::storage::segment_bounds(segment, total_segments);
+    let mut bounds = Vec::new();
+    if segment > 0 {
+        bounds.push(format!("{column} >= ?{param_idx}"));
+        out.push(SqlParam::text(format!("{start:032x}")));
+        *param_idx += 1;
+    }
+    if segment + 1 < total_segments {
+        bounds.push(format!("{column} <= ?{param_idx}"));
+        out.push(SqlParam::text(format!("{end:032x}")));
+        *param_idx += 1;
+    }
+    if bounds.is_empty() {
+        "1".to_string()
+    } else {
+        bounds.join(" AND ")
+    }
+}
+
+/// `(a, b, ...) > (?n, ?n+1, ...)` over `columns`, binding `values` in order.
+fn after_cursor<'a>(
+    columns: &[&str],
+    values: Vec<SqlParam<'a>>,
+    param_idx: &mut usize,
+    out: &mut Vec<SqlParam<'a>>,
+) -> String {
+    let marks: Vec<String> = (0..columns.len())
+        .map(|i| format!("?{}", *param_idx + i))
+        .collect();
+    *param_idx += columns.len();
+    out.extend(values);
+    format!("({}) > ({})", columns.join(", "), marks.join(", "))
+}
+
+/// Finish a scan statement: its conditions, its order and its limit.
+fn finish_scan(
+    mut sql: String,
+    where_clauses: &[String],
+    order_by: &[&str],
+    limit: Option<usize>,
+) -> String {
     if !where_clauses.is_empty() {
         sql.push_str(" WHERE ");
         sql.push_str(&where_clauses.join(" AND "));
     }
-
-    if is_parallel {
-        sql.push_str(" ORDER BY hash_prefix ASC, pk ASC, sk ASC");
-    } else {
-        sql.push_str(" ORDER BY pk ASC, sk ASC");
+    sql.push_str(" ORDER BY ");
+    sql.push_str(&order_by.join(", "));
+    if let Some(limit) = limit {
+        sql.push_str(&format!(" LIMIT {limit}"));
     }
-
-    if let Some(lim) = params.limit {
-        sql.push_str(&format!(" LIMIT {lim}"));
-    }
-
-    (sql, out)
+    sql
 }
 
-/// Scan a GSI, in index key order with rows sharing an index key in
-/// `tie_hash` order, then base key order. Parallel scans hash the base-table
-/// key in SQL via `fnv1a_hash(table_pk)` (GSI tables carry no stored
-/// hash_prefix).
+/// Scan base-table items in key order, or in digest order when parallel. See
+/// [`scan_items_in`].
+pub fn scan_items<'a>(
+    table: DataTable<'_>,
+    params: &ScanParams<'a>,
+) -> (String, Vec<SqlParam<'a>>) {
+    scan_items_in(table, params, ScanOrder::Key)
+}
+
+/// Scan base-table items in `order`, each row `(pk, sk, item_json,
+/// hash_prefix)`. In digest order a cursor resumes after
+/// `(hash_prefix, pk, sk)`, the digest taken from `exclusive_start_digest` or
+/// else worked out from `exclusive_start_pk` as a write of it stores it, so
+/// it holds after the item the key names is deleted. The index on
+/// `(hash_prefix, pk, sk)` serves the order.
+pub fn scan_items_in<'a>(
+    table: DataTable<'_>,
+    params: &ScanParams<'a>,
+    order: ScanOrder,
+) -> (String, Vec<SqlParam<'a>>) {
+    let order = scan_order_of(params, order);
+    let sql = format!(
+        "SELECT pk, sk, item_json, hash_prefix FROM \"{}\"",
+        table.escaped()
+    );
+    let mut out: Vec<SqlParam<'a>> = Vec::new();
+    let mut where_clauses: Vec<String> = Vec::new();
+    let mut param_idx = 1;
+
+    if let (Some(start_pk), Some(start_sk)) = (params.exclusive_start_pk, params.exclusive_start_sk)
+    {
+        where_clauses.push(match order {
+            ScanOrder::Digest => {
+                let digest = match params.exclusive_start_digest {
+                    Some(digest) => SqlParam::text(digest),
+                    None => SqlParam::text(crate::storage::base_row_digest(start_pk)),
+                };
+                after_cursor(
+                    &["hash_prefix", "pk", "sk"],
+                    vec![digest, SqlParam::text(start_pk), SqlParam::text(start_sk)],
+                    &mut param_idx,
+                    &mut out,
+                )
+            }
+            ScanOrder::Key => after_cursor(
+                &["pk", "sk"],
+                vec![SqlParam::text(start_pk), SqlParam::text(start_sk)],
+                &mut param_idx,
+                &mut out,
+            ),
+        });
+    }
+
+    if let (Some(segment), Some(total)) = (params.segment, params.total_segments) {
+        where_clauses.push(segment_condition(
+            "hash_prefix",
+            segment,
+            total,
+            &mut param_idx,
+            &mut out,
+        ));
+    }
+
+    let order_by: &[&str] = match order {
+        ScanOrder::Digest => &["hash_prefix", "pk", "sk"],
+        ScanOrder::Key => &["pk", "sk"],
+    };
+    (
+        finish_scan(sql, &where_clauses, order_by, params.limit),
+        out,
+    )
+}
+
+/// Scan a GSI in key order, or in digest order when parallel. See
+/// [`scan_gsi_items_in`].
 pub fn scan_gsi_items<'a>(
     index: &IndexTable<'_>,
     params: &ScanParams<'a>,
 ) -> (String, Vec<SqlParam<'a>>) {
-    let mut sql = format!(
-        "SELECT gsi_pk, gsi_sk, item_json FROM \"{}\"",
+    scan_gsi_items_in(index, params, ScanOrder::Key)
+}
+
+/// Scan a GSI in `order`, each row `(gsi_pk, gsi_sk, item_json,
+/// partition_hash)`. Key order is the index key, with rows sharing it in
+/// `tie_hash` order and then base key order. Digest order puts the digest of
+/// each entry's partition key first, and resumes only from the whole of it
+/// (see [`check_scan_cursor`]). The index on that order serves it.
+pub fn scan_gsi_items_in<'a>(
+    index: &IndexTable<'_>,
+    params: &ScanParams<'a>,
+    order: ScanOrder,
+) -> (String, Vec<SqlParam<'a>>) {
+    scan_index_in(
+        index,
+        params,
+        order,
+        ["gsi_pk", "gsi_sk", "table_pk", "table_sk"],
+    )
+}
+
+/// Scan an LSI in key order, or in digest order when parallel. See
+/// [`scan_lsi_items_in`].
+pub fn scan_lsi_items<'a>(
+    index: &IndexTable<'_>,
+    params: &ScanParams<'a>,
+) -> (String, Vec<SqlParam<'a>>) {
+    scan_lsi_items_in(index, params, ScanOrder::Key)
+}
+
+/// Scan an LSI in `order`, each row `(pk, sk, item_json, partition_hash)`,
+/// as [`scan_gsi_items_in`] scans a GSI. An LSI entry's partition key is the
+/// table's.
+pub fn scan_lsi_items_in<'a>(
+    index: &IndexTable<'_>,
+    params: &ScanParams<'a>,
+    order: ScanOrder,
+) -> (String, Vec<SqlParam<'a>>) {
+    scan_index_in(index, params, order, ["pk", "sk", "base_pk", "base_sk"])
+}
+
+/// [`scan_gsi_items_in`] and [`scan_lsi_items_in`], over an index table whose
+/// index key, base key columns are `[pk, sk, base_pk, base_sk]`.
+fn scan_index_in<'a>(
+    index: &IndexTable<'_>,
+    params: &ScanParams<'a>,
+    order: ScanOrder,
+    [pk, sk, base_pk, base_sk]: [&str; 4],
+) -> (String, Vec<SqlParam<'a>>) {
+    let order = scan_order_of(params, order);
+    let sql = format!(
+        "SELECT {pk}, {sk}, item_json, partition_hash FROM \"{}\"",
         index.escaped()
     );
     let mut out: Vec<SqlParam<'a>> = Vec::new();
@@ -2048,131 +2205,68 @@ pub fn scan_gsi_items<'a>(
 
     if let (Some(start_pk), Some(start_sk)) = (params.exclusive_start_pk, params.exclusive_start_sk)
     {
-        if let (Some(tie_hash), Some(base_pk), Some(base_sk)) = (
-            params.exclusive_start_tie_hash,
-            params.exclusive_start_base_pk,
-            params.exclusive_start_base_sk,
-        ) {
-            where_clauses.push(format!(
-                "(gsi_pk, gsi_sk, tie_hash, table_pk, table_sk) > (?{}, ?{}, ?{}, ?{}, ?{})",
-                param_idx,
-                param_idx + 1,
-                param_idx + 2,
-                param_idx + 3,
-                param_idx + 4
-            ));
-            out.push(SqlParam::text(start_pk));
-            out.push(SqlParam::text(start_sk));
-            out.push(SqlParam::text(tie_hash));
-            out.push(SqlParam::text(base_pk));
-            out.push(SqlParam::text(base_sk));
-            param_idx += 5;
-        } else {
-            where_clauses.push(format!(
-                "(gsi_pk, gsi_sk) > (?{}, ?{})",
-                param_idx,
-                param_idx + 1
-            ));
-            out.push(SqlParam::text(start_pk));
-            out.push(SqlParam::text(start_sk));
-            param_idx += 2;
-        }
+        let whole = params
+            .exclusive_start_tie_hash
+            .zip(params.exclusive_start_base_pk)
+            .zip(params.exclusive_start_base_sk)
+            .map(|((tie_hash, base_pk), base_sk)| (tie_hash, base_pk, base_sk));
+        where_clauses.push(match (order, whole) {
+            (ScanOrder::Digest, whole) => {
+                // `check_scan_cursor` refuses a cursor without every part.
+                let (tie_hash, start_base_pk, start_base_sk) = whole.unwrap_or_default();
+                after_cursor(
+                    &["partition_hash", pk, sk, "tie_hash", base_pk, base_sk],
+                    vec![
+                        SqlParam::text(params.exclusive_start_digest.unwrap_or_default()),
+                        SqlParam::text(start_pk),
+                        SqlParam::text(start_sk),
+                        SqlParam::text(tie_hash),
+                        SqlParam::text(start_base_pk),
+                        SqlParam::text(start_base_sk),
+                    ],
+                    &mut param_idx,
+                    &mut out,
+                )
+            }
+            (ScanOrder::Key, Some((tie_hash, start_base_pk, start_base_sk))) => after_cursor(
+                &[pk, sk, "tie_hash", base_pk, base_sk],
+                vec![
+                    SqlParam::text(start_pk),
+                    SqlParam::text(start_sk),
+                    SqlParam::text(tie_hash),
+                    SqlParam::text(start_base_pk),
+                    SqlParam::text(start_base_sk),
+                ],
+                &mut param_idx,
+                &mut out,
+            ),
+            (ScanOrder::Key, None) => after_cursor(
+                &[pk, sk],
+                vec![SqlParam::text(start_pk), SqlParam::text(start_sk)],
+                &mut param_idx,
+                &mut out,
+            ),
+        });
     }
 
-    if let (Some(seg), Some(total)) = (params.segment, params.total_segments) {
-        where_clauses.push(format!(
-            "(fnv1a_hash(table_pk) % ?{}) = ?{}",
-            param_idx,
-            param_idx + 1
+    if let (Some(segment), Some(total)) = (params.segment, params.total_segments) {
+        where_clauses.push(segment_condition(
+            "partition_hash",
+            segment,
+            total,
+            &mut param_idx,
+            &mut out,
         ));
-        out.push(SqlParam::Integer(total as i64));
-        out.push(SqlParam::Integer(seg as i64));
     }
 
-    if !where_clauses.is_empty() {
-        sql.push_str(" WHERE ");
-        sql.push_str(&where_clauses.join(" AND "));
-    }
-
-    sql.push_str(" ORDER BY gsi_pk ASC, gsi_sk ASC, tie_hash ASC, table_pk ASC, table_sk ASC");
-
-    if let Some(lim) = params.limit {
-        sql.push_str(&format!(" LIMIT {lim}"));
-    }
-
-    (sql, out)
-}
-
-/// Scan an LSI, in index key order with rows sharing an index key in
-/// `tie_hash` order, then base key order. Parallel scans hash the base-table
-/// key in SQL via `fnv1a_hash(base_pk)`.
-pub fn scan_lsi_items<'a>(
-    index: &IndexTable<'_>,
-    params: &ScanParams<'a>,
-) -> (String, Vec<SqlParam<'a>>) {
-    let mut sql = format!("SELECT pk, sk, item_json FROM \"{}\"", index.escaped());
-    let mut out: Vec<SqlParam<'a>> = Vec::new();
-    let mut where_clauses: Vec<String> = Vec::new();
-    let mut param_idx = 1;
-
-    if let (
-        Some(start_pk),
-        Some(start_sk),
-        Some(start_tie_hash),
-        Some(start_base_pk),
-        Some(start_base_sk),
-    ) = (
-        params.exclusive_start_pk,
-        params.exclusive_start_sk,
-        params.exclusive_start_tie_hash,
-        params.exclusive_start_base_pk,
-        params.exclusive_start_base_sk,
-    ) {
-        where_clauses.push(format!(
-            "(pk, sk, tie_hash, base_pk, base_sk) > (?{}, ?{}, ?{}, ?{}, ?{})",
-            param_idx,
-            param_idx + 1,
-            param_idx + 2,
-            param_idx + 3,
-            param_idx + 4
-        ));
-        out.push(SqlParam::text(start_pk));
-        out.push(SqlParam::text(start_sk));
-        out.push(SqlParam::text(start_tie_hash));
-        out.push(SqlParam::text(start_base_pk));
-        out.push(SqlParam::text(start_base_sk));
-        param_idx += 5;
-    } else if let (Some(start_pk), Some(start_sk)) =
-        (params.exclusive_start_pk, params.exclusive_start_sk)
-    {
-        where_clauses.push(format!("(pk, sk) > (?{}, ?{})", param_idx, param_idx + 1));
-        out.push(SqlParam::text(start_pk));
-        out.push(SqlParam::text(start_sk));
-        param_idx += 2;
-    }
-
-    if let (Some(seg), Some(total)) = (params.segment, params.total_segments) {
-        where_clauses.push(format!(
-            "(fnv1a_hash(base_pk) % ?{}) = ?{}",
-            param_idx,
-            param_idx + 1
-        ));
-        out.push(SqlParam::Integer(total as i64));
-        out.push(SqlParam::Integer(seg as i64));
-    }
-
-    if !where_clauses.is_empty() {
-        sql.push_str(" WHERE ");
-        sql.push_str(&where_clauses.join(" AND "));
-    }
-
-    sql.push_str(" ORDER BY pk ASC, sk ASC, tie_hash ASC, base_pk ASC, base_sk ASC");
-
-    if let Some(lim) = params.limit {
-        sql.push_str(&format!(" LIMIT {lim}"));
-    }
-
-    (sql, out)
+    let order_by: Vec<&str> = match order {
+        ScanOrder::Digest => vec!["partition_hash", pk, sk, "tie_hash", base_pk, base_sk],
+        ScanOrder::Key => vec![pk, sk, "tie_hash", base_pk, base_sk],
+    };
+    (
+        finish_scan(sql, &where_clauses, &order_by, params.limit),
+        out,
+    )
 }
 
 #[cfg(all(test, any(feature = "native-sqlite", feature = "_has-encryption")))]
@@ -2599,119 +2693,118 @@ mod tests {
         );
     }
 
+    /// The bounds of a segment, as the statement binds them.
+    fn bound(value: u128) -> SqlParam<'static> {
+        SqlParam::text(format!("{value:032x}"))
+    }
+
     #[test]
-    fn scan_items_parallel_segment_filters_by_hash_bucket() {
-        let (seg, total) = (1u32, 4u32);
+    fn a_parallel_table_scan_reads_its_segment_in_digest_order() {
         let params = ScanParams {
-            segment: Some(seg),
-            total_segments: Some(total),
+            segment: Some(1),
+            total_segments: Some(4),
             ..Default::default()
         };
         let (sql, out) = scan_items(DataTable::named("T"), &params);
         assert_eq!(
             sql,
-            "SELECT pk, sk, item_json FROM \"T\" WHERE substr(hash_prefix, 1, 3) >= ?1 AND substr(hash_prefix, 1, 3) <= ?2 ORDER BY hash_prefix ASC, pk ASC, sk ASC"
+            "SELECT pk, sk, item_json, hash_prefix FROM \"T\" WHERE hash_prefix >= ?1 AND \
+             hash_prefix <= ?2 ORDER BY hash_prefix, pk, sk"
         );
-        let start = ceiling_div(HASH_BUCKETS * seg, total);
-        let end = ceiling_div(HASH_BUCKETS * (seg + 1), total) - 1;
+        let (start, end) = crate::storage::segment_bounds(1, 4);
+        assert_eq!(out, vec![bound(start), bound(end)]);
+        // The same read, asked for in digest order without segments, reads
+        // the whole table in that order.
+        let (sql, out) = scan_items_in(
+            DataTable::named("T"),
+            &ScanParams {
+                limit: Some(5),
+                ..Default::default()
+            },
+            ScanOrder::Digest,
+        );
         assert_eq!(
-            out,
-            vec![
-                SqlParam::text(format!("{start:03x}")),
-                SqlParam::text(format!("{end:03x}")),
-            ]
+            sql,
+            "SELECT pk, sk, item_json, hash_prefix FROM \"T\" ORDER BY hash_prefix, pk, sk \
+             LIMIT 5"
+        );
+        assert!(out.is_empty());
+        // And in key order it reads by key.
+        let (sql, _) = scan_items(DataTable::named("T"), &ScanParams::default());
+        assert_eq!(
+            sql,
+            "SELECT pk, sk, item_json, hash_prefix FROM \"T\" ORDER BY pk, sk"
         );
     }
 
     #[test]
-    fn scan_items_parallel_with_cursor_binds_the_cursors_own_hash() {
-        let params = ScanParams {
+    fn a_table_scan_resumes_after_the_digest_of_its_starting_key() {
+        let cursor = ScanParams {
             exclusive_start_pk: Some("S:a"),
             exclusive_start_sk: Some(""),
             segment: Some(0),
             total_segments: Some(2),
             ..Default::default()
         };
-        let (sql, out) = scan_items(DataTable::named("T"), &params);
+        let (sql, out) = scan_items(DataTable::named("T"), &cursor);
         assert_eq!(
             sql,
-            "SELECT pk, sk, item_json FROM \"T\" WHERE (hash_prefix, pk, sk) > (?3, ?1, ?2) AND substr(hash_prefix, 1, 3) >= ?4 AND substr(hash_prefix, 1, 3) <= ?5 ORDER BY hash_prefix ASC, pk ASC, sk ASC"
+            "SELECT pk, sk, item_json, hash_prefix FROM \"T\" WHERE (hash_prefix, pk, sk) > \
+             (?1, ?2, ?3) AND hash_prefix <= ?4 ORDER BY hash_prefix, pk, sk"
         );
-        let hash =
+        // Worked out from the key as a write stores it, so it holds after the
+        // item is deleted.
+        let digest =
             crate::storage::compute_hash_prefix(&crate::types::AttributeValue::S("a".into()));
+        let (_, end) = crate::storage::segment_bounds(0, 2);
         assert_eq!(
             out,
             vec![
+                SqlParam::text(digest),
                 SqlParam::text("S:a"),
                 SqlParam::text(""),
-                SqlParam::text(hash),
-                SqlParam::text("000"),
-                SqlParam::text("7ff"),
+                bound(end),
             ]
         );
+        // A digest given with the cursor is the one bound.
+        let (_, out) = scan_items(
+            DataTable::named("T"),
+            &ScanParams {
+                exclusive_start_digest: Some("given"),
+                ..cursor
+            },
+        );
+        assert_eq!(out[0], SqlParam::text("given"));
     }
 
     #[test]
-    fn scan_items_segment_past_the_last_bucket_matches_nothing() {
-        // Segment 1 of 8192 and the last of 1000000 own no bucket.
-        for (start, segment, total) in [
-            (None, 1, 8192),
-            (Some("S:a"), 1, 8192),
-            (None, 999_999, 1_000_000),
+    fn the_first_and_last_segments_are_open_at_their_outer_ends() {
+        for (segment, total, condition, bounds) in [
+            (0, 1, "WHERE 1 ORDER", 0),
+            (0, 3, "WHERE hash_prefix <= ?1 ORDER", 1),
+            (2, 3, "WHERE hash_prefix >= ?1 ORDER", 1),
+            (999_999, 1_000_000, "WHERE hash_prefix >= ?1 ORDER", 1),
         ] {
             let params = ScanParams {
-                exclusive_start_pk: start,
-                exclusive_start_sk: start.map(|_| ""),
                 segment: Some(segment),
                 total_segments: Some(total),
                 ..Default::default()
             };
             let (sql, out) = scan_items(DataTable::named("T"), &params);
-            assert!(
-                sql.contains(" 0 ") || sql.contains("WHERE 0") || sql.contains("AND 0"),
-                "{sql}"
-            );
-            assert!(!sql.contains("substr(hash_prefix"), "{sql}");
-            assert_eq!(out.len(), if start.is_some() { 3 } else { 0 });
+            assert!(sql.contains(condition), "{segment} of {total}: {sql}");
+            assert_eq!(out.len(), bounds, "{segment} of {total}");
         }
     }
 
     #[test]
-    fn scan_items_parallel_with_cursor_uses_hash_prefix_subquery() {
-        let (seg, total) = (0u32, 2u32);
-        let params = ScanParams {
-            exclusive_start_pk: Some("p"),
-            exclusive_start_sk: Some("s"),
-            segment: Some(seg),
-            total_segments: Some(total),
-            ..Default::default()
-        };
-        let (sql, out) = scan_items(DataTable::named("T"), &params);
-        assert_eq!(
-            sql,
-            "SELECT pk, sk, item_json FROM \"T\" WHERE (hash_prefix, pk, sk) > ((SELECT hash_prefix FROM \"T\" WHERE pk = ?1 AND sk = ?2 LIMIT 1), ?1, ?2) AND substr(hash_prefix, 1, 3) >= ?3 AND substr(hash_prefix, 1, 3) <= ?4 ORDER BY hash_prefix ASC, pk ASC, sk ASC"
-        );
-        let start = ceiling_div(HASH_BUCKETS * seg, total);
-        let end = ceiling_div(HASH_BUCKETS * (seg + 1), total) - 1;
-        assert_eq!(
-            out,
-            vec![
-                SqlParam::text("p"),
-                SqlParam::text("s"),
-                SqlParam::text(format!("{start:03x}")),
-                SqlParam::text(format!("{end:03x}")),
-            ]
-        );
-    }
-
-    #[test]
-    fn scan_gsi_items_full_cursor_and_parallel_segment() {
+    fn a_gsi_scan_in_digest_order_resumes_after_its_whole_order() {
         let params = ScanParams {
             exclusive_start_pk: Some("gp"),
             exclusive_start_sk: Some("gs"),
             exclusive_start_tie_hash: Some("th"),
             exclusive_start_base_pk: Some("bp"),
             exclusive_start_base_sk: Some("bs"),
+            exclusive_start_digest: Some("dg"),
             segment: Some(2),
             total_segments: Some(5),
             ..Default::default()
@@ -2719,51 +2812,118 @@ mod tests {
         let (sql, out) = scan_gsi_items(&IndexTable::named("O", IndexKind::Gsi, "byX"), &params);
         assert_eq!(
             sql,
-            "SELECT gsi_pk, gsi_sk, item_json FROM \"O::gsi::byX\" WHERE (gsi_pk, gsi_sk, tie_hash, table_pk, table_sk) > (?1, ?2, ?3, ?4, ?5) AND (fnv1a_hash(table_pk) % ?6) = ?7 ORDER BY gsi_pk ASC, gsi_sk ASC, tie_hash ASC, table_pk ASC, table_sk ASC"
+            "SELECT gsi_pk, gsi_sk, item_json, partition_hash FROM \"O::gsi::byX\" WHERE \
+             (partition_hash, gsi_pk, gsi_sk, tie_hash, table_pk, table_sk) > (?1, ?2, ?3, \
+             ?4, ?5, ?6) AND partition_hash >= ?7 AND partition_hash <= ?8 ORDER BY \
+             partition_hash, gsi_pk, gsi_sk, tie_hash, table_pk, table_sk"
         );
+        let (start, end) = crate::storage::segment_bounds(2, 5);
         assert_eq!(
             out,
             vec![
+                SqlParam::text("dg"),
                 SqlParam::text("gp"),
                 SqlParam::text("gs"),
                 SqlParam::text("th"),
                 SqlParam::text("bp"),
                 SqlParam::text("bs"),
-                SqlParam::Integer(5),
-                SqlParam::Integer(2),
+                bound(start),
+                bound(end),
             ]
+        );
+        // In key order it reads by the index key, the digest left out.
+        let (sql, _) = scan_gsi_items(
+            &IndexTable::named("O", IndexKind::Gsi, "byX"),
+            &ScanParams {
+                segment: None,
+                total_segments: None,
+                ..params
+            },
+        );
+        assert_eq!(
+            sql,
+            "SELECT gsi_pk, gsi_sk, item_json, partition_hash FROM \"O::gsi::byX\" WHERE \
+             (gsi_pk, gsi_sk, tie_hash, table_pk, table_sk) > (?1, ?2, ?3, ?4, ?5) ORDER BY \
+             gsi_pk, gsi_sk, tie_hash, table_pk, table_sk"
         );
     }
 
     #[test]
-    fn scan_lsi_items_full_cursor_and_parallel_segment() {
+    fn an_lsi_scan_in_digest_order_resumes_after_its_whole_order() {
         let params = ScanParams {
             exclusive_start_pk: Some("p"),
             exclusive_start_sk: Some("s"),
             exclusive_start_tie_hash: Some("th"),
             exclusive_start_base_pk: Some("bp"),
             exclusive_start_base_sk: Some("bs"),
-            segment: Some(1),
-            total_segments: Some(3),
+            exclusive_start_digest: Some("dg"),
             ..Default::default()
         };
-        let (sql, out) = scan_lsi_items(&IndexTable::named("T", IndexKind::Lsi, "lsi1"), &params);
+        let (sql, out) = scan_lsi_items_in(
+            &IndexTable::named("T", IndexKind::Lsi, "lsi1"),
+            &params,
+            ScanOrder::Digest,
+        );
         assert_eq!(
             sql,
-            "SELECT pk, sk, item_json FROM \"T::lsi::lsi1\" WHERE (pk, sk, tie_hash, base_pk, base_sk) > (?1, ?2, ?3, ?4, ?5) AND (fnv1a_hash(base_pk) % ?6) = ?7 ORDER BY pk ASC, sk ASC, tie_hash ASC, base_pk ASC, base_sk ASC"
+            "SELECT pk, sk, item_json, partition_hash FROM \"T::lsi::lsi1\" WHERE \
+             (partition_hash, pk, sk, tie_hash, base_pk, base_sk) > (?1, ?2, ?3, ?4, ?5, ?6) \
+             ORDER BY partition_hash, pk, sk, tie_hash, base_pk, base_sk"
         );
         assert_eq!(
             out,
-            vec![
-                SqlParam::text("p"),
-                SqlParam::text("s"),
-                SqlParam::text("th"),
-                SqlParam::text("bp"),
-                SqlParam::text("bs"),
-                SqlParam::Integer(3),
-                SqlParam::Integer(1),
-            ]
+            ["dg", "p", "s", "th", "bp", "bs"]
+                .map(SqlParam::text)
+                .to_vec()
         );
+    }
+
+    #[test]
+    fn an_index_scan_in_digest_order_refuses_a_cursor_it_cannot_resume_from() {
+        let whole = ScanParams {
+            exclusive_start_pk: Some("p"),
+            exclusive_start_sk: Some("s"),
+            exclusive_start_tie_hash: Some("th"),
+            exclusive_start_base_pk: Some("bp"),
+            exclusive_start_base_sk: Some("bs"),
+            exclusive_start_digest: Some("dg"),
+            ..Default::default()
+        };
+        let parallel = ScanParams {
+            segment: Some(0),
+            total_segments: Some(2),
+            ..whole
+        };
+        assert_eq!(check_scan_cursor(&whole, ScanOrder::Digest, true), Ok(()));
+        assert_eq!(check_scan_cursor(&parallel, ScanOrder::Key, true), Ok(()));
+        let short = [
+            ScanParams {
+                exclusive_start_digest: None,
+                ..whole
+            },
+            ScanParams {
+                exclusive_start_tie_hash: None,
+                exclusive_start_base_pk: None,
+                exclusive_start_base_sk: None,
+                ..whole
+            },
+        ];
+        for params in short {
+            assert!(check_scan_cursor(&params, ScanOrder::Digest, true).is_err());
+            let parallel = ScanParams {
+                segment: Some(0),
+                total_segments: Some(2),
+                ..params
+            };
+            assert!(check_scan_cursor(&parallel, ScanOrder::Key, true).is_err());
+            // A table works its digest out, and key order needs none.
+            assert_eq!(check_scan_cursor(&parallel, ScanOrder::Key, false), Ok(()));
+        }
+        let key_order = ScanParams {
+            exclusive_start_digest: None,
+            ..whole
+        };
+        assert_eq!(check_scan_cursor(&key_order, ScanOrder::Key, true), Ok(()));
     }
 
     // The conformance gate's fast half. Pin each table-setting update builder's
@@ -3016,8 +3176,7 @@ mod tests {
     /// a little differently.
     #[test]
     fn the_index_reads_take_their_order_from_the_primary_key() {
-        // The parallel Scan filter calls a SQL function the storage layer
-        // registers, so the plans are made on its connection.
+        // The plans are made on the storage layer's own connection.
         let storage = crate::storage::Storage::memory().unwrap();
         let conn = storage.conn();
         conn.execute_batch(&create_gsi_table(&IndexTable::named("T", IndexKind::Gsi, "g")).0)
@@ -3067,8 +3226,58 @@ mod tests {
                 }
             }
         }
+        // A scan in key order, as Dynoxide's walks of its own tables read.
+        // One in digest order reads the index that order is kept in (see
+        // `every_scan_in_digest_order_reads_the_index_kept_in_that_order`).
         for cursor in [false, true] {
-            for segment in [None, Some(1)] {
+            let params = ScanParams {
+                limit: Some(2),
+                exclusive_start_pk: cursor.then_some("p"),
+                exclusive_start_sk: cursor.then_some("s"),
+                exclusive_start_tie_hash: cursor.then_some("th"),
+                exclusive_start_base_pk: cursor.then_some("bp"),
+                exclusive_start_base_sk: cursor.then_some("bs"),
+                ..Default::default()
+            };
+            let what = format!("cursor {cursor}");
+            let (sql, out) = scan_gsi_items(&IndexTable::named("T", IndexKind::Gsi, "g"), &params);
+            check(&format!("the GSI scan ({what})"), &sql, &out);
+            let (sql, out) = scan_lsi_items(&IndexTable::named("T", IndexKind::Lsi, "l"), &params);
+            check(&format!("the LSI scan ({what})"), &sql, &out);
+        }
+        assert_eq!(checked, 20);
+    }
+
+    /// A scan of a table, a GSI or an LSI in the order a DynamoDB Scan reads,
+    /// the digest of each row's partition key and then its key, walks the
+    /// index kept in that order, with nothing sorted: from the start or from
+    /// a cursor, whole or one segment of three.
+    #[test]
+    fn every_scan_in_digest_order_reads_the_index_kept_in_that_order() {
+        let storage = crate::storage::Storage::memory().unwrap();
+        let conn = storage.conn();
+        let table = DataTable::named("T");
+        let gsi = IndexTable::named("T", IndexKind::Gsi, "g");
+        let lsi = IndexTable::named("T", IndexKind::Lsi, "l");
+        conn.execute_batch(&create_data_table(table).0).unwrap();
+        conn.execute_batch(&create_gsi_table(&gsi).0).unwrap();
+        conn.execute_batch(&create_lsi_table(&lsi).0).unwrap();
+
+        let mut checked = 0;
+        let mut check = |what: String, index: &str, (sql, params): (String, Vec<SqlParam<'_>>)| {
+            let plan = query_plan(conn, &sql, &params);
+            assert!(
+                plan.iter().any(|d| d.contains(&format!("INDEX {index}"))),
+                "{what} doesn't read {index}: {plan:?}\n{sql}"
+            );
+            assert!(
+                !plan.iter().any(|d| d.contains("TEMP B-TREE")),
+                "{what} sorts its rows: {plan:?}\n{sql}"
+            );
+            checked += 1;
+        };
+        for cursor in [false, true] {
+            for segment in [None, Some(0), Some(1), Some(2)] {
                 let params = ScanParams {
                     limit: Some(2),
                     exclusive_start_pk: cursor.then_some("p"),
@@ -3076,70 +3285,29 @@ mod tests {
                     exclusive_start_tie_hash: cursor.then_some("th"),
                     exclusive_start_base_pk: cursor.then_some("bp"),
                     exclusive_start_base_sk: cursor.then_some("bs"),
+                    exclusive_start_digest: cursor.then_some("0123456789abcdef0123456789abcdef"),
                     segment,
                     total_segments: segment.map(|_| 3),
                 };
                 let what = format!("cursor {cursor}, segment {segment:?}");
-                let (sql, out) =
-                    scan_gsi_items(&IndexTable::named("T", IndexKind::Gsi, "g"), &params);
-                check(&format!("the GSI scan ({what})"), &sql, &out);
-                let (sql, out) =
-                    scan_lsi_items(&IndexTable::named("T", IndexKind::Lsi, "l"), &params);
-                check(&format!("the LSI scan ({what})"), &sql, &out);
+                check(
+                    format!("the table scan ({what})"),
+                    "T::scan_order",
+                    scan_items_in(table, &params, ScanOrder::Digest),
+                );
+                check(
+                    format!("the GSI scan ({what})"),
+                    "T::gsi::g::scan_order",
+                    scan_gsi_items_in(&gsi, &params, ScanOrder::Digest),
+                );
+                check(
+                    format!("the LSI scan ({what})"),
+                    "T::lsi::l::scan_order",
+                    scan_lsi_items_in(&lsi, &params, ScanOrder::Digest),
+                );
             }
         }
         assert_eq!(checked, 24);
-    }
-
-    /// A read of a table, a GSI or an LSI in Scan order, the digest of each
-    /// row's partition key and then its key, is one walk of an index that
-    /// holds every column it orders by, with nothing sorted.
-    #[test]
-    fn each_table_has_an_index_in_scan_order() {
-        let conn = rusqlite::Connection::open_in_memory().unwrap();
-        let gsi = IndexTable::named("T", IndexKind::Gsi, "g");
-        let lsi = IndexTable::named("T", IndexKind::Lsi, "l");
-        conn.execute_batch(&create_data_table(DataTable::named("T")).0)
-            .unwrap();
-        conn.execute_batch(&create_gsi_table(&gsi).0).unwrap();
-        conn.execute_batch(&create_lsi_table(&lsi).0).unwrap();
-        let reads = [
-            (
-                "T::scan_order",
-                "SELECT hash_prefix, pk, sk FROM \"T\" ORDER BY hash_prefix, pk, sk".to_string(),
-            ),
-            (
-                "T::gsi::g::scan_order",
-                "SELECT partition_hash, gsi_pk, gsi_sk, tie_hash, table_pk, table_sk \
-                 FROM \"T::gsi::g\" ORDER BY partition_hash, gsi_pk, gsi_sk, tie_hash, \
-                 table_pk, table_sk"
-                    .to_string(),
-            ),
-            (
-                "T::lsi::l::scan_order",
-                "SELECT partition_hash, pk, sk, tie_hash, base_pk, base_sk \
-                 FROM \"T::lsi::l\" ORDER BY partition_hash, pk, sk, tie_hash, base_pk, base_sk"
-                    .to_string(),
-            ),
-        ];
-        for (index, sql) in reads {
-            let plan: Vec<String> = conn
-                .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
-                .unwrap()
-                .query_map([], |row| row.get::<_, String>(3))
-                .unwrap()
-                .collect::<std::result::Result<_, _>>()
-                .unwrap();
-            assert!(
-                plan.iter()
-                    .any(|d| d.contains(&format!("COVERING INDEX {index}"))),
-                "{index}: {plan:?}"
-            );
-            assert!(
-                !plan.iter().any(|d| d.contains("TEMP B-TREE")),
-                "{index} sorts: {plan:?}"
-            );
-        }
     }
 
     #[test]

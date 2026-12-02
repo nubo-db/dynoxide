@@ -248,7 +248,13 @@ fn write_table(conn: &Connection, table: &OldTable, tie_digests: bool) {
                     &sql_builders::gsi_insert_sql(&gsi_table(&def.index_name)),
                     params_from_iter(
                         sql_builders::gsi_insert_params(
-                            &gsi_pk, &gsi_sk, &tie_hash, &pk, &sk, &projected,
+                            &gsi_pk,
+                            &gsi_sk,
+                            &tie_hash,
+                            &pk,
+                            &sk,
+                            &projected,
+                            &def.partition_hash(&gsi_pk),
                         )
                         .iter(),
                     ),
@@ -285,6 +291,7 @@ fn write_table(conn: &Connection, table: &OldTable, tie_digests: bool) {
                             &pk,
                             &sk,
                             &projected,
+                            &def.partition_hash(&entry.key.0),
                         )
                         .iter(),
                     ),
@@ -501,7 +508,8 @@ pub(crate) fn schema_without_tables(path: &str) -> Vec<(String, String, Option<S
 
 /// The columns of the SQLite table `name`, as `(name, declared type, not
 /// null, default, place in the primary key)`, an index table's tie digest
-/// left out and each primary key place counted without it.
+/// and partition key digest left out and each primary key place counted
+/// without the tie digest, the one of them in the key.
 fn table_columns(
     conn: &Connection,
     name: &str,
@@ -520,7 +528,10 @@ fn table_columns(
         .find(|column| column.0 == sql_builders::INDEX_TIE_HASH_COLUMN)
         .map(|column| column.4);
     all.into_iter()
-        .filter(|column| column.0 != sql_builders::INDEX_TIE_HASH_COLUMN)
+        .filter(|column| {
+            column.0 != sql_builders::INDEX_TIE_HASH_COLUMN
+                && column.0 != sql_builders::INDEX_PARTITION_HASH_COLUMN
+        })
         .map(|(column, declared, not_null, default, key)| {
             let key = match digest_place {
                 Some(place) if place > 0 && key > place => key - 1,

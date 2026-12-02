@@ -311,6 +311,10 @@ pub const TABLE_HAS_COLUMN: &str =
 /// before the digest.
 pub const INDEX_TIE_HASH_COLUMN: &str = "tie_hash";
 
+/// The column of a GSI or LSI table that holds the digest of the row's index
+/// partition key, which a Scan of the index orders and places the row by.
+pub const INDEX_PARTITION_HASH_COLUMN: &str = "partition_hash";
+
 /// Whether `name` is exactly one of Dynoxide's own tables.
 pub fn is_own_table(name: &str) -> bool {
     OWN_TABLES.contains(&name)
@@ -1150,6 +1154,7 @@ pub(crate) fn index_table_ddl(index: &IndexTable<'_>, kind: IndexKind) -> [Strin
                 {base_pk} TEXT NOT NULL,
                 {base_sk} TEXT NOT NULL DEFAULT '',
                 item_json TEXT NOT NULL,
+                partition_hash TEXT NOT NULL,
                 PRIMARY KEY ({pk}, {sk}, tie_hash, {base_pk}, {base_sk})
             );"
         ),
@@ -1174,7 +1179,7 @@ pub fn drop_gsi_table(index: &IndexTable<'_>) -> (String, Vec<SqlParam<'static>>
 /// Insert-or-replace statement for a GSI row, shared by single and bulk insert.
 pub fn gsi_insert_sql(index: &IndexTable<'_>) -> String {
     format!(
-        "INSERT OR REPLACE INTO \"{}\" (gsi_pk, gsi_sk, tie_hash, table_pk, table_sk, item_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        "INSERT OR REPLACE INTO \"{}\" (gsi_pk, gsi_sk, tie_hash, table_pk, table_sk, item_json, partition_hash) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
         index.escaped()
     )
 }
@@ -1187,6 +1192,7 @@ pub fn gsi_insert_params<'a>(
     table_pk: &'a str,
     table_sk: &'a str,
     item_json: &'a str,
+    partition_hash: &'a str,
 ) -> Vec<SqlParam<'a>> {
     vec![
         SqlParam::text(gsi_pk),
@@ -1195,6 +1201,7 @@ pub fn gsi_insert_params<'a>(
         SqlParam::text(table_pk),
         SqlParam::text(table_sk),
         SqlParam::text(item_json),
+        SqlParam::text(partition_hash),
     ]
 }
 
@@ -1230,7 +1237,7 @@ pub fn drop_lsi_table(index: &IndexTable<'_>) -> (String, Vec<SqlParam<'static>>
 /// Insert-or-replace statement for an LSI row.
 pub fn lsi_insert_sql(index: &IndexTable<'_>) -> String {
     format!(
-        "INSERT OR REPLACE INTO \"{}\" (pk, sk, tie_hash, base_pk, base_sk, item_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        "INSERT OR REPLACE INTO \"{}\" (pk, sk, tie_hash, base_pk, base_sk, item_json, partition_hash) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
         index.escaped()
     )
 }
@@ -1243,6 +1250,7 @@ pub fn lsi_insert_params<'a>(
     base_pk: &'a str,
     base_sk: &'a str,
     item_json: &'a str,
+    partition_hash: &'a str,
 ) -> Vec<SqlParam<'a>> {
     vec![
         SqlParam::text(pk),
@@ -1251,6 +1259,7 @@ pub fn lsi_insert_params<'a>(
         SqlParam::text(base_pk),
         SqlParam::text(base_sk),
         SqlParam::text(item_json),
+        SqlParam::text(partition_hash),
     ]
 }
 
@@ -1306,44 +1315,46 @@ pub(crate) fn set_index_table_aside(index: &IndexTable<'_>) -> [String; 2] {
     ]
 }
 
-/// The `(rowid, base pk, base sk)` of up to `limit` rows of an index table
-/// set aside, in rowid order. With `after`, only rows past the rowid bound as
-/// `?1`.
+/// The `(rowid, base pk, base sk, index pk)` of up to `limit` rows of an
+/// index table set aside, in rowid order. With `after`, only rows past the
+/// rowid bound as `?1`.
 pub(crate) fn index_rows_set_aside(
     index: &IndexTable<'_>,
     kind: IndexKind,
     after: bool,
     limit: usize,
 ) -> String {
-    let [_, _, base_pk, base_sk] = index_key_columns(kind);
+    let [pk, _, base_pk, base_sk] = index_key_columns(kind);
     format!(
-        "SELECT rowid, {base_pk}, {base_sk} FROM \"{}\"{} ORDER BY rowid LIMIT {limit}",
+        "SELECT rowid, {base_pk}, {base_sk}, {pk} FROM \"{}\"{} ORDER BY rowid LIMIT {limit}",
         super::names::escape(&index_table_set_aside(index)),
         if after { " WHERE rowid > ?1" } else { "" }
     )
 }
 
-/// Make the table that holds the digests of the index table being copied, by
-/// the rowid of each row in the table set aside: one statement to clear away
+/// Make the table that holds the digests of the index table being copied, its
+/// tie digest and its partition key's, by the rowid of each row in the table
+/// set aside: one statement to clear away
 /// any a failed copy left on this connection, one to make it. It is a
 /// temporary table, so it is never written to the database file or its
 /// write-ahead log, and the transaction that makes it takes it away again if
 /// it rolls back.
 pub(crate) const MAKE_TIE_DIGESTS: [&str; 2] = [
     "DROP TABLE IF EXISTS temp.tie_digests",
-    "CREATE TEMP TABLE tie_digests (old_rowid INTEGER PRIMARY KEY, tie_hash TEXT NOT NULL)",
+    "CREATE TEMP TABLE tie_digests (old_rowid INTEGER PRIMARY KEY, tie_hash TEXT NOT NULL, \
+     partition_hash TEXT NOT NULL)",
 ];
 
-/// Store one row's digest: the row's rowid in the table set aside as `?1`,
-/// its digest as `?2`.
+/// Store one row's digests: the row's rowid in the table set aside as `?1`,
+/// its tie digest as `?2` and its partition key's as `?3`.
 pub(crate) const STORE_TIE_DIGEST: &str =
-    "INSERT INTO temp.tie_digests (old_rowid, tie_hash) VALUES (?1, ?2)";
+    "INSERT INTO temp.tie_digests (old_rowid, tie_hash, partition_hash) VALUES (?1, ?2, ?3)";
 
 /// Drop the table of digests once the rows have been copied.
 pub(crate) const DROP_TIE_DIGESTS: &str = "DROP TABLE temp.tie_digests";
 
 /// Copy every row of an index table set aside into the table that replaces
-/// it, each with the digest stored for its rowid and every other column as
+/// it, each with the digests stored for its rowid and every other column as
 /// it is, in one statement.
 ///
 /// The rows never leave SQLite: one statement for each row, which is what
@@ -1355,8 +1366,8 @@ pub(crate) const DROP_TIE_DIGESTS: &str = "DROP TABLE temp.tie_digests";
 pub(crate) fn copy_index_rows_with_tie_hash(index: &IndexTable<'_>, kind: IndexKind) -> String {
     let [pk, sk, base_pk, base_sk] = index_key_columns(kind);
     format!(
-        "INSERT INTO \"{}\" ({pk}, {sk}, tie_hash, {base_pk}, {base_sk}, item_json) \
-         SELECT o.{pk}, o.{sk}, d.tie_hash, o.{base_pk}, o.{base_sk}, o.item_json \
+        "INSERT INTO \"{}\" ({pk}, {sk}, tie_hash, {base_pk}, {base_sk}, item_json, partition_hash) \
+         SELECT o.{pk}, o.{sk}, d.tie_hash, o.{base_pk}, o.{base_sk}, o.item_json, d.partition_hash \
          FROM \"{}\" AS o LEFT JOIN temp.tie_digests AS d ON d.old_rowid = o.rowid",
         index.escaped(),
         super::names::escape(&index_table_set_aside(index))
@@ -3001,11 +3012,11 @@ mod tests {
     fn the_index_tables_key_on_the_tie_digest() {
         assert_eq!(
             create_gsi_table(&IndexTable::named("T", IndexKind::Gsi, "g")).0,
-            "CREATE TABLE \"T::gsi::g\" (\n                gsi_pk TEXT NOT NULL,\n                gsi_sk TEXT NOT NULL DEFAULT '',\n                tie_hash TEXT NOT NULL,\n                table_pk TEXT NOT NULL,\n                table_sk TEXT NOT NULL DEFAULT '',\n                item_json TEXT NOT NULL,\n                PRIMARY KEY (gsi_pk, gsi_sk, tie_hash, table_pk, table_sk)\n            );\n            CREATE INDEX IF NOT EXISTS \"T::gsi::g::base_key\" ON \"T::gsi::g\" (table_pk, table_sk);"
+            "CREATE TABLE \"T::gsi::g\" (\n                gsi_pk TEXT NOT NULL,\n                gsi_sk TEXT NOT NULL DEFAULT '',\n                tie_hash TEXT NOT NULL,\n                table_pk TEXT NOT NULL,\n                table_sk TEXT NOT NULL DEFAULT '',\n                item_json TEXT NOT NULL,\n                partition_hash TEXT NOT NULL,\n                PRIMARY KEY (gsi_pk, gsi_sk, tie_hash, table_pk, table_sk)\n            );\n            CREATE INDEX IF NOT EXISTS \"T::gsi::g::base_key\" ON \"T::gsi::g\" (table_pk, table_sk);"
         );
         assert_eq!(
             create_lsi_table(&IndexTable::named("T", IndexKind::Lsi, "l")).0,
-            "CREATE TABLE \"T::lsi::l\" (\n                pk TEXT NOT NULL,\n                sk TEXT NOT NULL DEFAULT '',\n                tie_hash TEXT NOT NULL,\n                base_pk TEXT NOT NULL,\n                base_sk TEXT NOT NULL DEFAULT '',\n                item_json TEXT NOT NULL,\n                PRIMARY KEY (pk, sk, tie_hash, base_pk, base_sk)\n            );\n            CREATE INDEX IF NOT EXISTS \"T::lsi::l::base_key\" ON \"T::lsi::l\" (base_pk, base_sk);"
+            "CREATE TABLE \"T::lsi::l\" (\n                pk TEXT NOT NULL,\n                sk TEXT NOT NULL DEFAULT '',\n                tie_hash TEXT NOT NULL,\n                base_pk TEXT NOT NULL,\n                base_sk TEXT NOT NULL DEFAULT '',\n                item_json TEXT NOT NULL,\n                partition_hash TEXT NOT NULL,\n                PRIMARY KEY (pk, sk, tie_hash, base_pk, base_sk)\n            );\n            CREATE INDEX IF NOT EXISTS \"T::lsi::l::base_key\" ON \"T::lsi::l\" (base_pk, base_sk);"
         );
     }
 
@@ -3025,7 +3036,7 @@ mod tests {
                 false,
                 1000
             ),
-            "SELECT rowid, table_pk, table_sk FROM \"T::gsi::g::before_tie_order\" ORDER BY rowid LIMIT 1000"
+            "SELECT rowid, table_pk, table_sk, gsi_pk FROM \"T::gsi::g::before_tie_order\" ORDER BY rowid LIMIT 1000"
         );
         assert_eq!(
             index_rows_set_aside(
@@ -3034,21 +3045,21 @@ mod tests {
                 true,
                 7
             ),
-            "SELECT rowid, base_pk, base_sk FROM \"T::lsi::l::before_tie_order\" WHERE rowid > ?1 ORDER BY rowid LIMIT 7"
+            "SELECT rowid, base_pk, base_sk, pk FROM \"T::lsi::l::before_tie_order\" WHERE rowid > ?1 ORDER BY rowid LIMIT 7"
         );
         assert_eq!(
             copy_index_rows_with_tie_hash(
                 &IndexTable::named("T", IndexKind::Gsi, "g"),
                 IndexKind::Gsi
             ),
-            "INSERT INTO \"T::gsi::g\" (gsi_pk, gsi_sk, tie_hash, table_pk, table_sk, item_json) SELECT o.gsi_pk, o.gsi_sk, d.tie_hash, o.table_pk, o.table_sk, o.item_json FROM \"T::gsi::g::before_tie_order\" AS o LEFT JOIN temp.tie_digests AS d ON d.old_rowid = o.rowid"
+            "INSERT INTO \"T::gsi::g\" (gsi_pk, gsi_sk, tie_hash, table_pk, table_sk, item_json, partition_hash) SELECT o.gsi_pk, o.gsi_sk, d.tie_hash, o.table_pk, o.table_sk, o.item_json, d.partition_hash FROM \"T::gsi::g::before_tie_order\" AS o LEFT JOIN temp.tie_digests AS d ON d.old_rowid = o.rowid"
         );
         assert_eq!(
             copy_index_rows_with_tie_hash(
                 &IndexTable::named("T", IndexKind::Lsi, "l"),
                 IndexKind::Lsi
             ),
-            "INSERT INTO \"T::lsi::l\" (pk, sk, tie_hash, base_pk, base_sk, item_json) SELECT o.pk, o.sk, d.tie_hash, o.base_pk, o.base_sk, o.item_json FROM \"T::lsi::l::before_tie_order\" AS o LEFT JOIN temp.tie_digests AS d ON d.old_rowid = o.rowid"
+            "INSERT INTO \"T::lsi::l\" (pk, sk, tie_hash, base_pk, base_sk, item_json, partition_hash) SELECT o.pk, o.sk, d.tie_hash, o.base_pk, o.base_sk, o.item_json, d.partition_hash FROM \"T::lsi::l::before_tie_order\" AS o LEFT JOIN temp.tie_digests AS d ON d.old_rowid = o.rowid"
         );
         // The two statements CreateTable runs as one batch, apart.
         let [table, index] =

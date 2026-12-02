@@ -359,6 +359,7 @@ async fn execute_inner<S: StorageBackend>(
                             &pk,
                             &sk,
                             &projected_json,
+                            &gsi_def.partition_hash(&gsi_pk),
                         )
                         .await?;
                 }
@@ -401,6 +402,7 @@ async fn execute_inner<S: StorageBackend>(
                             &pk,
                             &sk,
                             &projected_json,
+                            &lsi_def.partition_hash(&lsi_pk),
                         )
                         .await?;
                 }

@@ -205,6 +205,15 @@ impl IndexDef {
         )
     }
 
+    /// The digest a Scan of this index orders and places an entry by: that of
+    /// the entry's partition key, whose stored key string is `index_pk` (see
+    /// [`crate::storage::index_partition_hash`]).
+    pub fn partition_hash(&self, index_pk: &str) -> String {
+        let parts = key_string_parts(index_pk, self.hash_attrs.len());
+        let parts: Vec<&str> = parts.iter().map(String::as_str).collect();
+        crate::storage::index_partition_hash(&parts)
+    }
+
     /// The `(pk, sk)` key strings for this item's index entry, or `None` if the
     /// item is excluded. Sparse-index behaviour: an item missing any key
     /// attribute, or holding a non-scalar where a key is expected, is not
@@ -324,6 +333,33 @@ pub fn composite_key_string(values: &[&AttributeValue]) -> Option<String> {
 pub(crate) fn push_key_part(out: &mut String, key_string: &str) {
     push_escaped_key(out, key_string);
     out.push_str(KEY_PART_END);
+}
+
+/// The key string of each attribute of a key of `parts` attributes, read
+/// back from the string [`composite_key_string`] made of it: the string itself
+/// for one attribute, and each escaped part unescaped for more.
+pub(crate) fn key_string_parts(key_string: &str, parts: usize) -> Vec<String> {
+    if parts <= 1 {
+        return vec![key_string.to_string()];
+    }
+    let mut out = Vec::with_capacity(parts);
+    let mut part = String::new();
+    let mut chars = key_string.chars();
+    while let Some(c) = chars.next() {
+        if c != '\u{1}' {
+            part.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('\u{2}') => part.push('\u{0}'),
+            Some('\u{3}') => part.push('\u{1}'),
+            _ => out.push(std::mem::take(&mut part)),
+        }
+    }
+    if !part.is_empty() {
+        out.push(part);
+    }
+    out
 }
 
 /// Append a key string with the two characters at or below the terminator
@@ -522,6 +558,7 @@ pub async fn maintain_gsis_after_write_with_defs<S: StorageBackend>(
             let item_json = serde_json::to_string(&entry.projected)
                 .map_err(|e| DynoxideError::InternalServerError(e.to_string()))?;
 
+            let partition_hash = gsi.partition_hash(&gsi_pk);
             ops.push(IndexWriteOp::InsertGsi {
                 index,
                 gsi_pk,
@@ -530,6 +567,7 @@ pub async fn maintain_gsis_after_write_with_defs<S: StorageBackend>(
                 table_pk: target.pk.to_string(),
                 table_sk: target.sk.to_string(),
                 item_json,
+                partition_hash,
             });
         }
 
@@ -735,6 +773,7 @@ pub(crate) async fn backfill_gsi_into<S: StorageBackend>(
                     .map_err(|e| DynoxideError::InternalServerError(e.to_string()))?;
 
                 rows.push(crate::storage_backend::GsiItemRow {
+                    partition_hash: gsi_def.partition_hash(&gsi_pk),
                     gsi_pk,
                     gsi_sk,
                     tie_hash: gsi_def.tie_hash(

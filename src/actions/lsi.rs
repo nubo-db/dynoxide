@@ -166,6 +166,7 @@ pub(crate) async fn backfill_lsi_into<S: StorageBackend>(
             };
             let (lsi_pk, lsi_sk) = entry.key;
             ops.push(IndexWriteOp::InsertLsi {
+                partition_hash: lsi_def.partition_hash(&lsi_pk),
                 index: into.clone().into_owned(),
                 pk: lsi_pk,
                 sk: lsi_sk,
@@ -246,6 +247,7 @@ pub async fn maintain_lsis_after_write_with_defs<S: StorageBackend>(
                 .map_err(|e| DynoxideError::InternalServerError(e.to_string()))?;
 
             ops.push(IndexWriteOp::InsertLsi {
+                partition_hash: lsi.partition_hash(&lsi_pk),
                 index,
                 pk: lsi_pk,
                 sk: lsi_sk,

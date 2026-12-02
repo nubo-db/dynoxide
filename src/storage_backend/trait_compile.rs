@@ -278,6 +278,7 @@ impl StorageBackend for TestBackend {
         _table_pk: &str,
         _table_sk: &str,
         _item_json: &str,
+        _partition_hash: &str,
     ) -> Result<(), BackendError> {
         unimplemented!()
     }
@@ -317,6 +318,7 @@ impl StorageBackend for TestBackend {
         _base_pk: &str,
         _base_sk: &str,
         _item_json: &str,
+        _partition_hash: &str,
     ) -> Result<(), BackendError> {
         unimplemented!()
     }
@@ -513,10 +515,10 @@ impl StorageBackend for TestBackend {
         &self,
         _index: &IndexTable<'_>,
         _kind: IndexKind,
-        _digests: &[(i64, String)],
+        _digests: &[(i64, String, String)],
         _after: Option<i64>,
         _limit: usize,
-    ) -> Result<Vec<(i64, String, String)>, BackendError> {
+    ) -> Result<Vec<crate::storage_backend::IndexRowKeys>, BackendError> {
         unimplemented!()
     }
 

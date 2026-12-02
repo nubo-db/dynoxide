@@ -18,7 +18,8 @@
 //! [`Storage`]: dynoxide::storage::Storage
 
 use dynoxide::storage::{
-    CreateTableMetadata, QueryParams, ScanParams, Storage, TableMetadata, index_tie_hash,
+    CreateTableMetadata, QueryParams, ScanParams, Storage, TableMetadata, index_partition_hash,
+    index_tie_hash,
 };
 use dynoxide::storage_backend::{BaseItemRow, GsiItemRow, IndexKind, StorageBackend};
 
@@ -295,6 +296,7 @@ async fn insert_gsi_items_bulk_insert_via_trait() {
             table_pk: "o1".to_string(),
             table_sk: String::new(),
             item_json: r#"{"pk":{"S":"o1"},"status":{"S":"shipped"}}"#.to_string(),
+            partition_hash: index_partition_hash(&["shipped"]),
         },
         GsiItemRow {
             gsi_pk: "shipped".to_string(),
@@ -303,6 +305,7 @@ async fn insert_gsi_items_bulk_insert_via_trait() {
             table_pk: "o2".to_string(),
             table_sk: String::new(),
             item_json: r#"{"pk":{"S":"o2"},"status":{"S":"shipped"}}"#.to_string(),
+            partition_hash: index_partition_hash(&["shipped"]),
         },
     ];
 
@@ -407,6 +410,7 @@ async fn an_index_cursor_naming_a_base_key_without_its_digest_is_refused() {
             table_pk: pk.to_string(),
             table_sk: String::new(),
             item_json: format!(r#"{{"pk":{{"S":"{pk}"}}}}"#),
+            partition_hash: index_partition_hash(&["shipped"]),
         })
         .collect();
     <Storage as StorageBackend>::insert_gsi_items(&storage, &gsi, &rows)

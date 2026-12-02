@@ -269,15 +269,22 @@ fn secondary_indexes(
 }
 
 /// Whether `index_table`, which SQLite holds, was made without the tie
-/// digest.
+/// digest or without the digest of its partition key. Only builds that were
+/// never released wrote the one without the other, and the copy gives a
+/// table both.
 async fn lacks_tie_digest<S: StorageBackend>(
     storage: &S,
     index_table: &IndexTable<'_>,
 ) -> Result<bool> {
-    use crate::storage_backend::sql_builders::INDEX_TIE_HASH_COLUMN;
-    Ok(!storage
-        .table_has_column(index_table, INDEX_TIE_HASH_COLUMN)
-        .await?)
+    use crate::storage_backend::sql_builders::{
+        INDEX_PARTITION_HASH_COLUMN, INDEX_TIE_HASH_COLUMN,
+    };
+    for column in [INDEX_TIE_HASH_COLUMN, INDEX_PARTITION_HASH_COLUMN] {
+        if !storage.table_has_column(index_table, column).await? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Match the index tables in `old_tables`, which an earlier build made (see
@@ -447,8 +454,10 @@ async fn rekey_index_table<S: StorageBackend>(storage: &S, old: &OldIndexTable) 
             storage.begin_index_rekey(index_table, kind).await?;
             // Each call stores the digests worked out from the last page,
             // then reads the next page of the old table's keys past it, in
-            // rowid order, as the hash prefix fill walks a table.
-            let mut digests: Vec<(i64, String)> = Vec::new();
+            // rowid order, as the hash prefix fill walks a table. A row gets
+            // its tie digest and the digest of its index partition key, which
+            // a Scan of the index orders and places it by.
+            let mut digests: Vec<(i64, String, String)> = Vec::new();
             let mut after: Option<i64> = None;
             loop {
                 let keys = storage
@@ -456,17 +465,18 @@ async fn rekey_index_table<S: StorageBackend>(storage: &S, old: &OldIndexTable) 
                     .await?;
                 digests = keys
                     .iter()
-                    .map(|(rowid, base_pk, base_sk)| {
+                    .map(|(rowid, base_pk, base_sk, index_pk)| {
                         let tie_hash = old.def.tie_hash(
                             &old.partition_key,
                             old.sort_key.as_deref(),
                             base_pk,
                             base_sk,
                         );
-                        (*rowid, tie_hash)
+                        (*rowid, tie_hash, old.def.partition_hash(index_pk))
                     })
                     .collect();
-                match next_page_after(index_table.name(), after, &keys, BATCH_SIZE)? {
+                let rowids: Vec<i64> = keys.iter().map(|key| key.0).collect();
+                match next_page_after(index_table.name(), after, &rowids, BATCH_SIZE)? {
                     Some(next) => after = Some(next),
                     None => break,
                 }
@@ -545,7 +555,8 @@ async fn fill_hash_prefixes<S: StorageBackend>(storage: &S, write: bool) -> Resu
                 return Ok(1);
             }
             filled += fill.len();
-            match next_page_after(&table_name, after, &keys, BATCH_SIZE)? {
+            let rowids: Vec<i64> = keys.iter().map(|key| key.0).collect();
+            match next_page_after(&table_name, after, &rowids, BATCH_SIZE)? {
                 Some(next) => after = Some(next),
                 None => break,
             }
@@ -557,8 +568,8 @@ async fn fill_hash_prefixes<S: StorageBackend>(storage: &S, write: bool) -> Resu
     Ok(filled)
 }
 
-/// The rowid the page after `rows` starts past, or `None` when `rows` is the
-/// last page: one shorter than `batch_size`.
+/// The rowid the page after a page of rows with the rowids `rowids` starts
+/// past, or `None` when it is the last page: one shorter than `batch_size`.
 ///
 /// A full page whose last rowid is not past `after` is refused rather than
 /// read again. Each backend returns rows in rowid order past `after`, so this
@@ -567,10 +578,10 @@ async fn fill_hash_prefixes<S: StorageBackend>(storage: &S, write: bool) -> Resu
 fn next_page_after(
     table_name: &str,
     after: Option<i64>,
-    rows: &[(i64, String, String)],
+    rowids: &[i64],
     batch_size: usize,
 ) -> Result<Option<i64>> {
-    let Some(&(last, _, _)) = rows.last().filter(|_| rows.len() == batch_size) else {
+    let Some(&last) = rowids.last().filter(|_| rowids.len() == batch_size) else {
         return Ok(None);
     };
     if let Some(after) = after.filter(|&after| last <= after) {
@@ -1511,10 +1522,8 @@ mod tests {
         }
     }
 
-    fn page(rowids: std::ops::Range<i64>) -> Vec<(i64, String, String)> {
-        rowids
-            .map(|i| (i, format!("S:k{i:03}"), String::new()))
-            .collect()
+    fn page(rowids: std::ops::Range<i64>) -> Vec<i64> {
+        rowids.collect()
     }
 
     #[test]
@@ -1542,10 +1551,7 @@ mod tests {
     /// the same page back for ever; the walk stops instead.
     #[test]
     fn a_full_page_that_does_not_move_the_cursor_is_refused() {
-        let zeroes = page(0..4)
-            .into_iter()
-            .map(|(_, pk, sk)| (0, pk, sk))
-            .collect::<Vec<_>>();
+        let zeroes = vec![0; 4];
         let after = super::next_page_after("T", None, &zeroes, 4)
             .unwrap()
             .unwrap();
@@ -1931,6 +1937,134 @@ mod tests {
             // the same statements, with nothing left over.
             assert_eq!(schema_objects(&path), fresh_schema, "from {version:?}");
         }
+    }
+
+    /// Every row of an index table, as `(partition_hash, item_json)`.
+    fn index_partition_hashes(path: &str, index_table: &IndexTable<'_>) -> Vec<(String, Item)> {
+        Connection::open(path)
+            .unwrap()
+            .prepare(&format!(
+                "SELECT partition_hash, item_json FROM \"{}\"",
+                index_table.escaped()
+            ))
+            .unwrap()
+            .query_map([], |r| {
+                let json: String = r.get(1)?;
+                Ok((r.get(0)?, serde_json::from_str(&json).unwrap()))
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    }
+
+    #[test]
+    fn index_rows_an_earlier_release_wrote_gain_the_digest_of_their_partition_key() {
+        use crate::actions::pre_19_files::{OldTable, request, write_pre_19_file};
+        use crate::types::AttributeValue;
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        let path = tmp.path().to_str().unwrap().to_string();
+        let items: Vec<serde_json::Value> = (0..12)
+            .map(|i| {
+                let h1 = ["a", "b", "c"][i % 3];
+                json!({
+                    "pk": {"S": format!("p{i:02}")},
+                    "sk": {"S": format!("s{}", i % 3)},
+                    "g": {"S": format!("g{}", i % 2)},
+                    "h1": {"S": h1},
+                    "h2": {"N": (i % 4).to_string()},
+                    "l": {"S": format!("l{i}")}
+                })
+            })
+            .collect();
+        let table = OldTable::new(
+            request(
+                "Keys",
+                json!({
+                    "AttributeDefinitions": [
+                        {"AttributeName": "pk", "AttributeType": "S"},
+                        {"AttributeName": "sk", "AttributeType": "S"},
+                        {"AttributeName": "g", "AttributeType": "S"},
+                        {"AttributeName": "h1", "AttributeType": "S"},
+                        {"AttributeName": "h2", "AttributeType": "N"},
+                        {"AttributeName": "l", "AttributeType": "S"}
+                    ],
+                    "KeySchema": [
+                        {"AttributeName": "pk", "KeyType": "HASH"},
+                        {"AttributeName": "sk", "KeyType": "RANGE"}
+                    ],
+                    "GlobalSecondaryIndexes": [
+                        {
+                            "IndexName": "by-g",
+                            "KeySchema": [{"AttributeName": "g", "KeyType": "HASH"}],
+                            "Projection": {"ProjectionType": "ALL"}
+                        },
+                        {
+                            "IndexName": "by-h",
+                            "KeySchema": [
+                                {"AttributeName": "h1", "KeyType": "HASH"},
+                                {"AttributeName": "h2", "KeyType": "HASH"}
+                            ],
+                            "Projection": {"ProjectionType": "ALL"}
+                        }
+                    ],
+                    "LocalSecondaryIndexes": [{
+                        "IndexName": "by-l",
+                        "KeySchema": [
+                            {"AttributeName": "pk", "KeyType": "HASH"},
+                            {"AttributeName": "l", "KeyType": "RANGE"}
+                        ],
+                        "Projection": {"ProjectionType": "ALL"}
+                    }]
+                }),
+            ),
+            items,
+        );
+        write_pre_19_file(&path, schema::HASH_PREFIXES, &[table]);
+        drop(Database::new(&path).unwrap());
+
+        // Each index's partition key attributes, in key schema order.
+        let indexes: [(&str, IndexKind, &[&str]); 3] = [
+            ("by-g", IndexKind::Gsi, &["g"]),
+            ("by-h", IndexKind::Gsi, &["h1", "h2"]),
+            ("by-l", IndexKind::Lsi, &["pk"]),
+        ];
+        let mut checked = 0;
+        for (index, kind, attrs) in indexes {
+            let rows = index_partition_hashes(&path, &tie_index_table(&path, "Keys", index, kind));
+            assert_eq!(rows.len(), 12, "{index}");
+            for (partition_hash, item) in rows {
+                let values: Vec<&AttributeValue> = attrs.iter().map(|a| &item[*a]).collect();
+                assert_eq!(
+                    partition_hash,
+                    crate::storage::partition_key_digest(&values),
+                    "{index}: {item:?}"
+                );
+                checked += 1;
+            }
+        }
+        assert_eq!(checked, 36);
+    }
+
+    #[test]
+    fn index_tables_with_the_tie_digest_and_not_the_partition_digest_are_copied_again() {
+        let (_tmp, path, fresh) = fresh_tie_fixture(Some(schema::INDEX_TIE_ORDER));
+        let conn = Connection::open(&path).unwrap();
+        for (table, index, kind) in TIE_INDEXES {
+            let index_table = tie_index_table(&path, table, index, kind);
+            conn.execute_batch(&format!(
+                "ALTER TABLE \"{}\" DROP COLUMN partition_hash",
+                index_table.escaped()
+            ))
+            .unwrap();
+        }
+        set_version(&conn, schema::INDEX_TIE_ORDER);
+        drop(conn);
+        assert_ne!(rows(&path), fresh, "the fixture is aged");
+        {
+            let db = Database::new(&path).unwrap();
+            assert_recorded_order(&db);
+        }
+        assert_eq!(rows(&path), fresh);
     }
 
     #[test]

@@ -84,6 +84,12 @@ pub struct BaseItemRow {
     pub hash_prefix: String,
 }
 
+/// The `(rowid, base table pk, base table sk, index pk)` of a row of an index
+/// table an earlier build made, as
+/// [`StorageBackend::rekey_index_rows`] reads them.
+#[doc(hidden)]
+pub type IndexRowKeys = (i64, String, String, String);
+
 /// One GSI-table row for a bulk insert via [`StorageBackend::insert_gsi_items`].
 ///
 /// The fields mirror the argument order of the single-row
@@ -103,6 +109,9 @@ pub struct GsiItemRow {
     pub table_sk: String,
     /// Projected item JSON.
     pub item_json: String,
+    /// The digest of the GSI partition key, which a Scan of the index orders
+    /// and places the row by, from `IndexDef::partition_hash`.
+    pub partition_hash: String,
 }
 
 /// The DynamoDB size of one stored index entry, read from its projected JSON.
@@ -189,6 +198,9 @@ pub enum IndexWriteOp {
         table_pk: String,
         table_sk: String,
         item_json: String,
+        /// The digest of the entry's index partition key, from
+        /// `IndexDef::partition_hash`.
+        partition_hash: String,
     },
     /// Remove this base key's entry from an LSI table.
     DeleteLsi {
@@ -207,6 +219,9 @@ pub enum IndexWriteOp {
         base_pk: String,
         base_sk: String,
         item_json: String,
+        /// The digest of the entry's partition key, the table's, from
+        /// `IndexDef::partition_hash`.
+        partition_hash: String,
     },
     /// Remove this base key's row from a vector index shadow table.
     DeleteVector {
@@ -562,6 +577,7 @@ pub trait StorageBackend: private::Sealed {
         table_pk: &str,
         table_sk: &str,
         item_json: &str,
+        partition_hash: &str,
     ) -> Result<(), BackendError>;
 
     /// Bulk-insert many rows into one GSI table.
@@ -610,6 +626,7 @@ pub trait StorageBackend: private::Sealed {
         base_pk: &str,
         base_sk: &str,
         item_json: &str,
+        partition_hash: &str,
     ) -> Result<(), BackendError>;
 
     async fn delete_lsi_item(
@@ -666,9 +683,17 @@ pub trait StorageBackend: private::Sealed {
                     table_pk,
                     table_sk,
                     item_json,
+                    partition_hash,
                 } => {
                     self.insert_gsi_item(
-                        index, gsi_pk, gsi_sk, tie_hash, table_pk, table_sk, item_json,
+                        index,
+                        gsi_pk,
+                        gsi_sk,
+                        tie_hash,
+                        table_pk,
+                        table_sk,
+                        item_json,
+                        partition_hash,
                     )
                     .await?;
                 }
@@ -687,9 +712,19 @@ pub trait StorageBackend: private::Sealed {
                     base_pk,
                     base_sk,
                     item_json,
+                    partition_hash,
                 } => {
-                    self.insert_lsi_item(index, pk, sk, tie_hash, base_pk, base_sk, item_json)
-                        .await?;
+                    self.insert_lsi_item(
+                        index,
+                        pk,
+                        sk,
+                        tie_hash,
+                        base_pk,
+                        base_sk,
+                        item_json,
+                        partition_hash,
+                    )
+                    .await?;
                 }
                 IndexWriteOp::DeleteVector {
                     index,
@@ -887,22 +922,22 @@ pub trait StorageBackend: private::Sealed {
         kind: IndexKind,
     ) -> Result<(), BackendError>;
 
-    /// Store the digests in `digests`, each a `(rowid, tie_hash)` naming a
-    /// row of the index table set aside, for
+    /// Store the digests in `digests`, each a `(rowid, tie_hash,
+    /// partition_hash)` naming a row of the index table set aside, for
     /// [`finish_index_rekey`](Self::finish_index_rekey) to copy the rows
-    /// with. Then return the `(rowid, base table pk, base table sk)` of up to
-    /// `limit` rows of the table set aside, in rowid order, past the rowid
-    /// `after` when it is given. Nothing is written when `digests` is empty,
+    /// with. Then return the `(rowid, base table pk, base table sk, index pk)`
+    /// of up to `limit` rows of the table set aside, in rowid order, past the
+    /// rowid `after` when it is given. Nothing is written when `digests` is empty,
     /// and nothing is read when `limit` is 0.
     #[doc(hidden)]
     async fn rekey_index_rows(
         &self,
         index: &IndexTable<'_>,
         kind: IndexKind,
-        digests: &[(i64, String)],
+        digests: &[(i64, String, String)],
         after: Option<i64>,
         limit: usize,
-    ) -> Result<Vec<(i64, String, String)>, BackendError>;
+    ) -> Result<Vec<IndexRowKeys>, BackendError>;
 
     /// Copy every row of the index table
     /// [`begin_index_rekey`](Self::begin_index_rekey) set aside into the new
@@ -1126,12 +1161,13 @@ mod tests {
     /// `InsertVector` carries its row boxed so the vector family does not
     /// widen the whole enum: every op in a fan-out list pays for the largest
     /// variant, and before the vector variants arrived that was `InsertGsi`
-    /// at seven `String`s plus the discriminant word. It is eight now that an
-    /// index insert carries its tie digest. Pin the enum to that size so a
-    /// future field on the vector row cannot regrow it unnoticed.
+    /// at seven `String`s plus the discriminant word. It is nine now that an
+    /// index insert carries its tie digest and its partition key's. Pin the
+    /// enum to that size so a future field on the vector row cannot regrow it
+    /// unnoticed.
     #[test]
     fn index_write_op_stays_at_the_insert_gsi_driven_size() {
-        let insert_gsi_driven = 8 * std::mem::size_of::<String>() + std::mem::size_of::<usize>();
+        let insert_gsi_driven = 9 * std::mem::size_of::<String>() + std::mem::size_of::<usize>();
         assert!(
             std::mem::size_of::<IndexWriteOp>() <= insert_gsi_driven,
             "IndexWriteOp grew past the InsertGsi-driven size: {} > {}",

@@ -148,19 +148,41 @@ fn lower_hex_digest(digest: md5::Digest) -> String {
 /// 2026-11-06: the only encoding of 1,120 tried that gave both the scan order
 /// and the segments of all twelve key combinations).
 pub(crate) fn partition_key_digest(values: &[&AttributeValue]) -> String {
+    let parts: Vec<Vec<u8>> = values.iter().map(|value| key_digest_bytes(value)).collect();
+    digest_of_key_parts(&parts)
+}
+
+/// [`partition_key_digest`] over the bytes of each attribute of a key.
+fn digest_of_key_parts(parts: &[Vec<u8>]) -> String {
     let mut context = md5::Context::new();
     context.consume(KEY_DIGEST_SALT);
-    if let [value] = values {
-        context.consume(key_digest_bytes(value));
+    if let [bytes] = parts {
+        context.consume(bytes);
     } else {
-        for value in values {
-            let bytes = key_digest_bytes(value);
+        for bytes in parts {
             let length = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
             context.consume(length.to_be_bytes());
-            context.consume(&bytes);
+            context.consume(bytes);
         }
     }
     lower_hex_digest(context.compute())
+}
+
+/// [`partition_key_digest`] of the values the given stored key strings hold,
+/// one for each attribute of the key an index reads by. A key string that
+/// does not read back as a key contributes no bytes, as in the tie digest, so
+/// every index row gets a digest.
+pub fn index_partition_hash(key_strings: &[&str]) -> String {
+    let parts: Vec<Vec<u8>> = key_strings
+        .iter()
+        .map(|key_string| match key_string.strip_prefix("S:") {
+            Some(string) => string.as_bytes().to_vec(),
+            None => crate::types::key_value_from_key_string(key_string)
+                .map(|value| key_digest_bytes(&value))
+                .unwrap_or_default(),
+        })
+        .collect();
+    digest_of_key_parts(&parts)
 }
 
 /// The value a stored digest stands for, or `None` for anything but 32 hex
@@ -1658,7 +1680,10 @@ impl Storage {
     // -----------------------------------------------------------------------
 
     /// Insert an item into a GSI table. `tie_hash` is the digest that orders
-    /// the row among rows sharing its index key, from `IndexDef::tie_hash`.
+    /// the row among rows sharing its index key, from `IndexDef::tie_hash`,
+    /// and `partition_hash` the digest of its index partition key, which a
+    /// Scan of the index orders and places it by, from
+    /// `IndexDef::partition_hash`.
     #[allow(clippy::too_many_arguments)]
     pub fn insert_gsi_item(
         &self,
@@ -1669,10 +1694,17 @@ impl Storage {
         table_pk: &str,
         table_sk: &str,
         item_json: &str,
+        partition_hash: &str,
     ) -> Result<()> {
         let sql = sql_builders::gsi_insert_sql(index);
         let params = sql_builders::gsi_insert_params(
-            gsi_pk, gsi_sk, tie_hash, table_pk, table_sk, item_json,
+            gsi_pk,
+            gsi_sk,
+            tie_hash,
+            table_pk,
+            table_sk,
+            item_json,
+            partition_hash,
         );
         self.conn
             .prepare_cached(&sql)?
@@ -1698,6 +1730,7 @@ impl Storage {
                 &row.table_pk,
                 &row.table_sk,
                 &row.item_json,
+                &row.partition_hash,
             );
             stmt.execute(rusqlite::params_from_iter(params.iter()))?;
         }
@@ -1885,8 +1918,8 @@ impl Storage {
     // LSI item operations
     // -----------------------------------------------------------------------
 
-    /// Insert an item into an LSI table. `tie_hash` is as on
-    /// [`Self::insert_gsi_item`].
+    /// Insert an item into an LSI table. `tie_hash` and `partition_hash` are
+    /// as on [`Self::insert_gsi_item`]; an LSI's partition key is the table's.
     #[allow(clippy::too_many_arguments)]
     pub fn insert_lsi_item(
         &self,
@@ -1897,9 +1930,18 @@ impl Storage {
         base_pk: &str,
         base_sk: &str,
         item_json: &str,
+        partition_hash: &str,
     ) -> Result<()> {
         let sql = sql_builders::lsi_insert_sql(index);
-        let params = sql_builders::lsi_insert_params(pk, sk, tie_hash, base_pk, base_sk, item_json);
+        let params = sql_builders::lsi_insert_params(
+            pk,
+            sk,
+            tie_hash,
+            base_pk,
+            base_sk,
+            item_json,
+            partition_hash,
+        );
         self.conn
             .prepare_cached(&sql)?
             .execute(rusqlite::params_from_iter(params.iter()))?;
@@ -6575,7 +6617,7 @@ mod tests {
         // Should be able to write to the GSI table via raw SQL
         let gsi_name = "Orders::gsi::ByDate";
         let sql = format!(
-            "INSERT INTO \"{}\" (gsi_pk, gsi_sk, tie_hash, table_pk, table_sk, item_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            "INSERT INTO \"{}\" (gsi_pk, gsi_sk, tie_hash, table_pk, table_sk, item_json, partition_hash) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             gsi_name.replace('"', "\"\"")
         );
         storage
@@ -6588,7 +6630,8 @@ mod tests {
                     index_tie_hash(&["user#1", "order#001"]),
                     "user#1",
                     "order#001",
-                    r#"{}"#
+                    r#"{}"#,
+                    index_partition_hash(&["2024-01-01"])
                 ],
             )
             .unwrap();

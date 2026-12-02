@@ -168,6 +168,7 @@ async fn run_index() -> std::result::Result<String, String> {
             pk,
             sk,
             &format!("{{\"pk\":\"{pk}\"}}"),
+            &crate::storage::index_partition_hash(&["G"]),
         )
         .await
         .map_err(|e| e.to_string())?;
@@ -331,6 +332,7 @@ async fn run_legacy_gsi() -> std::result::Result<String, String> {
             table_pk: format!("S:{pk}"),
             table_sk: String::new(),
             item_json,
+            partition_hash: crate::storage::index_partition_hash(&["S:x"]),
         });
     }
     be.insert_gsi_items(&gsi, &rows)
@@ -422,6 +424,7 @@ async fn run_pre_19_names() -> std::result::Result<String, String> {
             table_pk: format!("S:{pk}"),
             table_sk: String::new(),
             item_json,
+            partition_hash: String::new(),
         });
     }
     be.insert_gsi_items(&gsi, &rows).await.map_err(err)?;

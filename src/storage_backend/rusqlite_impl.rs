@@ -329,12 +329,21 @@ impl StorageBackend for Storage {
         table_pk: &str,
         table_sk: &str,
         item_json: &str,
+        partition_hash: &str,
     ) -> Result<(), BackendError> {
         #[cfg(test)]
         self.check_gsi_insert_fault()
             .map_err(|e| self.backend_error(e))?;
         Storage::insert_gsi_item(
-            self, index, gsi_pk, gsi_sk, tie_hash, table_pk, table_sk, item_json,
+            self,
+            index,
+            gsi_pk,
+            gsi_sk,
+            tie_hash,
+            table_pk,
+            table_sk,
+            item_json,
+            partition_hash,
         )
         .map_err(|e| self.backend_error(e))
     }
@@ -385,9 +394,20 @@ impl StorageBackend for Storage {
         base_pk: &str,
         base_sk: &str,
         item_json: &str,
+        partition_hash: &str,
     ) -> Result<(), BackendError> {
-        Storage::insert_lsi_item(self, index, pk, sk, tie_hash, base_pk, base_sk, item_json)
-            .map_err(|e| self.backend_error(e))
+        Storage::insert_lsi_item(
+            self,
+            index,
+            pk,
+            sk,
+            tie_hash,
+            base_pk,
+            base_sk,
+            item_json,
+            partition_hash,
+        )
+        .map_err(|e| self.backend_error(e))
     }
 
     async fn delete_lsi_item(
@@ -622,10 +642,10 @@ impl StorageBackend for Storage {
         &self,
         index: &IndexTable<'_>,
         kind: IndexKind,
-        digests: &[(i64, String)],
+        digests: &[(i64, String, String)],
         after: Option<i64>,
         limit: usize,
-    ) -> Result<Vec<(i64, String, String)>, BackendError> {
+    ) -> Result<Vec<crate::storage_backend::IndexRowKeys>, BackendError> {
         use crate::storage_backend::sql_builders;
         if !digests.is_empty() {
             #[cfg(test)]
@@ -634,8 +654,8 @@ impl StorageBackend for Storage {
                 .conn()
                 .prepare_cached(sql_builders::STORE_TIE_DIGEST)
                 .map_err(|e| self.sqlite_error(error::from_rusqlite(e)))?;
-            for (rowid, tie_hash) in digests {
-                stmt.execute(rusqlite::params![rowid, tie_hash])
+            for (rowid, tie_hash, partition_hash) in digests {
+                stmt.execute(rusqlite::params![rowid, tie_hash, partition_hash])
                     .map_err(|e| self.sqlite_error(error::from_rusqlite(e)))?;
             }
         }
@@ -649,7 +669,7 @@ impl StorageBackend for Storage {
             .map_err(|e| self.sqlite_error(error::from_rusqlite(e)))?;
         let rows = stmt
             .query_map(rusqlite::params_from_iter(after), |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
             })
             .map_err(|e| self.sqlite_error(error::from_rusqlite(e)))?;
         rows.collect::<rusqlite::Result<_>>()

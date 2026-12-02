@@ -462,10 +462,17 @@ fn index_write_op_sql(op: &IndexWriteOp) -> (String, Vec<SqlParam<'_>>) {
             table_pk,
             table_sk,
             item_json,
+            partition_hash,
         } => (
             sql_builders::gsi_insert_sql(index),
             sql_builders::gsi_insert_params(
-                gsi_pk, gsi_sk, tie_hash, table_pk, table_sk, item_json,
+                gsi_pk,
+                gsi_sk,
+                tie_hash,
+                table_pk,
+                table_sk,
+                item_json,
+                partition_hash,
             ),
         ),
         IndexWriteOp::DeleteLsi {
@@ -481,9 +488,18 @@ fn index_write_op_sql(op: &IndexWriteOp) -> (String, Vec<SqlParam<'_>>) {
             base_pk,
             base_sk,
             item_json,
+            partition_hash,
         } => (
             sql_builders::lsi_insert_sql(index),
-            sql_builders::lsi_insert_params(pk, sk, tie_hash, base_pk, base_sk, item_json),
+            sql_builders::lsi_insert_params(
+                pk,
+                sk,
+                tie_hash,
+                base_pk,
+                base_sk,
+                item_json,
+                partition_hash,
+            ),
         ),
         IndexWriteOp::DeleteVector {
             index,
@@ -1075,10 +1091,17 @@ impl StorageBackend for WasmBridgeBackend {
         table_pk: &str,
         table_sk: &str,
         item_json: &str,
+        partition_hash: &str,
     ) -> Result<(), BackendError> {
         let sql = sql_builders::gsi_insert_sql(index);
         let params = sql_builders::gsi_insert_params(
-            gsi_pk, gsi_sk, tie_hash, table_pk, table_sk, item_json,
+            gsi_pk,
+            gsi_sk,
+            tie_hash,
+            table_pk,
+            table_sk,
+            item_json,
+            partition_hash,
         );
         self.exec(&sql, params).await
     }
@@ -1108,6 +1131,7 @@ impl StorageBackend for WasmBridgeBackend {
                     &row.table_pk,
                     &row.table_sk,
                     &row.item_json,
+                    &row.partition_hash,
                 )
             })
             .collect();
@@ -1168,9 +1192,18 @@ impl StorageBackend for WasmBridgeBackend {
         base_pk: &str,
         base_sk: &str,
         item_json: &str,
+        partition_hash: &str,
     ) -> Result<(), BackendError> {
         let sql = sql_builders::lsi_insert_sql(index);
-        let params = sql_builders::lsi_insert_params(pk, sk, tie_hash, base_pk, base_sk, item_json);
+        let params = sql_builders::lsi_insert_params(
+            pk,
+            sk,
+            tie_hash,
+            base_pk,
+            base_sk,
+            item_json,
+            partition_hash,
+        );
         self.exec(&sql, params).await
     }
 
@@ -1523,16 +1556,20 @@ impl StorageBackend for WasmBridgeBackend {
         &self,
         index: &IndexTable<'_>,
         kind: IndexKind,
-        digests: &[(i64, String)],
+        digests: &[(i64, String, String)],
         after: Option<i64>,
         limit: usize,
-    ) -> Result<Vec<(i64, String, String)>, BackendError> {
+    ) -> Result<Vec<crate::storage_backend::IndexRowKeys>, BackendError> {
         if !digests.is_empty() {
             // One crossing for the page, as the hash prefix fill makes.
             let rows = digests
                 .iter()
-                .map(|(rowid, tie_hash)| {
-                    vec![SqlParam::Integer(*rowid), SqlParam::text(tie_hash.as_str())]
+                .map(|(rowid, tie_hash, partition_hash)| {
+                    vec![
+                        SqlParam::Integer(*rowid),
+                        SqlParam::text(tie_hash.as_str()),
+                        SqlParam::text(partition_hash.as_str()),
+                    ]
                 })
                 .collect();
             self.exec_batch(sql_builders::STORE_TIE_DIGEST, rows)
@@ -1553,6 +1590,7 @@ impl StorageBackend for WasmBridgeBackend {
                 col_i64(&row, 0),
                 col_text(&row, 1).unwrap_or_default(),
                 col_text(&row, 2).unwrap_or_default(),
+                col_text(&row, 3).unwrap_or_default(),
             ));
         }
         Ok(keys)

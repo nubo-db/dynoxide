@@ -151,8 +151,7 @@ pub struct TableImportResult {
 ///
 /// A table that already exists is skipped before its schema is checked, so a
 /// database file made by an earlier release still starts with the schema file
-/// that made it, though CreateTable would refuse that schema now. Every other
-/// table's schema is checked before any table is made.
+/// that made it, though CreateTable would refuse that schema now.
 ///
 /// The schema file format is identical to `import --schema`: a JSON file
 /// containing a single `aws dynamodb describe-table` response or an array

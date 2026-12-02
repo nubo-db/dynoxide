@@ -210,10 +210,6 @@ fn log_quiet_suppresses_startup_and_shutdown_messages() {
     }
 }
 
-/// Regression test: `created_at` is used only by the LSI's sort key, not by
-/// the table's own key schema or any other index. A hand-parsed
-/// `CreateTableRequest` that drops `LocalSecondaryIndexes` leaves this
-/// attribute definition orphaned, which real table creation rejects outright.
 /// A schema table with no billing mode, summary or throughput is made on
 /// demand at startup, though CreateTable refuses one with neither.
 #[tokio::test]
@@ -321,6 +317,10 @@ async fn serve_schema_starts_with_a_table_already_in_the_database() {
     assert_eq!(body["Table"]["TableName"], "Old", "{body}");
 }
 
+/// Regression test: `created_at` is used only by the LSI's sort key, not by
+/// the table's own key schema or any other index. A hand-parsed
+/// `CreateTableRequest` that drops `LocalSecondaryIndexes` leaves this
+/// attribute definition orphaned, which real table creation rejects outright.
 #[tokio::test]
 async fn serve_schema_scaffolds_lsi_with_orphaned_attribute() {
     let tmp = tempfile::tempdir().unwrap();

@@ -864,7 +864,8 @@ fields = ["email"]
     fn test_scaffold_refuses_a_table_whose_index_alone_has_a_throughput() {
         // An index with units of its own means a provisioned table was meant,
         // so the table isn't made on demand and is refused for its own missing
-        // throughput, naming the table.
+        // throughput, naming the table. CreateTable refuses it as each table is
+        // made, so the good table ahead of it is left behind.
         let tmp = tempfile::tempdir().unwrap();
         let schema_file = tmp.path().join("schema.json");
         let mut schema = unbilled_table_schema("Indexed");
@@ -874,7 +875,7 @@ fields = ["email"]
             "Projection": {"ProjectionType": "ALL"},
             "ProvisionedThroughput": {"ReadCapacityUnits": 1, "WriteCapacityUnits": 1}
         }]);
-        create_schema_file(&schema_file, &[schema]);
+        create_schema_file(&schema_file, &[simple_table_schema("Billed"), schema]);
 
         let db = dynoxide::Database::memory().unwrap();
         let message = import::scaffold_from_schema(&db, &schema_file)
@@ -888,6 +889,8 @@ fields = ["email"]
                 ),
             "expected the table's missing throughput, naming it, got: {message}"
         );
+        let tables = db.list_tables(Default::default()).unwrap().table_names;
+        assert_eq!(tables, ["Billed"]);
     }
 
     #[test]

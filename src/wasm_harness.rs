@@ -48,6 +48,7 @@ async fn run() -> crate::Result<String> {
             attribute_name: "pk".to_string(),
             attribute_type: ScalarAttributeType::S,
         }],
+        billing_mode: Some("PAY_PER_REQUEST".into()),
         ..Default::default()
     })
     .await?;

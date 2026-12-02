@@ -219,6 +219,19 @@ you upgrade. See the second entry under Behaviour changes. The crate moves to
     charges 37.5. A whole Scan of an LSI is charged by partition already.
   - Internal walks, such as a new index's backfill and the time to live
     sweep, still read in key order.
+  - **What it costs a write.** Each table, GSI and LSI keeps an index in the
+    order a Scan reads it, which every write keeps up to date. To win most of
+    that back, a connection now prepares the statements that put, get and
+    delete an item once and keeps them. Counted in instructions by the
+    repository's benchmarks, against the same operations just before this
+    change, on a connection that has already written: a PutItem of a 1 KB
+    item costs 19% less and one of 50 KB 3% less, a GetItem 12% less, an
+    UpdateItem 7% less, a DeleteItem 1% more and a batch of 25 PartiQL
+    inserts 28% less. The first use of each kept statement on a new
+    connection costs more, as it is prepared then: there a PutItem of a 1 KB
+    item costs 25% more, a PutItem to a table with a vector index 20% more
+    and a DeleteItem 2 to 6% more. A Query or Scan costs within 1% of what
+    it did.
 - **A Query or Scan page cut by the 1 MB limit ends on the item that takes it
   to 1 MB.** The page used to stop one item short while `ScannedCount` still
   counted that item, so an unfiltered page reported a `ScannedCount` one above

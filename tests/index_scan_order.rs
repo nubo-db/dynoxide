@@ -7,11 +7,11 @@
 //! the table's. The orders, row counts and charges below were captured in
 //! eu-west-2 and us-east-1 on 2026-11-06, and matched in both regions.
 //!
-//! A whole Scan of an on-demand index cost DynamoDB the sum of four
+//! A whole Scan of an on-demand GSI or LSI cost DynamoDB the sum of four
 //! partitions' charges, 2.0 on the 60-row table and 38.5 on the 300-row one.
-//! Dynoxide charges a whole index Scan as one partition (0.5 and 37.5), and
-//! these tests leave that charge out. A table's whole Scan, and each segment
-//! of a parallel Scan of an index, charge as DynamoDB did.
+//! Dynoxide charges a whole GSI Scan as one partition (0.5 and 37.5), and
+//! these tests leave that charge out. A whole Scan of the table or the LSI,
+//! and each segment of a parallel Scan of an index, charge as DynamoDB did.
 
 use dynoxide::Database;
 use serde_json::{Value, json};
@@ -251,8 +251,8 @@ fn a_scan_of_a_table_gsi_or_lsi_returns_the_rows_in_the_order_dynamodb_returned_
         let (rows, pages, total) = walk(&db, body.clone());
         assert_eq!(rows, order(captured), "{index:?}");
         assert_eq!(pages.len(), 1, "{index:?}");
-        if index.is_none() {
-            assert_eq!(total, 2.0);
+        if index != Some("gsi") {
+            assert_eq!(total, 2.0, "{index:?}");
         }
         body["Limit"] = json!(7);
         let (rows, pages, _) = walk(&db, body);
@@ -320,7 +320,7 @@ fn a_parallel_scan_of_the_larger_gsi_splits_and_charges_as_dynamodb_did() {
 }
 
 #[test]
-fn a_whole_scan_of_the_larger_table_charges_its_four_partitions_as_dynamodb_did() {
+fn a_whole_scan_of_the_larger_table_or_its_lsi_charges_four_partitions_as_dynamodb_did() {
     let db = three_hundred();
     for (body, charge) in [
         (json!({}), 38.5),
@@ -330,6 +330,7 @@ fn a_whole_scan_of_the_larger_table_charges_its_four_partitions_as_dynamodb_did(
             38.5,
         ),
         (json!({"Select": "COUNT"}), 38.5),
+        (json!({"IndexName": "lsi"}), 38.5),
     ] {
         let page = scan(&db, body.clone());
         assert!(page.get("LastEvaluatedKey").is_none(), "{body}");

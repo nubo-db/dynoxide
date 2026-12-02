@@ -196,7 +196,11 @@ fn test_tools_list() {
     assert!(tool_names.contains(&"list_backups"));
     assert!(tool_names.contains(&"delete_backup"));
     assert!(tool_names.contains(&"restore_table_from_backup"));
-    assert_eq!(tool_names.len(), 48);
+    // Point-in-time recovery
+    assert!(tool_names.contains(&"describe_continuous_backups"));
+    assert!(tool_names.contains(&"update_continuous_backups"));
+    assert!(tool_names.contains(&"restore_table_to_point_in_time"));
+    assert_eq!(tool_names.len(), 51);
 
     drop(child.stdin.take());
     let _ = child.wait();
@@ -9589,6 +9593,100 @@ fn the_stream_tools_follow_a_stream_once_it_is_disabled_and_replaced() {
     assert_eq!(
         call("list_tags_of_resource", json!({"resource_arn": second}))["Tags"],
         json!([])
+    );
+
+    drop(child.stdin.take());
+    let _ = child.wait();
+}
+
+/// The point-in-time recovery tools: turn it on, read the window, restore
+/// to the latest restorable time with an override, and turn it off.
+#[test]
+fn the_point_in_time_tools_turn_recovery_on_and_restore_a_table() {
+    let mut child = spawn_mcp();
+    init_mcp(&mut child);
+    let resp = call_tool(
+        &mut child,
+        1,
+        "create_table",
+        json!({
+            "table_name": "source",
+            "key_schema": [{"attribute_name": "pk", "key_type": "HASH"}],
+            "attribute_definitions": [{"attribute_name": "pk", "attribute_type": "S"}]
+        }),
+    );
+    assert!(!is_tool_error(&resp), "{resp}");
+    let resp = call_tool(
+        &mut child,
+        2,
+        "put_item",
+        json!({"table_name": "source", "item": {"pk": {"S": "a"}}}),
+    );
+    assert!(!is_tool_error(&resp), "{resp}");
+
+    let resp = call_tool(
+        &mut child,
+        3,
+        "update_continuous_backups",
+        json!({"table_name": "source", "point_in_time_recovery_enabled": true, "recovery_period_in_days": 3}),
+    );
+    assert!(!is_tool_error(&resp), "{resp}");
+    let resp = call_tool(
+        &mut child,
+        4,
+        "describe_continuous_backups",
+        json!({"table_name": "source"}),
+    );
+    let pitr =
+        &tool_content(&resp)["ContinuousBackupsDescription"]["PointInTimeRecoveryDescription"];
+    assert_eq!(pitr["PointInTimeRecoveryStatus"], "ENABLED", "{resp}");
+    assert_eq!(pitr["RecoveryPeriodInDays"], 3);
+    assert!(pitr["EarliestRestorableDateTime"].is_number());
+
+    let resp = call_tool(
+        &mut child,
+        5,
+        "restore_table_to_point_in_time",
+        json!({
+            "source_table_name": "source",
+            "target_table_name": "copy",
+            "use_latest_restorable_time": true,
+            "on_demand_throughput_override": {"max_read_request_units": 40}
+        }),
+    );
+    assert!(!is_tool_error(&resp), "{resp}");
+    let table = &tool_content(&resp)["TableDescription"];
+    assert_eq!(
+        table["OnDemandThroughput"]["MaxReadRequestUnits"], 40,
+        "{table}"
+    );
+    assert!(
+        table["RestoreSummary"]["SourceTableArn"].is_string(),
+        "{table}"
+    );
+
+    let resp = call_tool(
+        &mut child,
+        6,
+        "restore_table_to_point_in_time",
+        json!({"source_table_name": "source", "target_table_name": "neither"}),
+    );
+    assert!(is_tool_error(&resp), "{resp}");
+    assert_eq!(
+        tool_content(&resp)["message"],
+        "Invalid Request: Either one of RestoreDateTime or UseLatestRestorableTime must be \
+         specified, but not both"
+    );
+
+    let resp = call_tool(
+        &mut child,
+        7,
+        "update_continuous_backups",
+        json!({"table_name": "source", "point_in_time_recovery_enabled": false}),
+    );
+    assert_eq!(
+        tool_content(&resp)["ContinuousBackupsDescription"]["PointInTimeRecoveryDescription"],
+        json!({"PointInTimeRecoveryStatus": "DISABLED"})
     );
 
     drop(child.stdin.take());

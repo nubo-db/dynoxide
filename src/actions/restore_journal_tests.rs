@@ -594,7 +594,7 @@ fn a_data_table_copied_and_dropped_loses_its_triggers() {
     );
 }
 
-/// Turning recovery on stores the floor read from the database's clock and
+/// Turning recovery on stores as the floor the second read from the database's clock, and
 /// starts the journal empty, even of rows an earlier spell left; turning it
 /// off takes the triggers, the rows and the record together.
 #[test]
@@ -610,7 +610,7 @@ fn turning_recovery_on_and_off_leaves_the_journal_and_the_floor_as_described() {
         assert_eq!(
             on,
             Recovery {
-                floor_ms: 1_700_000_000_250,
+                floor_ms: 1_700_000_000_000,
                 period_days: 7
             }
         );
@@ -640,7 +640,7 @@ fn turning_recovery_on_and_off_leaves_the_journal_and_the_floor_as_described() {
             )
             .unwrap();
         clock.tick(std::time::Duration::from_secs(1));
-        assert_eq!(turn_on(side, "Ooo", 35).floor_ms, 1_700_000_001_250);
+        assert_eq!(turn_on(side, "Ooo", 35).floor_ms, 1_700_000_001_000);
         assert!(journal(side.conn()).is_empty());
         Ok(())
     })

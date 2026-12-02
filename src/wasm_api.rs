@@ -1887,6 +1887,9 @@ mod tests {
             "ListBackups",
             "DeleteBackup",
             "RestoreTableFromBackup",
+            "DescribeContinuousBackups",
+            "UpdateContinuousBackups",
+            "RestoreTableToPointInTime",
             "ListStreams",
         ] {
             let target = format!("DynamoDB_20120810.{op}");

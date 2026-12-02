@@ -997,6 +997,82 @@ pub struct RestoreTableFromBackupParams {
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct DescribeContinuousBackupsParams {
+    #[schemars(description = "Name of the table")]
+    pub table_name: String,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct UpdateContinuousBackupsParams {
+    #[schemars(description = "Name of the table")]
+    pub table_name: String,
+
+    #[schemars(description = "true to turn point-in-time recovery on, false to turn it off")]
+    pub point_in_time_recovery_enabled: bool,
+
+    #[schemars(
+        description = "Optional number of days a restore can reach back, 1 to 35. Defaults to 35"
+    )]
+    pub recovery_period_in_days: Option<u32>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct RestoreTableToPointInTimeParams {
+    #[schemars(
+        description = "Name of the table to restore from; its point-in-time recovery must be on"
+    )]
+    pub source_table_name: String,
+
+    #[schemars(description = "Name of the table to create; no table of the name may exist")]
+    pub target_table_name: String,
+
+    #[schemars(
+        description = "Optional time to restore to, in seconds since the epoch, within the source's restorable window (see describe_continuous_backups). Give this or use_latest_restorable_time"
+    )]
+    pub restore_date_time: Option<f64>,
+
+    #[schemars(
+        description = "Optional: true to restore to the latest restorable time. Give this or restore_date_time"
+    )]
+    pub use_latest_restorable_time: Option<bool>,
+
+    #[schemars(
+        description = "Optional billing mode for the new table: PROVISIONED or PAY_PER_REQUEST. Defaults to the source's"
+    )]
+    pub billing_mode_override: Option<String>,
+
+    #[schemars(
+        description = "Optional provisioned throughput {read_capacity_units, write_capacity_units} for the new table, in place of the source's"
+    )]
+    pub provisioned_throughput_override: Option<serde_json::Value>,
+
+    #[schemars(
+        description = "Optional on-demand throughput ceilings {max_read_request_units, max_write_request_units} for the new table, in place of the source's"
+    )]
+    pub on_demand_throughput_override: Option<serde_json::Value>,
+
+    #[schemars(
+        description = "Optional list of the source's global secondary indexes to keep, each as create_table takes one; an empty list keeps none. A warm throughput is refused"
+    )]
+    pub global_secondary_index_override: Option<serde_json::Value>,
+
+    #[schemars(
+        description = "Optional list of the source's local secondary indexes to keep, each as create_table takes one; an empty list keeps none"
+    )]
+    pub local_secondary_index_override: Option<serde_json::Value>,
+
+    #[schemars(
+        description = "Optional list of the source's vector indexes to keep, each as create_table takes one; an empty list keeps none"
+    )]
+    pub vector_index_override: Option<serde_json::Value>,
+
+    #[schemars(
+        description = "Optional SSE specification. Accepted for compatibility; has no effect in dynoxide."
+    )]
+    pub sse_specification_override: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct ListStreamsParams {
     #[schemars(description = "Filter streams by table name")]
     pub table_name: Option<String>,
@@ -1324,6 +1400,31 @@ fn wire_member_name(key: &str) -> &str {
         "non_key_attributes" => "NonKeyAttributes",
         other => other,
     }
+}
+
+/// The overrides a restore tool was given, read as a restore request's are.
+/// `values` holds the billing mode, provisioned throughput, on-demand
+/// throughput, global, local and vector index, and SSE overrides, in that
+/// order.
+fn restore_overrides(
+    values: [Option<serde_json::Value>; 7],
+) -> Result<crate::actions::backups::RestoreOverrides, crate::errors::DynoxideError> {
+    const MEMBERS: [&str; 7] = [
+        "BillingModeOverride",
+        "ProvisionedThroughputOverride",
+        "OnDemandThroughputOverride",
+        "GlobalSecondaryIndexOverride",
+        "LocalSecondaryIndexOverride",
+        "VectorIndexOverride",
+        "SSESpecificationOverride",
+    ];
+    let mut wire = serde_json::Map::new();
+    for (member, value) in MEMBERS.into_iter().zip(values) {
+        if let Some(value) = value {
+            wire.insert(member.to_string(), canonicalise_member_names(&value));
+        }
+    }
+    crate::actions::backups::overrides_from_wire(serde_json::Value::Object(wire))
 }
 
 /// Rewrite every member name in an action into its wire spelling, at any depth.
@@ -3018,50 +3119,104 @@ impl McpServer {
         if let Some(err) = self.reject_if_read_only("restore_table_from_backup") {
             return Ok(err);
         }
-        let mut wire = serde_json::Map::new();
-        let members = [
-            (
-                "BillingModeOverride",
-                params.billing_mode_override.map(serde_json::Value::from),
-            ),
-            (
-                "ProvisionedThroughputOverride",
-                params.provisioned_throughput_override,
-            ),
-            (
-                "OnDemandThroughputOverride",
-                params.on_demand_throughput_override,
-            ),
-            (
-                "GlobalSecondaryIndexOverride",
-                params.global_secondary_index_override,
-            ),
-            (
-                "LocalSecondaryIndexOverride",
-                params.local_secondary_index_override,
-            ),
-            ("VectorIndexOverride", params.vector_index_override),
-            (
-                "SSESpecificationOverride",
-                params.sse_specification_override,
-            ),
-        ];
-        for (member, value) in members {
-            if let Some(value) = value {
-                wire.insert(member.to_string(), canonicalise_member_names(&value));
-            }
-        }
-        let overrides =
-            match crate::actions::backups::overrides_from_wire(serde_json::Value::Object(wire)) {
-                Ok(overrides) => overrides,
-                Err(err) => return Ok(to_tool_error(err)),
-            };
+        let overrides = match restore_overrides([
+            params.billing_mode_override.map(serde_json::Value::from),
+            params.provisioned_throughput_override,
+            params.on_demand_throughput_override,
+            params.global_secondary_index_override,
+            params.local_secondary_index_override,
+            params.vector_index_override,
+            params.sse_specification_override,
+        ]) {
+            Ok(overrides) => overrides,
+            Err(err) => return Ok(to_tool_error(err)),
+        };
         let request = crate::actions::backups::RestoreTableFromBackupRequest {
             target_table_name: params.target_table_name,
             backup_arn: params.backup_arn,
             overrides,
         };
         match self.db.restore_table_from_backup(request) {
+            Ok(resp) => json_result(&resp),
+            Err(err) => Ok(to_tool_error(err)),
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Point-in-time recovery
+    // -----------------------------------------------------------------------
+
+    #[tool(
+        description = "Whether point-in-time recovery is on for a table, its recovery period, and the earliest and latest times a restore can reach (DescribeContinuousBackups)."
+    )]
+    fn describe_continuous_backups(
+        &self,
+        Parameters(params): Parameters<DescribeContinuousBackupsParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let request = crate::actions::continuous_backups::DescribeContinuousBackupsRequest {
+            table_name: params.table_name,
+        };
+        match self.db.describe_continuous_backups(request) {
+            Ok(resp) => json_result(&resp),
+            Err(err) => Ok(to_tool_error(err)),
+        }
+    }
+
+    #[tool(
+        description = "[WRITE] Turn point-in-time recovery on or off for a table, or change its recovery period (UpdateContinuousBackups). While it is on, every write to the table is journalled in the database file so that restore_table_to_point_in_time can undo it; turning it off discards the journal."
+    )]
+    fn update_continuous_backups(
+        &self,
+        Parameters(params): Parameters<UpdateContinuousBackupsParams>,
+    ) -> Result<CallToolResult, McpError> {
+        if let Some(err) = self.reject_if_read_only("update_continuous_backups") {
+            return Ok(err);
+        }
+        let request = crate::actions::continuous_backups::UpdateContinuousBackupsRequest {
+            table_name: params.table_name,
+            point_in_time_recovery_specification:
+                crate::actions::continuous_backups::PointInTimeRecoverySpecification {
+                    point_in_time_recovery_enabled: params.point_in_time_recovery_enabled,
+                    recovery_period_in_days: params.recovery_period_in_days,
+                },
+        };
+        match self.db.update_continuous_backups(request) {
+            Ok(resp) => json_result(&resp),
+            Err(err) => Ok(to_tool_error(err)),
+        }
+    }
+
+    #[tool(
+        description = "[WRITE] Create a table holding a table's items as they were at a time in its restorable window (RestoreTableToPointInTime), with its key schema, attribute definitions, billing mode, throughput and indexes, less anything an override changes. The overrides follow DynamoDB's documentation and are checked as create_table checks a table. The new table has point-in-time recovery off."
+    )]
+    fn restore_table_to_point_in_time(
+        &self,
+        Parameters(params): Parameters<RestoreTableToPointInTimeParams>,
+    ) -> Result<CallToolResult, McpError> {
+        if let Some(err) = self.reject_if_read_only("restore_table_to_point_in_time") {
+            return Ok(err);
+        }
+        let overrides = match restore_overrides([
+            params.billing_mode_override.map(serde_json::Value::from),
+            params.provisioned_throughput_override,
+            params.on_demand_throughput_override,
+            params.global_secondary_index_override,
+            params.local_secondary_index_override,
+            params.vector_index_override,
+            params.sse_specification_override,
+        ]) {
+            Ok(overrides) => overrides,
+            Err(err) => return Ok(to_tool_error(err)),
+        };
+        let request = crate::actions::continuous_backups::RestoreTableToPointInTimeRequest {
+            source_table_name: Some(params.source_table_name),
+            target_table_name: params.target_table_name,
+            restore_date_time: params.restore_date_time,
+            use_latest_restorable_time: params.use_latest_restorable_time,
+            overrides,
+            ..Default::default()
+        };
+        match self.db.restore_table_to_point_in_time(request) {
             Ok(resp) => json_result(&resp),
             Err(err) => Ok(to_tool_error(err)),
         }
@@ -3366,6 +3521,9 @@ fn tool_operation(tool: &str) -> Option<&'static str> {
         "list_backups" => "ListBackups",
         "delete_backup" => "DeleteBackup",
         "restore_table_from_backup" => "RestoreTableFromBackup",
+        "describe_continuous_backups" => "DescribeContinuousBackups",
+        "update_continuous_backups" => "UpdateContinuousBackups",
+        "restore_table_to_point_in_time" => "RestoreTableToPointInTime",
         _ => return None,
     })
 }
@@ -3454,6 +3612,8 @@ impl ServerHandler for McpServer {
             Resource policies: put_resource_policy, get_resource_policy, delete_resource_policy\n\
             Backups: create_backup, describe_backup, list_backups, delete_backup, \
             restore_table_from_backup\n\
+            Point-in-time recovery: describe_continuous_backups, update_continuous_backups, \
+            restore_table_to_point_in_time\n\
             Account: describe_limits, describe_endpoints\n\
             Snapshots: create_snapshot, restore_snapshot, list_snapshots, delete_snapshot\n\
             Info: get_database_info";
@@ -3913,7 +4073,7 @@ mod tool_operation_tests {
     /// Each tool's operation, spelt as `ValueLayer::for_operation` and the
     /// HTTP dispatch spell it. A misspelt name would read on the current layer
     /// without a word, so the whole map is pinned.
-    const OPERATIONS: [(&str, &str); 41] = [
+    const OPERATIONS: [(&str, &str); 44] = [
         ("list_tables", "ListTables"),
         ("describe_table", "DescribeTable"),
         ("create_table", "CreateTable"),
@@ -3958,6 +4118,12 @@ mod tool_operation_tests {
         ("list_backups", "ListBackups"),
         ("delete_backup", "DeleteBackup"),
         ("restore_table_from_backup", "RestoreTableFromBackup"),
+        ("describe_continuous_backups", "DescribeContinuousBackups"),
+        ("update_continuous_backups", "UpdateContinuousBackups"),
+        (
+            "restore_table_to_point_in_time",
+            "RestoreTableToPointInTime",
+        ),
     ];
 
     /// The tools whose operation reads values on the older layer.

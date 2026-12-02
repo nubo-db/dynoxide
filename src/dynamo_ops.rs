@@ -52,6 +52,9 @@ pub const KNOWN_OPERATIONS: &[&str] = &[
     "ListBackups",
     "DeleteBackup",
     "RestoreTableFromBackup",
+    "DescribeContinuousBackups",
+    "UpdateContinuousBackups",
+    "RestoreTableToPointInTime",
 ];
 
 /// Whether `op` is a DynamoDB operation dynoxide recognises.

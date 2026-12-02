@@ -131,6 +131,14 @@ pub enum DynoxideError {
     #[error("{0}")]
     TableNotFoundException(String),
 
+    /// A point-in-time restore from a table with point-in-time recovery off.
+    #[error("{0}")]
+    PointInTimeRecoveryUnavailableException(String),
+
+    /// A point-in-time restore to a time outside the restorable window.
+    #[error("{0}")]
+    InvalidRestoreTimeException(String),
+
     /// No resource-based policy, or not the revision a write expected, on the resource.
     #[error("{0}")]
     PolicyNotFoundException(String),
@@ -267,6 +275,12 @@ impl DynoxideError {
             DynoxideError::TableNotFoundException(_) => {
                 "com.amazonaws.dynamodb.v20120810#TableNotFoundException"
             }
+            DynoxideError::PointInTimeRecoveryUnavailableException(_) => {
+                "com.amazonaws.dynamodb.v20120810#PointInTimeRecoveryUnavailableException"
+            }
+            DynoxideError::InvalidRestoreTimeException(_) => {
+                "com.amazonaws.dynamodb.v20120810#InvalidRestoreTimeException"
+            }
             DynoxideError::PolicyNotFoundException(_) => {
                 "com.amazonaws.dynamodb.v20120810#PolicyNotFoundException"
             }
@@ -313,6 +327,10 @@ impl DynoxideError {
             DynoxideError::BackupInUseException(_) => "BackupInUse",
             DynoxideError::BackupNotFoundException(_) => "BackupNotFound",
             DynoxideError::TableNotFoundException(_) => "TableNotFound",
+            DynoxideError::PointInTimeRecoveryUnavailableException(_) => {
+                "PointInTimeRecoveryUnavailable"
+            }
+            DynoxideError::InvalidRestoreTimeException(_) => "InvalidRestoreTime",
             DynoxideError::PolicyNotFoundException(_) => "PolicyNotFound",
             DynoxideError::SerializationException(_) => "SerializationError",
             DynoxideError::LimitExceededException(_) => "RequestLimitExceeded",

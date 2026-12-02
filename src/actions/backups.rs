@@ -462,7 +462,7 @@ fn index_infos(definitions: Option<&str>, members: &[&str]) -> Option<Vec<serde_
 // Request checks
 // ---------------------------------------------------------------------------
 
-fn required(member: &str) -> String {
+pub(crate) fn required(member: &str) -> String {
     format!("VALIDATION:The parameter '{member}' is required but was not present in the request")
 }
 
@@ -471,7 +471,7 @@ fn de_fault<E: serde::de::Error>(faults: &[String]) -> Option<E> {
         .map(|msg| E::custom(format!("VALIDATION:{msg}")))
 }
 
-fn faults_to_error(faults: &[String]) -> Result<()> {
+pub(crate) fn faults_to_error(faults: &[String]) -> Result<()> {
     match crate::validation::format_validation_errors(faults) {
         Some(msg) => Err(DynoxideError::ValidationException(msg)),
         None => Ok(()),
@@ -520,12 +520,12 @@ fn backup_arn_faults(arn: &str, path: &str) -> Vec<String> {
 
 /// The faults in a table name a request names in `path`, as the control plane
 /// checks one.
-fn table_name_faults(name: &str, path: &str) -> Option<String> {
+pub(crate) fn table_name_faults(name: &str, path: &str) -> Option<String> {
     crate::validation::control_table_name_rejection(name)
         .map(|msg| msg.replace("'tableName'", &format!("'{path}'")))
 }
 
-fn resolve_table_name(table_name: &mut String) -> Result<()> {
+pub(crate) fn resolve_table_name(table_name: &mut String) -> Result<()> {
     crate::table_arn::resolve(table_name, crate::table_arn::Plane::Control)?;
     crate::validation::validate_control_table_name(table_name)
 }
@@ -577,7 +577,7 @@ pub struct CreateBackupResponse {
     pub backup_details: BackupDetails,
 }
 
-fn table_not_found(table_name: &str) -> DynoxideError {
+pub(crate) fn table_not_found(table_name: &str) -> DynoxideError {
     DynoxideError::TableNotFoundException(format!("Table not found: {table_name}"))
 }
 
@@ -1078,7 +1078,7 @@ pub struct RestoreTableFromBackupResponse {
     pub table_description: super::TableDescription,
 }
 
-fn table_already_exists(table_name: &str) -> DynoxideError {
+pub(crate) fn table_already_exists(table_name: &str) -> DynoxideError {
     DynoxideError::TableAlreadyExistsException(format!("Table already exists: {table_name}"))
 }
 
@@ -1119,24 +1119,8 @@ pub async fn restore<S: StorageBackend>(
     // nothing claiming to be restoring.
     pending_changes::arm_restore(&meta, &backup.arn);
 
-    let mut desc = super::build_table_description(
-        &meta,
-        Some(0),
-        Some(0),
-        &super::vector_lifecycle::VectorIndexPhases::default(),
-        &pending_changes::PendingOn::default(),
-        &super::setting_changes::SettingChanges::default(),
-    );
-    desc.table_status = "CREATING".to_string();
-    for gsi in desc.global_secondary_indexes.iter_mut().flatten() {
-        gsi.index_status = "CREATING".to_string();
-    }
-    for vix in desc.vector_indexes.iter_mut().flatten() {
-        vix.index_status = "CREATING".to_string();
-    }
-    desc.restore_summary = Some(restored_from(&backup).summary(true));
     Ok(RestoreTableFromBackupResponse {
-        table_description: desc,
+        table_description: restore::in_progress_description(&meta, &restored_from(&backup)),
     })
 }
 

@@ -40,6 +40,10 @@ fn short_error_type(err: &DynoxideError) -> &'static str {
         DynoxideError::BackupInUseException(_) => "BackupInUseException",
         DynoxideError::BackupNotFoundException(_) => "BackupNotFoundException",
         DynoxideError::TableNotFoundException(_) => "TableNotFoundException",
+        DynoxideError::PointInTimeRecoveryUnavailableException(_) => {
+            "PointInTimeRecoveryUnavailableException"
+        }
+        DynoxideError::InvalidRestoreTimeException(_) => "InvalidRestoreTimeException",
         DynoxideError::PolicyNotFoundException(_) => "PolicyNotFoundException",
         DynoxideError::UnsupportedCapability(_) => "UnsupportedOperation",
     }

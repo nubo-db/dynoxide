@@ -2576,14 +2576,6 @@
   },
   {
    "round": "seventh round",
-   "row": 21,
-   "answer": {
-    "__type": "com.amazon.coral.service#UnknownOperationException"
-   },
-   "reason": "UpdateContinuousBackups is not implemented"
-  },
-  {
-   "round": "seventh round",
    "row": 27,
    "answer": {
     "__type": "com.amazon.coral.service#SerializationException"

@@ -47,6 +47,20 @@ pub(crate) struct SourceSchema<'a> {
 }
 
 impl<'a> SourceSchema<'a> {
+    /// The schema of the table `meta` describes, as its row stores it.
+    pub(crate) fn of(meta: &'a TableMetadata) -> Self {
+        SourceSchema {
+            key_schema: &meta.key_schema,
+            attribute_definitions: &meta.attribute_definitions,
+            gsi_definitions: meta.gsi_definitions.as_deref(),
+            lsi_definitions: meta.lsi_definitions.as_deref(),
+            vector_index_definitions: meta.vector_index_definitions.as_deref(),
+            billing_mode: meta.billing_mode.as_deref(),
+            provisioned_throughput: meta.provisioned_throughput.as_deref(),
+            on_demand_throughput: meta.on_demand_throughput.as_deref(),
+        }
+    }
+
     /// The billing mode the restored table takes when the request doesn't
     /// override it: the source's. A source with no throughput stored and no
     /// index with units, which only a table made by a release from before
@@ -302,6 +316,32 @@ pub(crate) async fn build_indexes<S: StorageBackend>(
         }
     }
     Ok(())
+}
+
+/// The description a restore answers with: the table it has just made,
+/// `CREATING` with each of its global secondary and vector indexes, and its
+/// restore in progress.
+pub(crate) fn in_progress_description(
+    meta: &TableMetadata,
+    restored: &Restored,
+) -> super::TableDescription {
+    let mut desc = super::build_table_description(
+        meta,
+        Some(0),
+        Some(0),
+        &super::vector_lifecycle::VectorIndexPhases::default(),
+        &PendingOn::default(),
+        &super::setting_changes::SettingChanges::default(),
+    );
+    desc.table_status = "CREATING".to_string();
+    for gsi in desc.global_secondary_indexes.iter_mut().flatten() {
+        gsi.index_status = "CREATING".to_string();
+    }
+    for vix in desc.vector_indexes.iter_mut().flatten() {
+        vix.index_status = "CREATING".to_string();
+    }
+    desc.restore_summary = Some(restored.summary(true));
+    desc
 }
 
 /// A restore as stored.

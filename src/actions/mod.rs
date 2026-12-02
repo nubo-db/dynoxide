@@ -33,6 +33,8 @@ pub(crate) mod pre_19_files;
 // Public for the handle alone, as `vector_lifecycle` is: a caller driving
 // `wasm_api::dispatch` hands the engine's registry to its context.
 pub mod pending_changes;
+#[cfg(all(test, any(feature = "native-sqlite", feature = "_has-encryption")))]
+mod point_in_time_tests;
 pub mod put_item;
 pub mod query;
 pub mod resource_policy;

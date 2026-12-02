@@ -1118,6 +1118,43 @@ impl Database<RusqliteBackend> {
     }
 
     // -------------------------------------------------------------------
+    // Point-in-time recovery
+    // -------------------------------------------------------------------
+
+    /// Whether point-in-time recovery is on for a table, and the window a
+    /// restore can reach back over while it is.
+    pub fn describe_continuous_backups(
+        &self,
+        request: actions::continuous_backups::DescribeContinuousBackupsRequest,
+    ) -> Result<actions::continuous_backups::DescribeContinuousBackupsResponse> {
+        self.with_storage(|s| pollster::block_on(actions::continuous_backups::describe(s, request)))
+    }
+
+    /// Turn point-in-time recovery on or off for a table, or change its
+    /// recovery period. While it is on, every write to the table is journalled
+    /// in the database file so that a restore can undo it.
+    pub fn update_continuous_backups(
+        &self,
+        request: actions::continuous_backups::UpdateContinuousBackupsRequest,
+    ) -> Result<actions::continuous_backups::UpdateContinuousBackupsResponse> {
+        self.with_storage(|s| pollster::block_on(actions::continuous_backups::update(s, request)))
+    }
+
+    /// Create a table holding a table's items as they were at a time in its
+    /// restorable window. It holds the database's write lock until every item
+    /// and index entry is written.
+    pub fn restore_table_to_point_in_time(
+        &self,
+        request: actions::continuous_backups::RestoreTableToPointInTimeRequest,
+    ) -> Result<actions::continuous_backups::RestoreTableToPointInTimeResponse> {
+        self.with_storage(|s| {
+            pollster::block_on(actions::continuous_backups::restore_to_point_in_time(
+                s, request,
+            ))
+        })
+    }
+
+    // -------------------------------------------------------------------
     // Resource policies
     // -------------------------------------------------------------------
 

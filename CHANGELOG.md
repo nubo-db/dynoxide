@@ -939,12 +939,13 @@ you upgrade. See the second entry under Behaviour changes. The crate moves to
   `BillingMode` to `PAY_PER_REQUEST` for an on-demand table, or give a
   `ProvisionedThroughput`. `Database::create_table` refuses it too, so Rust
   code that builds a `CreateTableRequest` needs `billing_mode` set. The
-  missing throughput is reported ahead of a key schema fault and the other
-  faults after it, as it is for a request naming `PROVISIONED`. An
-  `OnDemandThroughput`, an `SSEType` or `StreamViewType` outside its enum, and
-  `Tags` TagResource would refuse are still reported instead of it, as they
-  were before. A request naming `PROVISIONED` still reports the missing
-  throughput ahead of them. The MCP
+  missing throughput is reported ahead of a key attribute the definitions
+  don't have, as DynamoDB did in eu-west-2 on 29 November 2026, and ahead of
+  the faults checked after that, as it is for a request naming
+  `PROVISIONED`. An `OnDemandThroughput`, an `SSEType` or `StreamViewType`
+  outside its enum, and `Tags` TagResource would refuse are reported instead
+  of it, as they were before. No capture orders those against the missing
+  throughput. The MCP
   `create_table` tool makes the table on demand when given neither
   `billing_mode` nor `provisioned_throughput`, so an agent asking for a plain
   table still gets one. A `--schema` file is held to the CreateTable rule: a
@@ -1732,10 +1733,10 @@ you upgrade. See the second entry under Behaviour changes. The crate moves to
 
   These are checked after the table name is looked up, so a request that
   also names a table that exists, or has a fault an earlier release
-  reported, still reports that: no capture orders them. A stream view type
-  outside the enum is reported ahead of a missing throughput, as it was in
-  the capture. An enabled stream with no view type is now refused too: see
-  Behaviour changes.
+  reported, still reports that: no capture orders them. With no billing
+  mode, a stream view type outside the enum is reported ahead of a missing
+  throughput, as before, though no capture orders the two. An enabled stream
+  with no view type is now refused too: see Behaviour changes.
 
 ### Changed
 
@@ -2285,11 +2286,9 @@ The next crate release is `dynoxide-rs` 5.0.0.
     invalid: ReadCapacityUnits and WriteCapacityUnits must both be specified
     when BillingMode is PROVISIONED`. It used to answer `Invalid KeySchema:
     Some index key attribute have no definition`. The capture was of a key
-    schema naming one attribute twice. More than 50 tags and a stream view
-    type outside its enum were each reported ahead of the missing throughput
-    in eu-west-2 and us-west-2 on 30 November 2026, and still are. A request
-    with neither a billing mode nor throughput is now refused whatever else
-    it holds: see Behaviour changes.
+    schema naming one attribute twice. A request with neither a billing
+    mode nor throughput is now refused whatever else it holds: see Behaviour
+    changes.
 - **`TableClassSummary` carries `LastUpdateDateTime` after a class change.**
   DescribeTable gave `TableClass` alone. Once UpdateTable has changed the
   class it gives the time of the last change as well, as eu-west-2 did on 29

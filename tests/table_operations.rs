@@ -182,7 +182,7 @@ fn test_create_table_missing_key_in_definitions() {
         }],
         // On demand, so the key schema is the request's only fault: with no
         // billing mode and no throughput the missing throughput is reported
-        // ahead of it.
+        // instead.
         billing_mode: Some("PAY_PER_REQUEST".to_string()),
         ..Default::default()
     };

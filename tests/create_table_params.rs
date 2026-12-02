@@ -285,10 +285,13 @@ fn test_create_table_rejects_on_demand_throughput_when_provisioned() {
     // read checked first.
     let db = make_db();
 
-    // Default billing mode (PROVISIONED), read member present. The table has
-    // no throughput either, which would be refused for that otherwise.
+    // Default billing mode (PROVISIONED), read member present.
     let mut req = basic_request("OdtGateDefault");
     req.billing_mode = None;
+    req.provisioned_throughput = Some(ProvisionedThroughput {
+        read_capacity_units: Some(5),
+        write_capacity_units: Some(5),
+    });
     req.on_demand_throughput = Some(OnDemandThroughput {
         max_read_request_units: Some(10),
         max_write_request_units: Some(10),

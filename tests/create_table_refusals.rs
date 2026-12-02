@@ -546,13 +546,11 @@ fn a_table_with_neither_a_billing_mode_nor_a_throughput_is_refused() {
     );
 }
 
-/// Some faults are reported ahead of the missing throughput when the request
-/// names no billing mode: more than 50 tags and a view type outside its enum
-/// as DynamoDB did (eu-west-2 and us-west-2, 30 November 2026), an
-/// `OnDemandThroughput` as it did on 24 July 2026, and the rest by extension.
-/// A request naming PROVISIONED reports the missing throughput ahead of them.
+/// A request with no throughput and another fault is refused, with no billing
+/// mode or naming PROVISIONED, and leaves no table. Which of the two faults is
+/// reported isn't pinned: no capture orders them.
 #[test]
-fn a_request_naming_no_billing_mode_reports_some_faults_ahead_of_the_throughput() {
+fn a_request_with_no_throughput_and_another_fault_is_refused() {
     let db = Database::memory().unwrap();
     let rows = [
         (
@@ -594,15 +592,10 @@ fn a_request_naming_no_billing_mode_reports_some_faults_ahead_of_the_throughput(
             if let Some(mode) = billing {
                 request["BillingMode"] = json!(mode);
             }
-            let expected = if billing.is_none() {
-                message
-            } else {
-                THROUGHPUT_MISSING
-            };
-            assert_eq!(
-                create(&db, request),
-                Err(validation(expected)),
-                "{extra} {billing:?}"
+            let answer = create(&db, request);
+            assert!(
+                answer == Err(validation(message)) || answer == Err(validation(THROUGHPUT_MISSING)),
+                "{extra} {billing:?}: {answer:?}"
             );
         }
     }
@@ -727,8 +720,7 @@ fn an_sse_type_outside_the_enum_is_refused_whatever_enabled_says() {
     assert!(!exists(&db, "Encrypted"));
 }
 
-/// Both are listed in one message, the encryption type first, and the stream
-/// view type outside the enum is reported ahead of a missing throughput.
+/// Both are listed in one message, the encryption type first.
 #[test]
 fn both_outside_their_enums_are_listed_together() {
     let db = Database::memory().unwrap();
@@ -755,12 +747,17 @@ fn both_outside_their_enums_are_listed_together() {
         "Both",
         json!({"StreamSpecification": {"StreamEnabled": true, "StreamViewType": "BOGUS"}}),
     );
+    // With no billing mode and no throughput, the request is refused for one
+    // fault or the other: no capture orders them.
     request.as_object_mut().unwrap().remove("BillingMode");
-    assert_eq!(
-        create(&db, request),
-        Err(validation(&format!(
-            "1 validation error detected: {STREAM_VIEW_TYPE_OUTSIDE}"
-        )))
+    let answer = create(&db, request);
+    assert!(
+        answer
+            == Err(validation(&format!(
+                "1 validation error detected: {STREAM_VIEW_TYPE_OUTSIDE}"
+            )))
+            || answer == Err(validation(THROUGHPUT_MISSING)),
+        "{answer:?}"
     );
     assert!(!exists(&db, "Both"));
 }
@@ -881,9 +878,8 @@ fn tags_are_refused_as_tag_resource_refuses_them() {
         assert!(!exists(&db, "Tagged"));
     }
 
-    // With no billing mode and no throughput, the tags are reported ahead of
-    // the missing throughput: more than 50 as DynamoDB did, and a reserved
-    // key by extension.
+    // With no billing mode and no throughput, the request is refused for one
+    // fault or the other: no capture orders them.
     for (tags, message) in [
         (
             json!(numbered(51)),
@@ -896,7 +892,11 @@ fn tags_are_refused_as_tag_resource_refuses_them() {
     ] {
         let mut request = with("Tagged", json!({"Tags": tags}));
         request.as_object_mut().unwrap().remove("BillingMode");
-        assert_eq!(create(&db, request), Err(validation(message)));
+        let answer = create(&db, request);
+        assert!(
+            answer == Err(validation(message)) || answer == Err(validation(THROUGHPUT_MISSING)),
+            "{answer:?}"
+        );
     }
     assert!(!exists(&db, "Tagged"));
 

@@ -498,7 +498,8 @@ fn ve(msg: String) -> DynoxideError {
 /// 4. Missing ProvisionedThroughput when the billing mode is PROVISIONED, which
 ///    it is when the request names none. A request naming none reports an
 ///    `OnDemandThroughput`, an `SSEType` or a `StreamViewType` outside its
-///    enum, or `Tags` TagResource would refuse instead
+///    enum, or `Tags` TagResource would refuse instead, in an order no capture
+///    confirms
 /// 5. Key attribute definition checks ("Invalid KeySchema" / detailed missing-attr
 ///    message)
 /// 6. Key schema structure (duplicate names, wrong types)
@@ -578,20 +579,14 @@ fn validate_typed_request(request: &CreateTableRequest) -> Result<()> {
     // A PROVISIONED table needs its throughput, and a request that names no
     // billing mode is PROVISIONED: DynamoDB refuses one with neither, with
     // the same message as one naming PROVISIONED (eu-west-2 and us-west-2,
-    // 30 November 2026), and ahead of a key schema fault (eu-west-2, 29
-    // November 2026). A request naming no billing mode reports some faults
-    // instead, each in the order an earlier release reported them in:
-    // - an OnDemandThroughput, which DynamoDB refused on a table given no
-    //   billing mode (eu-west-2, 24 July 2026);
-    // - an `SSEType` or a `StreamViewType` outside its enum, as a view type
-    //   was ahead of the missing throughput (eu-west-2 and us-west-2, 30
-    //   November 2026), and the other faults in a value's shape, which the
-    //   JSON path has already reported;
-    // - `Tags` TagResource would refuse, as more than 50 were ahead of the
-    //   missing throughput on the same day. A reserved or repeated key is
-    //   reported there by extension.
-    // A request naming PROVISIONED reports the missing throughput ahead of
-    // all of these, as it always has.
+    // 30 November 2026), and ahead of a key attribute the definitions don't
+    // have (eu-west-2, 29 November 2026).
+    //
+    // No capture orders the missing throughput against an OnDemandThroughput,
+    // an `SSEType` or `StreamViewType` outside its enum, or `Tags` TagResource
+    // would refuse. Each request is answered as an earlier release answered
+    // it: one naming no billing mode, which that release took, reports the
+    // other fault, and one naming PROVISIONED reports the missing throughput.
     if billing_mode_str == "PROVISIONED" && request.provisioned_throughput.is_none() {
         let fault = request.billing_mode.is_none().then(|| {
             on_demand_gate(request)
@@ -1079,8 +1074,14 @@ fn validate_raw_and_build(raw: RawRequest) -> std::result::Result<CreateTableReq
         }
     }
 
-    // A missing throughput is reported by `validate_typed_request`, which
-    // reports a view type outside its enum ahead of it.
+    // Missing ProvisionedThroughput when BillingMode is explicitly PROVISIONED.
+    if raw.billing_mode.as_deref() == Some("PROVISIONED") && raw.provisioned_throughput.is_none() {
+        return Err(
+            "One or more parameter values were invalid: ReadCapacityUnits and \
+             WriteCapacityUnits must both be specified when BillingMode is PROVISIONED"
+                .to_string(),
+        );
+    }
 
     // Parse typed structures
     let key_schema: Vec<KeySchemaElement> = raw

@@ -827,36 +827,164 @@ fields = ["email"]
         );
     }
 
-    #[test]
-    fn test_scaffold_refuses_a_table_with_neither_a_billing_mode_nor_a_throughput() {
-        // Output from describe-table always has one or the other. A schema
-        // with neither is refused as CreateTable refuses it, naming the table.
-        let tmp = tempfile::tempdir().unwrap();
-        let schema_file = tmp.path().join("schema.json");
-        let mut schema = simple_table_schema("Unbilled");
+    /// `simple_table_schema` with no billing mode, summary or throughput.
+    fn unbilled_table_schema(table_name: &str) -> serde_json::Value {
+        let mut schema = simple_table_schema(table_name);
         schema["Table"]
             .as_object_mut()
             .unwrap()
             .remove("BillingModeSummary");
-        create_schema_file(&schema_file, &[simple_table_schema("Billed"), schema]);
+        schema
+    }
+
+    fn billing_mode_of(db: &dynoxide::Database, table_name: &str) -> serde_json::Value {
+        let described = db
+            .describe_table(
+                serde_json::from_value(serde_json::json!({"TableName": table_name})).unwrap(),
+            )
+            .unwrap();
+        serde_json::to_value(described).unwrap()["Table"]["BillingModeSummary"]["BillingMode"]
+            .clone()
+    }
+
+    #[test]
+    fn test_scaffold_makes_a_table_with_no_billing_mode_or_throughput_on_demand() {
+        // CreateTable refuses such a table, but a hand-written schema often
+        // leaves both out, so the schema makes it on demand.
+        let tmp = tempfile::tempdir().unwrap();
+        let schema_file = tmp.path().join("schema.json");
+        create_schema_file(&schema_file, &[unbilled_table_schema("Unbilled")]);
 
         let db = dynoxide::Database::memory().unwrap();
-        let err = import::scaffold_from_schema(&db, &schema_file).unwrap_err();
-        let message = err.to_string();
+        assert_eq!(import::scaffold_from_schema(&db, &schema_file).unwrap(), 1);
+        assert_eq!(billing_mode_of(&db, "Unbilled"), "PAY_PER_REQUEST");
+    }
+
+    #[test]
+    fn test_scaffold_refuses_a_table_whose_index_alone_has_a_throughput() {
+        // An index with units of its own means a provisioned table was meant,
+        // so the table isn't made on demand and is refused for its own missing
+        // throughput, naming the table.
+        let tmp = tempfile::tempdir().unwrap();
+        let schema_file = tmp.path().join("schema.json");
+        let mut schema = unbilled_table_schema("Indexed");
+        schema["Table"]["GlobalSecondaryIndexes"] = serde_json::json!([{
+            "IndexName": "bySk",
+            "KeySchema": [{"AttributeName": "sk", "KeyType": "HASH"}],
+            "Projection": {"ProjectionType": "ALL"},
+            "ProvisionedThroughput": {"ReadCapacityUnits": 1, "WriteCapacityUnits": 1}
+        }]);
+        create_schema_file(&schema_file, &[schema]);
+
+        let db = dynoxide::Database::memory().unwrap();
+        let message = import::scaffold_from_schema(&db, &schema_file)
+            .unwrap_err()
+            .to_string();
         assert!(
-            message.contains("table 'Unbilled'")
+            message.contains("table 'Indexed'")
                 && message.contains(
                     "ReadCapacityUnits and WriteCapacityUnits must both be specified \
                      when BillingMode is PROVISIONED"
                 ),
-            "expected the CreateTable refusal naming the table, got: {message}"
+            "expected the table's missing throughput, naming it, got: {message}"
         );
-        assert!(
-            !db.list_tables(Default::default())
-                .unwrap()
-                .table_names
-                .contains(&"Unbilled".to_string())
+    }
+
+    #[test]
+    fn test_scaffold_loads_a_saved_describe_of_a_table_made_with_neither() {
+        // An earlier release made a table with neither a billing mode nor a
+        // throughput, which Dynoxide describes with neither, and its GSI at 0
+        // and 0. Saved as a schema, that describe makes the table on demand.
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("legacy.db");
+        let path = path.to_str().unwrap();
+        {
+            let db = dynoxide::Database::new(path).unwrap();
+            db.create_table(
+                serde_json::from_value(serde_json::json!({
+                    "TableName": "Legacy",
+                    "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
+                    "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}],
+                    "ProvisionedThroughput": {"ReadCapacityUnits": 1, "WriteCapacityUnits": 1}
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        }
+        rusqlite::Connection::open(path)
+            .unwrap()
+            .execute(
+                "UPDATE _tables SET provisioned_throughput = NULL WHERE table_name = 'Legacy'",
+                [],
+            )
+            .unwrap();
+        let legacy = dynoxide::Database::new(path).unwrap();
+        legacy
+            .update_table(
+                serde_json::from_value(serde_json::json!({
+                    "TableName": "Legacy",
+                    "AttributeDefinitions": [{"AttributeName": "gk", "AttributeType": "S"}],
+                    "GlobalSecondaryIndexUpdates": [{"Create": {
+                        "IndexName": "byGk",
+                        "KeySchema": [{"AttributeName": "gk", "KeyType": "HASH"}],
+                        "Projection": {"ProjectionType": "ALL"}
+                    }}]
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        let described = serde_json::to_value(
+            legacy
+                .describe_table(
+                    serde_json::from_value(serde_json::json!({"TableName": "Legacy"})).unwrap(),
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        let table = &described["Table"];
+        assert!(table.get("BillingModeSummary").is_none(), "{table}");
+        assert!(table.get("ProvisionedThroughput").is_none(), "{table}");
+        assert_eq!(
+            table["GlobalSecondaryIndexes"][0]["ProvisionedThroughput"]["ReadCapacityUnits"],
+            0
         );
+
+        let schema_file = tmp.path().join("schema.json");
+        create_schema_file(&schema_file, &[described]);
+        let db = dynoxide::Database::memory().unwrap();
+        assert_eq!(import::scaffold_from_schema(&db, &schema_file).unwrap(), 1);
+        assert_eq!(billing_mode_of(&db, "Legacy"), "PAY_PER_REQUEST");
+    }
+
+    #[test]
+    fn test_import_makes_a_table_with_no_billing_mode_or_throughput_on_demand() {
+        let tmp = tempfile::tempdir().unwrap();
+        let source = tmp.path().join("export");
+        let output = tmp.path().join("output.db");
+        let schema_file = tmp.path().join("schema.json");
+        setup_export_dir(
+            &source,
+            "Unbilled",
+            &[r#"{"Item": {"pk": {"S": "a"}, "sk": {"S": "b"}}}"#],
+        );
+        create_schema_file(&schema_file, &[unbilled_table_schema("Unbilled")]);
+
+        let summary = import::run(ImportCommand {
+            source,
+            output: Some(output.clone()),
+            schema: schema_file,
+            rules: None,
+            tables: None,
+            compress: false,
+            force: false,
+            continue_on_error: false,
+            data_model: None,
+        })
+        .unwrap();
+        assert_eq!(summary.total_items, 1);
+
+        let db = dynoxide::Database::new(output.to_str().unwrap()).unwrap();
+        assert_eq!(billing_mode_of(&db, "Unbilled"), "PAY_PER_REQUEST");
     }
 
     #[test]

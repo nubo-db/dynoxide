@@ -34,6 +34,11 @@ The `--schema` file contains DescribeTable JSON (the output of `aws dynamodb des
 aws dynamodb describe-table --table-name Users > schema.json
 ```
 
+A table in it with no `BillingModeSummary`, `BillingMode` or
+`ProvisionedThroughput`, as a hand-written schema often has, is made on
+demand, unless one of its GSIs has a throughput of its own. The same holds
+for `dynoxide --schema`.
+
 ## Table filtering
 
 ```sh

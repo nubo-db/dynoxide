@@ -956,12 +956,15 @@ you upgrade. See the second entry under Behaviour changes. The crate moves to
   table provisioned with no throughput, so a table made through the tool
   with no billing mode now describes as `PAY_PER_REQUEST`, and an
   `on_demand_throughput` sent with no `billing_mode`, which was refused, is
-  now taken for an on-demand table. A `--schema` file is held to the CreateTable rule: a
-  table in it with no `BillingModeSummary`, `BillingMode` or
-  `ProvisionedThroughput` stops the server at startup, and the error now
-  names the table. Output from `aws dynamodb describe-table` always has one
-  of them. Tables an earlier release created this way stay in the file as
-  they are.
+  now taken for an on-demand table. A table in a schema file, for `dynoxide --schema` or
+  `dynoxide import --schema`, with no `BillingModeSummary`, `BillingMode` or
+  `ProvisionedThroughput` is made on demand, as a hand-written schema often
+  leaves all three out. So is a saved DescribeTable of a table an earlier
+  release created with neither, which Dynoxide describes that way. One whose
+  GSI has a throughput of its own is still refused for the table's missing
+  throughput. A schema table `dynoxide --schema` can't create is now named
+  in the startup error. Tables an earlier release created with neither stay
+  in the file as they are.
 - **UpdateTable refuses to disable a stream the table doesn't have.**
   `StreamEnabled: false` on a table with no enabled stream was accepted and
   did nothing. It is now a `ValidationException`, `Table has no stream to

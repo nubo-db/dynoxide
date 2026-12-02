@@ -28,7 +28,8 @@ let db = Database::memory().unwrap();
 let req = serde_json::from_value(json!({
     "TableName": "Users",
     "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
-    "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}]
+    "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}],
+    "BillingMode": "PAY_PER_REQUEST"
 })).unwrap();
 db.create_table(req).unwrap();
 

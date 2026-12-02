@@ -13,6 +13,7 @@ aws dynamodb create-table \
   --table-name Events \
   --key-schema AttributeName=pk,KeyType=HASH \
   --attribute-definitions AttributeName=pk,AttributeType=S \
+  --billing-mode PAY_PER_REQUEST \
   --stream-specification StreamEnabled=true,StreamViewType=NEW_AND_OLD_IMAGES
 
 # Enable on an existing table

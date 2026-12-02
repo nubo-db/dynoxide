@@ -36,8 +36,10 @@ aws dynamodb describe-table --table-name Users > schema.json
 
 A table in it with no `BillingModeSummary`, `BillingMode` or
 `ProvisionedThroughput`, as a hand-written schema often has, is made on
-demand, unless one of its GSIs has a throughput of its own. The same holds
-for `dynoxide --schema`.
+demand. A GSI throughput of 0 and 0 counts as none and is dropped. If one
+of its GSIs has units of its own, the table is refused for its missing
+throughput, naming it. The same holds for `dynoxide --schema`, which skips
+a table already in the `--db-path` file without checking its schema.
 
 ## Table filtering
 

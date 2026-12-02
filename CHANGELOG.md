@@ -941,34 +941,49 @@ you upgrade. See the second entry under Behaviour changes. The crate moves to
   code that builds a `CreateTableRequest` needs `billing_mode` set. A
   `ProvisionedThroughput` built in code, or sent to the MCP `create_table`
   tool, now needs both units, each at least 1, as one in a client's JSON
-  does, and gets the same `validation error detected` answer. One without
-  them used to make a table provisioned at 0 and 0. The
-  missing throughput is reported ahead of a key attribute the definitions
-  don't have, as DynamoDB did in eu-west-2 on 29 November 2026, and ahead of
-  the faults checked after that, as it is for a request naming
-  `PROVISIONED`. Whether the request names `PROVISIONED` or no billing
-  mode, an `SSEType` or `StreamViewType` outside its enum and more than 50
-  `Tags` are reported ahead of the missing throughput, and the missing
-  throughput ahead of an `OnDemandThroughput`, as DynamoDB answered in
-  eu-west-2 and us-west-2 on 2 December 2026. A reserved or repeated tag key
-  is reported where more than 50 tags are. A request naming `PROVISIONED`
-  used to report the missing throughput ahead of all four, and one naming no
-  billing mode reported an `OnDemandThroughput` ahead of it. The MCP
-  `create_table` tool makes the table on demand when given neither
-  `billing_mode` nor `provisioned_throughput` and no index has a throughput,
-  so an agent asking for a plain table still gets one. It used to make such a
-  table provisioned with no throughput, so a table made through the tool
-  with no billing mode now describes as `PAY_PER_REQUEST`, and an
+  does, whether it is the table's or a GSI's, and gets the same `validation
+  error detected` answer. One without them used to make the table or the
+  index provisioned at 0 and 0.
+
+  Whether the request names `PROVISIONED` or no billing mode, the missing
+  throughput is reported ahead of a key attribute with no definition, as
+  DynamoDB did in eu-west-2 on 29 November 2026, and ahead of an empty list
+  of global or local secondary indexes, an attribute definition no key or
+  index uses and a disabled stream given a view type, as it did in eu-west-2
+  and us-west-2 on 2 December 2026. An `SSEType` or `StreamViewType` outside
+  its enum and more than 50 `Tags` are reported ahead of the missing
+  throughput, and the missing throughput ahead of an `OnDemandThroughput`,
+  as DynamoDB answered in both regions on 2 December 2026. A reserved or
+  repeated tag key is reported where more than 50 tags are. In 1.8.1 a
+  request naming `PROVISIONED` reported the missing throughput ahead of more
+  than 50 tags and an `OnDemandThroughput`, and one naming no billing mode
+  with an `OnDemandThroughput` was refused for that.
+
+  The MCP `create_table` tool makes the table on demand when given neither
+  `billing_mode` nor `provisioned_throughput` and no index has a throughput
+  with units, so an agent asking for a plain table still gets one. An index
+  throughput of 0 and 0, as an on-demand table's describe gives, counts as
+  none and is dropped. When only an index has units, the table is refused
+  for its missing throughput. In 1.8.1 the tool made such a table
+  provisioned with no throughput, so a table made through it with no
+  billing mode now describes as `PAY_PER_REQUEST`, and an
   `on_demand_throughput` sent with no `billing_mode`, which was refused, is
-  now taken for an on-demand table. A table in a schema file, for `dynoxide --schema` or
-  `dynoxide import --schema`, with no `BillingModeSummary`, `BillingMode` or
-  `ProvisionedThroughput` is made on demand, as a hand-written schema often
-  leaves all three out. So is a saved DescribeTable of a table an earlier
-  release created with neither, which Dynoxide describes that way. One whose
-  GSI has a throughput of its own is still refused for the table's missing
-  throughput. A schema table `dynoxide --schema` can't create is now named
-  in the startup error. Tables an earlier release created with neither stay
-  in the file as they are.
+  now taken for an on-demand table.
+
+  A table in a schema file, for `dynoxide --schema` or `dynoxide import
+  --schema`, with no `BillingModeSummary`, `BillingMode` or
+  `ProvisionedThroughput` is made on demand, by the tool's rule, as a
+  hand-written schema often leaves all three out. So is a saved
+  DescribeTable of a table an earlier release created with neither, which
+  Dynoxide describes that way. A hand-written file whose table has neither
+  setting but whose GSI has units of its own loaded on 1.8.x, making the
+  table provisioned with no throughput. It is now refused for the table's
+  missing throughput, and the error names the table. A schema table
+  `dynoxide --schema` can't create is now named in the startup error. A
+  table already in the `--db-path` file is skipped before its schema is
+  checked, so a database made from such a file still starts with it, and
+  tables an earlier release created with neither stay in the file as they
+  are.
 - **UpdateTable refuses to disable a stream the table doesn't have.**
   `StreamEnabled: false` on a table with no enabled stream was accepted and
   did nothing. It is now a `ValidationException`, `Table has no stream to
@@ -1749,8 +1764,9 @@ you upgrade. See the second entry under Behaviour changes. The crate moves to
   These are checked after the table name is looked up, so a request that
   also names a table that exists, or has a fault an earlier release
   reported, still reports that: no capture orders them. A stream view type
-  outside the enum is reported ahead of a missing throughput: see Behaviour
-  changes. An enabled stream with no view type is now refused too.
+  or an `SSEType` outside its enum and more than 50 tags are reported ahead
+  of a missing throughput: see Behaviour changes. An enabled stream with no
+  view type is now refused too.
 
 ### Changed
 
@@ -1762,6 +1778,10 @@ The next crate release is `dynoxide-rs` 5.0.0.
   `billing_mode` nor `provisioned_throughput`, as CreateTable over the wire
   now does: see Behaviour changes. Set `billing_mode` to
   `Some("PAY_PER_REQUEST".into())` for an on-demand table.
+- `Database::create_table` refuses a `ProvisionedThroughput`, the table's or
+  a GSI's, whose units are `None` or below 1, with the `validation error
+  detected` answer a client's JSON gets. One used to make the table or the
+  index provisioned at 0 and 0.
 - Every `StorageBackend` method that reads or writes a data or index table
   takes a `DataTable` or `IndexTable` (from the new `storage_backend::names`
   module, also re-exported from `storage_backend`) in place of a table name and

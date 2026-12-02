@@ -1478,16 +1478,15 @@ you upgrade. See the second entry under Behaviour changes. The crate moves to
   the database file, and a restore makes a new table holding the items as
   they were at any time in the window. As the conformance suite's continuous
   backups file pins them, from runs on DynamoDB:
-  - A new table answers `ContinuousBackupsStatus` `ENABLED` and
-    `PointInTimeRecoveryStatus` `DISABLED`. Once UpdateContinuousBackups has
+  - A new table answers `PointInTimeRecoveryStatus` `DISABLED`. Once
+    UpdateContinuousBackups has
     answered it is `ENABLED`, with `RecoveryPeriodInDays` 35 and both
     restorable times. Enabling what is enabled is accepted.
   - `EarliestRestorableDateTime` is the second recovery was turned on in.
     `LatestRestorableDateTime` is that same second at first, and five
     minutes behind the clock once that is later. A restore accepts any time
     from the earliest to now, so a moment seconds old can be restored to at
-    once, and `UseLatestRestorableTime` restores to the latest time
-    reported.
+    once.
   - A restored table holds the source's items as they were at that time,
     with its key schema, attribute definitions and billing mode, and
     point-in-time recovery off. The answer says `CREATING`, with a
@@ -1506,13 +1505,18 @@ you upgrade. See the second entry under Behaviour changes. The crate moves to
     `Table is in the process of being created: <name>`.
 
   Beyond the file, following DynamoDB's API reference:
-  `RecoveryPeriodInDays` is 1 to 35 and 35 when left out, and the window
+  `ContinuousBackupsStatus` is always `ENABLED`. `UseLatestRestorableTime`
+  restores to the latest restorable time reported, so it leaves out the
+  writes of the last five minutes. `RecoveryPeriodInDays` is 1 to 35 and 35
+  when left out, even when recovery is already on with another, and the window
   never reaches back further than the period. A shorter period moves the
   window's start forward at once, and a longer one doesn't move it back over
   writes the shorter one let go. `SourceTableArn` names the source as
-  `SourceTableName` does. The restore overrides are those of a restore from
-  a backup, applied and checked the same way. Turning recovery off, or
-  deleting the table, discards its journal.
+  `SourceTableName` does, and a request naming the source both ways, or
+  neither, is refused with `ValidationException` in Dynoxide's own words.
+  The restore overrides are those of a restore from a backup, applied and
+  checked the same way. Turning recovery off, or deleting the table, discards
+  its journal.
 
   The journal costs time and room. Triggers on each table with recovery on
   write one row for every item written, holding the item as it was before,
@@ -1521,8 +1525,8 @@ you upgrade. See the second entry under Behaviour changes. The crate moves to
   costs nothing. The journal grows with each write by the item as it was,
   its key and about 120 bytes more: 179 bytes a write for an item of 16
   bytes. Rows older than the period are removed only when
-  UpdateContinuousBackups or a restore from the table runs, so a busy
-  table's journal can hold more than the period between those. A restore
+  UpdateContinuousBackups runs for the table, so a journal holds every write
+  since the last such call. A restore
   writes the table in one write transaction and holds the write lock until it
   has finished. A time is placed by the database's clock; after the clock has
   been set back, a restore holds every write made up to the last one stamped

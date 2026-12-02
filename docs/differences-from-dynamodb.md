@@ -62,12 +62,16 @@ summary.
   journal in the database file, which took 20 to 25 µs longer a put in two
   measurements on one laptop. The journal grows with every write, by the
   item as it was, its key and about 120 bytes more, and rows older than the
-  recovery period are removed only when `UpdateContinuousBackups` or
-  `RestoreTableToPointInTime` runs for the table, so it can hold more than
-  the period. A point-in-time restore holds the database as a restore from
+  recovery period are removed only when `UpdateContinuousBackups` runs for
+  the table, so it holds every write since the last such call. A point-in-time restore holds the database as a restore from
   a backup does. Times are read from the database's clock: set it back and
   a restore follows the order the writes were made in, holding every write
   up to the last one stamped at or before the time asked for.
+- **Point-in-time restore details follow the documentation.**
+  `UseLatestRestorableTime` restores to the latest restorable time
+  reported, five minutes behind the clock, as the API reference describes
+  it. A request naming the source by both `SourceTableArn` and
+  `SourceTableName`, or by neither, is refused in Dynoxide's own words.
 - **Point-in-time recovery needs the native engine to write the file.** The
   wasm engine doesn't serve the three operations, and it can't write a table
   in a file where the native engine turned recovery on: the write fails with

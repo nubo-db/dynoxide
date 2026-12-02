@@ -240,10 +240,15 @@ pub async fn execute<S: StorageBackend>(
             let changes = SettingChanges::load(storage, &current).await?;
             storage.delete_table_metadata(&request.table_name).await?;
             // The table's records (its setting changes, contributor insights,
-            // resource policy and restore summary) go with it, in the same
-            // transaction, so a delete that fails part way leaves the table
-            // with them. Its backups are kept, as DynamoDB keeps them.
+            // resource policies, restore summary and recovery setting) and its
+            // restore journal go with it, in the same transaction, so a delete
+            // that fails part way leaves the table with them. The journal's
+            // triggers went with the data table. Its backups are kept, as
+            // DynamoDB keeps them.
             super::table_records::forget_table(storage, &request.table_name).await?;
+            storage
+                .stop_journal(None, &super::table_id_of(&current))
+                .await?;
             Ok((current, vector_phases, changes))
         })
         .await?;

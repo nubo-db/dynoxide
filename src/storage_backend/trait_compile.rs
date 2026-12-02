@@ -16,7 +16,7 @@ use crate::storage::{
 };
 use crate::storage_backend::{
     BackendError, BackupItemRow, BackupTable, BaseItemRow, Clock, DataTable, GsiItemRow, IndexKind,
-    IndexTable, StorageBackend, VectorCandidateRow, VectorItemRow,
+    IndexTable, JournalChange, StorageBackend, VectorCandidateRow, VectorItemRow,
 };
 use crate::types::Tag;
 
@@ -227,6 +227,53 @@ impl StorageBackend for TestBackend {
     }
 
     async fn drop_backup_table(&self, _backup: &BackupTable) -> Result<(), BackendError> {
+        unimplemented!()
+    }
+
+    async fn data_items_page(
+        &self,
+        _table: DataTable<'_>,
+        _after: i64,
+        _limit: usize,
+    ) -> Result<Vec<BackupItemRow>, BackendError> {
+        unimplemented!()
+    }
+
+    async fn create_journal_triggers(
+        &self,
+        _table: DataTable<'_>,
+        _table_id: &str,
+    ) -> Result<(), BackendError> {
+        unimplemented!()
+    }
+
+    async fn stop_journal(
+        &self,
+        _table: Option<DataTable<'_>>,
+        _table_id: &str,
+    ) -> Result<(), BackendError> {
+        unimplemented!()
+    }
+
+    async fn journal_triggers_on(&self, _table: DataTable<'_>) -> Result<u32, BackendError> {
+        unimplemented!()
+    }
+
+    async fn journal_cut(&self, _table_id: &str, _at_ms: i64) -> Result<i64, BackendError> {
+        unimplemented!()
+    }
+
+    async fn trim_journal(&self, _table_id: &str, _cut: i64) -> Result<Option<i64>, BackendError> {
+        unimplemented!()
+    }
+
+    async fn journal_changes_page(
+        &self,
+        _table_id: &str,
+        _cut: i64,
+        _after: Option<(&str, &str)>,
+        _limit: usize,
+    ) -> Result<Vec<JournalChange>, BackendError> {
         unimplemented!()
     }
 
@@ -733,6 +780,10 @@ impl StorageBackend for TestBackend {
     }
 
     async fn record_stream_history(&self) -> Result<usize, BackendError> {
+        unimplemented!()
+    }
+
+    async fn recreate_restore_journal(&self) -> Result<(), BackendError> {
         unimplemented!()
     }
 

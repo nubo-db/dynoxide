@@ -73,6 +73,21 @@ pub use sql_builders::SqlParam;
 #[cfg(feature = "wasm-sqlite")]
 pub use wasm_backend::WasmBridgeBackend;
 
+/// A key a table's restore journal records a change to after a cut, as
+/// [`StorageBackend::journal_changes_page`] reads it: the item as it was
+/// before its first change after the cut.
+#[derive(Debug, Clone, PartialEq)]
+pub struct JournalChange {
+    /// Partition key string, as the table stores it.
+    pub pk: String,
+    /// Sort key string, as the table stores it.
+    pub sk: String,
+    /// The item as stored before the change, `None` when it wasn't there.
+    pub previous: Option<String>,
+    /// The stored size of `previous`.
+    pub previous_size: i64,
+}
+
 /// One item kept in an on-demand backup, as
 /// [`StorageBackend::backup_items_page`] reads it.
 #[derive(Debug, Clone)]
@@ -544,6 +559,56 @@ pub trait StorageBackend: private::Sealed {
 
     /// Drop a backup's table.
     async fn drop_backup_table(&self, backup: &BackupTable) -> Result<(), BackendError>;
+
+    /// Up to `limit` of a data table's items after row `after`, in row order.
+    async fn data_items_page(
+        &self,
+        table: DataTable<'_>,
+        after: i64,
+        limit: usize,
+    ) -> Result<Vec<BackupItemRow>, BackendError>;
+
+    // -----------------------------------------------------------------------
+    // The restore journal (see `sql_builders::create_journal_triggers`)
+    // -----------------------------------------------------------------------
+
+    /// Create `table`'s journal triggers afresh, journalling its writes as
+    /// those of the table with the id `table_id`.
+    async fn create_journal_triggers(
+        &self,
+        table: DataTable<'_>,
+        table_id: &str,
+    ) -> Result<(), BackendError>;
+
+    /// Remove every journal row for `table_id`, and drop `table`'s triggers
+    /// when it is given.
+    async fn stop_journal(
+        &self,
+        table: Option<DataTable<'_>>,
+        table_id: &str,
+    ) -> Result<(), BackendError>;
+
+    /// How many of its two journal triggers `table` has.
+    async fn journal_triggers_on(&self, table: DataTable<'_>) -> Result<u32, BackendError>;
+
+    /// The highest sequence number of `table_id`'s rows stamped at or before
+    /// `at_ms`, `0` when there is none.
+    async fn journal_cut(&self, table_id: &str, at_ms: i64) -> Result<i64, BackendError>;
+
+    /// Remove `table_id`'s rows up to and including `cut`, and return the
+    /// latest time stamped on them, `None` when there were none.
+    async fn trim_journal(&self, table_id: &str, cut: i64) -> Result<Option<i64>, BackendError>;
+
+    /// Up to `limit` of the keys `table_id` changed after `cut`, in key order
+    /// after `after`, each with the item as it was before its first change
+    /// after the cut.
+    async fn journal_changes_page(
+        &self,
+        table_id: &str,
+        cut: i64,
+        after: Option<(&str, &str)>,
+        limit: usize,
+    ) -> Result<Vec<JournalChange>, BackendError>;
 
     async fn drop_data_table(&self, table: DataTable<'_>) -> Result<(), BackendError>;
 
@@ -1206,6 +1271,11 @@ pub trait StorageBackend: private::Sealed {
     /// to schema version 14 calls this, inside its write transaction.
     #[doc(hidden)]
     async fn record_stream_history(&self) -> Result<usize, BackendError>;
+
+    /// Create the restore journal afresh. Only the step to schema version 17
+    /// calls this, inside its write transaction.
+    #[doc(hidden)]
+    async fn recreate_restore_journal(&self) -> Result<(), BackendError>;
 
     // -----------------------------------------------------------------------
     // TTL operations

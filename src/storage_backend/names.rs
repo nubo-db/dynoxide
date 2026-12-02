@@ -54,6 +54,13 @@ impl<'a> DataTable<'a> {
         Self(table)
     }
 
+    /// The data table SQLite holds under `name`, for tests that write to
+    /// one directly.
+    #[cfg(test)]
+    pub(crate) fn named_for_tests(name: &'a str) -> Self {
+        Self(name)
+    }
+
     /// The SQLite table's name.
     pub fn name(self) -> &'a str {
         self.0

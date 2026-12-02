@@ -877,6 +877,17 @@ impl Database<RusqliteBackend> {
         })
     }
 
+    /// An engine over `storage`, for tests that open the storage themselves.
+    #[cfg(test)]
+    pub(crate) fn from_storage(storage: storage::Storage) -> Self {
+        Self {
+            inner: Arc::new(handoff_mutex::HandoffMutex::new(storage)),
+            tokens: Arc::new(TokenCaches::new()),
+            vector_lifecycle: Arc::new(VectorIndexLifecycle::new()),
+            pending_changes: Arc::new(PendingChanges::new()),
+        }
+    }
+
     /// Open an in-memory database reading time from `clock`.
     ///
     /// The counterpart to [`storage::Storage::with_clock`] for a caller that

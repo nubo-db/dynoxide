@@ -189,7 +189,7 @@ pub fn index_tables_key(kind: IndexKind, index: &str) -> String {
 /// open and runs the migrations it calls for (see
 /// `storage_backend::schema::open_migrations`), then records this one. Every
 /// place that stamps or compares the current version uses this constant.
-pub const SCHEMA_VERSION: u32 = super::schema::FULL_KEY_DIGESTS;
+pub const SCHEMA_VERSION: u32 = super::schema::RESTORE_JOURNAL;
 
 /// Add the `vector_index_definitions` column to `_tables`.
 ///
@@ -367,6 +367,228 @@ pub fn drop_backup_table(backup: &BackupTable) -> (String, Vec<SqlParam<'static>
     )
 }
 
+/// The restore journal and its index, as [`INIT_SCHEMA`] creates them and as
+/// the open that brings a file to schema version 17 creates them (see
+/// [`RECREATE_RESTORE_JOURNAL`] and [`RESTORE_JOURNAL_TABLE`]).
+///
+/// `seq` is the row id. It is declared `INTEGER PRIMARY KEY` without
+/// `AUTOINCREMENT`, so SQLite gives a new row one more than the highest row
+/// id the table holds. Every row is then numbered above every row that still
+/// exists, which is all the journal needs: a restore and a trim compare
+/// sequence numbers only among rows they read in the same transaction, and no
+/// sequence number is stored anywhere else. A number freed when the newest
+/// rows are removed can be given again, which `AUTOINCREMENT` would prevent
+/// at the cost of a write to `sqlite_sequence` on every row.
+macro_rules! restore_journal_schema {
+    () => {
+        "CREATE TABLE IF NOT EXISTS \"_dynoxide::restore_journal\" (
+                seq INTEGER PRIMARY KEY,
+                table_id TEXT NOT NULL,
+                at_ms INTEGER NOT NULL,
+                pk TEXT NOT NULL,
+                sk TEXT NOT NULL,
+                previous TEXT,
+                previous_size INTEGER
+            );
+
+            CREATE INDEX IF NOT EXISTS \"_dynoxide::restore_journal::by_table\"
+                ON \"_dynoxide::restore_journal\" (table_id, seq);"
+    };
+}
+
+// --- The restore journal ---------------------------------------------------
+//
+// With point-in-time recovery on, every insert into and delete from a table's
+// data table is journalled by two triggers on it, each row holding the item's
+// key, the time of the write and the item as it was before, so that a restore
+// can put back the table as it was at an earlier time. The triggers sit below
+// every write route, so none can miss them, and every connection sees them
+// inside its write transaction, since they are part of the schema.
+//
+// The time comes from the SQL function `dynoxide_journal_ms()`, which the
+// native backend registers on every connection that can write (see
+// `JournalTime` in `storage.rs`). The wasm backend registers none, so a write
+// it makes to a table with recovery on fails, and writes nothing, rather than
+// going unjournalled.
+//
+// A data table is only ever written by `INSERT OR REPLACE` and `DELETE`, and
+// by `UPDATE`s of its stored size and digests, which the journal doesn't
+// need. A replace fires the insert trigger only: SQLite fires no delete
+// trigger for the row a replace removes while `recursive_triggers` is off,
+// which it is on every connection Dynoxide opens.
+//
+// A schema step that copies a data table into a new one and drops the old
+// one drops its triggers with it. Such a step creates them again on the new
+// table in its own transaction, for every table with recovery on (see
+// `schema_migrations::put_back_journal_triggers`).
+
+/// The restore journal's name. It has `::` in it, which no table name a
+/// caller gives can have.
+pub const RESTORE_JOURNAL_TABLE: &str = "_dynoxide::restore_journal";
+
+/// Drop any restore journal and create it afresh. Only the step to schema
+/// version 17 runs this. No released build wrote the table before that
+/// version, so on a file below it the table is either the empty one an open
+/// has just created or one an unreleased build left, and either is replaced.
+pub const RECREATE_RESTORE_JOURNAL: &str = concat!(
+    "DROP TABLE IF EXISTS \"_dynoxide::restore_journal\";\n\n",
+    restore_journal_schema!()
+);
+
+/// The names of `table`'s two journal triggers, escaped: the insert trigger's,
+/// then the delete trigger's.
+fn journal_trigger_names(table: DataTable<'_>) -> [String; 2] {
+    ["insert", "delete"]
+        .map(|event| super::names::escape(&format!("{}::journal::{event}", table.name())))
+}
+
+/// Create `table`'s two journal triggers afresh, journalling its writes as
+/// those of the table with the id `table_id`.
+pub fn create_journal_triggers(
+    table: DataTable<'_>,
+    table_id: &str,
+) -> (String, Vec<SqlParam<'static>>) {
+    let data = table.escaped();
+    let id = table_id.replace('\'', "''");
+    let [insert, delete] = journal_trigger_names(table);
+    (
+        format!(
+            "DROP TRIGGER IF EXISTS \"{insert}\";
+             DROP TRIGGER IF EXISTS \"{delete}\";
+             CREATE TRIGGER \"{insert}\" BEFORE INSERT ON \"{data}\" BEGIN
+                 INSERT INTO \"_dynoxide::restore_journal\"
+                     (table_id, at_ms, pk, sk, previous, previous_size)
+                 SELECT '{id}', dynoxide_journal_ms(), NEW.pk, NEW.sk,
+                     before_write.item_json, before_write.item_size
+                 FROM (SELECT 1) LEFT JOIN \"{data}\" AS before_write
+                     ON before_write.pk = NEW.pk AND before_write.sk = NEW.sk;
+             END;
+             CREATE TRIGGER \"{delete}\" BEFORE DELETE ON \"{data}\" BEGIN
+                 INSERT INTO \"_dynoxide::restore_journal\"
+                     (table_id, at_ms, pk, sk, previous, previous_size)
+                 VALUES ('{id}', dynoxide_journal_ms(), OLD.pk, OLD.sk,
+                     OLD.item_json, OLD.item_size);
+             END;"
+        ),
+        Vec::new(),
+    )
+}
+
+/// Remove every journal row for `table_id`, and drop `table`'s triggers when
+/// it is given.
+pub fn stop_journal(
+    table: Option<DataTable<'_>>,
+    table_id: &str,
+) -> (String, Vec<SqlParam<'static>>) {
+    let id = table_id.replace('\'', "''");
+    let mut sql = format!("DELETE FROM \"_dynoxide::restore_journal\" WHERE table_id = '{id}';");
+    if let Some(table) = table {
+        for trigger in journal_trigger_names(table) {
+            sql.push_str(&format!("\nDROP TRIGGER IF EXISTS \"{trigger}\";"));
+        }
+    }
+    (sql, Vec::new())
+}
+
+/// How many of `table`'s two journal triggers SQLite holds.
+pub fn journal_triggers_on(table: DataTable<'_>) -> (String, Vec<SqlParam<'static>>) {
+    let [insert, delete] =
+        ["insert", "delete"].map(|event| format!("{}::journal::{event}", table.name()));
+    (
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'trigger' AND tbl_name = ?1 \
+         AND name IN (?2, ?3)"
+            .to_string(),
+        vec![
+            SqlParam::text(table.name().to_string()),
+            SqlParam::text(insert),
+            SqlParam::text(delete),
+        ],
+    )
+}
+
+/// The cut for a restore of `table_id` to `at_ms`: the highest sequence
+/// number of its rows stamped at or before it, `0` when there is none.
+pub fn journal_cut(table_id: &str, at_ms: i64) -> (String, Vec<SqlParam<'static>>) {
+    (
+        "SELECT COALESCE(MAX(seq), 0) FROM \"_dynoxide::restore_journal\" \
+         WHERE table_id = ?1 AND at_ms <= ?2"
+            .to_string(),
+        vec![
+            SqlParam::text(table_id.to_string()),
+            SqlParam::Integer(at_ms),
+        ],
+    )
+}
+
+/// The latest time stamped on `table_id`'s rows up to and including `cut`,
+/// NULL when there are none: what a trim to `cut` removes.
+pub fn journal_latest_up_to(table_id: &str, cut: i64) -> (String, Vec<SqlParam<'static>>) {
+    (
+        "SELECT MAX(at_ms) FROM \"_dynoxide::restore_journal\" \
+         WHERE table_id = ?1 AND seq <= ?2"
+            .to_string(),
+        vec![SqlParam::text(table_id.to_string()), SqlParam::Integer(cut)],
+    )
+}
+
+/// Remove `table_id`'s rows up to and including `cut`.
+pub fn trim_journal(table_id: &str, cut: i64) -> (String, Vec<SqlParam<'static>>) {
+    (
+        "DELETE FROM \"_dynoxide::restore_journal\" WHERE table_id = ?1 AND seq <= ?2".to_string(),
+        vec![SqlParam::text(table_id.to_string()), SqlParam::Integer(cut)],
+    )
+}
+
+/// Up to `limit` of the keys `table_id` changed after `cut`, in key order
+/// after `after`, each with the item as it was before its first change after
+/// the cut: the previous image and size on its oldest row after the cut,
+/// NULL when the item wasn't there. SQLite takes the bare columns of a
+/// `MIN()` aggregate from the row the minimum came from.
+pub fn journal_changes_page(
+    table_id: &str,
+    cut: i64,
+    after: Option<(&str, &str)>,
+    limit: usize,
+) -> (String, Vec<SqlParam<'static>>) {
+    let (after_pk, after_sk) = match after {
+        Some((pk, sk)) => (
+            SqlParam::text(pk.to_string()),
+            SqlParam::text(sk.to_string()),
+        ),
+        None => (SqlParam::Null, SqlParam::Null),
+    };
+    (
+        "SELECT pk, sk, MIN(seq), previous, previous_size FROM \"_dynoxide::restore_journal\" \
+         WHERE table_id = ?1 AND seq > ?2 AND (?3 IS NULL OR (pk, sk) > (?3, ?4)) \
+         GROUP BY pk, sk ORDER BY pk, sk LIMIT ?5"
+            .to_string(),
+        vec![
+            SqlParam::text(table_id.to_string()),
+            SqlParam::Integer(cut),
+            after_pk,
+            after_sk,
+            SqlParam::Integer(limit as i64),
+        ],
+    )
+}
+
+/// Up to `limit` of a data table's items after row `after`, in row order, as
+/// [`backup_items_page`] reads a backup's.
+pub fn data_items_page(
+    table: DataTable<'_>,
+    after: i64,
+    limit: usize,
+) -> (String, Vec<SqlParam<'static>>) {
+    (
+        format!(
+            "SELECT rowid, pk, sk, item_json, item_size FROM \"{}\" WHERE rowid > ?1 \
+             ORDER BY rowid LIMIT ?2",
+            table.escaped()
+        ),
+        vec![SqlParam::Integer(after), SqlParam::Integer(limit as i64)],
+    )
+}
+
 /// Whether the database holds a table named `?1`, as `0` or `1`. An open asks
 /// before it creates anything: whether there is a `_config` to read a version
 /// from, and whether the database is new.
@@ -376,8 +598,15 @@ pub const TABLE_EXISTS: &str =
 /// The tables Dynoxide keeps for itself. A table created before schema
 /// version 13 could never be stored under one of these names in any case,
 /// since SQLite compares table names ignoring case. The stream history's name
-/// has `::` in it, which no table name a caller gives can have.
-pub const OWN_TABLES: [&str; 4] = ["_tables", "_config", "_stream_records", STREAMS_TABLE];
+/// has `::` in it, which no table name a caller gives can have, as has the
+/// restore journal's.
+pub const OWN_TABLES: [&str; 5] = [
+    "_tables",
+    "_config",
+    "_stream_records",
+    STREAMS_TABLE,
+    RESTORE_JOURNAL_TABLE,
+];
 
 /// Whether the table named `?1` has a column named `?2`, as `0` or `1`. `0`
 /// for a table that isn't there.
@@ -485,17 +714,24 @@ macro_rules! stream_history_schema {
 }
 
 /// Idempotent schema bootstrap for a new database, shared by both backends:
-/// the metadata, config and stream-record tables, and the stream history
-/// table, at the current schema version. Native `Storage::initialize` runs
+/// the metadata, config and stream-record tables, the stream history table
+/// and the restore journal, at the current schema version. Native `Storage::initialize` runs
 /// this on a database it is creating (then layers WAL, custom functions, and
 /// migrations on top); the wasm backend runs it on a database it is
 /// creating. Keeping it here means the `_tables` column set cannot drift
 /// between backends.
-pub const INIT_SCHEMA: &str = concat!(metadata_schema!(), "\n\n", stream_history_schema!());
+pub const INIT_SCHEMA: &str = concat!(
+    metadata_schema!(),
+    "\n\n",
+    stream_history_schema!(),
+    "\n\n",
+    restore_journal_schema!()
+);
 
 /// What an open of an existing database runs in place of [`INIT_SCHEMA`]:
 /// everything it creates but the stream history table, which the step to
-/// schema version 14 creates and fills. A database below that version
+/// schema version 14 creates and fills, and the restore journal, which the
+/// step to schema version 17 creates. A database below either version
 /// therefore has no such table until the step runs, and a read-only one
 /// never gains it.
 pub const METADATA_SCHEMA: &str = metadata_schema!();

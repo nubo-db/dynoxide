@@ -61,8 +61,22 @@ pub(crate) const BEFORE_INDEX_TIE_ORDER: u32 = INDEX_TIE_ORDER - 1;
 /// database below it that the next open carries on with.
 pub const FULL_KEY_DIGESTS: u32 = 16;
 
+/// The version that first holds the restore journal, the table point-in-time
+/// recovery records each write to a table in (see
+/// `sql_builders::create_journal_triggers`). A database recorded below it has no such
+/// table, and the open creates it; no table in it has recovery on, so there
+/// is nothing else to do. A read-only file below it opens as it is, with no
+/// journal and no table with recovery on.
+///
+/// From this version on, a data table can carry the journal's two triggers.
+/// A later step that copies a data table into a new one and drops the old
+/// drops them with it, and has to put them back in its own transaction (see
+/// `schema_migrations::put_back_journal_triggers`). Version 18 is set aside
+/// for the next step.
+pub const RESTORE_JOURNAL: u32 = 17;
+
 // The version this build writes is the version its last migration records.
-const _: () = assert!(SCHEMA_VERSION == FULL_KEY_DIGESTS);
+const _: () = assert!(SCHEMA_VERSION == RESTORE_JOURNAL);
 
 /// What opening a database at a recorded schema version needs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -88,6 +102,8 @@ pub struct OpenMigrations {
     /// Write every item's whole partition key digest, and record
     /// [`FULL_KEY_DIGESTS`].
     pub rewrite_key_digests: bool,
+    /// Create the restore journal, and record [`RESTORE_JOURNAL`].
+    pub create_restore_journal: bool,
     /// The file is open read-only. Only the hash prefix fill, the physical
     /// names, the stream history, the index re-key and the key digests look
     /// at this: with
@@ -116,6 +132,7 @@ pub fn open_migrations(recorded: Option<u32>) -> OpenMigrations {
             record_stream_history: true,
             record_index_tie_order: true,
             rewrite_key_digests: true,
+            create_restore_journal: true,
             read_only: false,
             newer_than_this_build: None,
         },
@@ -127,6 +144,7 @@ pub fn open_migrations(recorded: Option<u32>) -> OpenMigrations {
             record_stream_history: version < STREAM_HISTORY,
             record_index_tie_order: version < INDEX_TIE_ORDER,
             rewrite_key_digests: version < FULL_KEY_DIGESTS,
+            create_restore_journal: version < RESTORE_JOURNAL,
             read_only: false,
             newer_than_this_build: (version > SCHEMA_VERSION).then_some(version),
         },
@@ -533,6 +551,7 @@ mod tests {
         record_stream_history: true,
         record_index_tie_order: true,
         rewrite_key_digests: true,
+        create_restore_journal: true,
         read_only: false,
         newer_than_this_build: None,
     };
@@ -561,6 +580,7 @@ mod tests {
                 record_stream_history: true,
                 record_index_tie_order: true,
                 rewrite_key_digests: true,
+                create_restore_journal: true,
                 read_only: false,
                 newer_than_this_build: None,
             }
@@ -579,6 +599,7 @@ mod tests {
                 record_stream_history: true,
                 record_index_tie_order: true,
                 rewrite_key_digests: true,
+                create_restore_journal: true,
                 read_only: false,
                 newer_than_this_build: None,
             }
@@ -597,6 +618,7 @@ mod tests {
                 record_stream_history: true,
                 record_index_tie_order: true,
                 rewrite_key_digests: true,
+                create_restore_journal: true,
                 read_only: false,
                 newer_than_this_build: None,
             }
@@ -615,6 +637,7 @@ mod tests {
                 record_stream_history: true,
                 record_index_tie_order: true,
                 rewrite_key_digests: true,
+                create_restore_journal: true,
                 read_only: false,
                 newer_than_this_build: None,
             }
@@ -633,6 +656,7 @@ mod tests {
                 record_stream_history: false,
                 record_index_tie_order: true,
                 rewrite_key_digests: true,
+                create_restore_journal: true,
                 read_only: false,
                 newer_than_this_build: None,
             }
@@ -651,6 +675,26 @@ mod tests {
                 record_stream_history: false,
                 record_index_tie_order: false,
                 rewrite_key_digests: true,
+                create_restore_journal: true,
+                read_only: false,
+                newer_than_this_build: None,
+            }
+        );
+    }
+
+    #[test]
+    fn a_database_at_full_key_digests_only_creates_the_restore_journal() {
+        assert_eq!(
+            open_migrations(Some(FULL_KEY_DIGESTS)),
+            OpenMigrations {
+                rebuild_multi_attribute_gsis: false,
+                recompute_vector_sizes: false,
+                fill_hash_prefixes: false,
+                record_physical_names: false,
+                record_stream_history: false,
+                record_index_tie_order: false,
+                rewrite_key_digests: false,
+                create_restore_journal: true,
                 read_only: false,
                 newer_than_this_build: None,
             }
@@ -669,6 +713,7 @@ mod tests {
                 record_stream_history: false,
                 record_index_tie_order: false,
                 rewrite_key_digests: false,
+                create_restore_journal: false,
                 read_only: false,
                 newer_than_this_build: None,
             }
@@ -687,6 +732,7 @@ mod tests {
                 record_stream_history: false,
                 record_index_tie_order: false,
                 rewrite_key_digests: false,
+                create_restore_journal: false,
                 read_only: false,
                 newer_than_this_build: Some(SCHEMA_VERSION + 1),
             }

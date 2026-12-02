@@ -26,7 +26,7 @@ use crate::storage_backend::ScannedRow;
 use crate::storage_backend::sql_builders::ScanOrder;
 use crate::storage_backend::{
     BackendError, BackupItemRow, BackupTable, BaseItemRow, Clock, DataTable, GsiItemRow, IndexKind,
-    IndexTable, StorageBackend, error,
+    IndexTable, JournalChange, StorageBackend, error,
 };
 use crate::types::Tag;
 
@@ -280,6 +280,54 @@ impl StorageBackend for Storage {
 
     async fn drop_backup_table(&self, backup: &BackupTable) -> Result<(), BackendError> {
         Storage::drop_backup_table(self, backup).map_err(|e| self.backend_error(e))
+    }
+
+    async fn data_items_page(
+        &self,
+        table: DataTable<'_>,
+        after: i64,
+        limit: usize,
+    ) -> Result<Vec<BackupItemRow>, BackendError> {
+        Storage::data_items_page(self, table, after, limit).map_err(|e| self.backend_error(e))
+    }
+
+    async fn create_journal_triggers(
+        &self,
+        table: DataTable<'_>,
+        table_id: &str,
+    ) -> Result<(), BackendError> {
+        Storage::create_journal_triggers(self, table, table_id).map_err(|e| self.backend_error(e))
+    }
+
+    async fn stop_journal(
+        &self,
+        table: Option<DataTable<'_>>,
+        table_id: &str,
+    ) -> Result<(), BackendError> {
+        Storage::stop_journal(self, table, table_id).map_err(|e| self.backend_error(e))
+    }
+
+    async fn journal_triggers_on(&self, table: DataTable<'_>) -> Result<u32, BackendError> {
+        Storage::journal_triggers_on(self, table).map_err(|e| self.backend_error(e))
+    }
+
+    async fn journal_cut(&self, table_id: &str, at_ms: i64) -> Result<i64, BackendError> {
+        Storage::journal_cut(self, table_id, at_ms).map_err(|e| self.backend_error(e))
+    }
+
+    async fn trim_journal(&self, table_id: &str, cut: i64) -> Result<Option<i64>, BackendError> {
+        Storage::trim_journal(self, table_id, cut).map_err(|e| self.backend_error(e))
+    }
+
+    async fn journal_changes_page(
+        &self,
+        table_id: &str,
+        cut: i64,
+        after: Option<(&str, &str)>,
+        limit: usize,
+    ) -> Result<Vec<JournalChange>, BackendError> {
+        Storage::journal_changes_page(self, table_id, cut, after, limit)
+            .map_err(|e| self.backend_error(e))
     }
 
     async fn drop_data_table(&self, table: DataTable<'_>) -> Result<(), BackendError> {
@@ -944,6 +992,10 @@ impl StorageBackend for Storage {
 
     async fn record_stream_history(&self) -> Result<usize, BackendError> {
         Storage::record_stream_history(self).map_err(|e| self.backend_error(e))
+    }
+
+    async fn recreate_restore_journal(&self) -> Result<(), BackendError> {
+        Storage::recreate_restore_journal(self).map_err(|e| self.backend_error(e))
     }
 
     async fn update_ttl_config(

@@ -191,6 +191,19 @@ pub(crate) async fn run_open_migrations<S: StorageBackend>(
     if plan.rewrite_key_digests {
         items = rewrite_key_digests(storage).await?;
     }
+    // Quick, so it says nothing on stderr of its own: an empty table and its
+    // index. A read-only file below this version returned above, and opens
+    // without it.
+    if plan.create_restore_journal {
+        migrate_step(storage, schema::RESTORE_JOURNAL, || async {
+            storage.recreate_restore_journal().await?;
+            Ok(())
+        })
+        .await?;
+        // Best effort, as after the index copy, which cut the log back before
+        // this step wrote to it.
+        let _ = storage.truncate_log().await;
+    }
     if let Some(started) = upgrading {
         let (tables, rows) = match &copied {
             Some(copy) => (copy.tables, copy.rows),
@@ -1011,6 +1024,15 @@ async fn apply_row_change<S: StorageBackend>(storage: &S, change: &RowChange) ->
 /// recorded in the meantime is refused, not taken as the step being done. A
 /// failure part way through rolls back the step and leaves the old version
 /// recorded, so the next open runs it again from the start.
+///
+/// From [`schema::RESTORE_JOURNAL`] on, a data table can carry the restore
+/// journal's triggers, and a step that copies a data table into a new one and
+/// drops the old one drops them with it. So every step after that version
+/// puts back the triggers of each table with recovery on before its version
+/// is recorded, in the step's own transaction (see
+/// [`put_back_journal_triggers`]). A step that writes in transactions of its
+/// own, outside this function, as the key digest step does, calls
+/// `put_back_journal_triggers` in each one that copies a data table.
 async fn migrate_step<S, F, Fut>(storage: &S, version: u32, step: F) -> Result<()>
 where
     S: StorageBackend,
@@ -1024,10 +1046,42 @@ where
             return Ok(());
         }
         step().await?;
+        if version > schema::RESTORE_JOURNAL {
+            put_back_journal_triggers(storage).await?;
+        }
         storage.record_schema_version(version).await?;
         Ok(())
     })
     .await
+}
+
+/// Create the journal triggers again on the data table of each table with
+/// point-in-time recovery on that lacks either of them, inside the caller's
+/// write transaction, and return how many tables needed them. A record left
+/// by an earlier table of the same name, or by a table whose row is gone, is
+/// passed over.
+pub(crate) async fn put_back_journal_triggers<S: StorageBackend>(storage: &S) -> Result<usize> {
+    let mut put_back = 0;
+    let listed = super::table_records::list::<super::continuous_backups::Recovery, _>(
+        storage,
+        super::table_records::Kind::ContinuousBackups,
+    )
+    .await?;
+    for on in listed {
+        let Some(meta) = storage.get_table_metadata(&on.table_name).await? else {
+            continue;
+        };
+        if super::table_id_of(&meta) != on.table_id {
+            continue;
+        }
+        if storage.journal_triggers_on(meta.data_table()).await? < 2 {
+            storage
+                .create_journal_triggers(meta.data_table(), &on.table_id)
+                .await?;
+            put_back += 1;
+        }
+    }
+    Ok(put_back)
 }
 
 #[cfg(test)]
@@ -4077,5 +4131,206 @@ mod physical_name_tests {
         assert!(get(&db, "Table1999", json!({"pk": {"S": "k5"}})).is_some());
         drop(db);
         assert_eq!(assert_physical_names_hold(&path), TABLES * 2);
+    }
+}
+
+/// The rule for schema steps from the restore journal's version on: a step
+/// that copies a data table into a new one and drops the old one leaves
+/// every table with recovery on with its journal triggers.
+#[cfg(all(test, any(feature = "native-sqlite", feature = "_has-encryption")))]
+mod journal_trigger_tests {
+    use super::*;
+    use crate::Database;
+    use crate::actions::continuous_backups;
+    use crate::actions::helpers::with_write_transaction;
+    use crate::storage::Storage;
+    use crate::storage_backend::sql_builders::SCHEMA_VERSION;
+    use pollster::block_on;
+    use rusqlite::Connection;
+    use serde_json::json;
+
+    fn temp_path() -> (tempfile::TempDir, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("steps.db").to_str().unwrap().to_string();
+        (dir, path)
+    }
+
+    /// Three tables, each with recovery on: one plain, one with a global and a
+    /// local index, and one whose name another table's differs from only in
+    /// case.
+    const TABLES: [&str; 4] = ["Plain", "Indexed", "users", "Users"];
+
+    fn make_tables(db: &Database) {
+        for name in TABLES {
+            let mut table = json!({
+                "TableName": name,
+                "KeySchema": [
+                    {"AttributeName": "pk", "KeyType": "HASH"},
+                    {"AttributeName": "sk", "KeyType": "RANGE"}
+                ],
+                "AttributeDefinitions": [
+                    {"AttributeName": "pk", "AttributeType": "S"},
+                    {"AttributeName": "sk", "AttributeType": "S"}
+                ],
+                "BillingMode": "PAY_PER_REQUEST"
+            });
+            if name == "Indexed" {
+                table["AttributeDefinitions"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!({"AttributeName": "g", "AttributeType": "S"}));
+                table["GlobalSecondaryIndexes"] = json!([{
+                    "IndexName": "byG",
+                    "KeySchema": [{"AttributeName": "g", "KeyType": "HASH"}],
+                    "Projection": {"ProjectionType": "ALL"}
+                }]);
+                table["LocalSecondaryIndexes"] = json!([{
+                    "IndexName": "byL",
+                    "KeySchema": [
+                        {"AttributeName": "pk", "KeyType": "HASH"},
+                        {"AttributeName": "g", "KeyType": "RANGE"}
+                    ],
+                    "Projection": {"ProjectionType": "KEYS_ONLY"}
+                }]);
+            }
+            db.create_table(serde_json::from_value(table).unwrap())
+                .unwrap();
+            db.put_item(
+                serde_json::from_value(json!({
+                    "TableName": name,
+                    "Item": {"pk": {"S": "a"}, "sk": {"S": "1"}, "g": {"S": "x"}}
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        }
+        db.with_storage(|side| {
+            for name in TABLES {
+                let meta = side.get_table_metadata(name)?.unwrap();
+                block_on(with_write_transaction(side, async {
+                    continuous_backups::turn_on(side, &meta, 35).await
+                }))?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    /// The tables of `TABLES` whose data table lacks either journal trigger.
+    fn missing_triggers(side: &Storage) -> Vec<&'static str> {
+        TABLES
+            .into_iter()
+            .filter(|name| {
+                let meta = side.get_table_metadata(name).unwrap().unwrap();
+                side.journal_triggers_on(meta.data_table()).unwrap() < 2
+            })
+            .collect()
+    }
+
+    fn journal_rows(side: &Storage) -> i64 {
+        side.conn()
+            .query_row(
+                "SELECT COUNT(*) FROM \"_dynoxide::restore_journal\"",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+    }
+
+    /// Copy `table`'s data table into a new one and drop the old, keeping its
+    /// name, as a schema step that rebuilds a data table would.
+    fn copy_and_drop(side: &Storage, table: &str) {
+        let data = side
+            .get_table_metadata(table)
+            .unwrap()
+            .unwrap()
+            .data_table()
+            .escaped();
+        side.conn()
+            .execute_batch(&format!(
+                "ALTER TABLE \"{data}\" RENAME TO \"{data}::old\";
+                 CREATE TABLE \"{data}\" AS SELECT * FROM \"{data}::old\";
+                 DROP TABLE \"{data}::old\";"
+            ))
+            .unwrap();
+    }
+
+    /// A step run as every step from the journal's version on is run puts
+    /// back the triggers of a table it copied and dropped, before its version
+    /// is recorded. The check this relies on sees the triggers go.
+    #[test]
+    fn a_step_that_copies_and_drops_a_data_table_puts_its_triggers_back() {
+        let db = Database::memory().unwrap();
+        make_tables(&db);
+        db.with_storage(|side| {
+            assert!(missing_triggers(side).is_empty());
+            // What a step that forgets them would leave.
+            side.begin_transaction()?;
+            copy_and_drop(side, "Plain");
+            assert_eq!(missing_triggers(side), ["Plain"]);
+            side.rollback()?;
+
+            block_on(migrate_step(side, SCHEMA_VERSION + 1, || async {
+                copy_and_drop(side, "Plain");
+                copy_and_drop(side, "Users");
+                Ok(())
+            }))?;
+            assert!(
+                missing_triggers(side).is_empty(),
+                "{:?}",
+                missing_triggers(side)
+            );
+            let before = journal_rows(side);
+            let meta = side.get_table_metadata("Plain")?.unwrap();
+            side.delete_item(meta.data_table(), "S:a", "S:1")?;
+            assert_eq!(journal_rows(side), before + 1);
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    /// Every step an open runs leaves every table with recovery on with its
+    /// triggers: a file at this version with its recorded version set back to
+    /// each earlier one opens with them all in place, and journals a write.
+    #[test]
+    fn every_open_step_leaves_the_journal_triggers_in_place() {
+        let (_dir, path) = temp_path();
+        make_tables(&Database::new(&path).unwrap());
+        for version in 1..SCHEMA_VERSION {
+            Connection::open(&path)
+                .unwrap()
+                .execute(
+                    "UPDATE _config SET value = ?1 WHERE key = 'schema_version'",
+                    [version.to_string()],
+                )
+                .unwrap();
+            let db = Database::new(&path).unwrap();
+            db.with_storage(|side| {
+                assert_eq!(
+                    side.recorded_schema_version()?,
+                    Some(SCHEMA_VERSION),
+                    "from {version}"
+                );
+                assert!(
+                    missing_triggers(side).is_empty(),
+                    "from {version}: {:?}",
+                    missing_triggers(side)
+                );
+                let before = journal_rows(side);
+                let meta = side.get_table_metadata("Indexed")?.unwrap();
+                side.delete_item(meta.data_table(), "S:a", "S:1")?;
+                assert_eq!(journal_rows(side), before + 1, "from {version}");
+                Ok(())
+            })
+            .unwrap();
+            db.put_item(
+                serde_json::from_value(json!({
+                    "TableName": "Indexed",
+                    "Item": {"pk": {"S": "a"}, "sk": {"S": "1"}, "g": {"S": "x"}}
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        }
     }
 }

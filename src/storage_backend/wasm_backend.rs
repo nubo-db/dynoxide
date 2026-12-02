@@ -41,7 +41,8 @@ use crate::storage_backend::ScannedRow;
 use crate::storage_backend::sql_builders::{self, ScanOrder, SqlParam};
 use crate::storage_backend::{
     BackendError, BackupItemRow, BackupTable, BaseItemRow, Clock, DataTable, GsiItemRow, IndexKind,
-    IndexTable, IndexWriteOp, StorageBackend, SystemClock, VectorCandidateRow, VectorItemRow,
+    IndexTable, IndexWriteOp, JournalChange, StorageBackend, SystemClock, VectorCandidateRow,
+    VectorItemRow,
 };
 use crate::types::Tag;
 
@@ -1066,6 +1067,108 @@ impl StorageBackend for WasmBridgeBackend {
         self.exec(&sql, params).await
     }
 
+    async fn data_items_page(
+        &self,
+        table: DataTable<'_>,
+        after: i64,
+        limit: usize,
+    ) -> Result<Vec<BackupItemRow>, BackendError> {
+        let (sql, params) = sql_builders::data_items_page(table, after, limit);
+        let rows = self.query(&sql, params).await?;
+        let mut page = Vec::with_capacity(rows.length() as usize);
+        for i in 0..rows.length() {
+            let row: js_sys::Array = rows.get(i).unchecked_into();
+            page.push(BackupItemRow {
+                rowid: col_i64(&row, 0),
+                pk: col_text(&row, 1).unwrap_or_default(),
+                sk: col_text(&row, 2).unwrap_or_default(),
+                item_json: col_text(&row, 3).unwrap_or_default(),
+                item_size: col_i64(&row, 4),
+            });
+        }
+        Ok(page)
+    }
+
+    // The wasm engine serves none of the operations that turn the journal on,
+    // and registers no `dynoxide_journal_ms()`, so a write it makes to a
+    // table another engine turned the journal on for fails. These run the
+    // same statements as the native backend, so a file it opens reads alike.
+
+    async fn create_journal_triggers(
+        &self,
+        table: DataTable<'_>,
+        table_id: &str,
+    ) -> Result<(), BackendError> {
+        let (sql, params) = sql_builders::create_journal_triggers(table, table_id);
+        self.exec(&sql, params).await
+    }
+
+    async fn stop_journal(
+        &self,
+        table: Option<DataTable<'_>>,
+        table_id: &str,
+    ) -> Result<(), BackendError> {
+        let (sql, params) = sql_builders::stop_journal(table, table_id);
+        self.exec(&sql, params).await
+    }
+
+    async fn journal_triggers_on(&self, table: DataTable<'_>) -> Result<u32, BackendError> {
+        let (sql, params) = sql_builders::journal_triggers_on(table);
+        let rows = self.query(&sql, params).await?;
+        if rows.length() == 0 {
+            return Ok(0);
+        }
+        let row: js_sys::Array = rows.get(0).unchecked_into();
+        Ok(col_i64(&row, 0) as u32)
+    }
+
+    async fn journal_cut(&self, table_id: &str, at_ms: i64) -> Result<i64, BackendError> {
+        let (sql, params) = sql_builders::journal_cut(table_id, at_ms);
+        let rows = self.query(&sql, params).await?;
+        if rows.length() == 0 {
+            return Ok(0);
+        }
+        let row: js_sys::Array = rows.get(0).unchecked_into();
+        Ok(col_i64(&row, 0))
+    }
+
+    async fn trim_journal(&self, table_id: &str, cut: i64) -> Result<Option<i64>, BackendError> {
+        let (sql, params) = sql_builders::journal_latest_up_to(table_id, cut);
+        let rows = self.query(&sql, params).await?;
+        let latest = if rows.length() == 0 {
+            None
+        } else {
+            let row: js_sys::Array = rows.get(0).unchecked_into();
+            let value = row.get(0);
+            (!value.is_null() && !value.is_undefined()).then(|| col_i64(&row, 0))
+        };
+        let (sql, params) = sql_builders::trim_journal(table_id, cut);
+        self.exec(&sql, params).await?;
+        Ok(latest)
+    }
+
+    async fn journal_changes_page(
+        &self,
+        table_id: &str,
+        cut: i64,
+        after: Option<(&str, &str)>,
+        limit: usize,
+    ) -> Result<Vec<JournalChange>, BackendError> {
+        let (sql, params) = sql_builders::journal_changes_page(table_id, cut, after, limit);
+        let rows = self.query(&sql, params).await?;
+        let mut page = Vec::with_capacity(rows.length() as usize);
+        for i in 0..rows.length() {
+            let row: js_sys::Array = rows.get(i).unchecked_into();
+            page.push(JournalChange {
+                pk: col_text(&row, 0).unwrap_or_default(),
+                sk: col_text(&row, 1).unwrap_or_default(),
+                previous: col_text(&row, 3),
+                previous_size: col_i64(&row, 4),
+            });
+        }
+        Ok(page)
+    }
+
     async fn drop_data_table(&self, table: DataTable<'_>) -> Result<(), BackendError> {
         let (sql, params) = sql_builders::drop_data_table(table);
         self.exec(&sql, params).await
@@ -1957,6 +2060,11 @@ impl StorageBackend for WasmBridgeBackend {
         }
         let row: js_sys::Array = rows.get(0).unchecked_into();
         Ok(usize::try_from(col_i64(&row, 0)).unwrap_or(0))
+    }
+
+    async fn recreate_restore_journal(&self) -> Result<(), BackendError> {
+        self.exec(sql_builders::RECREATE_RESTORE_JOURNAL, Vec::new())
+            .await
     }
 
     async fn record_stream_history(&self) -> Result<usize, BackendError> {

@@ -2,6 +2,7 @@ pub mod backups;
 pub mod batch_execute_statement;
 pub mod batch_get_item;
 pub mod batch_write_item;
+pub mod continuous_backups;
 pub mod contributor_insights;
 pub mod create_table;
 pub mod delete_item;
@@ -36,6 +37,8 @@ pub mod put_item;
 pub mod query;
 pub mod resource_policy;
 pub(crate) mod restore;
+#[cfg(all(test, any(feature = "native-sqlite", feature = "_has-encryption")))]
+mod restore_journal_tests;
 pub mod scan;
 pub(crate) mod schema_migrations;
 pub mod search_vectors;

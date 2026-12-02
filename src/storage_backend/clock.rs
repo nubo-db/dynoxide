@@ -26,6 +26,19 @@ pub trait Clock: Send + Sync {
     fn now_unix_secs_f64(&self) -> f64;
 }
 
+/// `secs`, a time in fractional seconds since the Unix epoch, in whole
+/// milliseconds, rounded to the nearest. Every time the restore journal and
+/// its window compare goes through here, so a write stamped at `.123` is not
+/// read as `.122` because the seconds were held as a binary fraction.
+pub fn unix_millis(secs: f64) -> i64 {
+    (secs * 1000.0).round() as i64
+}
+
+/// The time `clock` reads, in whole milliseconds (see [`unix_millis`]).
+pub fn now_unix_millis(clock: &dyn Clock) -> i64 {
+    unix_millis(clock.now_unix_secs_f64())
+}
+
 /// Production clock backed by [`web_time::SystemTime`] (`std::time` on native).
 #[derive(Debug, Default, Clone, Copy)]
 pub struct SystemClock;

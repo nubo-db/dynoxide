@@ -470,6 +470,9 @@ pub struct Storage {
     columns_added_in_transaction: Cell<bool>,
     /// Wall-clock used by stream / TTL paths. Defaults to [`SystemClock`].
     clock: Arc<dyn Clock>,
+    /// The time the restore journal's triggers stamp a row with, from
+    /// `clock`, fixed for each write transaction.
+    journal_time: Arc<JournalTime>,
     /// Countdown to a forced GSI insert failure, for tests that need a write
     /// to fail part way through its index fan-out. `None` never fires. Compiled
     /// out of every build but the crate's own unit tests.
@@ -495,6 +498,90 @@ pub struct Storage {
     /// process writing the file, before the open takes its next write lock.
     #[cfg(test)]
     open_hook: RefCell<Option<OpenHook>>,
+}
+
+/// The time the restore journal's triggers stamp a row with, which they read
+/// from the SQL function `dynoxide_journal_ms()` (see
+/// `sql_builders::create_journal_triggers`).
+///
+/// Every connection that can write a data table registers the function with
+/// [`JournalTime::register`]: each one [`Storage`] opens, the private copy a
+/// snapshot restore migrates, and the in-memory copy
+/// [`Storage::backup_to_memory`] returns. The one connection left out is the
+/// snapshot file [`Storage::restore_from`] reads, which is opened read-only
+/// and so can write nothing. A connection without the function fails any
+/// write to a table with recovery on, and writes nothing.
+///
+/// Inside a transaction [`Storage::begin_transaction`] began, the time is
+/// read from the clock once, at the first row, and every later row of the
+/// transaction gets the same value, so everything one request writes carries
+/// one time. Outside one, each statement commits on its own and each call
+/// reads the clock.
+#[cfg(any(feature = "native-sqlite", feature = "_has-encryption"))]
+pub(crate) struct JournalTime {
+    in_transaction: std::sync::atomic::AtomicBool,
+    fixed: std::sync::Mutex<Option<i64>>,
+    clock: std::sync::Mutex<Arc<dyn Clock>>,
+}
+
+#[cfg(any(feature = "native-sqlite", feature = "_has-encryption"))]
+impl JournalTime {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            in_transaction: std::sync::atomic::AtomicBool::new(false),
+            fixed: std::sync::Mutex::new(None),
+            clock: std::sync::Mutex::new(Arc::new(SystemClock)),
+        })
+    }
+
+    fn set_clock(&self, clock: Arc<dyn Clock>) {
+        *self.clock.lock().unwrap_or_else(|e| e.into_inner()) = clock;
+    }
+
+    fn now_ms(&self) -> i64 {
+        let read = || {
+            let clock = self.clock.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            crate::storage_backend::clock::now_unix_millis(clock.as_ref())
+        };
+        if self
+            .in_transaction
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            *self
+                .fixed
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get_or_insert_with(read)
+        } else {
+            read()
+        }
+    }
+
+    fn begin(&self) {
+        *self.fixed.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        self.in_transaction
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn end(&self) {
+        self.in_transaction
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        *self.fixed.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    /// Register `dynoxide_journal_ms()` on `conn`. It is marked innocuous,
+    /// which a trigger needs to call it on a connection with
+    /// `trusted_schema` off.
+    fn register(self: &Arc<Self>, conn: &Connection) -> rusqlite::Result<()> {
+        let time = Arc::clone(self);
+        conn.create_scalar_function(
+            "dynoxide_journal_ms",
+            0,
+            rusqlite::functions::FunctionFlags::SQLITE_UTF8
+                | rusqlite::functions::FunctionFlags::SQLITE_INNOCUOUS,
+            move |_| Ok(time.now_ms()),
+        )
+    }
 }
 
 /// A native migration step's body: the schema changes that bring a database to
@@ -544,6 +631,7 @@ impl Storage {
             #[cfg(test)]
             open_hook: RefCell::new(None),
             clock: Arc::new(SystemClock),
+            journal_time: JournalTime::new(),
         };
         storage
             .open_checked()
@@ -617,6 +705,7 @@ impl Storage {
     /// Default for every constructor is [`SystemClock`]. Tests use this to
     /// inject a `ManualClock`.
     pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
+        self.journal_time.set_clock(Arc::clone(&clock));
         self.clock = clock;
         self
     }
@@ -681,6 +770,7 @@ impl Storage {
             #[cfg(test)]
             open_hook: RefCell::new(None),
             clock: Arc::new(SystemClock),
+            journal_time: JournalTime::new(),
         };
         storage.open_checked()?;
         storage.conn.busy_timeout(REQUEST_BUSY_TIMEOUT)?;
@@ -704,7 +794,9 @@ impl Storage {
             index_copy_fault: RefCell::new(None),
             open_hook: RefCell::new(None),
             clock: Arc::new(SystemClock),
+            journal_time: JournalTime::new(),
         };
+        storage.journal_time.register(&storage.conn)?;
         storage.reload_metadata_columns()?;
         Ok(storage)
     }
@@ -731,6 +823,7 @@ impl Storage {
             #[cfg(test)]
             open_hook: RefCell::new(None),
             clock: Arc::new(SystemClock),
+            journal_time: JournalTime::new(),
         };
         storage.initialize()?;
         Ok(storage)
@@ -755,6 +848,7 @@ impl Storage {
 
     /// Initialize the database: WAL mode, metadata tables, config.
     fn initialize(&mut self) -> Result<()> {
+        self.journal_time.register(&self.conn)?;
         // Ahead of everything here that writes, the journal mode included, so
         // a file a newer build wrote is refused as it was found.
         refuse_newer_schema(&self.conn)?;
@@ -1720,6 +1814,99 @@ impl Storage {
         Ok(())
     }
 
+    /// Up to `limit` of a data table's items after row `after`, in row order.
+    pub fn data_items_page(
+        &self,
+        table: DataTable<'_>,
+        after: i64,
+        limit: usize,
+    ) -> Result<Vec<crate::storage_backend::BackupItemRow>> {
+        let (sql, params) = sql_builders::data_items_page(table, after, limit);
+        let mut stmt = self.conn.prepare_cached(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(params.iter()), |row| {
+            Ok(crate::storage_backend::BackupItemRow {
+                rowid: row.get(0)?,
+                pk: row.get(1)?,
+                sk: row.get(2)?,
+                item_json: row.get(3)?,
+                item_size: row.get(4)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Create `table`'s journal triggers (see
+    /// `StorageBackend::create_journal_triggers`).
+    pub fn create_journal_triggers(&self, table: DataTable<'_>, table_id: &str) -> Result<()> {
+        let (sql, _) = sql_builders::create_journal_triggers(table, table_id);
+        Ok(self.conn.execute_batch(&sql)?)
+    }
+
+    /// Remove `table_id`'s journal rows, and `table`'s triggers (see
+    /// `StorageBackend::stop_journal`).
+    pub fn stop_journal(&self, table: Option<DataTable<'_>>, table_id: &str) -> Result<()> {
+        let (sql, _) = sql_builders::stop_journal(table, table_id);
+        Ok(self.conn.execute_batch(&sql)?)
+    }
+
+    /// How many of its two journal triggers `table` has.
+    pub fn journal_triggers_on(&self, table: DataTable<'_>) -> Result<u32> {
+        let (sql, params) = sql_builders::journal_triggers_on(table);
+        Ok(self
+            .conn
+            .query_row(&sql, rusqlite::params_from_iter(params.iter()), |row| {
+                row.get(0)
+            })?)
+    }
+
+    /// The journal's cut for `table_id` at `at_ms` (see
+    /// `StorageBackend::journal_cut`).
+    pub fn journal_cut(&self, table_id: &str, at_ms: i64) -> Result<i64> {
+        let (sql, params) = sql_builders::journal_cut(table_id, at_ms);
+        Ok(self
+            .conn
+            .query_row(&sql, rusqlite::params_from_iter(params.iter()), |row| {
+                row.get(0)
+            })?)
+    }
+
+    /// Remove `table_id`'s journal rows up to `cut` (see
+    /// `StorageBackend::trim_journal`).
+    pub fn trim_journal(&self, table_id: &str, cut: i64) -> Result<Option<i64>> {
+        let (sql, params) = sql_builders::journal_latest_up_to(table_id, cut);
+        let latest: Option<i64> =
+            self.conn
+                .query_row(&sql, rusqlite::params_from_iter(params.iter()), |row| {
+                    row.get(0)
+                })?;
+        let (sql, params) = sql_builders::trim_journal(table_id, cut);
+        self.conn
+            .execute(&sql, rusqlite::params_from_iter(params.iter()))?;
+        Ok(latest)
+    }
+
+    /// The keys `table_id` changed after `cut` (see
+    /// `StorageBackend::journal_changes_page`).
+    pub fn journal_changes_page(
+        &self,
+        table_id: &str,
+        cut: i64,
+        after: Option<(&str, &str)>,
+        limit: usize,
+    ) -> Result<Vec<crate::storage_backend::JournalChange>> {
+        let (sql, params) = sql_builders::journal_changes_page(table_id, cut, after, limit);
+        let mut stmt = self.conn.prepare_cached(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(params.iter()), |row| {
+            Ok(crate::storage_backend::JournalChange {
+                pk: row.get(0)?,
+                sk: row.get(1)?,
+                previous: row.get(3)?,
+                previous_size: row.get::<_, Option<i64>>(4)?.unwrap_or(0),
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     pub fn drop_data_table(&self, table: DataTable<'_>) -> Result<()> {
         let (sql, params) = sql_builders::drop_data_table(table);
         self.conn
@@ -2096,6 +2283,7 @@ impl Storage {
 
     /// Begin an immediate SQLite transaction.
     pub fn begin_transaction(&self) -> Result<()> {
+        self.journal_time.begin();
         self.conn.execute_batch(sql_builders::BEGIN)?;
         Ok(())
     }
@@ -2104,6 +2292,7 @@ impl Storage {
     pub fn commit(&self) -> Result<()> {
         #[cfg(test)]
         self.check_index_copy_fault()?;
+        self.journal_time.end();
         self.conn.execute_batch(sql_builders::COMMIT)?;
         self.columns_added_in_transaction.set(false);
         Ok(())
@@ -2111,6 +2300,7 @@ impl Storage {
 
     /// Rollback the current transaction.
     pub fn rollback(&self) -> Result<()> {
+        self.journal_time.end();
         // A row read or changed inside the transaction may be one the rollback
         // undoes, so the cache forgets every row rather than keep one that
         // names tables no longer there.
@@ -2592,6 +2782,7 @@ impl Storage {
     /// a complete copy of the database without touching the filesystem.
     pub fn backup_to_memory(&self) -> Result<Connection> {
         let mut dest = Connection::open_in_memory()?;
+        self.journal_time.register(&dest)?;
         {
             let backup = rusqlite::backup::Backup::new(&self.conn, &mut dest)?;
             run_backup(&backup)?;
@@ -2653,7 +2844,9 @@ impl Storage {
             #[cfg(test)]
             open_hook: RefCell::new(None),
             clock: Arc::clone(&self.clock),
+            journal_time: Arc::clone(&self.journal_time),
         };
+        staged.journal_time.register(&staged.conn)?;
         let copied = match rusqlite::backup::Backup::new(source, &mut staged.conn) {
             Ok(backup) => run_backup(&backup),
             Err(e) => Err(e.into()),
@@ -2809,6 +3002,12 @@ impl Storage {
 
     /// Create the stream history afresh and record each table's stream in
     /// it. See `StorageBackend::record_stream_history`.
+    pub(crate) fn recreate_restore_journal(&self) -> Result<()> {
+        Ok(self
+            .conn
+            .execute_batch(sql_builders::RECREATE_RESTORE_JOURNAL)?)
+    }
+
     pub(crate) fn record_stream_history(&self) -> Result<usize> {
         self.conn
             .execute_batch(sql_builders::RECREATE_STREAM_HISTORY)?;
@@ -4155,6 +4354,7 @@ mod tests {
             index_copy_fault: RefCell::new(None),
             open_hook: RefCell::new(None),
             clock: Arc::new(SystemClock),
+            journal_time: JournalTime::new(),
         }
     }
 
@@ -5195,6 +5395,7 @@ mod tests {
             index_copy_fault: RefCell::new(None),
             open_hook: RefCell::new(None),
             clock: Arc::new(SystemClock),
+            journal_time: JournalTime::new(),
         };
         storage.initialize()?;
         Ok(storage)
@@ -5220,6 +5421,7 @@ mod tests {
             index_copy_fault: RefCell::new(None),
             open_hook: RefCell::new(hook),
             clock: Arc::new(SystemClock),
+            journal_time: JournalTime::new(),
         };
         storage.conn.busy_timeout(OPEN_BUSY_TIMEOUT)?;
         storage.initialize()?;
@@ -5356,6 +5558,7 @@ mod tests {
             index_copy_fault: RefCell::new(Some(successes)),
             open_hook: RefCell::new(None),
             clock: Arc::new(SystemClock),
+            journal_time: JournalTime::new(),
         };
         storage.conn.busy_timeout(OPEN_BUSY_TIMEOUT)?;
         storage.initialize()?;
@@ -5493,7 +5696,8 @@ mod tests {
             let names = everything(&conn);
             assert_eq!(names, expected, "{what}: something was left behind");
             // The copy records its version with the first table, and the
-            // next version once every item is done, after the last table.
+            // next version once every item is done, after the last table,
+            // then the restore journal's step its own.
             let version = recorded_version(&conn);
             if copied == 0 {
                 assert_eq!(version, BEFORE_INDEX_TIE_ORDER.to_string(), "{what}");
@@ -5501,9 +5705,13 @@ mod tests {
                 assert_eq!(version, INDEX_TIE_ORDER.to_string(), "{what}");
             } else {
                 assert!(
-                    [INDEX_TIE_ORDER, SCHEMA_VERSION]
-                        .map(|v| v.to_string())
-                        .contains(&version),
+                    [
+                        INDEX_TIE_ORDER,
+                        crate::storage_backend::schema::FULL_KEY_DIGESTS,
+                        SCHEMA_VERSION
+                    ]
+                    .map(|v| v.to_string())
+                    .contains(&version),
                     "{what}: {version}"
                 );
             }

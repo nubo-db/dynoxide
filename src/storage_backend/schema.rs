@@ -53,8 +53,16 @@ pub const INDEX_TIE_ORDER: u32 = 15;
 #[cfg(any(test, feature = "wasm-harness"))]
 pub(crate) const BEFORE_INDEX_TIE_ORDER: u32 = INDEX_TIE_ORDER - 1;
 
+/// The version that first stores, on every item, the whole digest of its
+/// partition key that a Scan orders it by, 32 hex characters, where a
+/// database recorded below it holds the first 6 of them. Every item's digest
+/// is written again on open, one table at a time, and this version is
+/// recorded once the last table is done, so an open stopped part way leaves a
+/// database below it that the next open carries on with.
+pub const FULL_KEY_DIGESTS: u32 = 16;
+
 // The version this build writes is the version its last migration records.
-const _: () = assert!(SCHEMA_VERSION == INDEX_TIE_ORDER);
+const _: () = assert!(SCHEMA_VERSION == FULL_KEY_DIGESTS);
 
 /// What opening a database at a recorded schema version needs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -77,8 +85,12 @@ pub struct OpenMigrations {
     /// without the digest, so this says only whether the version is still to
     /// be recorded.
     pub record_index_tie_order: bool,
+    /// Write every item's whole partition key digest, and record
+    /// [`FULL_KEY_DIGESTS`].
+    pub rewrite_key_digests: bool,
     /// The file is open read-only. Only the hash prefix fill, the physical
-    /// names, the stream history and the index re-key look at this: with
+    /// names, the stream history, the index re-key and the key digests look
+    /// at this: with
     /// nothing to change, each is skipped and the recorded version left as it
     /// is, so a file that needs no change still opens; with something to
     /// change, the open is refused. The steps before them are unaffected.
@@ -103,6 +115,7 @@ pub fn open_migrations(recorded: Option<u32>) -> OpenMigrations {
             record_physical_names: true,
             record_stream_history: true,
             record_index_tie_order: true,
+            rewrite_key_digests: true,
             read_only: false,
             newer_than_this_build: None,
         },
@@ -113,6 +126,7 @@ pub fn open_migrations(recorded: Option<u32>) -> OpenMigrations {
             record_physical_names: version < PHYSICAL_NAMES,
             record_stream_history: version < STREAM_HISTORY,
             record_index_tie_order: version < INDEX_TIE_ORDER,
+            rewrite_key_digests: version < FULL_KEY_DIGESTS,
             read_only: false,
             newer_than_this_build: (version > SCHEMA_VERSION).then_some(version),
         },
@@ -212,18 +226,7 @@ pub fn read_only_needs_stream_history() -> String {
 /// The `-wal` and `-shm` files are named for the reason
 /// [`read_only_needs_hash_prefixes`] gives.
 pub fn read_only_needs_index_tie_order(tables: &[String]) -> String {
-    let whose = match tables {
-        [] => String::new(),
-        [table] => format!(" (those of table {table})"),
-        [first, second] => format!(" (those of tables {first} and {second})"),
-        [first, second, third] => {
-            format!(" (those of tables {first}, {second} and {third})")
-        }
-        [first, second, third, rest @ ..] => format!(
-            " (those of tables {first}, {second}, {third} and {} more)",
-            rest.len()
-        ),
-    };
+    let whose = whose_tables(tables, "those of");
     format!(
         "this database holds secondary indexes an earlier version of Dynoxide \
          wrote{whose}, which need copying into the layout this version reads before \
@@ -233,6 +236,43 @@ pub fn read_only_needs_index_tie_order(tables: &[String]) -> String {
          permissions when it creates them or finds them empty. After that it opens \
          read-only as it is. The database has not been changed."
     )
+}
+
+/// What an open says of a database open read-only, below
+/// [`FULL_KEY_DIGESTS`], whose tables hold items without the whole digest of
+/// their partition key: writing it is a write. `tables` names those tables,
+/// in the order found.
+///
+/// The `-wal` and `-shm` files are named for the reason
+/// [`read_only_needs_hash_prefixes`] gives.
+pub fn read_only_needs_key_digests(tables: &[String]) -> String {
+    format!(
+        "this database holds items an earlier version of Dynoxide wrote{}, which \
+         need the digest a Scan orders them by written in full before they can be \
+         read, and it is open read-only. To upgrade it, open it writable once, with \
+         the database file and the -wal and -shm files beside it all writable: a \
+         read-only open gives those two the database file's permissions when it \
+         creates them or finds them empty. After that it opens read-only as it is. \
+         The database has not been changed.",
+        whose_tables(tables, "in")
+    )
+}
+
+/// The tables `tables` names, as the read-only refusals give them: ` (those
+/// of table T)` with `whose` "those of", or ` (in table T)` with "in".
+fn whose_tables(tables: &[String], whose: &str) -> String {
+    match tables {
+        [] => String::new(),
+        [table] => format!(" ({whose} table {table})"),
+        [first, second] => format!(" ({whose} tables {first} and {second})"),
+        [first, second, third] => {
+            format!(" ({whose} tables {first}, {second} and {third})")
+        }
+        [first, second, third, rest @ ..] => format!(
+            " ({whose} tables {first}, {second}, {third} and {} more)",
+            rest.len()
+        ),
+    }
 }
 
 /// How the line an open writes to stderr starts when it is about to upgrade
@@ -252,15 +292,27 @@ pub fn upgrading_line() -> String {
 }
 
 /// The line an open writes to stderr once the upgrade is done, having copied
-/// `tables` index tables holding `rows` rows between them.
-pub fn upgraded_line(tables: usize, rows: i64, seconds: f64) -> String {
-    if tables == 0 {
+/// `tables` index tables holding `rows` rows between them and written the
+/// key digest of `items` items.
+pub fn upgraded_line(tables: usize, rows: i64, items: u64, seconds: f64) -> String {
+    let mut done = Vec::new();
+    if tables > 0 {
+        done.push(format!("copied {} ({rows} rows)", index_tables(tables)));
+    }
+    if items > 0 {
+        let items = if items == 1 {
+            "1 item".to_string()
+        } else {
+            format!("{items} items")
+        };
+        done.push(format!("rewritten the key digest of {items}"));
+    }
+    if done.is_empty() {
         return format!("Dynoxide finished upgrading this database in {seconds:.1}s.");
     }
     format!(
-        "Dynoxide finished upgrading this database in {seconds:.1}s, having copied {} \
-         ({rows} rows).",
-        index_tables(tables)
+        "Dynoxide finished upgrading this database in {seconds:.1}s, having {}.",
+        done.join(" and ")
     )
 }
 
@@ -330,6 +382,45 @@ pub fn index_copy_failed(
         index_copy_temporary_room(rows)
     )
 }
+
+/// What an open says when writing the key digests of a table's items fails.
+/// `error` is the failure as the backend gave it and `database_bytes` the
+/// size of the database file.
+///
+/// A full disk gets its own words, as for [`index_copy_failed`]. Each table's
+/// items are written again in one transaction, so the write-ahead log holds a
+/// new copy of every page of the table it rewrites.
+pub fn key_digests_failed(table_name: &str, database_bytes: Option<u64>, error: &str) -> String {
+    let what = format!(
+        "upgrading this database stopped while writing the key digests of the items \
+         of table {table_name}: {error}."
+    );
+    if !error.contains("database or disk is full") {
+        return format!(
+            "{what} That table and any after it are as they were, and the next open \
+             carries on from it."
+        );
+    }
+    let size = match database_bytes {
+        Some(bytes) => format!(" (the database file is {} MB)", bytes.div_ceil(1_000_000)),
+        None => String::new(),
+    };
+    format!(
+        "{what} The upgrade ran out of disk space. Each table's items are written \
+         again whole before the change is kept, so the upgrade needs free space of \
+         about {KEY_DIGESTS_ROOM} times the size of the largest table{size} on the \
+         volume that holds the database. That table and any after it are as they \
+         were. Free some space and open the database again; the upgrade carries on \
+         from this table."
+    )
+}
+
+/// The free space writing a table's key digests again takes at its peak, as a
+/// multiple of the size of the table: the write-ahead log holds a new copy of
+/// every page of the table, and the file grows as the longer digests split
+/// pages. Measured at 69.7 MB, a 59.9 MB log and 9.8 MB of growth, on a table
+/// of 58.7 MB holding 200,000 items.
+pub const KEY_DIGESTS_ROOM: &str = "1.2";
 
 /// What the full-disk message says of the temporary space the copy of an
 /// index of `rows` rows takes. Builds with encryption keep SQLite's temporary
@@ -417,6 +508,7 @@ mod tests {
         record_physical_names: true,
         record_stream_history: true,
         record_index_tie_order: true,
+        rewrite_key_digests: true,
         read_only: false,
         newer_than_this_build: None,
     };
@@ -444,6 +536,7 @@ mod tests {
                 record_physical_names: true,
                 record_stream_history: true,
                 record_index_tie_order: true,
+                rewrite_key_digests: true,
                 read_only: false,
                 newer_than_this_build: None,
             }
@@ -461,6 +554,7 @@ mod tests {
                 record_physical_names: true,
                 record_stream_history: true,
                 record_index_tie_order: true,
+                rewrite_key_digests: true,
                 read_only: false,
                 newer_than_this_build: None,
             }
@@ -478,6 +572,7 @@ mod tests {
                 record_physical_names: true,
                 record_stream_history: true,
                 record_index_tie_order: true,
+                rewrite_key_digests: true,
                 read_only: false,
                 newer_than_this_build: None,
             }
@@ -495,6 +590,7 @@ mod tests {
                 record_physical_names: false,
                 record_stream_history: true,
                 record_index_tie_order: true,
+                rewrite_key_digests: true,
                 read_only: false,
                 newer_than_this_build: None,
             }
@@ -502,7 +598,7 @@ mod tests {
     }
 
     #[test]
-    fn a_database_at_stream_history_only_records_the_tie_order() {
+    fn a_database_at_stream_history_records_the_tie_order_and_rewrites_key_digests() {
         assert_eq!(
             open_migrations(Some(STREAM_HISTORY)),
             OpenMigrations {
@@ -512,6 +608,25 @@ mod tests {
                 record_physical_names: false,
                 record_stream_history: false,
                 record_index_tie_order: true,
+                rewrite_key_digests: true,
+                read_only: false,
+                newer_than_this_build: None,
+            }
+        );
+    }
+
+    #[test]
+    fn a_database_at_the_tie_order_only_rewrites_key_digests() {
+        assert_eq!(
+            open_migrations(Some(INDEX_TIE_ORDER)),
+            OpenMigrations {
+                rebuild_multi_attribute_gsis: false,
+                recompute_vector_sizes: false,
+                fill_hash_prefixes: false,
+                record_physical_names: false,
+                record_stream_history: false,
+                record_index_tie_order: false,
+                rewrite_key_digests: true,
                 read_only: false,
                 newer_than_this_build: None,
             }
@@ -529,6 +644,7 @@ mod tests {
                 record_physical_names: false,
                 record_stream_history: false,
                 record_index_tie_order: false,
+                rewrite_key_digests: false,
                 read_only: false,
                 newer_than_this_build: None,
             }
@@ -546,6 +662,7 @@ mod tests {
                 record_physical_names: false,
                 record_stream_history: false,
                 record_index_tie_order: false,
+                rewrite_key_digests: false,
                 read_only: false,
                 newer_than_this_build: Some(SCHEMA_VERSION + 1),
             }
@@ -583,6 +700,48 @@ mod tests {
     }
 
     #[test]
+    fn the_read_only_refusal_for_key_digests_names_the_tables() {
+        let tables =
+            |names: &[&str]| -> Vec<String> { names.iter().map(|name| name.to_string()).collect() };
+        assert_eq!(
+            read_only_needs_key_digests(&tables(&["Users"])),
+            "this database holds items an earlier version of Dynoxide wrote (in table \
+             Users), which need the digest a Scan orders them by written in full before \
+             they can be read, and it is open read-only. To upgrade it, open it \
+             writable once, with the database file and the -wal and -shm files beside \
+             it all writable: a read-only open gives those two the database file's \
+             permissions when it creates them or finds them empty. After that it opens \
+             read-only as it is. The database has not been changed."
+        );
+        assert!(
+            read_only_needs_key_digests(&tables(&["A", "B", "C", "D"]))
+                .contains(" (in tables A, B, C and 1 more),")
+        );
+    }
+
+    #[test]
+    fn a_full_disk_while_rewriting_key_digests_says_how_much_room_it_needs() {
+        let full = key_digests_failed("Users", Some(2_500_001), "database or disk is full");
+        assert!(
+            full.contains("of table Users: database or disk is full."),
+            "{full}"
+        );
+        assert!(
+            full.contains(&format!(
+                "about {KEY_DIGESTS_ROOM} times the size of the largest table (the \
+                 database file is 3 MB)"
+            )),
+            "{full}"
+        );
+        let other = key_digests_failed("Users", None, "disk I/O error");
+        assert!(
+            other.ends_with("and the next open carries on from it."),
+            "{other}"
+        );
+        assert!(!other.contains("disk space"), "{other}");
+    }
+
+    #[test]
     fn the_upgrade_lines_say_what_is_copied() {
         assert_eq!(
             upgrading_line(),
@@ -592,21 +751,31 @@ mod tests {
         );
         assert!(upgrading_line().starts_with(UPGRADING_LINE_START));
         assert_eq!(
-            upgraded_line(1, 2, 0.04),
+            upgraded_line(1, 2, 0, 0.04),
             "Dynoxide finished upgrading this database in 0.0s, having copied 1 \
              secondary index table (2 rows)."
         );
         assert_eq!(
-            upgraded_line(3, 1_200_000, 12.25),
+            upgraded_line(3, 1_200_000, 0, 12.25),
             "Dynoxide finished upgrading this database in 12.2s, having copied 3 \
              secondary index tables (1200000 rows)."
         );
         assert_eq!(
-            upgraded_line(0, 0, 0.31),
+            upgraded_line(0, 0, 0, 0.31),
             "Dynoxide finished upgrading this database in 0.3s."
         );
+        assert_eq!(
+            upgraded_line(0, 0, 1, 0.5),
+            "Dynoxide finished upgrading this database in 0.5s, having rewritten the \
+             key digest of 1 item."
+        );
+        assert_eq!(
+            upgraded_line(2, 40, 300, 1.0),
+            "Dynoxide finished upgrading this database in 1.0s, having copied 2 \
+             secondary index tables (40 rows) and rewritten the key digest of 300 items."
+        );
         // The finishing line must not read as the starting one to a launcher.
-        assert!(!upgraded_line(1, 2, 0.04).starts_with(UPGRADING_LINE_START));
+        assert!(!upgraded_line(1, 2, 0, 0.04).starts_with(UPGRADING_LINE_START));
     }
 
     #[test]

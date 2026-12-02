@@ -490,9 +490,11 @@ async fn run_missing_table() -> std::result::Result<String, String> {
 ///
 /// The table, its local and its global index and their rows are written by
 /// this build. The two index tables are then put back the way a build before
-/// the tie digest made them, with no column for it, and the version is put
-/// back to the one before it. Each holds more rows than the copy reads at a
-/// time, so opening the database copies both over several pages.
+/// the tie digest made them, with no column for it, the items keep the first 6
+/// characters of their key digest, as such a build stored it, and the version
+/// is put back to the one before the tie digest. Each table holds more rows
+/// than the open reads at a time, so opening the database copies both index
+/// tables, and writes the items' digests, over several pages.
 #[wasm_bindgen]
 pub async fn legacy_index_tie_order_fixture() -> Result<JsValue, JsValue> {
     run_legacy_tie_order()
@@ -599,12 +601,24 @@ async fn run_legacy_tie_order() -> std::result::Result<String, String> {
             without_digest += 1;
         }
     }
+    // The items as a build before the whole key digest stored them.
+    be.key_digests_before_full(meta.data_table())
+        .await
+        .map_err(|e| e.to_string())?;
+    let short_digests = be
+        .key_digests(meta.data_table())
+        .await
+        .map_err(|e| e.to_string())?
+        .iter()
+        .filter(|(_, digest)| digest.len() == 6)
+        .count();
     be.record_schema_version(crate::storage_backend::schema::BEFORE_INDEX_TIE_ORDER)
         .await
         .map_err(|e| e.to_string())?;
     be.close().await.map_err(|e| e.to_string())?;
     Ok(format!(
-        "{{\"rows\":{},\"index_tables_without_digest\":{without_digest}}}",
+        "{{\"rows\":{},\"index_tables_without_digest\":{without_digest},\
+         \"items_with_short_digest\":{short_digests}}}",
         keys.len()
     ))
 }
@@ -612,7 +626,9 @@ async fn run_legacy_tie_order() -> std::result::Result<String, String> {
 /// Report what opening the database of [`legacy_index_tie_order_fixture`]
 /// through the engine left: the recorded version against this build's, every
 /// table and index name, the SQLite table of each index, how many rows each
-/// holds and how many of the two have the digest column. Also the first five of the filler rows
+/// holds and how many of the two have the digest column, and how many items
+/// the table holds and how many of them hold the whole digest of their key,
+/// worked out here with MD5. Also the first five of the filler rows
 /// in the order the rule gives for each index, worked out here from the keys
 /// with MD5 and not read from the database, for the spec to compare a Query
 /// with.
@@ -659,6 +675,19 @@ async fn check_legacy_tie_order() -> std::result::Result<String, String> {
         );
         index_tables.push(index_table.name().to_string());
     }
+    // Each item's key digest, against the one worked out here from its key.
+    let digests = be
+        .key_digests(meta.data_table())
+        .await
+        .map_err(|e| e.to_string())?;
+    let items = digests.len();
+    let items_with_full_digest = digests
+        .iter()
+        .filter(|(pk, digest)| {
+            let key = pk.strip_prefix("S:").unwrap_or_default();
+            *digest == format!("{:x}", md5::compute(format!("Outliers{key}")))
+        })
+        .count();
     be.close().await.map_err(|e| e.to_string())?;
 
     // The local index has the table's partition key in its own key, so its
@@ -681,6 +710,8 @@ async fn check_legacy_tie_order() -> std::result::Result<String, String> {
         "index_tables": index_tables,
         "index_rows": counts,
         "index_tables_with_digest": with_digest,
+        "items": items,
+        "items_with_full_digest": items_with_full_digest,
         "local_fill_first": first_five(""),
         "global_fill_first": first_five("fill"),
     })

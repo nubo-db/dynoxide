@@ -897,6 +897,21 @@ pub trait StorageBackend: private::Sealed {
         limit: usize,
     ) -> Result<Vec<(i64, String, String)>, BackendError>;
 
+    /// Set the stored `hash_prefix` of the rows in `digests`, each a
+    /// `(rowid, hash_prefix)`, then return the `(rowid, pk, hash_prefix)` of
+    /// up to `limit` rows whose `hash_prefix` is not 32 characters long, in
+    /// rowid order, past the rowid `after` when it is given. Every other
+    /// column is left unchanged. Nothing is written when `digests` is empty,
+    /// and nothing is read when `limit` is 0. Owns no transaction.
+    #[doc(hidden)]
+    async fn rewrite_key_digests(
+        &self,
+        table: DataTable<'_>,
+        digests: &[(i64, String)],
+        after: Option<i64>,
+        limit: usize,
+    ) -> Result<Vec<(i64, String, String)>, BackendError>;
+
     /// Start giving an index table an earlier build made its tie digests:
     /// set the table aside under another name, with its base-key index
     /// dropped, make the table again as this build makes one, empty and

@@ -1311,7 +1311,11 @@ test("index tables an earlier version wrote gain the tie digest when the databas
   });
 
   test.skip(result.skipped === true, "needs a --harness build (npm run build:wasm:harness)");
-  expect(result.fixture).toEqual({ rows: 1106, index_tables_without_digest: 2 });
+  expect(result.fixture).toEqual({
+    rows: 1106,
+    index_tables_without_digest: 2,
+    items_with_short_digest: 1106,
+  });
   const local = ["row-b", "row-a", "row-c", "row-f", "row-d", "row-e"];
   const global = ["row-a", "row-f", "row-b", "row-e", "row-d", "row-c"];
   expect(result.read.local).toEqual(local);
@@ -1329,6 +1333,10 @@ test("index tables an earlier version wrote gain the tie digest when the databas
 
   expect(result.check.version_is_current).toBe(true);
   expect(result.check.index_tables_with_digest).toBe(2);
+  // Every item holds the whole digest of its key, the one written after the
+  // open included.
+  expect(result.check.items).toBe(1107);
+  expect(result.check.items_with_full_digest).toBe(1107);
   // The row written after the open is in both.
   expect(result.check.index_rows).toEqual([1107, 1107]);
   for (const table of result.check.index_tables) {

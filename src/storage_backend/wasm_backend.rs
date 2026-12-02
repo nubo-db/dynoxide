@@ -265,6 +265,42 @@ impl WasmBridgeBackend {
         .await
     }
 
+    /// Put every item of a data table back the way a build before the whole
+    /// key digest stored it. For the harness fixture that leaves such a
+    /// database behind for the browser spec to open.
+    #[cfg(feature = "wasm-harness")]
+    pub(crate) async fn key_digests_before_full(
+        &self,
+        table: DataTable<'_>,
+    ) -> Result<(), BackendError> {
+        self.exec(&sql_builders::key_digests_before_full(table), Vec::new())
+            .await
+    }
+
+    /// The `(pk, hash_prefix)` of every item of a data table. For the harness
+    /// check of the digests an open wrote.
+    #[cfg(feature = "wasm-harness")]
+    pub(crate) async fn key_digests(
+        &self,
+        table: DataTable<'_>,
+    ) -> Result<Vec<(String, String)>, BackendError> {
+        let rows = self
+            .query(
+                &format!("SELECT pk, hash_prefix FROM \"{}\"", table.escaped()),
+                Vec::new(),
+            )
+            .await?;
+        let mut digests = Vec::with_capacity(rows.length() as usize);
+        for i in 0..rows.length() {
+            let row: js_sys::Array = rows.get(i).unchecked_into();
+            digests.push((
+                col_text(&row, 0).unwrap_or_default(),
+                col_text(&row, 1).unwrap_or_default(),
+            ));
+        }
+        Ok(digests)
+    }
+
     /// The name of every table and index in the database. For the harness
     /// check of what an open left behind.
     #[cfg(feature = "wasm-harness")]
@@ -1478,6 +1514,44 @@ impl StorageBackend for WasmBridgeBackend {
             self.exec(&sql, params).await?;
         }
         Ok(())
+    }
+
+    async fn rewrite_key_digests(
+        &self,
+        table: DataTable<'_>,
+        digests: &[(i64, String)],
+        after: Option<i64>,
+        limit: usize,
+    ) -> Result<Vec<(i64, String, String)>, BackendError> {
+        if !digests.is_empty() {
+            // One crossing for the page, as the hash prefix fill makes.
+            let rows = digests
+                .iter()
+                .map(|(rowid, digest)| {
+                    vec![SqlParam::text(digest.as_str()), SqlParam::Integer(*rowid)]
+                })
+                .collect();
+            self.exec_batch(&sql_builders::set_key_digest(table), rows)
+                .await?;
+        }
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let sql = sql_builders::keys_without_full_digest(table, after.is_some(), limit);
+        let params = after
+            .map(|rowid| vec![SqlParam::Integer(rowid)])
+            .unwrap_or_default();
+        let rows = self.query(&sql, params).await?;
+        let mut keys = Vec::with_capacity(rows.length() as usize);
+        for i in 0..rows.length() {
+            let row: js_sys::Array = rows.get(i).unchecked_into();
+            keys.push((
+                col_i64(&row, 0),
+                col_text(&row, 1).unwrap_or_default(),
+                col_text(&row, 2).unwrap_or_default(),
+            ));
+        }
+        Ok(keys)
     }
 
     async fn fill_hash_prefixes(

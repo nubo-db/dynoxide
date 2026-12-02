@@ -499,6 +499,16 @@ impl StorageBackend for TestBackend {
         unimplemented!()
     }
 
+    async fn rewrite_key_digests(
+        &self,
+        _table: DataTable<'_>,
+        _digests: &[(i64, String)],
+        _after: Option<i64>,
+        _limit: usize,
+    ) -> Result<Vec<(i64, String, String)>, BackendError> {
+        unimplemented!()
+    }
+
     async fn rekey_index_rows(
         &self,
         _index: &IndexTable<'_>,

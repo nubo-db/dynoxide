@@ -582,6 +582,41 @@ impl StorageBackend for Storage {
         Storage::set_item_sizes(self, table, sizes).map_err(|e| self.backend_error(e))
     }
 
+    async fn rewrite_key_digests(
+        &self,
+        table: DataTable<'_>,
+        digests: &[(i64, String)],
+        after: Option<i64>,
+        limit: usize,
+    ) -> Result<Vec<(i64, String, String)>, BackendError> {
+        use crate::storage_backend::sql_builders;
+        if !digests.is_empty() {
+            let mut stmt = self
+                .conn()
+                .prepare_cached(&sql_builders::set_key_digest(table))
+                .map_err(|e| self.sqlite_error(error::from_rusqlite(e)))?;
+            for (rowid, digest) in digests {
+                stmt.execute(rusqlite::params![digest, rowid])
+                    .map_err(|e| self.sqlite_error(error::from_rusqlite(e)))?;
+            }
+        }
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let sql = sql_builders::keys_without_full_digest(table, after.is_some(), limit);
+        let mut stmt = self
+            .conn()
+            .prepare_cached(&sql)
+            .map_err(|e| self.sqlite_error(error::from_rusqlite(e)))?;
+        let rows = stmt
+            .query_map(rusqlite::params_from_iter(after), |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .map_err(|e| self.sqlite_error(error::from_rusqlite(e)))?;
+        rows.collect::<rusqlite::Result<_>>()
+            .map_err(|e| self.sqlite_error(error::from_rusqlite(e)))
+    }
+
     async fn fill_hash_prefixes(
         &self,
         table: DataTable<'_>,

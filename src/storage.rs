@@ -5329,7 +5329,7 @@ mod tests {
     /// The next open copies the tables that are left.
     #[test]
     fn an_interrupted_tie_digest_step_leaves_every_index_table_whole() {
-        use crate::storage_backend::schema::BEFORE_INDEX_TIE_ORDER;
+        use crate::storage_backend::schema::{BEFORE_INDEX_TIE_ORDER, INDEX_TIE_ORDER};
 
         let (dir, path) = v9_snapshot_path();
         // More rows than one page of the copy.
@@ -5410,17 +5410,32 @@ mod tests {
             }
             let names = everything(&conn);
             assert_eq!(names, all_names, "{what}: something was left behind");
-            let version = if copied == 0 {
-                BEFORE_INDEX_TIE_ORDER
+            // The copy records its version with the first table, and the
+            // next version once every item is done, after the last table.
+            let version = recorded_version(&conn);
+            if copied == 0 {
+                assert_eq!(version, BEFORE_INDEX_TIE_ORDER.to_string(), "{what}");
+            } else if copied < indexes.len() {
+                assert_eq!(version, INDEX_TIE_ORDER.to_string(), "{what}");
             } else {
-                SCHEMA_VERSION
-            };
-            assert_eq!(recorded_version(&conn), version.to_string(), "{what}");
+                assert!(
+                    [INDEX_TIE_ORDER, SCHEMA_VERSION]
+                        .map(|v| v.to_string())
+                        .contains(&version),
+                    "{what}: {version}"
+                );
+            }
             copied
         };
         let check_finished = |what: &str| {
             drop(Storage::new(&path).unwrap());
             assert_eq!(check_whole(what), indexes.len(), "{what}");
+            let conn = Connection::open(&path).unwrap();
+            assert_eq!(
+                recorded_version(&conn),
+                SCHEMA_VERSION.to_string(),
+                "{what}"
+            );
         };
 
         // Every schema change of the open in turn.
@@ -5473,11 +5488,16 @@ mod tests {
                     let what = format!("copy write {writes}");
                     let message = err.to_string();
                     assert!(message.contains("injected index copy failure"), "{message}");
-                    assert!(
-                        message.contains("upgrading this database stopped while copying index"),
-                        "{message}"
-                    );
-                    copied_at_failure.push(check_whole(&what));
+                    let copied = check_whole(&what);
+                    // Once every index is copied, the commits left are those
+                    // of the items' key digests and their version.
+                    if copied < indexes.len() {
+                        assert!(
+                            message.contains("upgrading this database stopped while copying index"),
+                            "{message}"
+                        );
+                    }
+                    copied_at_failure.push(copied);
                     check_finished(&what);
                     writes += 1;
                     assert!(writes < 100, "the open never got through");
@@ -5485,10 +5505,14 @@ mod tests {
             }
         }
         assert_eq!(
-            copied_at_failure,
+            copied_at_failure[..13],
             [0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2],
             "pages, copy, version and commit of the first table, then pages, copy and \
              commit of each of the others"
+        );
+        assert!(
+            copied_at_failure[13..].iter().all(|&copied| copied == 3),
+            "{copied_at_failure:?}"
         );
     }
 

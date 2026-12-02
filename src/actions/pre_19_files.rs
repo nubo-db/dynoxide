@@ -104,10 +104,11 @@ pub(crate) fn write_pre_19_file(path: &str, version: u32, tables: &[OldTable]) {
 }
 
 /// [`write_pre_19_file`], but with every GSI and LSI table laid out as this
-/// build lays one out, each row holding the tie digest a write of its item
-/// stores now. No release wrote such a file below schema version 15; it
-/// leaves the step to schema version 15 nothing to do, for a test of the
-/// steps before it on a file it must not write, such as one open read-only.
+/// build lays one out, each row holding the digests a write of its item
+/// stores now, and every item holding the whole digest of its key. No release
+/// wrote such a file below schema version 15; it leaves the steps to schema
+/// versions 15 and 16 nothing to do, for a test of the steps before them on a
+/// file they must not write, such as one open read-only.
 pub(crate) fn write_pre_19_file_with_tie_digests(path: &str, version: u32, tables: &[OldTable]) {
     write_file(path, version, tables, true);
 }
@@ -231,7 +232,12 @@ fn write_table(conn: &Connection, table: &OldTable, tie_digests: bool) {
             .unwrap_or_default();
         let item_json = serde_json::to_string(&item).unwrap();
         let size = crate::types::billed_item_size(&item, &vixs);
-        let prefix = crate::storage::compute_hash_prefix(pk_value);
+        // A build before schema version 16 stored the first 6 hex characters
+        // of the digest.
+        let mut prefix = crate::storage::compute_hash_prefix(pk_value);
+        if !tie_digests {
+            prefix.truncate(6);
+        }
         conn.execute(
             &format!(
                 "INSERT OR REPLACE INTO \"{}\" (pk, sk, item_json, item_size, hash_prefix) \
@@ -579,12 +585,17 @@ pub(crate) fn pre_19_index_name(table: &str, kind: IndexKind, index: &str) -> St
 }
 
 /// Every row of the SQLite table `name`, sorted, with every column but an
-/// index table's tie digest: the columns a build before schema version 15
-/// stored, which the open to it carries over as they are.
+/// index table's digests, and of a data table's key digest the first 6
+/// characters: what a build before schema version 15 stored, which the open
+/// carries over, the whole key digest starting with the characters such a
+/// build stored.
 pub(crate) fn table_rows(conn: &Connection, name: &str) -> Vec<Vec<rusqlite::types::Value>> {
     let columns: Vec<String> = table_columns(conn, name)
         .into_iter()
-        .map(|column| format!("\"{}\"", escape(&column.0)))
+        .map(|column| match column.0.as_str() {
+            "hash_prefix" => "substr(\"hash_prefix\", 1, 6)".to_string(),
+            name => format!("\"{}\"", escape(name)),
+        })
         .collect();
     let mut stmt = conn
         .prepare(&format!(

@@ -44,14 +44,15 @@ pub(crate) async fn run_open_migrations<S: StorageBackend>(
     }
     // When the upgrade began, once it has been said on stderr.
     let mut upgrading = None;
-    let steps_before_the_copy = plan.rebuild_multi_attribute_gsis
+    let steps_by_version = plan.rebuild_multi_attribute_gsis
         || plan.recompute_vector_sizes
         || plan.fill_hash_prefixes
         || plan.record_physical_names
-        || plan.record_stream_history;
+        || plan.record_stream_history
+        || plan.rewrite_key_digests;
     // A new database, which the wasm open records no version for, has no
     // tables and nothing to upgrade.
-    if !plan.read_only && steps_before_the_copy && !storage.list_table_names().await?.is_empty() {
+    if !plan.read_only && steps_by_version && !storage.list_table_names().await?.is_empty() {
         upgrading = Some(announce_upgrade());
     }
     if plan.rebuild_multi_attribute_gsis {
@@ -156,6 +157,17 @@ pub(crate) async fn run_open_migrations<S: StorageBackend>(
                 schema::read_only_needs_index_tie_order(&tables),
             ));
         }
+        // As for the index tables: a file whose items all hold their whole
+        // key digest, as an open stopped after the last table can leave, is
+        // read as it is, and one with an item to rewrite is refused.
+        if plan.rewrite_key_digests {
+            let tables = tables_without_full_key_digests(storage).await?;
+            if !tables.is_empty() {
+                return Err(DynoxideError::InternalServerError(
+                    schema::read_only_needs_key_digests(&tables),
+                ));
+            }
+        }
         return Ok(());
     }
     // A table whose indexes the upgrade passes over is named at each open
@@ -172,14 +184,19 @@ pub(crate) async fn run_open_migrations<S: StorageBackend>(
         // Nothing to copy, so only the version is left to record.
         migrate_step(storage, schema::INDEX_TIE_ORDER, || async { Ok(()) }).await?;
     }
+    let mut items = 0;
+    if plan.rewrite_key_digests {
+        items = rewrite_key_digests(storage).await?;
+    }
     if let Some(started) = upgrading {
-        let (tables, rows, finished) = match copied {
-            Some(copy) => (copy.tables, copy.rows, copy.finished),
-            None => (0, 0, web_time::Instant::now()),
+        let (tables, rows) = match &copied {
+            Some(copy) => (copy.tables, copy.rows),
+            None => (0, 0),
         };
+        let finished = web_time::Instant::now();
         crate::stderr_line(format_args!(
             "{}",
-            schema::upgraded_line(tables, rows, (finished - started).as_secs_f64())
+            schema::upgraded_line(tables, rows, items, (finished - started).as_secs_f64())
         ));
     }
     Ok(())
@@ -189,8 +206,6 @@ pub(crate) async fn run_open_migrations<S: StorageBackend>(
 struct Copied {
     tables: usize,
     rows: i64,
-    /// When the last copy committed, before the log was cut back.
-    finished: web_time::Instant,
 }
 
 /// Say on stderr that the open is upgrading the database, and return when it
@@ -405,7 +420,6 @@ async fn rekey_indexes_for_tie_order<S: StorageBackend>(
         }
     }
     let restored = storage.set_page_cache_size(cache_size).await;
-    let finished = web_time::Instant::now();
     // Best effort: another connection reading the file can hold the log
     // open, and that is no reason to fail an open whose copy is committed.
     let _ = storage.truncate_log().await;
@@ -414,7 +428,6 @@ async fn rekey_indexes_for_tie_order<S: StorageBackend>(
     Ok(Copied {
         tables: old.len(),
         rows,
-        finished,
     })
 }
 
@@ -566,6 +579,139 @@ async fn fill_hash_prefixes<S: StorageBackend>(storage: &S, write: bool) -> Resu
         }
     }
     Ok(filled)
+}
+
+/// The metadata of each table `_tables` lists whose data table, under the
+/// name its row records, is there: one may be missing, as an interrupted
+/// CreateTable or DeleteTable can leave.
+async fn tables_with_data<S: StorageBackend>(storage: &S) -> Result<Vec<TableMetadata>> {
+    let mut tables = Vec::new();
+    for table_name in storage.list_table_names().await? {
+        let Some(meta) = storage.get_table_metadata(&table_name).await? else {
+            continue;
+        };
+        if storage.data_table_exists(meta.data_table()).await? {
+            tables.push(meta);
+        }
+    }
+    Ok(tables)
+}
+
+/// The tables holding an item whose stored key digest a writable open would
+/// write again, in name order.
+async fn tables_without_full_key_digests<S: StorageBackend>(storage: &S) -> Result<Vec<String>> {
+    let mut tables = Vec::new();
+    for meta in tables_with_data(storage).await? {
+        if key_digests_of_table(storage, &meta.table_name, meta.data_table(), false).await? > 0 {
+            tables.push(meta.table_name);
+        }
+    }
+    Ok(tables)
+}
+
+/// Give every item the whole digest of its partition key, one table at a
+/// time, each in its own write transaction, then record
+/// [`schema::FULL_KEY_DIGESTS`], and return how many items were given one.
+///
+/// A database below [`schema::FULL_KEY_DIGESTS`] stores the first 6 hex
+/// characters of the digest, or none for an item written before schema
+/// version 6. Each table's pass reads only the rows not holding 32
+/// characters, so a table an earlier open finished costs one query and the
+/// version, recorded once every table is done, is the only thing an open
+/// stopped part way leaves to do again. A row whose stored `pk` does not
+/// read back as a key gets an empty digest, as a write of it would store.
+///
+/// The write-ahead log is cut back once the version is recorded, or once a
+/// table has failed, as after the index copy (see
+/// [`rekey_indexes_for_tie_order`]).
+async fn rewrite_key_digests<S: StorageBackend>(storage: &S) -> Result<u64> {
+    let mut items = 0;
+    let mut rewritten = Ok(());
+    for meta in tables_with_data(storage).await? {
+        match key_digests_of_table(storage, &meta.table_name, meta.data_table(), true).await {
+            Ok(count) => items += count,
+            Err(err) => {
+                let database_bytes = storage.db_size_bytes().await.ok();
+                rewritten = Err(DynoxideError::InternalServerError(
+                    schema::key_digests_failed(&meta.table_name, database_bytes, &err.to_string()),
+                ));
+                break;
+            }
+        }
+    }
+    if rewritten.is_ok() {
+        // Every table is done, so the version can be recorded.
+        rewritten = migrate_step(storage, schema::FULL_KEY_DIGESTS, || async { Ok(()) }).await;
+    }
+    // Best effort, as after the index copy.
+    let _ = storage.truncate_log().await;
+    rewritten?;
+    Ok(items)
+}
+
+/// Write the whole key digest of every item of `data` that lacks it, in one
+/// write transaction, and return how many items were given one; or, when
+/// `write` is false, only look, and return 1 when an item would change and 0
+/// when none would.
+///
+/// The recorded version is read again once the transaction holds the write
+/// lock, as [`migrate_step`] reads it: a version a newer build recorded in
+/// the meantime is refused, and a table another open finished in the
+/// meantime has no rows left to read.
+async fn key_digests_of_table<S: StorageBackend>(
+    storage: &S,
+    table_name: &str,
+    data: DataTable<'_>,
+    write: bool,
+) -> Result<u64> {
+    const BATCH_SIZE: usize = 1000;
+    let walk = async {
+        if write {
+            let recorded = storage.recorded_schema_version().await?;
+            schema::refuse_newer_mid_migration(recorded)
+                .map_err(DynoxideError::InternalServerError)?;
+        }
+        let mut items = 0;
+        // Each call writes the digests worked out from the last page, then
+        // reads the next page of rows past it in rowid order, as the hash
+        // prefix fill walks a table. A row whose digest would not change is
+        // not written.
+        let mut digests: Vec<(i64, String)> = Vec::new();
+        let mut after: Option<i64> = None;
+        loop {
+            let rows = storage
+                .rewrite_key_digests(data, &digests, after, BATCH_SIZE)
+                .await?;
+            digests = rows
+                .iter()
+                .filter_map(|(rowid, pk, stored)| {
+                    let digest = crate::storage::base_row_digest(pk);
+                    (digest != *stored).then_some((*rowid, digest))
+                })
+                .collect();
+            if !write && !digests.is_empty() {
+                return Ok(1);
+            }
+            items += digests
+                .iter()
+                .filter(|(_, digest)| !digest.is_empty())
+                .count() as u64;
+            let rowids: Vec<i64> = rows.iter().map(|row| row.0).collect();
+            match next_page_after(table_name, after, &rowids, BATCH_SIZE)? {
+                Some(next) => after = Some(next),
+                None => break,
+            }
+        }
+        if !digests.is_empty() {
+            storage.rewrite_key_digests(data, &digests, None, 0).await?;
+        }
+        Ok(items)
+    };
+    if write {
+        with_write_transaction(storage, walk).await
+    } else {
+        walk.await
+    }
 }
 
 /// The rowid the page after a page of rows with the rowids `rowids` starts
@@ -880,6 +1026,7 @@ mod tests {
     use rusqlite::Connection;
     use rusqlite::types::Value;
     use serde_json::json;
+    use std::collections::BTreeMap;
 
     /// The data tables the fixture creates: string, number and binary
     /// partition keys, a table with a sort key and a GSI, and a table holding
@@ -1111,6 +1258,85 @@ mod tests {
         .unwrap();
     }
 
+    /// The SQLite tables holding a `hash_prefix` column, which only data
+    /// tables have, in name order.
+    pub(super) fn tables_with_key_digests(conn: &Connection) -> Vec<String> {
+        conn.prepare(
+            "SELECT m.name FROM sqlite_master AS m WHERE m.type = 'table' AND EXISTS \
+             (SELECT 1 FROM pragma_table_info(m.name) WHERE name = 'hash_prefix') \
+             ORDER BY m.name",
+        )
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap()
+    }
+
+    /// Put every item of every data table in the file back the way a build
+    /// before the whole key digest stored it, with the first 6 characters.
+    pub(super) fn age_key_digests(path: &str) {
+        let conn = Connection::open(path).unwrap();
+        for table in tables_with_key_digests(&conn) {
+            conn.execute_batch(&sql_builders::key_digests_before_full(
+                crate::storage_backend::DataTable::named(&table),
+            ))
+            .unwrap();
+        }
+    }
+
+    /// How many items of the file's data tables hold a key digest of each
+    /// length.
+    pub(super) fn key_digest_lengths(path: &str) -> BTreeMap<i64, i64> {
+        let conn = Connection::open(path).unwrap();
+        let mut lengths = BTreeMap::new();
+        for table in tables_with_key_digests(&conn) {
+            let mut stmt = conn
+                .prepare(&format!(
+                    "SELECT length(hash_prefix), COUNT(*) FROM \"{}\" GROUP BY 1",
+                    table.replace('"', "\"\"")
+                ))
+                .unwrap();
+            let counts = stmt
+                .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))
+                .unwrap();
+            for count in counts {
+                let (length, items) = count.unwrap();
+                *lengths.entry(length).or_insert(0) += items;
+            }
+        }
+        lengths
+    }
+
+    /// Check that every item of every data table in the file holds the whole
+    /// digest of its partition key, or none for a key that does not read
+    /// back, and return how many items were checked.
+    pub(super) fn assert_full_key_digests(path: &str) -> usize {
+        let conn = Connection::open(path).unwrap();
+        let mut checked = 0;
+        for table in tables_with_key_digests(&conn) {
+            let rows: Vec<(String, String)> = conn
+                .prepare(&format!(
+                    "SELECT pk, hash_prefix FROM \"{}\"",
+                    table.replace('"', "\"\"")
+                ))
+                .unwrap()
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap();
+            for (pk, digest) in rows {
+                assert_eq!(
+                    digest,
+                    crate::storage::base_row_digest(&pk),
+                    "{table}: {pk}"
+                );
+                checked += 1;
+            }
+        }
+        checked
+    }
+
     /// How many items the fixture tables hold, and how many of them have an
     /// empty hash prefix.
     fn items_and_empty_prefixes(path: &str) -> (usize, usize) {
@@ -1241,11 +1467,156 @@ mod tests {
 
             drop(Database::new(&path).unwrap());
             assert_eq!(rows(&path), fresh, "from {version:?}");
+            // Every item written before schema version 6 ends with the whole
+            // digest of its key.
+            let items = key_digest_lengths(&path);
+            assert_eq!(items.keys().collect::<Vec<_>>(), [&32], "from {version:?}");
+            assert_eq!(assert_full_key_digests(&path), items[&32] as usize);
         }
     }
 
     #[test]
-    fn a_stored_prefix_is_kept_and_a_second_run_changes_nothing() {
+    fn items_with_the_start_of_their_key_digest_get_all_of_it() {
+        let (_tmp, path, _, fresh) = fresh_fixture();
+        age_key_digests(&path);
+        let aged = key_digest_lengths(&path);
+        assert_eq!(aged.keys().collect::<Vec<_>>(), [&6], "the fixture is aged");
+        set_version(&Connection::open(&path).unwrap(), schema::INDEX_TIE_ORDER);
+
+        drop(Database::new(&path).unwrap());
+        assert_eq!(rows(&path), fresh);
+        assert_eq!(key_digest_lengths(&path), BTreeMap::from([(32, aged[&6])]));
+        assert_eq!(recorded(&path), current());
+    }
+
+    /// An open stopped part way through the key digests keeps the tables it
+    /// finished, and records no version until the next open has done the rest.
+    #[test]
+    fn an_open_stopped_between_tables_is_finished_by_the_next() {
+        let (_tmp, path, _, fresh) = fresh_fixture();
+        age_key_digests(&path);
+        let conn = Connection::open(&path).unwrap();
+        set_version(&conn, schema::INDEX_TIE_ORDER);
+        // The tables are done in name order: Bin, then Num.
+        conn.execute_batch(
+            "CREATE TRIGGER stop BEFORE UPDATE OF hash_prefix ON \"Num\"
+                BEGIN SELECT RAISE(ABORT, 'stopped here'); END",
+        )
+        .unwrap();
+        drop(conn);
+
+        let message = match Database::new(&path) {
+            Ok(_) => panic!("the open went past the stopped table"),
+            Err(e) => e.to_string(),
+        };
+        assert!(
+            message.contains(&schema::key_digests_failed("Num", None, "stopped here")[..60]),
+            "{message}"
+        );
+        assert_eq!(
+            recorded(&path),
+            Some(schema::INDEX_TIE_ORDER.to_string()),
+            "no version until every table is done"
+        );
+        let lengths = |table: &str| -> Vec<i64> {
+            Connection::open(&path)
+                .unwrap()
+                .prepare(&format!(
+                    "SELECT DISTINCT length(hash_prefix) FROM \"{table}\""
+                ))
+                .unwrap()
+                .query_map([], |r| r.get(0))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap()
+        };
+        assert_eq!(lengths("Bin"), [32], "the first table is kept");
+        assert_eq!(lengths("Num"), [6], "the stopped table is as it was");
+        assert_eq!(lengths("Str"), [6], "a later table is as it was");
+
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch("DROP TRIGGER stop")
+            .unwrap();
+        drop(Database::new(&path).unwrap());
+        assert_eq!(recorded(&path), current());
+        assert_eq!(rows(&path), fresh);
+        assert_eq!(key_digest_lengths(&path).keys().collect::<Vec<_>>(), [&32]);
+    }
+
+    /// An open below the version whose items all hold their whole digest, as
+    /// an open stopped after the last table leaves, writes no item: not even
+    /// one whose key does not read back, which keeps its empty digest.
+    #[test]
+    fn an_open_with_every_key_digest_written_writes_no_item() {
+        let (_tmp, path, _, _) = fresh_fixture();
+        let conn = Connection::open(&path).unwrap();
+        set_version(&conn, schema::INDEX_TIE_ORDER);
+        conn.execute(
+            "INSERT INTO \"Str\" (pk, sk, item_json, item_size, hash_prefix)
+                VALUES ('X:unreadable', '', '{}', 1, '')",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+        let fresh = rows(&path);
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch("CREATE TABLE probe (n INTEGER)")
+            .unwrap();
+        for table in TABLES {
+            conn.execute_batch(&format!(
+                "CREATE TRIGGER \"probe {table}\" AFTER UPDATE ON \"{table}\"
+                    BEGIN INSERT INTO probe VALUES (1); END"
+            ))
+            .unwrap();
+        }
+        drop(conn);
+
+        drop(Database::new(&path).unwrap());
+        assert_eq!(recorded(&path), current());
+        let writes: i64 = Connection::open(&path)
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM probe", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(writes, 0);
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch("DROP TABLE probe").unwrap();
+        for table in TABLES {
+            conn.execute_batch(&format!("DROP TRIGGER \"probe {table}\""))
+                .unwrap();
+        }
+        drop(conn);
+        assert_eq!(rows(&path), fresh);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_read_only_file_with_items_to_rewrite_is_refused_as_it_is() {
+        let (_tmp, path, _, _) = fresh_fixture();
+        age_key_digests(&path);
+        set_version(&Connection::open(&path).unwrap(), schema::INDEX_TIE_ORDER);
+        set_mode(&path, 0o444);
+        let before = std::fs::read(&path).unwrap();
+
+        let message = match Database::new(&path) {
+            Ok(_) => panic!("a read-only file with items to rewrite opened"),
+            Err(e) => e.to_string(),
+        };
+        let tables: Vec<String> = ["Bin", "Num", "NumForms", "Sorted", "Str"]
+            .iter()
+            .map(|t| t.to_string())
+            .collect();
+        assert!(
+            message.contains(&schema::read_only_needs_key_digests(&tables)),
+            "{message}"
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        tidy_read_only(&path);
+        assert_eq!(recorded(&path), Some(schema::INDEX_TIE_ORDER.to_string()));
+    }
+
+    #[test]
+    fn a_stored_prefix_is_written_in_full_and_a_second_run_changes_nothing() {
         let (_tmp, path, _, fresh) = fresh_fixture();
         age(&path, Some(11));
         Connection::open(&path)
@@ -1258,14 +1629,13 @@ mod tests {
 
         drop(Database::new(&path).unwrap());
         let once = rows(&path);
-        assert_eq!(prefix_of(&path, "S:item-0003"), "abcdef");
-        let changed: Vec<&Vec<Value>> = once
-            .iter()
-            .zip(&fresh)
-            .flat_map(|((_, now), (_, before))| now.iter().filter(|row| !before.contains(row)))
-            .collect();
-        assert_eq!(once.len(), fresh.len());
-        assert_eq!(changed.len(), 1, "only the row given a prefix differs");
+        // The fill leaves the stored prefix as it is, and the whole digest is
+        // then written over it.
+        assert_eq!(
+            prefix_of(&path, "S:item-0003"),
+            crate::storage::base_row_digest("S:item-0003")
+        );
+        assert_eq!(once, fresh);
         assert_eq!(empty_prefixes(&path), 0);
 
         set_version(&Connection::open(&path).unwrap(), 11);
@@ -1788,8 +2158,11 @@ mod tests {
     }
 
     /// Put the tie fixture's index tables back the way a build before the
-    /// tie digest made them, keeping their rows, and record `version`.
+    /// tie digest made them, keeping their rows, and its items the way such a
+    /// build stored them, with the start of their key digest, and record
+    /// `version`.
     fn before_tie_order(path: &str, version: Option<u32>) {
+        age_key_digests(path);
         let tables: Vec<_> = TIE_INDEXES
             .iter()
             .map(|(table, index, kind)| (tie_index_table(path, table, index, *kind), *kind))

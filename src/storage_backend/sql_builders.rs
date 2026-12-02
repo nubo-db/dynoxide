@@ -189,7 +189,7 @@ pub fn index_tables_key(kind: IndexKind, index: &str) -> String {
 /// open and runs the migrations it calls for (see
 /// `storage_backend::schema::open_migrations`), then records this one. Every
 /// place that stamps or compares the current version uses this constant.
-pub const SCHEMA_VERSION: u32 = super::schema::INDEX_TIE_ORDER;
+pub const SCHEMA_VERSION: u32 = super::schema::FULL_KEY_DIGESTS;
 
 /// Add the `vector_index_definitions` column to `_tables`.
 ///
@@ -1106,6 +1106,40 @@ pub fn set_item_size<'a>(
 pub(crate) fn fill_hash_prefix(table: DataTable<'_>) -> String {
     format!(
         "UPDATE \"{}\" SET hash_prefix = ?1 WHERE pk = ?2 AND sk = ?3 AND hash_prefix = ''",
+        table.escaped()
+    )
+}
+
+/// Set one stored item's `hash_prefix`, the row found by its rowid, leaving
+/// the row otherwise as it is. Binds the digest as `?1`, then the rowid.
+pub(crate) fn set_key_digest(table: DataTable<'_>) -> String {
+    format!(
+        "UPDATE \"{}\" SET hash_prefix = ?1 WHERE rowid = ?2",
+        table.escaped()
+    )
+}
+
+/// The `(rowid, pk, hash_prefix)` of up to `limit` rows whose `hash_prefix`
+/// is not a whole key digest of 32 characters, in rowid order. With `after`,
+/// only rows past the rowid bound as `?1`. Read in rowid order for the reason
+/// [`keys_without_hash_prefix`] gives.
+pub(crate) fn keys_without_full_digest(table: DataTable<'_>, after: bool, limit: usize) -> String {
+    format!(
+        "SELECT rowid, pk, hash_prefix FROM \"{}\" WHERE length(hash_prefix) <> 32{} \
+         ORDER BY rowid LIMIT {limit}",
+        table.escaped(),
+        if after { " AND rowid > ?1" } else { "" }
+    )
+}
+
+/// Put every item of a data table back the way a build before
+/// [`schema::FULL_KEY_DIGESTS`](super::schema::FULL_KEY_DIGESTS) stored it,
+/// with the first 6 characters of its key digest. For tests, and the wasm
+/// harness, that open a database an earlier build wrote.
+#[cfg(any(test, feature = "wasm-harness"))]
+pub(crate) fn key_digests_before_full(table: DataTable<'_>) -> String {
+    format!(
+        "UPDATE \"{}\" SET hash_prefix = substr(hash_prefix, 1, 6)",
         table.escaped()
     )
 }

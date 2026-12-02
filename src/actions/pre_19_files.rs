@@ -174,7 +174,15 @@ fn write_table(conn: &Connection, table: &OldTable, tie_digests: bool) {
     let gsi_table = |index: &str| IndexTable::pre_19(name, IndexKind::Gsi, index);
     let lsi_table = |index: &str| IndexTable::pre_19(name, IndexKind::Lsi, index);
     let vector_table = |index: &str| IndexTable::pre_19(name, IndexKind::Vector, index);
-    create_unless_taken(conn, name, &sql_builders::create_data_table(data).0);
+    // A build before schema version 16 made no index for a Scan to read the
+    // table by; this build's layout has one.
+    let [table_sql, scan_order] = sql_builders::data_table_ddl(data);
+    let data_sql = if tie_digests {
+        format!("{table_sql}; {scan_order}")
+    } else {
+        table_sql
+    };
+    create_unless_taken(conn, name, &data_sql);
     // An index table is made as this build makes one, then, unless it is to
     // hold tie digests, put back the way a build before them made it.
     let index_sql = |index_table: &IndexTable<'_>, kind: IndexKind, made: String| {
@@ -485,14 +493,17 @@ pub(crate) fn assert_physical_names_hold(path: &str) -> usize {
 /// index table's tie digest, `_tables` and the stream history left out: what
 /// adding the columns of `_tables` must not change. The open that brings a
 /// file to schema version 14 adds the stream history, which
-/// `stream_history_tests` covers, and the open to schema version 15 remakes
-/// each GSI and LSI table with the digest, which the tie order tests cover.
+/// `stream_history_tests` covers, the open to schema version 15 remakes each
+/// GSI and LSI table with the digest, which the tie order tests cover, and
+/// the opens to versions 15 and 16 add the index a Scan reads each table by,
+/// left out here, which those tests and the key digest tests cover.
 pub(crate) fn schema_without_tables(path: &str) -> Vec<(String, String, Option<String>)> {
     let conn = Connection::open(path).unwrap();
     let mut stmt = conn
         .prepare(
             "SELECT type, name, sql FROM sqlite_master WHERE name <> '_tables' \
              AND name NOT LIKE 'sqlite_autoindex__tables_%' \
+             AND NOT (type = 'index' AND name LIKE '%::scan_order') \
              AND COALESCE(tbl_name, '') <> '_dynoxide::streams' ORDER BY type, name",
         )
         .unwrap();

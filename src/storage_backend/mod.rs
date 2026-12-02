@@ -897,6 +897,12 @@ pub trait StorageBackend: private::Sealed {
         limit: usize,
     ) -> Result<Vec<(i64, String, String)>, BackendError>;
 
+    /// Make the index a Scan reads a data table by, the order of each item's
+    /// key digest and then its key, where it is missing. CreateTable makes it
+    /// with the table; the open makes it for a table an earlier build made.
+    #[doc(hidden)]
+    async fn create_scan_order_index(&self, table: DataTable<'_>) -> Result<(), BackendError>;
+
     /// Set the stored `hash_prefix` of the rows in `digests`, each a
     /// `(rowid, hash_prefix)`, then return the `(rowid, pk, hash_prefix)` of
     /// up to `limit` rows whose `hash_prefix` is not 32 characters long, in

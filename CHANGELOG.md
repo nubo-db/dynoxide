@@ -94,15 +94,15 @@ you upgrade. See the second entry under Behaviour changes. The crate moves to
     left whole, in the old layout or the new, and the next open copies the
     ones still in the old. Only the index being copied at the time is done
     again.
-  - **It needs room.** At its peak the copy takes free space of about 2.2
-    times the size of the largest index, beside the database: 576 MB for the
-    1,051 MB file above, whose three indexes are 268 MB each. It also writes
-    temporary files of about 83 bytes for each row of that index between
-    them, wherever SQLite keeps temporary files (the directory `SQLITE_TMPDIR`
-    or `TMPDIR` names, or else the system's temporary directory). Builds with
-    encryption keep those in memory instead. The database ends up larger than
-    it began, 1,344 MB in that case, most of the difference being free pages
-    that later writes reuse. If either place fills, the open fails with an
+  - **It needs room.** At its peak the copy takes free space of about 3.1
+    times the size of the largest index, beside the database: 289 MB for a
+    255 MB file whose two indexes are 95 MB each, with 200,000 rows. It also
+    writes temporary files of about 207 bytes for each row of that index
+    between them, wherever SQLite keeps temporary files (the directory
+    `SQLITE_TMPDIR` or `TMPDIR` names, or else the system's temporary
+    directory). Builds with encryption keep those in memory instead. The
+    database ends up larger than it began, 412 MB in that case, part of the
+    difference being free pages that later writes reuse. If either place fills, the open fails with an
     error that names the index it was copying and the room the copy needs in
     each, and the `-wal` file can stay at the size of that index until the
     next open.

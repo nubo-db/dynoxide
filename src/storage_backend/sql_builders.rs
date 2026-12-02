@@ -960,10 +960,22 @@ pub fn update_deletion_protection(table_name: &str, enabled: bool) -> (String, V
 
 // --- Data tables ---------------------------------------------------------
 
-/// Create the per-table data table.
+/// Create the per-table data table and the index a Scan reads it by (a
+/// two-statement batch; see [`data_table_ddl`]).
 pub fn create_data_table(table: DataTable<'_>) -> (String, Vec<SqlParam<'static>>) {
-    let sql = format!(
-        "CREATE TABLE \"{}\" (
+    let [table, scan_order] = data_table_ddl(table);
+    (format!("{table};\n            {scan_order}"), Vec::new())
+}
+
+/// The statement that makes a data table, and the one that makes the index a
+/// Scan reads it by: in the order of the digest of each item's partition key,
+/// then its key. The open that writes an earlier build's items their whole
+/// key digest makes that index for a table without it.
+pub(crate) fn data_table_ddl(table: DataTable<'_>) -> [String; 2] {
+    let escaped = table.escaped();
+    [
+        format!(
+            "CREATE TABLE \"{escaped}\" (
                 pk TEXT NOT NULL,
                 sk TEXT NOT NULL DEFAULT '',
                 item_json TEXT NOT NULL,
@@ -971,10 +983,13 @@ pub fn create_data_table(table: DataTable<'_>) -> (String, Vec<SqlParam<'static>
                 cached_at REAL,
                 hash_prefix TEXT NOT NULL DEFAULT '',
                 PRIMARY KEY (pk, sk)
-            )",
-        table.escaped()
-    );
-    (sql, Vec::new())
+            )"
+        ),
+        format!(
+            "CREATE INDEX IF NOT EXISTS \"{escaped}::scan_order\" ON \"{escaped}\" \
+             (hash_prefix, pk, sk);"
+        ),
+    ]
 }
 
 /// Drop the per-table data table if it exists.
@@ -1125,8 +1140,8 @@ pub(crate) fn set_key_digest(table: DataTable<'_>) -> String {
 /// [`keys_without_hash_prefix`] gives.
 pub(crate) fn keys_without_full_digest(table: DataTable<'_>, after: bool, limit: usize) -> String {
     format!(
-        "SELECT rowid, pk, hash_prefix FROM \"{}\" WHERE length(hash_prefix) <> 32{} \
-         ORDER BY rowid LIMIT {limit}",
+        "SELECT rowid, pk, hash_prefix FROM \"{}\" NOT INDEXED \
+         WHERE length(hash_prefix) <> 32{} ORDER BY rowid LIMIT {limit}",
         table.escaped(),
         if after { " AND rowid > ?1" } else { "" }
     )
@@ -1134,12 +1149,14 @@ pub(crate) fn keys_without_full_digest(table: DataTable<'_>, after: bool, limit:
 
 /// Put every item of a data table back the way a build before
 /// [`schema::FULL_KEY_DIGESTS`](super::schema::FULL_KEY_DIGESTS) stored it,
-/// with the first 6 characters of its key digest. For tests, and the wasm
+/// with the first 6 characters of its key digest, and the table without the
+/// index a Scan reads it by. For tests, and the wasm
 /// harness, that open a database an earlier build wrote.
 #[cfg(any(test, feature = "wasm-harness"))]
 pub(crate) fn key_digests_before_full(table: DataTable<'_>) -> String {
     format!(
-        "UPDATE \"{}\" SET hash_prefix = substr(hash_prefix, 1, 6)",
+        "DROP INDEX IF EXISTS \"{0}::scan_order\";
+         UPDATE \"{0}\" SET hash_prefix = substr(hash_prefix, 1, 6);",
         table.escaped()
     )
 }
@@ -1149,10 +1166,13 @@ pub(crate) fn key_digests_before_full(table: DataTable<'_>) -> String {
 ///
 /// Rowid order is the table's own, so each page is one range read of it. Key
 /// order would walk the key index and look every row up in the table, which
-/// costs many times more on a large table with nothing to fill.
+/// costs many times more on a large table with nothing to fill. The index a
+/// Scan reads the table by holds the column, and SQLite would search it and
+/// then sort, so it is not used.
 pub(crate) fn keys_without_hash_prefix(table: DataTable<'_>, after: bool, limit: usize) -> String {
     format!(
-        "SELECT rowid, pk, sk FROM \"{}\" WHERE hash_prefix = ''{} ORDER BY rowid LIMIT {limit}",
+        "SELECT rowid, pk, sk FROM \"{}\" NOT INDEXED WHERE hash_prefix = ''{} \
+         ORDER BY rowid LIMIT {limit}",
         table.escaped(),
         if after { " AND rowid > ?1" } else { "" }
     )
@@ -1171,11 +1191,16 @@ pub fn create_gsi_table(index: &IndexTable<'_>) -> (String, Vec<SqlParam<'static
     (index_table_batch(index, IndexKind::Gsi), Vec::new())
 }
 
-/// The statement that makes an index table and the one that makes its
-/// base-key index, each as SQLite keeps it in `sqlite_master`. The open that
-/// gives an earlier build's index table its tie digests runs them apart, so
-/// the table it makes is the one a fresh CreateTable makes, statement for
+/// The statement that makes an index table and the ones that make its
+/// base-key index and the index a Scan of it reads it by, each as SQLite
+/// keeps it in `sqlite_master`. The open that gives an earlier build's index
+/// table its tie digests runs the table's apart from the indexes', so the
+/// table it makes is the one a fresh CreateTable makes, statement for
 /// statement.
+///
+/// A Scan reads an index in the order of the digest of each entry's index
+/// partition key, then its index key, tie digest and base key, the order of
+/// the second index.
 pub(crate) fn index_table_ddl(index: &IndexTable<'_>, kind: IndexKind) -> [String; 2] {
     let [pk, sk, base_pk, base_sk] = index_key_columns(kind);
     let escaped = index.escaped();
@@ -1193,7 +1218,11 @@ pub(crate) fn index_table_ddl(index: &IndexTable<'_>, kind: IndexKind) -> [Strin
                 PRIMARY KEY ({pk}, {sk}, tie_hash, {base_pk}, {base_sk})
             );"
         ),
-        format!("CREATE INDEX IF NOT EXISTS \"{idx}\" ON \"{escaped}\" ({base_pk}, {base_sk});"),
+        format!(
+            "CREATE INDEX IF NOT EXISTS \"{idx}\" ON \"{escaped}\" ({base_pk}, {base_sk});
+            CREATE INDEX IF NOT EXISTS \"{escaped}::scan_order\" ON \"{escaped}\" \
+             (partition_hash, {pk}, {sk}, tie_hash, {base_pk}, {base_sk});"
+        ),
     ]
 }
 
@@ -1346,7 +1375,11 @@ pub(crate) fn set_index_table_aside(index: &IndexTable<'_>) -> [String; 2] {
             index.escaped(),
             super::names::escape(&index_table_set_aside(index))
         ),
-        format!("DROP INDEX IF EXISTS \"{}::base_key\"", index.escaped()),
+        format!(
+            "DROP INDEX IF EXISTS \"{0}::base_key\";
+            DROP INDEX IF EXISTS \"{0}::scan_order\";",
+            index.escaped()
+        ),
     ]
 }
 
@@ -1441,6 +1474,7 @@ pub(crate) fn index_table_before_tie_order(index: &IndexTable<'_>, kind: IndexKi
     format!(
         "ALTER TABLE \"{table}\" RENAME TO \"{table}::as_made_now\";
          DROP INDEX \"{table}::base_key\";
+         DROP INDEX IF EXISTS \"{table}::scan_order\";
          CREATE TABLE \"{table}\" (
              {pk} TEXT NOT NULL,
              {sk} TEXT NOT NULL DEFAULT '',
@@ -2926,8 +2960,16 @@ mod tests {
         let conn = rusqlite::Connection::open_in_memory().unwrap();
         let (create_sql, _) = create_data_table(DataTable::named("T"));
         conn.execute_batch(&create_sql).unwrap();
-        for after in [false, true] {
-            let sql = keys_without_hash_prefix(DataTable::named("T"), after, 1000);
+        let pages = |after| {
+            [
+                keys_without_hash_prefix(DataTable::named("T"), after, 1000),
+                keys_without_full_digest(DataTable::named("T"), after, 1000),
+            ]
+        };
+        for (after, sql) in [false, true]
+            .into_iter()
+            .flat_map(|after| pages(after).map(|sql| (after, sql)))
+        {
             let params: Vec<i64> = if after { vec![5] } else { Vec::new() };
             let plan: Vec<String> = conn
                 .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
@@ -3049,15 +3091,66 @@ mod tests {
         assert_eq!(checked, 24);
     }
 
+    /// A read of a table, a GSI or an LSI in Scan order, the digest of each
+    /// row's partition key and then its key, is one walk of an index that
+    /// holds every column it orders by, with nothing sorted.
+    #[test]
+    fn each_table_has_an_index_in_scan_order() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        let gsi = IndexTable::named("T", IndexKind::Gsi, "g");
+        let lsi = IndexTable::named("T", IndexKind::Lsi, "l");
+        conn.execute_batch(&create_data_table(DataTable::named("T")).0)
+            .unwrap();
+        conn.execute_batch(&create_gsi_table(&gsi).0).unwrap();
+        conn.execute_batch(&create_lsi_table(&lsi).0).unwrap();
+        let reads = [
+            (
+                "T::scan_order",
+                "SELECT hash_prefix, pk, sk FROM \"T\" ORDER BY hash_prefix, pk, sk".to_string(),
+            ),
+            (
+                "T::gsi::g::scan_order",
+                "SELECT partition_hash, gsi_pk, gsi_sk, tie_hash, table_pk, table_sk \
+                 FROM \"T::gsi::g\" ORDER BY partition_hash, gsi_pk, gsi_sk, tie_hash, \
+                 table_pk, table_sk"
+                    .to_string(),
+            ),
+            (
+                "T::lsi::l::scan_order",
+                "SELECT partition_hash, pk, sk, tie_hash, base_pk, base_sk \
+                 FROM \"T::lsi::l\" ORDER BY partition_hash, pk, sk, tie_hash, base_pk, base_sk"
+                    .to_string(),
+            ),
+        ];
+        for (index, sql) in reads {
+            let plan: Vec<String> = conn
+                .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+                .unwrap()
+                .query_map([], |row| row.get::<_, String>(3))
+                .unwrap()
+                .collect::<std::result::Result<_, _>>()
+                .unwrap();
+            assert!(
+                plan.iter()
+                    .any(|d| d.contains(&format!("COVERING INDEX {index}"))),
+                "{index}: {plan:?}"
+            );
+            assert!(
+                !plan.iter().any(|d| d.contains("TEMP B-TREE")),
+                "{index} sorts: {plan:?}"
+            );
+        }
+    }
+
     #[test]
     fn the_index_tables_key_on_the_tie_digest() {
         assert_eq!(
             create_gsi_table(&IndexTable::named("T", IndexKind::Gsi, "g")).0,
-            "CREATE TABLE \"T::gsi::g\" (\n                gsi_pk TEXT NOT NULL,\n                gsi_sk TEXT NOT NULL DEFAULT '',\n                tie_hash TEXT NOT NULL,\n                table_pk TEXT NOT NULL,\n                table_sk TEXT NOT NULL DEFAULT '',\n                item_json TEXT NOT NULL,\n                partition_hash TEXT NOT NULL,\n                PRIMARY KEY (gsi_pk, gsi_sk, tie_hash, table_pk, table_sk)\n            );\n            CREATE INDEX IF NOT EXISTS \"T::gsi::g::base_key\" ON \"T::gsi::g\" (table_pk, table_sk);"
+            "CREATE TABLE \"T::gsi::g\" (\n                gsi_pk TEXT NOT NULL,\n                gsi_sk TEXT NOT NULL DEFAULT '',\n                tie_hash TEXT NOT NULL,\n                table_pk TEXT NOT NULL,\n                table_sk TEXT NOT NULL DEFAULT '',\n                item_json TEXT NOT NULL,\n                partition_hash TEXT NOT NULL,\n                PRIMARY KEY (gsi_pk, gsi_sk, tie_hash, table_pk, table_sk)\n            );\n            CREATE INDEX IF NOT EXISTS \"T::gsi::g::base_key\" ON \"T::gsi::g\" (table_pk, table_sk);\n            CREATE INDEX IF NOT EXISTS \"T::gsi::g::scan_order\" ON \"T::gsi::g\" (partition_hash, gsi_pk, gsi_sk, tie_hash, table_pk, table_sk);"
         );
         assert_eq!(
             create_lsi_table(&IndexTable::named("T", IndexKind::Lsi, "l")).0,
-            "CREATE TABLE \"T::lsi::l\" (\n                pk TEXT NOT NULL,\n                sk TEXT NOT NULL DEFAULT '',\n                tie_hash TEXT NOT NULL,\n                base_pk TEXT NOT NULL,\n                base_sk TEXT NOT NULL DEFAULT '',\n                item_json TEXT NOT NULL,\n                partition_hash TEXT NOT NULL,\n                PRIMARY KEY (pk, sk, tie_hash, base_pk, base_sk)\n            );\n            CREATE INDEX IF NOT EXISTS \"T::lsi::l::base_key\" ON \"T::lsi::l\" (base_pk, base_sk);"
+            "CREATE TABLE \"T::lsi::l\" (\n                pk TEXT NOT NULL,\n                sk TEXT NOT NULL DEFAULT '',\n                tie_hash TEXT NOT NULL,\n                base_pk TEXT NOT NULL,\n                base_sk TEXT NOT NULL DEFAULT '',\n                item_json TEXT NOT NULL,\n                partition_hash TEXT NOT NULL,\n                PRIMARY KEY (pk, sk, tie_hash, base_pk, base_sk)\n            );\n            CREATE INDEX IF NOT EXISTS \"T::lsi::l::base_key\" ON \"T::lsi::l\" (base_pk, base_sk);\n            CREATE INDEX IF NOT EXISTS \"T::lsi::l::scan_order\" ON \"T::lsi::l\" (partition_hash, pk, sk, tie_hash, base_pk, base_sk);"
         );
     }
 
@@ -3067,7 +3160,9 @@ mod tests {
             set_index_table_aside(&IndexTable::named("T", IndexKind::Gsi, "g")),
             [
                 "ALTER TABLE \"T::gsi::g\" RENAME TO \"T::gsi::g::before_tie_order\"".to_string(),
-                "DROP INDEX IF EXISTS \"T::gsi::g::base_key\"".to_string(),
+                "DROP INDEX IF EXISTS \"T::gsi::g::base_key\";\n            \
+                 DROP INDEX IF EXISTS \"T::gsi::g::scan_order\";"
+                    .to_string(),
             ]
         );
         assert_eq!(
@@ -3112,7 +3207,7 @@ mod tests {
         assert!(table.starts_with("CREATE TABLE \"T::gsi::g\" (") && table.ends_with(");"));
         assert_eq!(
             index,
-            "CREATE INDEX IF NOT EXISTS \"T::gsi::g::base_key\" ON \"T::gsi::g\" (table_pk, table_sk);"
+            "CREATE INDEX IF NOT EXISTS \"T::gsi::g::base_key\" ON \"T::gsi::g\" (table_pk, table_sk);\n            CREATE INDEX IF NOT EXISTS \"T::gsi::g::scan_order\" ON \"T::gsi::g\" (partition_hash, gsi_pk, gsi_sk, tie_hash, table_pk, table_sk);"
         );
         assert_eq!(
             set_cache_size(COPY_CACHE_SIZE),

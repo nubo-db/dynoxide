@@ -115,8 +115,8 @@ The open takes longer the more index rows the file holds: about a second for
 times as long on a busy machine. The server prints a line to stderr that
 starts `Dynoxide is upgrading this database` before it begins and answers
 nothing until it is done. The npm and Python launchers wait for it instead of
-giving up at their ready timeout. The copy needs free space of about 2.2 times
-the size of the largest index beside the database while it runs, and about 83
+giving up at their ready timeout. The copy needs free space of about 3.1 times
+the size of the largest index beside the database while it runs, and about 207
 bytes for each row of that index where SQLite keeps temporary files. If it is
 stopped part way, the next open carries on.
 

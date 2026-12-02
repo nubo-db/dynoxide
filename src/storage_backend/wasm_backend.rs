@@ -1516,6 +1516,11 @@ impl StorageBackend for WasmBridgeBackend {
         Ok(())
     }
 
+    async fn create_scan_order_index(&self, table: DataTable<'_>) -> Result<(), BackendError> {
+        let [_, scan_order] = sql_builders::data_table_ddl(table);
+        self.exec(&scan_order, Vec::new()).await
+    }
+
     async fn rewrite_key_digests(
         &self,
         table: DataTable<'_>,

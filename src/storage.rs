@@ -1660,10 +1660,16 @@ impl Storage {
 
     /// Create a data table for a DynamoDB table.
     pub fn create_data_table(&self, table: DataTable<'_>) -> Result<()> {
-        let (sql, params) = sql_builders::create_data_table(table);
-        self.conn
-            .execute(&sql, rusqlite::params_from_iter(params.iter()))?;
+        let (sql, _) = sql_builders::create_data_table(table);
+        self.conn.execute_batch(&sql)?;
         Ok(())
+    }
+
+    /// Make the index a Scan reads a data table by, where it is missing (see
+    /// `StorageBackend::create_scan_order_index`).
+    pub(crate) fn create_scan_order_index(&self, table: DataTable<'_>) -> Result<()> {
+        let [_, scan_order] = sql_builders::data_table_ddl(table);
+        self.change_schema(&scan_order)
     }
 
     /// Drop a data table.
@@ -5408,8 +5414,19 @@ mod tests {
                     assert_eq!(found, old_objects[i], "{what}: {index} is neither layout");
                 }
             }
+            // A table not yet copied has no index for a Scan to read it by,
+            // as the earlier build made none.
+            let expected: Vec<(String, String)> = all_names
+                .iter()
+                .filter(|(_, name)| {
+                    !indexes[copied..]
+                        .iter()
+                        .any(|index| *name == format!("Legacy::gsi::{index}::scan_order"))
+                })
+                .cloned()
+                .collect();
             let names = everything(&conn);
-            assert_eq!(names, all_names, "{what}: something was left behind");
+            assert_eq!(names, expected, "{what}: something was left behind");
             // The copy records its version with the first table, and the
             // next version once every item is done, after the last table.
             let version = recorded_version(&conn);
@@ -5463,13 +5480,14 @@ mod tests {
             }
         }
         check_finished("no failure");
-        // Five for each index table: the rename, the dropped index, the new
-        // table, its base-key index and the drop. Any before them are the
-        // open's own, made before the copy starts.
-        let own = schema_changes as usize - 5 * indexes.len();
+        // Five for each index table: the rename, the dropped indexes, the new
+        // table, its indexes and the drop. Any before them are the open's
+        // own, made before the copy starts, and the two after them make the
+        // index a Scan reads each of the two data tables by.
+        let own = schema_changes as usize - 5 * indexes.len() - 2;
         assert_eq!(
             copied_at_failure[own..],
-            [0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2]
+            [0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 3, 3]
         );
 
         // Every other write of the copy in turn: for each table two pages of

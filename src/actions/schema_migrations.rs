@@ -649,10 +649,10 @@ async fn rewrite_key_digests<S: StorageBackend>(storage: &S) -> Result<u64> {
     Ok(items)
 }
 
-/// Write the whole key digest of every item of `data` that lacks it, in one
-/// write transaction, and return how many items were given one; or, when
-/// `write` is false, only look, and return 1 when an item would change and 0
-/// when none would.
+/// Write the whole key digest of every item of `data` that lacks it, and
+/// make the index a Scan reads the table by, in one write transaction, and
+/// return how many items were given a digest; or, when `write` is false, only
+/// look, and return 1 when an item would change and 0 when none would.
 ///
 /// The recorded version is read again once the transaction holds the write
 /// lock, as [`migrate_step`] reads it: a version a newer build recorded in
@@ -704,6 +704,12 @@ async fn key_digests_of_table<S: StorageBackend>(
         }
         if !digests.is_empty() {
             storage.rewrite_key_digests(data, &digests, None, 0).await?;
+        }
+        // Made once the rows hold their digests, which is quicker than
+        // keeping it up to date row by row. A table an earlier open finished
+        // has it already.
+        if write {
+            storage.create_scan_order_index(data).await?;
         }
         Ok(items)
     };
@@ -2421,11 +2427,16 @@ mod tests {
     #[test]
     fn index_tables_with_the_tie_digest_and_not_the_partition_digest_are_copied_again() {
         let (_tmp, path, fresh) = fresh_tie_fixture(Some(schema::INDEX_TIE_ORDER));
+        let fresh_schema = schema_objects(&path);
         let conn = Connection::open(&path).unwrap();
         for (table, index, kind) in TIE_INDEXES {
             let index_table = tie_index_table(&path, table, index, kind);
+            // The index a Scan reads the table by is made again without the
+            // column, so the copy must drop it and make it anew.
             conn.execute_batch(&format!(
-                "ALTER TABLE \"{}\" DROP COLUMN partition_hash",
+                "DROP INDEX \"{0}::scan_order\";
+                 ALTER TABLE \"{0}\" DROP COLUMN partition_hash;
+                 CREATE INDEX \"{0}::scan_order\" ON \"{0}\" (tie_hash);",
                 index_table.escaped()
             ))
             .unwrap();
@@ -2433,11 +2444,13 @@ mod tests {
         set_version(&conn, schema::INDEX_TIE_ORDER);
         drop(conn);
         assert_ne!(rows(&path), fresh, "the fixture is aged");
+        assert_ne!(schema_objects(&path), fresh_schema, "the fixture is aged");
         {
             let db = Database::new(&path).unwrap();
             assert_recorded_order(&db);
         }
         assert_eq!(rows(&path), fresh);
+        assert_eq!(schema_objects(&path), fresh_schema);
     }
 
     #[test]

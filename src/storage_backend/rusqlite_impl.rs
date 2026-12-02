@@ -582,6 +582,10 @@ impl StorageBackend for Storage {
         Storage::set_item_sizes(self, table, sizes).map_err(|e| self.backend_error(e))
     }
 
+    async fn create_scan_order_index(&self, table: DataTable<'_>) -> Result<(), BackendError> {
+        Storage::create_scan_order_index(self, table).map_err(|e| self.backend_error(e))
+    }
+
     async fn rewrite_key_digests(
         &self,
         table: DataTable<'_>,

@@ -499,6 +499,10 @@ impl StorageBackend for TestBackend {
         unimplemented!()
     }
 
+    async fn create_scan_order_index(&self, _table: DataTable<'_>) -> Result<(), BackendError> {
+        unimplemented!()
+    }
+
     async fn rewrite_key_digests(
         &self,
         _table: DataTable<'_>,

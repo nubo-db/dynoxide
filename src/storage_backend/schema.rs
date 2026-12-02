@@ -407,20 +407,41 @@ pub fn key_digests_failed(table_name: &str, database_bytes: Option<u64>, error: 
     };
     format!(
         "{what} The upgrade ran out of disk space. Each table's items are written \
-         again whole before the change is kept, so the upgrade needs free space of \
-         about {KEY_DIGESTS_ROOM} times the size of the largest table{size} on the \
-         volume that holds the database. That table and any after it are as they \
-         were. Free some space and open the database again; the upgrade carries on \
-         from this table."
+         again whole, and the index a Scan reads the table by is made, before the \
+         change is kept, so the upgrade needs free space of about {KEY_DIGESTS_ROOM} \
+         times the size of the largest table{size} on the volume that holds the \
+         database.{} That table and any after it are as they were. Free some space \
+         and open the database again; the upgrade carries on from this table.",
+        key_digests_temporary_room()
     )
 }
 
 /// The free space writing a table's key digests again takes at its peak, as a
-/// multiple of the size of the table: the write-ahead log holds a new copy of
-/// every page of the table, and the file grows as the longer digests split
-/// pages. Measured at 69.7 MB, a 59.9 MB log and 9.8 MB of growth, on a table
-/// of 58.7 MB holding 200,000 items.
-pub const KEY_DIGESTS_ROOM: &str = "1.2";
+/// multiple of the size of the table with its key index: the write-ahead log
+/// holds a new copy of every page of the table and the new index a Scan reads
+/// it by, while the file grows as the longer digests split pages. Measured at
+/// 106.2 MB, an 82.7 MB log and 23.5 MB of growth, on a table of 65.7 MB
+/// holding 200,000 items.
+pub const KEY_DIGESTS_ROOM: &str = "1.7";
+
+/// The temporary space making the index a Scan reads a table by takes for
+/// each item, in bytes, wherever SQLite keeps temporary files. Measured at
+/// 14.9 MB for a table of 200,000 items.
+pub const KEY_DIGESTS_TEMPORARY_BYTES_PER_ITEM: u64 = 75;
+
+/// What the full-disk message for the key digests says of temporary space,
+/// as [`index_copy_temporary_room`] does for the index copy.
+fn key_digests_temporary_room() -> String {
+    if cfg!(feature = "_has-encryption") {
+        return String::new();
+    }
+    format!(
+        " It also needs about {KEY_DIGESTS_TEMPORARY_BYTES_PER_ITEM} bytes for each item \
+         of the table wherever SQLite keeps temporary files: the directory \
+         SQLITE_TMPDIR or TMPDIR names, or else the system's temporary directory. \
+         Either can be the one that filled."
+    )
+}
 
 /// What the full-disk message says of the temporary space the copy of an
 /// index of `rows` rows takes. Builds with encryption keep SQLite's temporary
@@ -439,17 +460,20 @@ fn index_copy_temporary_room(rows: i64) -> String {
 }
 
 /// The temporary space copying an index table takes for each of its rows,
-/// in bytes, wherever SQLite keeps temporary files: two files of about 42
-/// bytes a row each, 33.3 MB between them, measured copying an index of
-/// 400,000 rows.
-pub const INDEX_COPY_TEMPORARY_BYTES_PER_ROW: u64 = 83;
+/// in bytes, wherever SQLite keeps temporary files, most of it the sorts
+/// that make the copy's base-key index and the index a Scan reads it by.
+/// Measured at 41.4 MB copying an index of 200,000 rows.
+pub const INDEX_COPY_TEMPORARY_BYTES_PER_ROW: u64 = 207;
 
 /// The free space copying index tables takes at its peak, as a multiple of
 /// the size of the largest index: the write-ahead log holds the new copy of
 /// one index while the database file grows by a copy of its own, the later
-/// copies going into the pages the earlier ones freed. Measured at 576 MB on
-/// a 1,051 MB file with three indexes of 268 MB each.
-pub const INDEX_COPY_ROOM: &str = "2.2";
+/// copies going into the pages the earlier ones freed. The copy is larger
+/// than the index it replaces, as it adds the partition key's digest and the
+/// index a Scan reads it by. Measured at 288.6 MB, a 131.2 MB log beside
+/// 157.4 MB of growth as the log is written back, on a file with two indexes
+/// of 95 MB each and 200,000 rows.
+pub const INDEX_COPY_ROOM: &str = "3.1";
 
 /// Read a recorded schema version as [`parse_recorded`] does and refuse one a
 /// newer build wrote, as [`refuse_newer`] does: the version an open may go on
@@ -733,6 +757,13 @@ mod tests {
             )),
             "{full}"
         );
+        assert_eq!(
+            full.contains(&format!(
+                "about {KEY_DIGESTS_TEMPORARY_BYTES_PER_ITEM} bytes for each item"
+            )),
+            !cfg!(feature = "_has-encryption"),
+            "{full}"
+        );
         let other = key_digests_failed("Users", None, "disk I/O error");
         assert!(
             other.ends_with("and the next open carries on from it."),
@@ -790,7 +821,7 @@ mod tests {
         let temporary = if cfg!(feature = "_has-encryption") {
             ""
         } else {
-            " It also needs about 83 bytes for each row of the index it copies (about 34 \
+            " It also needs about 207 bytes for each row of the index it copies (about 83 \
              MB for this one) wherever SQLite keeps temporary files: the directory \
              SQLITE_TMPDIR or TMPDIR names, or else the system's temporary directory. \
              Either can be the one that filled."
@@ -801,7 +832,7 @@ mod tests {
                 "upgrading this database stopped while copying index g of table T (400000 \
                  rows) into the layout this version reads: backend: database or disk is \
                  full. The copy ran out of disk space. Each index is copied whole before \
-                 the old copy is dropped, so the upgrade needs free space of about 2.2 \
+                 the old copy is dropped, so the upgrade needs free space of about 3.1 \
                  times the size of the largest index (the database file is 1051 MB) on \
                  the volume that holds the database.{temporary} That index and any after \
                  it are as they were. Free some space and open the database again; the \

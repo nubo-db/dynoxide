@@ -242,7 +242,7 @@ pub async fn execute<S: StorageBackend>(
             // The table's records (its setting changes, contributor insights,
             // resource policy and restore summary) go with it, in the same
             // transaction, so a delete that fails part way leaves the table
-            // them. Its backups are kept, as DynamoDB keeps them.
+            // with them. Its backups are kept, as DynamoDB keeps them.
             super::table_records::forget_table(storage, &request.table_name).await?;
             Ok((current, vector_phases, changes))
         })

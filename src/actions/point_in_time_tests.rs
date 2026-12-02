@@ -383,8 +383,11 @@ fn a_restore_inside_the_window_holds_its_items_after_older_writes_age_out() {
             "{err}"
         );
     }
-    // The restores trim the source, and the times left still restore.
+    // A restore leaves the source's journal as it is. An update trims it,
+    // and the times left still restore.
     check_restores(&db, "Aged", "aged", &points[6..]);
+    assert_eq!(journal(&db), before_trim);
+    set_recovery(&db, "Aged", true, Some(1));
     assert!(journal(&db) < before_trim);
     check_restores(&db, "Aged", "again", &points[6..]);
 }

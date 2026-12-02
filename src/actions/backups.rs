@@ -1099,10 +1099,13 @@ pub async fn restore<S: StorageBackend>(
             .ok_or_else(|| backup_not_found(arn))?;
         let table = restore::restored_request(target, &backup.source.schema(), &request.overrides)?;
         // With strict timing on, a table still being restored is held as
-        // being created, and names what it is being restored from.
+        // being created, and names the backup it is being restored from. A
+        // table a point-in-time restore holds has no backup to name, and the
+        // one asked for is named instead.
         if let Some(found) = storage.get_table_metadata(target).await?
             && let Some(from) = pending_changes::on_table(&found).restoring_from()
         {
+            let from = if backup_id(from).is_some() { from } else { arn };
             return Err(DynoxideError::TableInUseException(format!(
                 "Table: {target} is already being restored from backup: {from}"
             )));

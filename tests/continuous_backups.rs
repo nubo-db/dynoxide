@@ -502,6 +502,25 @@ async fn with_strict_timing_a_restored_table_is_held_as_being_created() {
     let first = ok(&url, "DescribeTable", json!({"TableName": "copy"})).await["Table"].clone();
     assert_eq!(first["TableStatus"], "CREATING");
     assert_eq!(first["RestoreSummary"]["RestoreInProgress"], true);
+    // A restore from a backup to its name is refused in that operation's
+    // words, naming the backup asked for.
+    let backup = ok(
+        &url,
+        "CreateBackup",
+        json!({"TableName": "src", "BackupName": "nightly"}),
+    )
+    .await["BackupDetails"]["BackupArn"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    refused(
+        &url,
+        "RestoreTableFromBackup",
+        json!({"TargetTableName": "copy", "BackupArn": backup}),
+        "TableInUseException",
+        &format!("Table: copy is already being restored from backup: {backup}"),
+    )
+    .await;
     let second = ok(&url, "DescribeTable", json!({"TableName": "copy"})).await["Table"].clone();
     assert_eq!(second["TableStatus"], "ACTIVE");
     refused(
@@ -510,6 +529,21 @@ async fn with_strict_timing_a_restored_table_is_held_as_being_created() {
         latest,
         "TableAlreadyExistsException",
         "Table already exists: copy",
+    )
+    .await;
+
+    // A name a table being deleted still holds is refused as CreateTable
+    // refuses it.
+    hash_table(&url, "gone").await;
+    ok(&url, "DescribeTable", json!({"TableName": "gone"})).await;
+    ok(&url, "DescribeTable", json!({"TableName": "gone"})).await;
+    ok(&url, "DeleteTable", json!({"TableName": "gone"})).await;
+    refused(
+        &url,
+        "RestoreTableToPointInTime",
+        json!({"SourceTableName": "src", "TargetTableName": "gone", "UseLatestRestorableTime": true}),
+        "TableAlreadyExistsException",
+        "Table already exists: gone",
     )
     .await;
 }

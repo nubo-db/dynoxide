@@ -14,7 +14,8 @@
 //!
 //! - Turning recovery on reads the clock inside the write transaction, takes
 //!   that second as the floor, and removes any rows left for the table.
-//! - Trimming removes the rows older than the period and raises the floor to
+//! - Trimming, which UpdateContinuousBackups runs and nothing else does,
+//!   removes the rows older than the period and raises the floor to
 //!   match, in one transaction, so a period lengthened later, or a clock set
 //!   back, can't reopen a stretch whose rows are gone.
 //! - Changing the period first raises the floor to where the old period put
@@ -34,9 +35,14 @@
 //! and the errors, their order and their wording.
 //!
 //! Following DynamoDB's API reference, not a capture: `RecoveryPeriodInDays`
-//! is 1 to 35 and is 35 when an update leaves it out, a restore takes the
-//! same overrides as a restore from a backup, and `SourceTableArn` names the
-//! source as `SourceTableName` does.
+//! is 1 to 35 and is 35 when an update leaves it out, even for a table that
+//! has recovery on with another period; `ContinuousBackupsStatus` is always
+//! `ENABLED`; `UseLatestRestorableTime` restores to the latest restorable
+//! time reported, so it leaves out the writes of the last five minutes; a
+//! restore takes the same overrides as a restore from a backup; and
+//! `SourceTableArn` names the source as `SourceTableName` does. Refusing a
+//! request that names the source both ways, or neither, is Dynoxide's
+//! choice, in words modelled on DynamoDB's for the two times.
 
 use serde::{Deserialize, Serialize};
 
@@ -162,16 +168,18 @@ pub(crate) async fn trim<S: StorageBackend>(
 ) -> Result<Recovery> {
     let now_ms = clock::now_unix_millis(storage.clock());
     let start_ms = whole_second(now_ms - recovery.period_ms());
-    if start_ms <= recovery.floor_ms {
-        return Ok(recovery);
-    }
     let table_id = super::table_id_of(meta);
     // Every row up to the newest stamped at or before the period's start, by
     // sequence: a restore to any time from the start on undoes only rows
-    // after its own cut, which is never below this one.
+    // after its own cut, which is never below this one. That holds whether
+    // or not the floor is already past the start, as it is once a period
+    // change has raised it.
     let cut = storage.journal_cut(&table_id, start_ms).await?;
     if cut > 0 {
         storage.trim_journal(&table_id, cut).await?;
+    }
+    if start_ms <= recovery.floor_ms {
+        return Ok(recovery);
     }
     let trimmed = Recovery {
         floor_ms: start_ms,
@@ -671,7 +679,6 @@ pub async fn restore_to_point_in_time<S: StorageBackend>(
             },
         };
         let meta = write_restored_table(storage, &table, &source, at_ms, &restored).await?;
-        trim(storage, &source, recovery).await?;
         Ok((meta, restored))
     })
     .await?;

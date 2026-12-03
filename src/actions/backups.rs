@@ -5,7 +5,7 @@
 //! with what a restore needs of the table's schema. Its catalogue entry is a
 //! JSON record in `_config` under `backup:{id}`, and its items are copied
 //! into an SQLite table of its own (see
-//! [`BackupTable`](crate::storage_backend::BackupTable)). The id is the part
+//! [`crate::storage_backend::BackupTable`]). The id is the part
 //! of the backup's ARN after `/backup/`: the creation time in milliseconds,
 //! zero-padded to 14 digits, a hyphen and eight hex digits, so the catalogue
 //! lists in creation order. Backups outlive their table: DeleteTable leaves
@@ -30,11 +30,11 @@
 //!
 //! Captured on DynamoDB in eu-west-2 and us-west-2 on 3 December 2026: a
 //! second restore from a backup while a restore from it is running answers
-//! `BackupInUseException` "Backup is being used to restore another table:
-//! <backup arn>", and so does one here while strict timing holds the first.
+//! `BackupInUseException` `Backup is being used to restore another table:
+//! <backup arn>`, and so does one here while strict timing holds the first.
 //! A global secondary index override may give an index another key schema,
 //! and the index is built on it; another projection is refused (see
-//! [`restore::restored_request`]).
+//! `restore::restored_request`).
 //!
 //! Not from a capture, and following DynamoDB's API reference instead:
 //! - A restored table takes the source's provisioned throughput, on-demand
@@ -49,7 +49,7 @@
 //! - The restore overrides: `BillingModeOverride`,
 //!   `ProvisionedThroughputOverride`, `OnDemandThroughputOverride` and the
 //!   three index overrides are applied, and the table they make is checked as
-//!   CreateTable checks one (see [`restore::restored_request`]). An index
+//!   CreateTable checks one (see `restore::restored_request`). An index
 //!   override keeps some of the source's indexes: a local secondary index
 //!   takes its key schema from the override as a global one does, which is
 //!   inference, and a vector index given another attribute, search schema,
@@ -888,7 +888,7 @@ pub async fn list<S: StorageBackend>(
 
 /// What a restore can change about the table it makes. Each member left
 /// `None` keeps the source's setting. Following DynamoDB's documentation, not
-/// a capture (see [`restore::restored_request`]).
+/// a capture (see `restore::restored_request`).
 #[derive(Debug, Clone, Default)]
 pub struct RestoreOverrides {
     /// `PROVISIONED` or `PAY_PER_REQUEST`.

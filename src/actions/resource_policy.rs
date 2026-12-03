@@ -3,7 +3,7 @@
 //!
 //! Dynoxide has no IAM and enforces nothing: it keeps a table's policy and
 //! its revision, as one of the table's records
-//! ([`table_records`](super::table_records)), and answers the three
+//! (`super::table_records`), and answers the three
 //! operations as DynamoDB does. A policy goes when its table is deleted.
 //!
 //! The ARN is read as a table's ARN on the control plane, so its region has

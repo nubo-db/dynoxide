@@ -5,11 +5,11 @@
 //! CloudWatch while contributor insights is on. Dynoxide has no CloudWatch,
 //! so it keeps only the switch: each table's status, and each global
 //! secondary index's, as one of the table's records
-//! ([`table_records`](super::table_records)). A table starts `DISABLED`.
+//! (`super::table_records`). A table starts `DISABLED`.
 //!
 //! Each of the three operations refuses a table that doesn't exist with
-//! `ResourceNotFoundException` "Requested resource not found: Table: <name>
-//! not found", ahead of anything else about the table.
+//! `ResourceNotFoundException` `Requested resource not found: Table: <name>
+//! not found`, ahead of anything else about the table.
 //!
 //! Captured on DynamoDB in eu-west-2 and us-west-2 on 3 December 2026:
 //! - The answer to an ENABLE of a table says `ENABLING`.
@@ -26,7 +26,7 @@
 //!   `DISABLED`, never `DISABLING`. Each of these is inference.
 //! - An `IndexName` names a global secondary index of the table, and one the
 //!   table doesn't have is refused as `ResourceNotFoundException`
-//!   "Requested resource not found: Index: <name> not found".
+//!   `Requested resource not found: Index: <name> not found`.
 //! - `ContributorInsightsMode` is `ACCESSED_AND_THROTTLED_KEYS` unless the
 //!   ENABLE names `THROTTLED_KEYS`, and is reported only while enabled.
 //! - ListContributorInsights lists only the tables and indexes that are on,

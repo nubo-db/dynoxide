@@ -21,7 +21,7 @@
 //!   table, a deleted table and an index build, once for a change of
 //!   provisioned throughput. A `DescribeStream` of a new table's stream
 //!   counts as a describe of the table;
-//! - [`OTHER_REQUESTS`] other requests about the table have arrived, whether
+//! - `OTHER_REQUESTS` other requests about the table have arrived, whether
 //!   they were refused for the change or not;
 //! - a request has been answered as though the change were over: for a new
 //!   table, a request served as it would be on an active one (a tag, time to
@@ -65,7 +65,7 @@
 //! settles everything.
 //!
 //! Handlers reach the registry of the engine they are running for through
-//! [`scope`], which each route into the engine sets around a request. A
+//! `scope`, which each route into the engine sets around a request. A
 //! handler run outside one sees nothing pending and arms nothing, so its
 //! changes are finished at once.
 

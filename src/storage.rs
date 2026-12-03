@@ -188,7 +188,7 @@ fn digest_of_key_parts(parts: &[Vec<u8>]) -> String {
     lower_hex_digest(context.compute())
 }
 
-/// [`partition_key_digest`] of the values the given stored key strings hold,
+/// `partition_key_digest` of the values the given stored key strings hold,
 /// one for each attribute of the key an index reads by. A key string that
 /// does not read back as a key contributes no bytes, as in the tie digest, so
 /// every index row gets a digest.

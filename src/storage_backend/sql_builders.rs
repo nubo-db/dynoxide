@@ -1433,7 +1433,7 @@ pub fn update_deletion_protection(table_name: &str, enabled: bool) -> (String, V
 // --- Data tables ---------------------------------------------------------
 
 /// Create the per-table data table and the index a Scan reads it by (a
-/// two-statement batch; see [`data_table_ddl`]).
+/// two-statement batch; see `data_table_ddl`).
 pub fn create_data_table(table: DataTable<'_>) -> (String, Vec<SqlParam<'static>>) {
     let [table, scan_order] = data_table_ddl(table);
     (format!("{table};\n            {scan_order}"), Vec::new())
@@ -2419,7 +2419,7 @@ pub enum ScanOrder {
     /// unless it is parallel.
     Key,
     /// The order a DynamoDB Scan reads in: by the digest of each row's
-    /// partition key (see [`crate::storage::partition_key_digest`]), then its
+    /// partition key (see `crate::storage::partition_key_digest`), then its
     /// key, then, on an index, its tie digest and base key. A parallel scan
     /// always reads in it.
     Digest,
@@ -2624,7 +2624,7 @@ pub fn scan_gsi_items<'a>(
 /// partition_hash)`. Key order is the index key, with rows sharing it in
 /// `tie_hash` order and then base key order. Digest order puts the digest of
 /// each entry's partition key first, and resumes only from the whole of it
-/// (see [`check_scan_cursor`]). The index on that order serves it.
+/// (see `check_scan_cursor`). The index on that order serves it.
 pub fn scan_gsi_items_in<'a>(
     index: &IndexTable<'_>,
     params: &ScanParams<'a>,

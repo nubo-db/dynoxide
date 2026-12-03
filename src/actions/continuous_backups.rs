@@ -4,7 +4,7 @@
 //!
 //! With recovery on, every write to the table is journalled below the
 //! request handlers (see `sql_builders::create_journal_triggers`), and the
-//! table's record of [`Kind::ContinuousBackups`] holds the period and the
+//! table's record of `Kind::ContinuousBackups` holds the period and the
 //! window's floor: the earliest time the journal still has every write
 //! after. A table with recovery off has no record, no triggers and no journal
 //! rows.

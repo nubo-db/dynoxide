@@ -1,5 +1,11 @@
 # Releasing Dynoxide
 
+> **The 0.9 release line receives security fixes only.** A release from
+> it goes to crates.io and npm, and npm publishes it under the
+> `release-0.9` dist-tag. It does not become the GitHub Latest release and
+> does not update Homebrew or any other channel, so where the steps below
+> mention those, they describe current releases.
+
 This page is for readers evaluating Dynoxide, contributing a PR, or verifying
 a downloaded artefact. If you are cutting a release, the operational runbook
 is tracked separately.

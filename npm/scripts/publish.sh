@@ -14,6 +14,11 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 NPM_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 PLATFORMS_JSON="$NPM_DIR/dynoxide/platforms.json"
 
+# The npm dist-tag every package is published under. This release line is
+# older than the current one, so it must not take `latest`: a version range
+# such as ^0.9 resolves to the new version whatever its tag.
+DIST_TAG="release-0.9"
+
 DRY_RUN=""
 VERSION=""
 RELEASE_URL=""
@@ -45,6 +50,7 @@ trap 'rm -rf "$WORK_DIR"' EXIT
 
 echo "Publishing Dynoxide $VERSION to npm"
 echo "Release URL: $RELEASE_URL"
+echo "npm dist-tag: $DIST_TAG"
 if [[ -n "$DRY_RUN" ]]; then
   echo "DRY RUN - packages will be assembled but not published"
 fi
@@ -143,8 +149,8 @@ for i in $(seq 0 $((PLATFORM_COUNT - 1))); do
   fi
 
   # Publish (only 409/EPUBLISHCONFLICT is safe to skip)
-  echo "  Publishing $NPM_PKG@$VERSION..."
-  PUBLISH_OUTPUT=$(cd "$PKG_DIR" && npm publish --access public --provenance $DRY_RUN 2>&1) || {
+  echo "  Publishing $NPM_PKG@$VERSION with dist-tag $DIST_TAG..."
+  PUBLISH_OUTPUT=$(cd "$PKG_DIR" && npm publish --access public --provenance --tag "$DIST_TAG" $DRY_RUN 2>&1) || {
     if echo "$PUBLISH_OUTPUT" | grep -q 'EPUBLISHCONFLICT\|previously published\|cannot publish over'; then
       echo "  Already published, skipping."
     else
@@ -170,8 +176,8 @@ jq --arg v "$VERSION" '
 ' "$WRAPPER_DIR/package.json" > "$WRAPPER_DIR/package.json.tmp"
 mv "$WRAPPER_DIR/package.json.tmp" "$WRAPPER_DIR/package.json"
 
-echo "  Publishing dynoxide@$VERSION..."
-PUBLISH_OUTPUT=$(cd "$WRAPPER_DIR" && npm publish --access public --provenance $DRY_RUN 2>&1) || {
+echo "  Publishing dynoxide@$VERSION with dist-tag $DIST_TAG..."
+PUBLISH_OUTPUT=$(cd "$WRAPPER_DIR" && npm publish --access public --provenance --tag "$DIST_TAG" $DRY_RUN 2>&1) || {
   if echo "$PUBLISH_OUTPUT" | grep -q 'EPUBLISHCONFLICT\|previously published\|cannot publish over'; then
     echo "  Already published, skipping."
   else

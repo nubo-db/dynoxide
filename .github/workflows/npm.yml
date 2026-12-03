@@ -2,6 +2,10 @@ name: Publish to npm
 # Manual recovery workflow. The primary release path is release.yml
 # (triggered by a v* tag push). Use this only to re-run the npm publish
 # in isolation when the main pipeline has partially failed.
+# Dispatch it on the release tag's own ref, for example
+#   gh workflow run npm.yml --ref v0.9.14 -f tag=v0.9.14
+# so this line's copy of the workflow and publish script run. Dispatched on
+# the default branch it fails before publishing anything.
 
 on:
   workflow_dispatch:

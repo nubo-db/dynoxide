@@ -29,7 +29,10 @@
 //! when it answers.
 //!
 //! Captured on DynamoDB in eu-west-2 and us-west-2 on 3 December 2026: a
-//! global secondary index override may give an index another key schema,
+//! second restore from a backup while a restore from it is running answers
+//! `BackupInUseException` "Backup is being used to restore another table:
+//! <backup arn>", and so does one here while strict timing holds the first.
+//! A global secondary index override may give an index another key schema,
 //! and the index is built on it; another projection is refused (see
 //! [`restore::restored_request`]).
 //!
@@ -1105,6 +1108,15 @@ pub async fn restore<S: StorageBackend>(
         }
         if storage.table_exists(target).await? || pending_changes::table_is_deleting(target) {
             return Err(table_already_exists(target));
+        }
+        // With strict timing on, a restore from the backup to another name
+        // still running holds the backup. Captured on DynamoDB in eu-west-2
+        // and us-west-2 on 3 December 2026; the conformance suite's file pins
+        // the two refusals above as coming first.
+        if pending_changes::table_restoring_from(&backup.arn).is_some() {
+            return Err(DynoxideError::BackupInUseException(format!(
+                "Backup is being used to restore another table: {arn}"
+            )));
         }
         let meta = write_restored_table(storage, &table, &backup).await?;
         Ok((meta, backup))

@@ -1521,7 +1521,11 @@ you upgrade. See the second entry under Behaviour changes. The crate moves to
     `TableInUseException` `Table: <name> is already being restored from
     backup: <arn>`, and DeleteBackup of its backup gets
     `BackupInUseException` `Backup is being used to restore table: <arn>`.
-    With it off the restore is finished when it answers.
+    A restore from the same backup to another name gets
+    `BackupInUseException` `Backup is being used to restore another table:
+    <arn>`, which was captured on DynamoDB in eu-west-2 and us-west-2 on 3
+    December 2026, after the checks for a target being restored and a
+    target that exists. With it off the restore is finished when it answers.
 
   Beyond the file, following DynamoDB's API reference: a restored table also
   takes the source's provisioned and on-demand throughput and its secondary

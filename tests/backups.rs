@@ -3,11 +3,12 @@
 //!
 //! The statuses, errors and messages, and what a restored table keeps of its
 //! source, follow the conformance suite's on-demand backup file, which was run
-//! on DynamoDB. What a global secondary index override may change was
-//! captured on DynamoDB in eu-west-2 and us-west-2 on 3 December 2026. The
-//! ListBackups filters, the other restore overrides and the way a restored
-//! table stores its rows follow DynamoDB's API reference and Dynoxide's own
-//! write path, and say so where they are tested.
+//! on DynamoDB. A second restore from a backup in use, and what a global
+//! secondary index override may change, were captured on DynamoDB in
+//! eu-west-2 and us-west-2 on 3 December 2026. The ListBackups filters, the
+//! other restore overrides and the way a restored table stores its rows
+//! follow DynamoDB's API reference and Dynoxide's own write path, and say so
+//! where they are tested.
 
 #![cfg(feature = "http-server")]
 
@@ -530,6 +531,129 @@ async fn with_strict_timing_a_restore_holds_its_table_and_backup_until_active() 
     )
     .await;
     ok(&url, "DeleteBackup", json!({"BackupArn": arn})).await;
+}
+
+/// A second restore from a backup while a restore from it is still running
+/// is refused with `BackupInUseException`, as captured on DynamoDB in
+/// eu-west-2 and us-west-2 on 3 December 2026. Only strict timing holds a
+/// restore running. A restore to the name being restored, or to a table that
+/// exists, is refused as before, ahead of the backup being in use: the
+/// conformance suite's on-demand backup file pins both while a restore from
+/// the backup runs.
+#[tokio::test]
+async fn with_strict_timing_a_second_restore_from_a_backup_in_use_is_refused() {
+    let url = start(Database::memory().unwrap().with_strict_timing(true)).await;
+    hash_table(&url, "source").await;
+    describe_table(&url, "source").await;
+    describe_table(&url, "source").await;
+    let arn = backup(&url, "source", "held").await;
+    ok(
+        &url,
+        "RestoreTableFromBackup",
+        json!({"TargetTableName": "first", "BackupArn": arn}),
+    )
+    .await;
+
+    refused(
+        &url,
+        "RestoreTableFromBackup",
+        json!({"TargetTableName": "second", "BackupArn": arn}),
+        "BackupInUseException",
+        &format!("Backup is being used to restore another table: {arn}"),
+    )
+    .await;
+    refused(
+        &url,
+        "RestoreTableFromBackup",
+        json!({"TargetTableName": "first", "BackupArn": arn}),
+        "TableInUseException",
+        &format!("Table: first is already being restored from backup: {arn}"),
+    )
+    .await;
+    refused(
+        &url,
+        "RestoreTableFromBackup",
+        json!({"TargetTableName": "source", "BackupArn": arn}),
+        "TableAlreadyExistsException",
+        "Table already exists: source",
+    )
+    .await;
+    // Another backup isn't in use.
+    let other = backup(&url, "source", "free").await;
+    ok(
+        &url,
+        "RestoreTableFromBackup",
+        json!({"TargetTableName": "from_other", "BackupArn": other}),
+    )
+    .await;
+    let (status, _) = call(&url, "DescribeTable", json!({"TableName": "second"})).await;
+    assert_eq!(status, 400, "a refused restore left a table");
+
+    // Once the first restore is over, the backup can be restored again.
+    describe_table(&url, "first").await;
+    assert_eq!(describe_table(&url, "first").await["TableStatus"], "ACTIVE");
+    ok(
+        &url,
+        "RestoreTableFromBackup",
+        json!({"TargetTableName": "second", "BackupArn": arn}),
+    )
+    .await;
+}
+
+/// With strict timing off a restore is over when it answers, so a second
+/// restore from the same backup goes ahead at once.
+#[tokio::test]
+async fn without_strict_timing_two_restores_from_one_backup_go_ahead() {
+    let url = start_server().await;
+    hash_table(&url, "source").await;
+    let arn = backup(&url, "source", "free").await;
+    for target in ["first", "second"] {
+        ok(
+            &url,
+            "RestoreTableFromBackup",
+            json!({"TargetTableName": target, "BackupArn": arn}),
+        )
+        .await;
+    }
+}
+
+/// The same refusal through the Rust API.
+#[test]
+fn through_the_rust_api_a_second_restore_from_a_backup_in_use_is_refused() {
+    let db = Database::memory().unwrap().with_strict_timing(true);
+    db.create_table(
+        serde_json::from_value(json!({
+            "TableName": "source",
+            "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
+            "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}],
+            "BillingMode": "PAY_PER_REQUEST"
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    for _ in 0..2 {
+        db.describe_table(serde_json::from_value(json!({"TableName": "source"})).unwrap())
+            .unwrap();
+    }
+    let arn = db
+        .create_backup(
+            serde_json::from_value(json!({"TableName": "source", "BackupName": "held"})).unwrap(),
+        )
+        .unwrap()
+        .backup_details
+        .backup_arn;
+    let restore = |target: &str| {
+        db.restore_table_from_backup(
+            serde_json::from_value(json!({"TargetTableName": target, "BackupArn": arn})).unwrap(),
+        )
+    };
+    restore("first").unwrap();
+    let refused = restore("second").unwrap_err();
+    assert!(
+        matches!(&refused, dynoxide::DynoxideError::BackupInUseException(msg)
+            if *msg == format!("Backup is being used to restore another table: {arn}")),
+        "{refused:?}"
+    );
 }
 
 /// What CreateTable answers `table` with, to compare a restore's refusal

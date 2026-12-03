@@ -1147,21 +1147,21 @@ impl StorageBackend for WasmBridgeBackend {
         Ok(latest)
     }
 
-    async fn journal_changes_page(
+    async fn journal_rows_page(
         &self,
         table_id: &str,
-        cut: i64,
-        after: Option<(&str, &str)>,
+        after: i64,
         limit: usize,
     ) -> Result<Vec<JournalChange>, BackendError> {
-        let (sql, params) = sql_builders::journal_changes_page(table_id, cut, after, limit);
+        let (sql, params) = sql_builders::journal_rows_page(table_id, after, limit);
         let rows = self.query(&sql, params).await?;
         let mut page = Vec::with_capacity(rows.length() as usize);
         for i in 0..rows.length() {
             let row: js_sys::Array = rows.get(i).unchecked_into();
             page.push(JournalChange {
-                pk: col_text(&row, 0).unwrap_or_default(),
-                sk: col_text(&row, 1).unwrap_or_default(),
+                seq: col_i64(&row, 0),
+                pk: col_text(&row, 1).unwrap_or_default(),
+                sk: col_text(&row, 2).unwrap_or_default(),
                 previous: col_text(&row, 3),
                 previous_size: col_i64(&row, 4),
             });

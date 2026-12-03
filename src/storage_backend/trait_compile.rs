@@ -267,11 +267,10 @@ impl StorageBackend for TestBackend {
         unimplemented!()
     }
 
-    async fn journal_changes_page(
+    async fn journal_rows_page(
         &self,
         _table_id: &str,
-        _cut: i64,
-        _after: Option<(&str, &str)>,
+        _after: i64,
         _limit: usize,
     ) -> Result<Vec<JournalChange>, BackendError> {
         unimplemented!()

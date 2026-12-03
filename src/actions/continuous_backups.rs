@@ -44,6 +44,8 @@
 //! request that names the source both ways, or neither, is Dynoxide's
 //! choice, in words modelled on DynamoDB's for the two times.
 
+use std::collections::HashSet;
+
 use serde::{Deserialize, Serialize};
 
 use super::backups::{
@@ -729,25 +731,25 @@ async fn write_restored_table<S: StorageBackend>(
     }
 
     // Each item changed after the time, put back as it was before its first
-    // change after it: written again, or removed if it wasn't there.
+    // change after it: written again, or removed if it wasn't there. The
+    // rows after the cut are read once, in sequence order, and a key's first
+    // row is the one that counts.
     let table_id = super::table_id_of(source);
-    let cut = storage.journal_cut(&table_id, at_ms).await?;
-    let mut after: Option<(String, String)> = None;
+    let mut after = storage.journal_cut(&table_id, at_ms).await?;
+    let mut put_back: HashSet<(String, String)> = HashSet::new();
     loop {
         let page = storage
-            .journal_changes_page(
-                &table_id,
-                cut,
-                after.as_ref().map(|(pk, sk)| (pk.as_str(), sk.as_str())),
-                RESTORE_PAGE,
-            )
+            .journal_rows_page(&table_id, after, RESTORE_PAGE)
             .await?;
         let Some(last) = page.last() else {
             break;
         };
-        after = Some((last.pk.clone(), last.sk.clone()));
+        after = last.seq;
         let mut rows = Vec::with_capacity(page.len());
         for change in page {
+            if !put_back.insert((change.pk.clone(), change.sk.clone())) {
+                continue;
+            }
             match change.previous {
                 Some(item_json) => rows.push(BaseItemRow {
                     pk: change.pk,

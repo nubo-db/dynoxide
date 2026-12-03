@@ -539,34 +539,23 @@ pub fn trim_journal(table_id: &str, cut: i64) -> (String, Vec<SqlParam<'static>>
     )
 }
 
-/// Up to `limit` of the keys `table_id` changed after `cut`, in key order
-/// after `after`, each with the item as it was before its first change after
-/// the cut: the previous image and size on its oldest row after the cut,
-/// NULL when the item wasn't there. SQLite takes the bare columns of a
-/// `MIN()` aggregate from the row the minimum came from.
-pub fn journal_changes_page(
+/// Up to `limit` of `table_id`'s rows after sequence number `after`, in
+/// sequence order: each key, the item as it was before the change and its
+/// size, NULL when the item wasn't there. A page read after the last one's
+/// final sequence number continues it, each page one walk of the
+/// (`table_id`, `seq`) index.
+pub fn journal_rows_page(
     table_id: &str,
-    cut: i64,
-    after: Option<(&str, &str)>,
+    after: i64,
     limit: usize,
 ) -> (String, Vec<SqlParam<'static>>) {
-    let (after_pk, after_sk) = match after {
-        Some((pk, sk)) => (
-            SqlParam::text(pk.to_string()),
-            SqlParam::text(sk.to_string()),
-        ),
-        None => (SqlParam::Null, SqlParam::Null),
-    };
     (
-        "SELECT pk, sk, MIN(seq), previous, previous_size FROM \"_dynoxide::restore_journal\" \
-         WHERE table_id = ?1 AND seq > ?2 AND (?3 IS NULL OR (pk, sk) > (?3, ?4)) \
-         GROUP BY pk, sk ORDER BY pk, sk LIMIT ?5"
+        "SELECT seq, pk, sk, previous, previous_size FROM \"_dynoxide::restore_journal\" \
+         WHERE table_id = ?1 AND seq > ?2 ORDER BY seq LIMIT ?3"
             .to_string(),
         vec![
             SqlParam::text(table_id.to_string()),
-            SqlParam::Integer(cut),
-            after_pk,
-            after_sk,
+            SqlParam::Integer(after),
             SqlParam::Integer(limit as i64),
         ],
     )

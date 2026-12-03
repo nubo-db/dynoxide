@@ -831,3 +831,34 @@ fn an_in_memory_copy_of_the_database_has_the_time_function() {
     })
     .unwrap();
 }
+
+/// A restore reads the journal rows after its cut a page at a time. Each
+/// page is one walk of the table's sequence index from where the last one
+/// stopped: no sort, and no pass over the rows other pages read, so a
+/// restore reads each row once however many pages it takes.
+#[test]
+fn a_page_of_the_journal_is_read_from_the_sequence_index_without_a_sort() {
+    let db = Database::memory().unwrap();
+    let plan = db
+        .with_storage(|side| {
+            let (sql, params) =
+                crate::storage_backend::sql_builders::journal_rows_page("id", 0, 1000);
+            let mut stmt = side.conn().prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?;
+            let rows = stmt
+                .query_map(rusqlite::params_from_iter(params.iter()), |r| {
+                    r.get::<_, String>(3)
+                })?
+                .collect::<rusqlite::Result<Vec<String>>>()?;
+            Ok(rows)
+        })
+        .unwrap();
+    assert!(
+        plan.iter()
+            .any(|step| step.contains("USING INDEX") && step.contains("seq>?")),
+        "{plan:?}"
+    );
+    assert!(
+        !plan.iter().any(|step| step.contains("TEMP B-TREE")),
+        "{plan:?}"
+    );
+}

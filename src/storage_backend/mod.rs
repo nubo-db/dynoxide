@@ -73,11 +73,13 @@ pub use sql_builders::SqlParam;
 #[cfg(feature = "wasm-sqlite")]
 pub use wasm_backend::WasmBridgeBackend;
 
-/// A key a table's restore journal records a change to after a cut, as
-/// [`StorageBackend::journal_changes_page`] reads it: the item as it was
-/// before its first change after the cut.
+/// One row of a table's restore journal, as
+/// [`StorageBackend::journal_rows_page`] reads it: a change to a key, with
+/// the item as it was before the change.
 #[derive(Debug, Clone, PartialEq)]
 pub struct JournalChange {
+    /// The row's sequence number, which orders the table's changes.
+    pub seq: i64,
     /// Partition key string, as the table stores it.
     pub pk: String,
     /// Sort key string, as the table stores it.
@@ -599,14 +601,12 @@ pub trait StorageBackend: private::Sealed {
     /// latest time stamped on them, `None` when there were none.
     async fn trim_journal(&self, table_id: &str, cut: i64) -> Result<Option<i64>, BackendError>;
 
-    /// Up to `limit` of the keys `table_id` changed after `cut`, in key order
-    /// after `after`, each with the item as it was before its first change
-    /// after the cut.
-    async fn journal_changes_page(
+    /// Up to `limit` of `table_id`'s journal rows after sequence number
+    /// `after`, in sequence order.
+    async fn journal_rows_page(
         &self,
         table_id: &str,
-        cut: i64,
-        after: Option<(&str, &str)>,
+        after: i64,
         limit: usize,
     ) -> Result<Vec<JournalChange>, BackendError>;
 

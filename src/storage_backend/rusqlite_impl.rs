@@ -319,15 +319,13 @@ impl StorageBackend for Storage {
         Storage::trim_journal(self, table_id, cut).map_err(|e| self.backend_error(e))
     }
 
-    async fn journal_changes_page(
+    async fn journal_rows_page(
         &self,
         table_id: &str,
-        cut: i64,
-        after: Option<(&str, &str)>,
+        after: i64,
         limit: usize,
     ) -> Result<Vec<JournalChange>, BackendError> {
-        Storage::journal_changes_page(self, table_id, cut, after, limit)
-            .map_err(|e| self.backend_error(e))
+        Storage::journal_rows_page(self, table_id, after, limit).map_err(|e| self.backend_error(e))
     }
 
     async fn drop_data_table(&self, table: DataTable<'_>) -> Result<(), BackendError> {

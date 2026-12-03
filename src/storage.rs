@@ -1885,21 +1885,21 @@ impl Storage {
         Ok(latest)
     }
 
-    /// The keys `table_id` changed after `cut` (see
-    /// `StorageBackend::journal_changes_page`).
-    pub fn journal_changes_page(
+    /// `table_id`'s journal rows after sequence number `after` (see
+    /// `StorageBackend::journal_rows_page`).
+    pub fn journal_rows_page(
         &self,
         table_id: &str,
-        cut: i64,
-        after: Option<(&str, &str)>,
+        after: i64,
         limit: usize,
     ) -> Result<Vec<crate::storage_backend::JournalChange>> {
-        let (sql, params) = sql_builders::journal_changes_page(table_id, cut, after, limit);
+        let (sql, params) = sql_builders::journal_rows_page(table_id, after, limit);
         let mut stmt = self.conn.prepare_cached(&sql)?;
         let rows = stmt.query_map(rusqlite::params_from_iter(params.iter()), |row| {
             Ok(crate::storage_backend::JournalChange {
-                pk: row.get(0)?,
-                sk: row.get(1)?,
+                seq: row.get(0)?,
+                pk: row.get(1)?,
+                sk: row.get(2)?,
                 previous: row.get(3)?,
                 previous_size: row.get::<_, Option<i64>>(4)?.unwrap_or(0),
             })

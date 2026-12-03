@@ -36,6 +36,32 @@ A loopback-only escape hatch, `--no-auth` / `--mcp-no-auth`, disables authentica
 
 None of the above applies to the stdio transport. It is scoped to the process and has no network surface.
 
+## The DynamoDB HTTP listener
+
+`dynoxide`, `dynoxide serve` and `dynoxide import --serve` open the DynamoDB listener, on `127.0.0.1:8000` by default. It has no authentication. A request has to carry an `Authorization` header in the SigV4 shape, but dynoxide never verifies the signature, so anything that can reach the port can read and write every table.
+
+A web page open in a browser on the same machine can reach a loopback port. From 1.8.2 the listener decides whether to answer a page from the `Origin` header. The browser sets it, and a page cannot make it name another site's origin:
+
+- **A request with no `Origin` header is served as before.** SDKs, the AWS CLI and other non-browser clients send none.
+- **A loopback origin is served.** That is scheme `http` or `https`, host `localhost`, `127.0.0.1` or `[::1]`, on any port. The response names that origin in `Access-Control-Allow-Origin` and carries `Vary: Origin`.
+- **Any other origin gets `403` before any operation runs**, on every method and path, CORS preflights included. That covers `null`, a value that isn't an origin, and a host that only starts with a loopback name, such as `http://localhost.evil.example`.
+- **`--cors-allow-origin <origin>` allows one more origin** and can be repeated. `--cors-allow-origin '*'` answers every origin, as releases before 1.8.2 did.
+
+Releases from 0.9.5 to 1.8.1 answered every origin with `Access-Control-Allow-Origin: *`, so any page open in the browser could read and change the database while the server was running ([GHSA-9hqg-j4p2-jj98](https://github.com/nubo-db/dynoxide/security/advisories/GHSA-9hqg-j4p2-jj98)).
+
+What this does not cover:
+
+- **A DNS-rebinding page can still read the `GET /` health line.** The browser treats a rebound page's requests as same-origin, and a same-origin GET carries no `Origin`. The line holds no data.
+- **Any page served from a loopback port is trusted**, whichever program on the machine serves it.
+- **`--cors-allow-origin '*'` removes the protection.** Any page open in a browser on the machine can then reach the database.
+- **A process that is not a browser is not stopped.** It can send any `Origin` it likes, or none.
+
+The `Host` header is not checked. A loopback-only `Host` rule would refuse requests that work today: a Docker port mapping reached by service name, a CI service container, `host.docker.internal`. It would add little for browsers, because every dynoxide operation is a POST and browsers send `Origin` on every POST. A rebound page's POST carries the page's own origin, or `null`, and is refused.
+
+A page opened from a `file://` URL or running in a sandboxed iframe sends `Origin: null`. `null` cannot be allowed by name, because every such page sends the same value. Serve the page from a loopback port instead, with a local dev server for example. `--cors-allow-origin '*'` does admit `null`, along with every other origin.
+
+The DynamoDB listener allows `https` loopback origins by default. The MCP transport allows only `http` ones.
+
 ## Known advisories
 
 See the [Security Advisories](https://github.com/nubo-db/dynoxide/security/advisories) tab.

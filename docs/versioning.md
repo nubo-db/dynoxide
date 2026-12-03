@@ -61,6 +61,7 @@ additive and ships as a minor; changing or removing one is not.
 | Ready line field added | Product | minor |
 | Engine behaviour change | Both | major, unless it is a capture-backed conformance fix |
 | Conformance fix, capture-backed | Both | patch |
+| Security fix that changes behaviour | Both | may be a patch; the release notes name what changed |
 | New DynamoDB operation | Both | minor |
 | New feature flag | Crate | minor |
 | Feature flag turns on less, with no public item lost | Crate | minor |
@@ -70,6 +71,13 @@ additive and ships as a minor; changing or removing one is not.
 A release may move one stream and not the other. A Rust-only break publishes a
 new crate against an unchanged product; a CLI-only change publishes a new
 product against an unchanged crate.
+
+A security fix may change behaviour in a patch release, including an HTTP
+response or how the engine answers, so that nobody has to cross a major to
+get it. The release notes name each thing that changed. 1.8.2 is one: the
+HTTP server began refusing browser requests from origins that aren't loopback
+ones. The other rows still apply to whatever the fix adds. That release added
+a public function to the Rust API, so the crate took a minor, 4.2.0.
 
 ## What a container waits on
 
@@ -197,7 +205,7 @@ and why listing it as a behaviour change was not enough.
 `^1.0.0` accepts every 1.x release. It does not freeze behaviour.
 
 Behaviour moves inside 1.x, even between patches, because conformance fixes
-ship as patches. A test passing against 1.8.1 can fail against 1.8.2 if 1.8.2
+ship as patches and a security fix may. A test passing against 1.8.1 can fail against 1.8.2 if 1.8.2
 corrected a divergence that test had come to depend on. That is the deliberate
 trade of this policy:
 for an emulator, an answer closer to DynamoDB is usually the one you wanted, and

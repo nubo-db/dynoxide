@@ -14,6 +14,28 @@ Dynoxide is an embeddable DynamoDB emulator backed by SQLite. It is designed for
 
 Conformance fixes ship as patch releases (minor releases up to 1.8.0), so behaviour moves within a major line, and within a minor. This is the cumulative record: if something answers differently after an upgrade, look here first. `docs/versioning.md` explains the rule and how to pin if you would rather behaviour held still.
 
+### 1.8.2
+
+A security fix
+([GHSA-9hqg-j4p2-jj98](https://github.com/nubo-db/dynoxide/security/advisories/GHSA-9hqg-j4p2-jj98)),
+so these two changes move Dynoxide away from DynamoDB, which answers every
+origin. They apply to the HTTP server only, and only to requests that carry
+an `Origin` header, which browsers send and SDKs and the AWS CLI don't.
+
+- **Requests that used to be accepted are now rejected.** A request whose
+  `Origin` is not a loopback one (`http` or `https` on `localhost`,
+  `127.0.0.1` or `[::1]`, any port) gets `403` with a plain-text body before
+  any operation runs, on every method and path. That includes
+  `Origin: null`, which a page opened from a file sends.
+  `--cors-allow-origin <origin>` allows another origin, and
+  `--cors-allow-origin '*'` restores the old behaviour.
+  [http-server.md](http-server.md#calling-dynoxide-from-a-browser-page) has
+  the detail.
+- **Answers change shape.** A response to an allowed origin carries
+  `Access-Control-Allow-Origin` with that origin and `Vary: Origin`, where it
+  used to carry `Access-Control-Allow-Origin: *`. With
+  `--cors-allow-origin '*'` it carries `*` as before.
+
 ### 1.8.1
 
 - **Answers change shape.** DescribeStream returns a `ShardId` of 37

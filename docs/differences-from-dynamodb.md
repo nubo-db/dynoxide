@@ -31,6 +31,19 @@ summary.
   is visible under any other.
 - **Signatures aren't checked.** The `Authorization` header has to be present
   and well formed, but any credentials are accepted.
+- **Browser pages are answered from loopback origins only, unless you allow
+  more.** DynamoDB answers a request from any origin, and so does DynamoDB
+  Local, whose `-cors` option
+  [defaults to `*`](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/DynamoDBLocal.UsageNotes.html).
+  From 1.8.2, Dynoxide answers a request with an `Origin` header only when
+  the origin is `http` or `https` on `localhost`, `127.0.0.1` or `[::1]`, and
+  refuses any other with `403`. DynamoDB can answer every origin because it
+  verifies every signature. Dynoxide doesn't, so the origin is all it has to
+  tell your own page from any other page open in the browser.
+  `--cors-allow-origin` adds origins, and `'*'` answers them all: see
+  [Calling Dynoxide from a browser page](http-server.md#calling-dynoxide-from-a-browser-page).
+  Requests with no `Origin`, which is what SDKs and the AWS CLI send, are
+  unaffected.
 
 ## Small differences in edge cases
 

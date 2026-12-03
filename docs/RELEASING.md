@@ -109,7 +109,7 @@ Public workflows a contributor may see when opening a PR:
 
 | Workflow | Trigger | What it does |
 |----------|---------|--------------|
-| `ci.yml` | Pull request, manual | Build, test, and lint. Required for merge. |
+| `ci.yml` | Pull request, manual | Build, test, and lint. Runs on every pull request. |
 | `benchmark-regression.yml` | Pull request | Runs Criterion and iai-callgrind benchmarks and posts a comparison comment. Wall-clock numbers are advisory because shared runners are noisy. iai-callgrind instruction counts are nearly deterministic: the job benchmarks the base branch on the same runner and goes red if a benchmark runs more than 4% more instructions. It isn't a required check. |
 | `release.yml` | `v*` tag push | Primary release pipeline. Runs only on releases; contributors should not see it fire on PRs. |
 | `python.yml` | Pull request touching `python/`, manual | On a PR, builds the Python wheels from the release the package is written for and installs each on its own platform. It publishes to PyPI only when a release dispatches it, or a maintainer runs it by hand. |

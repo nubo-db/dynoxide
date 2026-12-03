@@ -51,6 +51,7 @@ impl S3Root {
             Ok(meta) if meta.file_type().is_dir() => Ok(Bucket {
                 name: name.to_string(),
                 path,
+                ident: Ident::of(&meta),
             }),
             Ok(_) => Err(FolderFault::BucketNotFolder {
                 bucket: name.to_string(),
@@ -72,6 +73,99 @@ impl S3Root {
 pub(crate) struct Bucket {
     name: String,
     path: PathBuf,
+    /// The folder the lookup found, for the checks that it is still that
+    /// folder.
+    ident: Ident,
+}
+
+/// What tells one folder or file from another: on Unix its device and inode.
+/// Windows has no stable file id in std, so there the checks that use it
+/// fall back on the entry being a folder, or a file, and not a link.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Ident {
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+}
+
+impl Ident {
+    fn of(meta: &Metadata) -> Self {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        #[cfg(not(unix))]
+        let _ = meta;
+        Self {
+            #[cfg(unix)]
+            dev: meta.dev(),
+            #[cfg(unix)]
+            ino: meta.ino(),
+        }
+    }
+}
+
+/// Whether `path` is still the folder `ident` names, looked at without
+/// following a link.
+fn still_folder(path: &Path, ident: Ident) -> bool {
+    std::fs::symlink_metadata(path)
+        .is_ok_and(|meta| meta.file_type().is_dir() && Ident::of(&meta) == ident)
+}
+
+/// An output folder made by [`Bucket::make_output_folder`], with each folder
+/// on the way to it as it was checked, from the bucket folder down.
+#[derive(Debug)]
+pub(crate) struct OutputFolder {
+    path: PathBuf,
+    bucket: String,
+    chain: Vec<(PathBuf, String, Ident)>,
+}
+
+impl OutputFolder {
+    /// The folder's path.
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Create file `name` in the folder, refusing one that already exists,
+    /// and check that it was made where the folder was checked to be.
+    ///
+    /// `create_new` refuses any entry already at the name, a symbolic link
+    /// included, so nothing is written through a link planted there. A
+    /// folder on the way replaced by a link after it was checked would still
+    /// be followed, so afterwards each folder must still be the one checked
+    /// and the file at the name must be the file opened. If not, the file is
+    /// refused before anything is written to it.
+    pub(crate) fn create_file(&self, name: &str, key: &str) -> Result<File, FolderFault> {
+        let path = self.path.join(name);
+        #[cfg(test)]
+        seam::reached(&path);
+        let fault = |detail: String| FolderFault::CannotWrite {
+            bucket: self.bucket.clone(),
+            key: key.to_string(),
+            detail,
+        };
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .map_err(|e| fault(e.to_string()))?;
+        if let Some((_, part, _)) = self
+            .chain
+            .iter()
+            .find(|(folder, _, ident)| !still_folder(folder, *ident))
+        {
+            return Err(FolderFault::OutputNotFolder {
+                bucket: self.bucket.clone(),
+                key: part.clone(),
+            });
+        }
+        let opened = file.metadata().map_err(|e| fault(e.to_string()))?;
+        let at_name = std::fs::symlink_metadata(&path).map_err(|e| fault(e.to_string()))?;
+        if !at_name.file_type().is_file() || Ident::of(&opened) != Ident::of(&at_name) {
+            return Err(fault("the file was replaced as it was made".to_string()));
+        }
+        Ok(file)
+    }
 }
 
 /// One object found by [`Bucket::list`]: its key, and what the walk saw of the
@@ -122,6 +216,8 @@ pub(crate) enum FolderFault {
     },
     /// An output path part is a symbolic link or not a folder.
     OutputNotFolder { bucket: String, key: String },
+    /// A folder was replaced while the input was listed.
+    FolderChanged { bucket: String, key: String },
     /// An object is not the file the listing found, or changed size or
     /// modification time while it was read.
     ObjectChanged { bucket: String, key: String },
@@ -177,6 +273,10 @@ impl FolderFault {
                 "Dynoxide can't write below s3://{bucket}/{key}: it is a symbolic link or not \
                  a folder."
             ),
+            FolderFault::FolderChanged { bucket, key } => format!(
+                "Dynoxide can't read below s3://{bucket}/{key}: the folder was replaced while \
+                 it was listed."
+            ),
             FolderFault::ObjectChanged { bucket, key } => {
                 format!("S3 object s3://{bucket}/{key} was modified during the bulk operation.")
             }
@@ -201,8 +301,10 @@ impl Bucket {
     /// isn't valid UTF-8, which can't be an S3 key.
     pub(crate) fn list(&self, prefix: &str) -> Result<Vec<ListedObject>, FolderFault> {
         let mut found = Vec::new();
-        let mut folders = vec![(self.path.clone(), String::new())];
-        while let Some((folder, folder_key)) = folders.pop() {
+        let mut folders = vec![(self.path.clone(), String::new(), self.ident)];
+        while let Some((folder, folder_key, ident)) = folders.pop() {
+            #[cfg(test)]
+            seam::reached(&folder);
             let entries =
                 std::fs::read_dir(&folder).map_err(|e| self.unreadable(&folder_key, e))?;
             for entry in entries {
@@ -221,7 +323,8 @@ impl Bucket {
                 if file_type.is_dir() {
                     let key = format!("{folder_key}{name}/");
                     if key.starts_with(prefix) || prefix.starts_with(&key) {
-                        folders.push((entry.path(), key));
+                        let meta = entry.metadata().map_err(|e| self.unreadable(&key, e))?;
+                        folders.push((entry.path(), key, Ident::of(&meta)));
                     }
                 } else if file_type.is_file() {
                     let key = format!("{folder_key}{name}");
@@ -231,6 +334,17 @@ impl Bucket {
                     let meta = entry.metadata().map_err(|e| self.unreadable(&key, e))?;
                     found.push(ListedObject::new(key, entry.path(), &meta));
                 }
+            }
+            // `read_dir` opens the folder by its path, which follows a link,
+            // so a folder replaced by one after it was found could have been
+            // listed in its place. The files found there would pass the
+            // check made as each is opened, which compares with what the
+            // listing saw, so the listing itself fails.
+            if !still_folder(&folder, ident) {
+                return Err(FolderFault::FolderChanged {
+                    bucket: self.name.clone(),
+                    key: folder_key,
+                });
             }
         }
         // The whole key, compared as bytes: a walk sorted folder by folder
@@ -295,7 +409,7 @@ impl Bucket {
         &self,
         prefix: Option<&str>,
         more: &[&str],
-    ) -> Result<PathBuf, FolderFault> {
+    ) -> Result<OutputFolder, FolderFault> {
         let prefix_text = prefix.unwrap_or("");
         let mut parts =
             output_prefix_parts(prefix_text).map_err(|reason| FolderFault::BadOutputPrefix {
@@ -316,7 +430,7 @@ impl Bucket {
         // The bucket folder itself, checked again: it may have changed since
         // the bucket was looked up.
         match std::fs::symlink_metadata(&self.path) {
-            Ok(meta) if meta.file_type().is_dir() => {}
+            Ok(meta) if meta.file_type().is_dir() && Ident::of(&meta) == self.ident => {}
             Ok(_) => {
                 return Err(FolderFault::BucketNotFolder {
                     bucket: self.name.clone(),
@@ -331,22 +445,28 @@ impl Bucket {
         }
         let mut folder = self.path.clone();
         let mut key = String::new();
+        let mut chain = vec![(folder.clone(), String::new(), self.ident)];
         for part in parts {
             key.push_str(part);
             key.push('/');
             let next = folder.join(part);
-            self.enter_or_make(&next, &key)?;
+            let ident = self.enter_or_make(&next, &key)?;
+            chain.push((next.clone(), key.clone(), ident));
             folder = next;
         }
-        Ok(folder)
+        Ok(OutputFolder {
+            path: folder,
+            bucket: self.name.clone(),
+            chain,
+        })
     }
 
     /// Check that `path` is a folder and not a link, making it if it is
-    /// missing.
-    fn enter_or_make(&self, path: &Path, key: &str) -> Result<(), FolderFault> {
-        for _ in 0..2 {
+    /// missing, and return what it is.
+    fn enter_or_make(&self, path: &Path, key: &str) -> Result<Ident, FolderFault> {
+        for _ in 0..3 {
             match std::fs::symlink_metadata(path) {
-                Ok(meta) if meta.file_type().is_dir() => return Ok(()),
+                Ok(meta) if meta.file_type().is_dir() => return Ok(Ident::of(&meta)),
                 Ok(_) => {
                     return Err(FolderFault::OutputNotFolder {
                         bucket: self.name.clone(),
@@ -357,8 +477,9 @@ impl Bucket {
                     // `create_dir` makes no folder through a link at the last
                     // part: a link there already exists, so it fails.
                     match std::fs::create_dir(path) {
-                        Ok(()) => return Ok(()),
-                        // Made by someone else since the check: look again.
+                        // Made, or made by someone else since the check:
+                        // look again, for what is there.
+                        Ok(()) => continue,
                         Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
                         Err(e) => return Err(self.cannot_write(key, e)),
                     }
@@ -484,6 +605,38 @@ fn windows_part_fault(part: &str) -> Option<&'static str> {
 #[cfg(not(windows))]
 fn windows_part_fault(_part: &str) -> Option<&'static str> {
     None
+}
+
+/// A way for a test to act between a check on the folder and the open it
+/// guards: before a folder is listed, and before an output file is made.
+#[cfg(test)]
+pub(crate) mod seam {
+    use std::path::{Path, PathBuf};
+    use std::sync::Mutex;
+
+    type Act = Box<dyn FnOnce() + Send>;
+
+    static ACTS: Mutex<Vec<(PathBuf, Act)>> = Mutex::new(Vec::new());
+
+    /// Run `act` the first time the folder code reaches `path`, which must
+    /// be canonical, as the root is.
+    pub(crate) fn at(path: PathBuf, act: impl FnOnce() + Send + 'static) {
+        ACTS.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((path, Box::new(act)));
+    }
+
+    pub(super) fn reached(path: &Path) {
+        let act = {
+            let mut acts = ACTS.lock().unwrap_or_else(|e| e.into_inner());
+            acts.iter()
+                .position(|(at, _)| at == path)
+                .map(|i| acts.remove(i).1)
+        };
+        if let Some(act) = act {
+            act();
+        }
+    }
 }
 
 #[cfg(test)]
@@ -724,18 +877,22 @@ mod tests {
         let expected = std::fs::canonicalize(dir.path())
             .unwrap()
             .join("b/reports/daily/AWSDynamoDB/BulkOperation");
-        assert_eq!(made, expected);
-        assert!(made.is_dir());
+        assert_eq!(made.path(), expected);
+        assert!(made.path().is_dir());
         // A second time finds the folders already there.
         assert_eq!(
             bucket
                 .make_output_folder(Some("reports/daily"), &["AWSDynamoDB", "BulkOperation"])
-                .unwrap(),
+                .unwrap()
+                .path(),
             expected
         );
         // No prefix: the parts sit at the bucket's top.
         assert_eq!(
-            bucket.make_output_folder(None, &["AWSDynamoDB"]).unwrap(),
+            bucket
+                .make_output_folder(None, &["AWSDynamoDB"])
+                .unwrap()
+                .path(),
             std::fs::canonicalize(dir.path())
                 .unwrap()
                 .join("b/AWSDynamoDB")
@@ -867,5 +1024,77 @@ mod tests {
         let err = S3Root::open(&missing).unwrap_err();
         assert!(err.contains(&*missing.to_string_lossy()), "{err}");
         assert!(S3Root::open(dir.path()).is_ok());
+    }
+
+    /// Replace folder `path` with a link to `to`, keeping the folder aside.
+    #[cfg(unix)]
+    fn swap_for_link(path: &Path, to: &Path) {
+        std::fs::rename(path, path.with_extension("aside")).unwrap();
+        std::os::unix::fs::symlink(to, path).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_replaced_by_a_link_while_it_is_listed_fails_the_listing() {
+        let (dir, root) = root_with(&[
+            ("b/sub/x.json", "1"),
+            ("c/x.json", "1"),
+            ("outside/evil.json", "2"),
+        ]);
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let outside = base.join("outside");
+        // A folder in the bucket, and the bucket folder itself, each
+        // replaced after the walk found it and before it is read.
+        for (bucket, folder, key) in [("b", "b/sub", "sub/"), ("c", "c", "")] {
+            let found = root.bucket(bucket).unwrap();
+            let (path, to) = (base.join(folder), outside.clone());
+            seam::at(path.clone(), move || swap_for_link(&path, &to));
+            assert_eq!(
+                found.list("").unwrap_err(),
+                FolderFault::FolderChanged {
+                    bucket: bucket.into(),
+                    key: key.into()
+                }
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_output_folder_replaced_by_a_link_before_a_file_is_made_refuses_the_file() {
+        let (dir, root) = root_with(&[("b/in.json", "1"), ("outside/.keep", "")]);
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let bucket = root.bucket("b").unwrap();
+        let made = bucket.make_output_folder(Some("r"), &["x"]).unwrap();
+        let (folder, to) = (base.join("b/r/x"), base.join("outside"));
+        seam::at(made.path().join("f"), move || swap_for_link(&folder, &to));
+        assert_eq!(
+            made.create_file("f", "r/x/f").unwrap_err(),
+            FolderFault::OutputNotFolder {
+                bucket: "b".into(),
+                key: "r/x/".into()
+            }
+        );
+        // The file was opened through the link, but nothing is written to
+        // it.
+        assert_eq!(std::fs::metadata(base.join("outside/f")).unwrap().len(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_output_file_is_never_opened_through_a_link_at_its_name() {
+        let (dir, root) = root_with(&[("b/in.json", "1"), ("outside/kept", "kept")]);
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let bucket = root.bucket("b").unwrap();
+        let made = bucket.make_output_folder(Some("r"), &[]).unwrap();
+        std::os::unix::fs::symlink(base.join("outside/kept"), base.join("b/r/f")).unwrap();
+        assert!(matches!(
+            made.create_file("f", "r/f"),
+            Err(FolderFault::CannotWrite { .. })
+        ));
+        assert_eq!(
+            std::fs::read_to_string(base.join("outside/kept")).unwrap(),
+            "kept"
+        );
     }
 }

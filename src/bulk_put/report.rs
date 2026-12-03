@@ -24,15 +24,17 @@
 use flate2::Compression;
 use flate2::write::GzEncoder;
 use serde::Serialize;
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::Write;
-use std::path::PathBuf;
 
-use super::folder::{Bucket, FolderFault};
+use super::folder::{Bucket, FolderFault, OutputFolder};
 use crate::streams::LOCAL_ACCOUNT;
 
 /// The uncompressed bytes a report file takes before the next is begun.
 pub(crate) const ROTATE_BYTES: u64 = 200 * 1024 * 1024;
+
+/// The name the manifest is written under before it is renamed into place.
+const TEMPORARY_MANIFEST: &str = ".manifest-files.json";
 
 /// The two report types `OutputType` can ask for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -162,7 +164,7 @@ impl Output {
         Ok(output)
     }
 
-    fn manifest_folder(&self) -> Result<PathBuf, FolderFault> {
+    fn manifest_folder(&self) -> Result<OutputFolder, FolderFault> {
         let job = job_part(&self.id, "");
         self.bucket.make_output_folder(
             self.prefix.as_deref(),
@@ -252,11 +254,7 @@ impl Output {
             .bucket
             .make_output_folder(self.prefix.as_deref(), &parts)?;
         let key = self.report_key(kind, file_no);
-        OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(folder.join(report_name(file_no)))
-            .map_err(|e| self.bucket.cannot_write(&key, e))
+        folder.create_file(&report_name(file_no), &key)
     }
 
     /// Write the manifest: to a name starting with `.`, synced, then renamed
@@ -269,18 +267,19 @@ impl Output {
         );
         let fault = |e: std::io::Error| self.bucket.cannot_write(&key, e);
         let folder = self.manifest_folder()?;
-        let temporary = folder.join(".manifest-files.json");
         let mut text = Vec::new();
         for line in lines {
             serde_json::to_writer(&mut text, line).map_err(|e| fault(std::io::Error::other(e)))?;
             text.push(b'\n');
         }
-        let mut file = File::create(&temporary).map_err(fault)?;
-        file.write_all(&text)
-            .and_then(|()| file.sync_all())
-            .map_err(fault)?;
+        // A new file, never one already at the name, which may be a link.
+        let mut file = folder.create_file(TEMPORARY_MANIFEST, &key)?;
+        let temporary = folder.path().join(TEMPORARY_MANIFEST);
+        let synced = file.write_all(&text).and_then(|()| file.sync_all());
         drop(file);
-        std::fs::rename(&temporary, folder.join("manifest-files.json")).map_err(|e| {
+        let written = synced
+            .and_then(|()| std::fs::rename(&temporary, folder.path().join("manifest-files.json")));
+        written.map_err(|e| {
             let _ = std::fs::remove_file(&temporary);
             fault(e)
         })

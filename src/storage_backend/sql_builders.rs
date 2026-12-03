@@ -490,6 +490,20 @@ pub fn stop_journal(
     (sql, Vec::new())
 }
 
+/// The name of every journal trigger the database holds, on whichever table
+/// it is on. A trigger keeps its name when SQLite renames its table, so one
+/// may be named after a table that is no longer there.
+pub const JOURNAL_TRIGGER_NAMES: &str = "SELECT name FROM sqlite_master WHERE type = 'trigger' \
+     AND (name GLOB '*::journal::insert' OR name GLOB '*::journal::delete')";
+
+/// Drop the trigger named `name`, as [`JOURNAL_TRIGGER_NAMES`] lists it.
+pub fn drop_trigger(name: &str) -> (String, Vec<SqlParam<'static>>) {
+    (
+        format!("DROP TRIGGER IF EXISTS \"{}\"", super::names::escape(name)),
+        Vec::new(),
+    )
+}
+
 /// How many of `table`'s two journal triggers SQLite holds.
 pub fn journal_triggers_on(table: DataTable<'_>) -> (String, Vec<SqlParam<'static>>) {
     let [insert, delete] =

@@ -1122,6 +1122,22 @@ impl StorageBackend for WasmBridgeBackend {
         Ok(col_i64(&row, 0) as u32)
     }
 
+    async fn drop_every_journal_trigger(&self) -> Result<usize, BackendError> {
+        let rows = self
+            .query(sql_builders::JOURNAL_TRIGGER_NAMES, Vec::new())
+            .await?;
+        let mut names = Vec::with_capacity(rows.length() as usize);
+        for i in 0..rows.length() {
+            let row: js_sys::Array = rows.get(i).unchecked_into();
+            names.extend(col_text(&row, 0));
+        }
+        for name in &names {
+            let (sql, params) = sql_builders::drop_trigger(name);
+            self.exec(&sql, params).await?;
+        }
+        Ok(names.len())
+    }
+
     async fn journal_cut(&self, table_id: &str, at_ms: i64) -> Result<i64, BackendError> {
         let (sql, params) = sql_builders::journal_cut(table_id, at_ms);
         let rows = self.query(&sql, params).await?;

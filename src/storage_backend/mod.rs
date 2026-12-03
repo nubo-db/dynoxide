@@ -593,6 +593,10 @@ pub trait StorageBackend: private::Sealed {
     /// How many of its two journal triggers `table` has.
     async fn journal_triggers_on(&self, table: DataTable<'_>) -> Result<u32, BackendError>;
 
+    /// Drop every journal trigger the database holds, whichever table it is
+    /// on and whatever it is named after, and return how many there were.
+    async fn drop_every_journal_trigger(&self) -> Result<usize, BackendError>;
+
     /// The highest sequence number of `table_id`'s rows stamped at or before
     /// `at_ms`, `0` when there is none.
     async fn journal_cut(&self, table_id: &str, at_ms: i64) -> Result<i64, BackendError>;

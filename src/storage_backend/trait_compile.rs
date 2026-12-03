@@ -259,6 +259,10 @@ impl StorageBackend for TestBackend {
         unimplemented!()
     }
 
+    async fn drop_every_journal_trigger(&self) -> Result<usize, BackendError> {
+        unimplemented!()
+    }
+
     async fn journal_cut(&self, _table_id: &str, _at_ms: i64) -> Result<i64, BackendError> {
         unimplemented!()
     }

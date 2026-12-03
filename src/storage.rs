@@ -1849,6 +1849,21 @@ impl Storage {
         Ok(self.conn.execute_batch(&sql)?)
     }
 
+    /// Drop every journal trigger the database holds (see
+    /// `StorageBackend::drop_every_journal_trigger`).
+    pub fn drop_every_journal_trigger(&self) -> Result<usize> {
+        let names = {
+            let mut stmt = self.conn.prepare(sql_builders::JOURNAL_TRIGGER_NAMES)?;
+            stmt.query_map([], |row| row.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<String>>>()?
+        };
+        for name in &names {
+            let (sql, _) = sql_builders::drop_trigger(name);
+            self.conn.execute_batch(&sql)?;
+        }
+        Ok(names.len())
+    }
+
     /// How many of its two journal triggers `table` has.
     pub fn journal_triggers_on(&self, table: DataTable<'_>) -> Result<u32> {
         let (sql, params) = sql_builders::journal_triggers_on(table);

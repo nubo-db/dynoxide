@@ -1026,13 +1026,15 @@ async fn apply_row_change<S: StorageBackend>(storage: &S, change: &RowChange) ->
 /// recorded, so the next open runs it again from the start.
 ///
 /// From [`schema::RESTORE_JOURNAL`] on, a data table can carry the restore
-/// journal's triggers, and a step that copies a data table into a new one and
-/// drops the old one drops them with it. So every step after that version
-/// puts back the triggers of each table with recovery on before its version
-/// is recorded, in the step's own transaction (see
-/// [`put_back_journal_triggers`]). A step that writes in transactions of its
-/// own, outside this function, as the key digest step does, calls
-/// `put_back_journal_triggers` in each one that copies a data table.
+/// journal's triggers. A step that copies a data table into a new one and
+/// drops the old one drops them with it, and one that renames a data table
+/// leaves them on it under the old name. So every step after that version
+/// makes the triggers afresh for each table with recovery on before its
+/// version is recorded, in the step's own transaction (see
+/// [`put_back_journal_triggers`]). A later step that writes in transactions
+/// of its own outside this function, as the key digest step does, must call
+/// `put_back_journal_triggers` in each one that copies or renames a data
+/// table.
 async fn migrate_step<S, F, Fut>(storage: &S, version: u32, step: F) -> Result<()>
 where
     S: StorageBackend,
@@ -1055,12 +1057,15 @@ where
     .await
 }
 
-/// Create the journal triggers again on the data table of each table with
-/// point-in-time recovery on that lacks either of them, inside the caller's
-/// write transaction, and return how many tables needed them. A record left
-/// by an earlier table of the same name, or by a table whose row is gone, is
-/// passed over.
+/// Drop every journal trigger and create them again on the data table of
+/// each table with point-in-time recovery on, inside the caller's write
+/// transaction, and return how many tables have them. Starting from none
+/// means a trigger a step left behind, such as one SQLite kept under its old
+/// name when it renamed the table, can't journal a write a second time. A
+/// record left by an earlier table of the same name, or by a table whose row
+/// is gone, is passed over.
 pub(crate) async fn put_back_journal_triggers<S: StorageBackend>(storage: &S) -> Result<usize> {
+    storage.drop_every_journal_trigger().await?;
     let mut put_back = 0;
     let listed = super::table_records::list::<super::continuous_backups::Recovery, _>(
         storage,
@@ -1074,12 +1079,10 @@ pub(crate) async fn put_back_journal_triggers<S: StorageBackend>(storage: &S) ->
         if super::table_id_of(&meta) != on.table_id {
             continue;
         }
-        if storage.journal_triggers_on(meta.data_table()).await? < 2 {
-            storage
-                .create_journal_triggers(meta.data_table(), &on.table_id)
-                .await?;
-            put_back += 1;
-        }
+        storage
+            .create_journal_triggers(meta.data_table(), &on.table_id)
+            .await?;
+        put_back += 1;
     }
     Ok(put_back)
 }
@@ -4284,6 +4287,73 @@ mod journal_trigger_tests {
             let meta = side.get_table_metadata("Plain")?.unwrap();
             side.delete_item(meta.data_table(), "S:a", "S:1")?;
             assert_eq!(journal_rows(side), before + 1);
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    /// Every journal trigger in the database, by the table it is on.
+    fn journal_triggers(side: &Storage) -> Vec<(String, String)> {
+        let mut stmt = side
+            .conn()
+            .prepare(
+                "SELECT tbl_name, name FROM sqlite_master WHERE type = 'trigger' \
+                 AND name LIKE '%::journal::%' ORDER BY tbl_name, name",
+            )
+            .unwrap();
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .map(|row| row.unwrap())
+            .collect()
+    }
+
+    /// A step that renames a data table, which keeps the triggers SQLite
+    /// moves with it under their old names, leaves the table with its two
+    /// triggers and no others once the step is done: one row a write, and
+    /// none once recovery is turned off.
+    #[test]
+    fn a_step_that_renames_a_data_table_leaves_it_two_journal_triggers() {
+        let db = Database::memory().unwrap();
+        make_tables(&db);
+        db.with_storage(|side| {
+            let before = journal_triggers(side).len();
+            assert_eq!(before, 2 * TABLES.len());
+            block_on(migrate_step(side, SCHEMA_VERSION + 1, || async {
+                let data = side
+                    .get_table_metadata("Plain")?
+                    .unwrap()
+                    .data_table()
+                    .name()
+                    .to_string();
+                let moved = format!("{data}::moved");
+                side.conn()
+                    .execute_batch(&format!("ALTER TABLE \"{data}\" RENAME TO \"{moved}\";"))?;
+                side.conn().execute(
+                    "UPDATE _tables SET physical_name = ?1 WHERE table_name = 'Plain'",
+                    [&moved],
+                )?;
+                side.forget_metadata();
+                Ok(())
+            }))?;
+            let meta = side.get_table_metadata("Plain")?.unwrap();
+            assert!(meta.data_table().name().ends_with("::moved"));
+            let triggers = journal_triggers(side);
+            assert_eq!(triggers.len(), before, "{triggers:?}");
+            assert_eq!(
+                side.journal_triggers_on(meta.data_table())?,
+                2,
+                "{triggers:?}"
+            );
+
+            let rows = journal_rows(side);
+            side.delete_item(meta.data_table(), "S:a", "S:1")?;
+            assert_eq!(journal_rows(side), rows + 1);
+
+            block_on(with_write_transaction(side, async {
+                continuous_backups::turn_off(side, &meta).await
+            }))?;
+            side.put_item(meta.data_table(), "S:b", "S:1", "{}", 2)?;
+            assert_eq!(journal_rows(side), 0);
             Ok(())
         })
         .unwrap();

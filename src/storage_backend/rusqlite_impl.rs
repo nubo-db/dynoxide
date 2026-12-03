@@ -311,6 +311,10 @@ impl StorageBackend for Storage {
         Storage::journal_triggers_on(self, table).map_err(|e| self.backend_error(e))
     }
 
+    async fn drop_every_journal_trigger(&self) -> Result<usize, BackendError> {
+        Storage::drop_every_journal_trigger(self).map_err(|e| self.backend_error(e))
+    }
+
     async fn journal_cut(&self, table_id: &str, at_ms: i64) -> Result<i64, BackendError> {
         Storage::journal_cut(self, table_id, at_ms).map_err(|e| self.backend_error(e))
     }

@@ -472,7 +472,7 @@ async fn execute_inner<S: StorageBackend>(
                     "INSERT"
                 };
                 // From the storage clock, as a live write's record is.
-                let now_ms = crate::storage_backend::clock::now_unix_millis(storage.clock());
+                let now_ms = crate::storage_backend::clock::stream_record_millis(storage.clock());
                 storage
                     .insert_stream_record_at_ms(
                         table_name,

@@ -274,7 +274,7 @@ pub async fn record_stream_event<S: StorageBackend>(
     let sid = shard_id(&meta.table_name);
     // The write instant in milliseconds, which AT_TIMESTAMP compares with;
     // the record's ApproximateCreationDateTime is the second it falls in.
-    let now_ms = crate::storage_backend::clock::now_unix_millis(storage.clock());
+    let now_ms = crate::storage_backend::clock::stream_record_millis(storage.clock());
 
     storage
         .insert_stream_record_at_ms(

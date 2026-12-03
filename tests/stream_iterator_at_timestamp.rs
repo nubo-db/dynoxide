@@ -187,6 +187,22 @@ fn every_record_reports_the_second_it_was_written_in() {
 }
 
 #[test]
+fn a_record_written_in_the_last_half_millisecond_of_a_second_reports_that_second() {
+    let (db, clock) = database();
+    clock.set(BASE);
+    clock.tick(Duration::from_micros(999_700));
+    put(&db, "a");
+    let it = iterator(&db, json!({"ShardIteratorType": "TRIM_HORIZON"})).unwrap();
+    let page = db.get_records(from(json!({"ShardIterator": it}))).unwrap();
+    let seconds: Vec<f64> = page
+        .records
+        .iter()
+        .map(|record| record.dynamodb.approximate_creation_date_time)
+        .collect();
+    assert_eq!(seconds, [t(0.0)]);
+}
+
+#[test]
 fn a_time_after_the_last_record_of_an_enabled_stream_reads_the_next_record_written() {
     let (db, clock) = four_records();
     // A time just after the last record, inside the second of allowance.

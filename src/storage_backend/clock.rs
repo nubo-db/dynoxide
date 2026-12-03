@@ -39,6 +39,16 @@ pub fn now_unix_millis(clock: &dyn Clock) -> i64 {
     unix_millis(clock.now_unix_secs_f64())
 }
 
+/// The time `clock` reads, in whole milliseconds, for a stream record. A
+/// record's ApproximateCreationDateTime is the whole second its write fell
+/// in, and the milliseconds stay inside that second: a write at `.9997` is
+/// held as `.999`, not rounded up into the next second.
+pub fn stream_record_millis(clock: &dyn Clock) -> i64 {
+    let secs = clock.now_unix_secs_f64();
+    let second = secs.floor() as i64 * 1000;
+    unix_millis(secs).clamp(second, second + 999)
+}
+
 /// Production clock backed by [`web_time::SystemTime`] (`std::time` on native).
 #[derive(Debug, Default, Clone, Copy)]
 pub struct SystemClock;

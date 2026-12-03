@@ -7,7 +7,12 @@ name: Release
 # then let this workflow do the rest.
 #
 # Flow: validate -> build (5 targets) -> github-release -> publish-crate
-# (review gate) -> publish-homebrew + publish-npm + publish-docker in parallel.
+# (approval gate) -> publish-npm -> verify-npm.
+#
+# This is an older release line. Its releases go to crates.io and npm only:
+# the GitHub release is not marked Latest, npm publishes under a dist-tag
+# other than `latest` (set in npm/scripts/publish.sh), and nothing here
+# touches the Homebrew tap, container images, the MCP registry or the website.
 
 on:
   push:
@@ -196,15 +201,33 @@ jobs:
           tag_name: ${{ needs.validate.outputs.tag }}
           name: ${{ needs.validate.outputs.tag }}
           body_path: /tmp/release_body.md
+          make_latest: "false"
           files: |
             artifacts/*.tar.gz
             artifacts/*.zip
             artifacts/sha256sums.txt
 
+      # make_latest above is the only thing that stops this release becoming
+      # the repository's Latest release, which the GitHub Action and the
+      # install docs resolve. If it moved anyway, stop here, before anything
+      # is published to a registry.
+      - name: Check the Latest release did not move
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.validate.outputs.tag }}
+        run: |
+          [ -n "$TAG" ] || { echo "::error::no tag to check"; exit 1; }
+          LATEST=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)
+          echo "Latest release is $LATEST"
+          if [ "$LATEST" = "$TAG" ]; then
+            echo "::error::$TAG became the Latest release. Restore the current release with: gh release edit <its tag> --latest"
+            exit 1
+          fi
+
   # -------------------------------------------------------------------
   # Publish to crates.io. Protected by the production-publish environment
   # so a human must approve before anything is pushed to an external
-  # registry. Approval also unblocks the Homebrew and npm jobs.
+  # registry. Approval also unblocks the npm job.
   # -------------------------------------------------------------------
   publish-crate:
     name: Publish to crates.io
@@ -219,103 +242,31 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
 
+      # Trusted Publishing. The OIDC token this job is granted is exchanged
+      # for a crates.io token that lasts 30 minutes and is revoked when the
+      # job ends, so nothing long-lived is stored in the repository. crates.io
+      # matches the exchange against the repository, this workflow's filename
+      # and the environment above, so renaming this file or the environment
+      # breaks publishing until the config on crates.io is updated to match.
+      - name: Authenticate with crates.io
+        id: auth
+        uses: rust-lang/crates-io-auth-action@v1
+
       - name: cargo publish --dry-run
         env:
-          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
         run: cargo publish --dry-run
 
       - name: cargo publish
         env:
-          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
         run: cargo publish
-
-  # -------------------------------------------------------------------
-  # Update the Homebrew tap formula. Runs only after crates.io succeeds.
-  # -------------------------------------------------------------------
-  publish-homebrew:
-    name: Update Homebrew tap
-    needs: [validate, publish-crate]
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-
-    steps:
-      - name: Download checksums from release
-        env:
-          GH_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
-          TAG: ${{ needs.validate.outputs.tag }}
-        run: |
-          gh release download "$TAG" \
-            --repo nubo-db/dynoxide \
-            --pattern 'sha256sums.txt' \
-            --output sha256sums.txt
-
-      - name: Build formula
-        env:
-          VERSION: ${{ needs.validate.outputs.version }}
-        run: |
-          SHA_DARWIN_ARM64=$(grep 'aarch64-apple-darwin' sha256sums.txt | awk '{print $1}')
-          SHA_DARWIN_X64=$(grep 'x86_64-apple-darwin' sha256sums.txt | awk '{print $1}')
-          SHA_LINUX_ARM64=$(grep 'aarch64-unknown-linux-musl' sha256sums.txt | awk '{print $1}')
-          SHA_LINUX_X64=$(grep 'x86_64-unknown-linux-musl' sha256sums.txt | awk '{print $1}')
-          for var in SHA_DARWIN_ARM64 SHA_DARWIN_X64 SHA_LINUX_ARM64 SHA_LINUX_X64; do
-            if [[ -z "${!var}" ]]; then
-              echo "::error::Missing checksum for $var"
-              exit 1
-            fi
-          done
-          BASE="https://github.com/nubo-db/dynoxide/releases/download/v${VERSION}"
-          cat <<FORMULA | sed 's/^  //' > formula.rb
-            class Dynoxide < Formula
-              desc "Fast, lightweight drop-in replacement for DynamoDB Local, backed by SQLite"
-              homepage "https://dynoxide.dev"
-              version "${VERSION}"
-              license any_of: ["MIT", "Apache-2.0"]
-              on_macos do
-                on_arm do
-                  url "${BASE}/dynoxide-aarch64-apple-darwin.tar.gz"
-                  sha256 "${SHA_DARWIN_ARM64}"
-                end
-                on_intel do
-                  url "${BASE}/dynoxide-x86_64-apple-darwin.tar.gz"
-                  sha256 "${SHA_DARWIN_X64}"
-                end
-              end
-              on_linux do
-                on_arm do
-                  url "${BASE}/dynoxide-aarch64-unknown-linux-musl.tar.gz"
-                  sha256 "${SHA_LINUX_ARM64}"
-                end
-                on_intel do
-                  url "${BASE}/dynoxide-x86_64-unknown-linux-musl.tar.gz"
-                  sha256 "${SHA_LINUX_X64}"
-                end
-              end
-              def install
-                bin.install "dynoxide"
-              end
-              test do
-                assert_match version.to_s, shell_output("#{bin}/dynoxide --version")
-              end
-            end
-          FORMULA
-
-      - name: Push formula to tap
-        env:
-          GH_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
-          VERSION: ${{ needs.validate.outputs.version }}
-        run: |
-          CURRENT_SHA=$(gh api repos/nubo-db/homebrew-tap/contents/Formula/dynoxide.rb --jq '.sha')
-          gh api repos/nubo-db/homebrew-tap/contents/Formula/dynoxide.rb \
-            -X PUT \
-            --field message="dynoxide $VERSION" \
-            --field content="$(base64 -w0 formula.rb)" \
-            --field sha="$CURRENT_SHA" \
-            --jq '.commit.html_url'
 
   # -------------------------------------------------------------------
   # Trigger the npm publish workflow. npm.yml owns the OIDC trusted
   # publisher configuration on npmjs.com, so the actual publish must run
-  # inside that workflow rather than inline here.
+  # inside that workflow rather than inline here. It is dispatched on the
+  # tag, so the run uses this release line's own npm/scripts/publish.sh.
   # -------------------------------------------------------------------
   publish-npm:
     name: Trigger npm publish
@@ -334,326 +285,63 @@ jobs:
           TAG: ${{ needs.validate.outputs.tag }}
         run: |
           gh api "repos/${{ github.repository }}/actions/workflows/npm.yml/dispatches" \
-            -f ref=main \
+            -f ref="$TAG" \
             -f "inputs[tag]=$TAG"
           echo "Dispatched npm.yml with tag $TAG"
 
   # -------------------------------------------------------------------
-  # Build and push multi-arch Docker images. GHCR is canonical and
-  # gating; Docker Hub and ECR Public are best-effort mirrors.
+  # The job above only dispatches npm.yml, so without this the release
+  # would go green whether or not npm published anything. Wait for the
+  # wrapper, which is published last, then check each package's dist-tags.
   # -------------------------------------------------------------------
-  publish-docker:
-    name: Publish Docker image
-    needs: [validate, publish-crate]
+  verify-npm:
+    name: Verify npm publish
+    needs: [validate, publish-npm]
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
 
     permissions:
       contents: read
-      packages: write
-      id-token: write
-      attestations: write
 
     steps:
-      - uses: actions/checkout@v5
-
-      - name: Stage prebuilt linux-musl binaries
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TAG: ${{ needs.validate.outputs.tag }}
-        run: |
-          set -euo pipefail
-          rm -rf dist staging
-          mkdir -p dist/amd64 dist/arm64 staging
-          gh release download "$TAG" \
-            --repo nubo-db/dynoxide \
-            --pattern '*linux-musl.tar.gz' \
-            --dir staging/
-          tar -xzf staging/dynoxide-x86_64-unknown-linux-musl.tar.gz -C dist/amd64/
-          tar -xzf staging/dynoxide-aarch64-unknown-linux-musl.tar.gz -C dist/arm64/
-          chmod +x dist/amd64/dynoxide dist/arm64/dynoxide
-          # Fail loud if either slot holds the wrong arch.
-          file dist/amd64/dynoxide
-          file dist/arm64/dynoxide
-          file dist/amd64/dynoxide | grep -q 'x86-64'
-          file dist/arm64/dynoxide | grep -q 'aarch64'
-
-      # QEMU is for the post-push verification step that runs the arm64
-      # image on the amd64 runner. The build itself is pure COPY.
-      - uses: docker/setup-qemu-action@v4
-      - uses: docker/setup-buildx-action@v4
-
-      - name: Login to GHCR
-        id: ghcr-login
-        uses: docker/login-action@v4
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Login to Docker Hub
-        id: dockerhub-login
-        continue-on-error: true
-        uses: docker/login-action@v4
-        with:
-          username: ${{ secrets.DOCKERHUB_USERNAME }}
-          password: ${{ secrets.DOCKERHUB_TOKEN }}
-
-      - name: Configure AWS credentials for ECR Public
-        id: aws-creds
-        continue-on-error: true
-        uses: aws-actions/configure-aws-credentials@v6
-        with:
-          role-to-assume: ${{ vars.ECR_PUBLIC_PUBLISH_ROLE_ARN }}
-          aws-region: us-east-1
-
-      - name: Login to ECR Public
-        id: ecr-public-login
-        continue-on-error: true
-        if: steps.aws-creds.outcome == 'success'
-        uses: aws-actions/amazon-ecr-login@v2
-        with:
-          registry-type: public
-
-      - name: Compute image tags and labels
-        id: meta
-        uses: docker/metadata-action@v6
-        with:
-          images: ghcr.io/${{ github.repository }}
-          flavor: |
-            latest=auto
-          tags: |
-            type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
-            type=semver,pattern={{major}},enable=${{ !startsWith(github.ref, 'refs/tags/v0.') }}
-
-      - name: Build and push to GHCR
-        id: build
-        uses: docker/build-push-action@v7
-        with:
-          context: .
-          platforms: linux/amd64,linux/arm64
-          push: true
-          provenance: mode=max
-          sbom: true
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
-
-      - name: Verify published image runs on both architectures
-        env:
-          IMAGE: ghcr.io/${{ github.repository }}:${{ needs.validate.outputs.version }}
-          EXPECTED: ${{ needs.validate.outputs.version }}
-        run: |
-          set -euo pipefail
-          for arch in linux/amd64 linux/arm64; do
-            echo "Probing $IMAGE on $arch"
-            actual=$(docker run --rm --pull=always --platform "$arch" "$IMAGE" --version | awk '{print $NF}')
-            echo "  reported: $actual"
-            if [ "$actual" != "$EXPECTED" ]; then
-              echo "::error::$arch reported version $actual, expected $EXPECTED"
-              exit 1
-            fi
-          done
-
-      - name: Attest build provenance
-        id: attest
-        continue-on-error: true
-        uses: actions/attest-build-provenance@v2
-        with:
-          subject-name: ghcr.io/${{ github.repository }}
-          subject-digest: ${{ steps.build.outputs.digest }}
-          push-to-registry: true
-
-      - name: Mirror to Docker Hub
-        id: mirror-dockerhub
-        if: ${{ !cancelled() && steps.dockerhub-login.outcome == 'success' }}
-        continue-on-error: true
-        env:
-          META_JSON: ${{ steps.meta.outputs.json }}
-        run: |
-          set -euo pipefail
-          echo "$META_JSON" | jq -r '.tags[]' | while read -r src_tag; do
-            tag="${src_tag##*:}"
-            echo "Mirroring $src_tag -> docker.io/nubodb/dynoxide:${tag}"
-            docker buildx imagetools create \
-              -t "docker.io/nubodb/dynoxide:${tag}" \
-              "$src_tag"
-          done
-
-      - name: Mirror to ECR Public
-        id: mirror-ecr
-        if: ${{ !cancelled() && steps.ecr-public-login.outcome == 'success' }}
-        continue-on-error: true
-        env:
-          META_JSON: ${{ steps.meta.outputs.json }}
-          ECR_ALIAS: ${{ vars.ECR_PUBLIC_ALIAS }}
-        run: |
-          set -euo pipefail
-          if [ -z "${ECR_ALIAS:-}" ]; then
-            echo "::warning::ECR_PUBLIC_ALIAS is not set; skipping ECR Public mirror"
-            exit 0
-          fi
-          echo "$META_JSON" | jq -r '.tags[]' | while read -r src_tag; do
-            tag="${src_tag##*:}"
-            echo "Mirroring $src_tag -> public.ecr.aws/${ECR_ALIAS}/dynoxide:${tag}"
-            docker buildx imagetools create \
-              -t "public.ecr.aws/${ECR_ALIAS}/dynoxide:${tag}" \
-              "$src_tag"
-          done
-
-      - name: Publish summary
-        if: ${{ !cancelled() }}
-        env:
-          META_JSON: ${{ steps.meta.outputs.json }}
-          GHCR_OUTCOME: ${{ steps.build.outcome }}
-          ATTEST_OUTCOME: ${{ steps.attest.outcome }}
-          DOCKERHUB_OUTCOME: ${{ steps.mirror-dockerhub.outcome }}
-          ECR_OUTCOME: ${{ steps.mirror-ecr.outcome }}
-        run: |
-          {
-            echo "## Docker publish summary"
-            echo
-            echo "| Surface | Outcome |"
-            echo "| --- | --- |"
-            echo "| GHCR push | ${GHCR_OUTCOME} |"
-            echo "| Provenance attestation | ${ATTEST_OUTCOME} |"
-            echo "| Docker Hub mirror | ${DOCKERHUB_OUTCOME:-skipped} |"
-            echo "| ECR Public mirror | ${ECR_OUTCOME:-skipped} |"
-            echo
-            echo "### Pushed tags"
-            echo
-            echo "$META_JSON" | jq -r '.tags[] | "- `\(.)`"'
-          } >> "$GITHUB_STEP_SUMMARY"
-
-  # -------------------------------------------------------------------
-  # Publish to the official MCP registry (registry.modelcontextprotocol.io)
-  # via GitHub OIDC, so no token is needed. Runs after npm and Docker have
-  # published because the registry verifies ownership against the live npm
-  # package (its mcpName field) and the GHCR image (its OCI label). The
-  # GitHub MCP Registry ingests from the official registry, so this single
-  # publish covers that surface too.
-  # -------------------------------------------------------------------
-  publish-mcp-registry:
-    name: Publish to MCP registry
-    needs: [validate, publish-npm, publish-docker]
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-
-    permissions:
-      id-token: write
-      contents: read
-
-    steps:
-      - uses: actions/checkout@v5
-
-      - uses: actions/setup-node@v5
-        with:
-          node-version: "24"
-
-      # publish-npm only dispatches npm.yml, so the npm publish finishes
-      # asynchronously. Wait for the version to appear before publishing the
-      # registry entry, otherwise the npm ownership check fails.
-      - name: Wait for npm package to go live
+      - name: Wait for the npm packages and check the dist-tags
         env:
           VERSION: ${{ needs.validate.outputs.version }}
+          ATTEMPTS: "90"
         run: |
-          for i in $(seq 1 60); do
+          [ -n "$VERSION" ] || { echo "::error::no version to check"; exit 1; }
+          DIST_TAG="release-${VERSION%.*}"
+          # One read of a package's dist-tags, checked whole: this line's
+          # tag must name the new version, and latest must name another.
+          check() {
+            npm view "$1" dist-tags --json 2>/dev/null | node -e '
+              let s = ""; process.stdin.on("data", d => s += d).on("end", () => {
+                let t = {}; try { t = JSON.parse(s) } catch {}
+                const [tag, ver] = process.argv.slice(1);
+                process.exit(t[tag] === ver && t.latest && t.latest !== ver ? 0 : 1);
+              })' "$DIST_TAG" "$VERSION"
+          }
+          PACKAGES="@dynoxide/darwin-x64 @dynoxide/darwin-arm64 @dynoxide/linux-x64 @dynoxide/linux-arm64 @dynoxide/win32-x64 dynoxide"
+          FOUND=""
+          for i in $(seq 1 "$ATTEMPTS"); do
             if npm view "dynoxide@$VERSION" version >/dev/null 2>&1; then
-              echo "dynoxide@$VERSION is live on npm"
-              exit 0
+              FOUND=yes
+              break
             fi
-            echo "Waiting for dynoxide@$VERSION on npm ($i/60)..."
+            echo "Waiting for dynoxide@$VERSION on npm ($i/$ATTEMPTS)..."
             sleep 10
           done
-          echo "::error::dynoxide@$VERSION did not appear on npm within 10 minutes"
-          exit 1
-
-      - name: Install mcp-publisher
-        run: |
-          curl -L "https://github.com/modelcontextprotocol/registry/releases/latest/download/mcp-publisher_$(uname -s | tr '[:upper:]' '[:lower:]')_$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/').tar.gz" \
-            | tar xz mcp-publisher
-
-      - name: Stamp release version into server.json
-        env:
-          VERSION: ${{ needs.validate.outputs.version }}
-        run: |
-          jq --arg v "$VERSION" '
-            .version = $v
-            | (.packages[] | select(.registryType == "npm")).version = $v
-            | (.packages[] | select(.registryType == "oci")).identifier = "ghcr.io/nubo-db/dynoxide:\($v)"
-          ' server.json > server.json.tmp
-          mv server.json.tmp server.json
-          cat server.json
-
-      - name: Authenticate to the MCP registry via GitHub OIDC
-        run: ./mcp-publisher login github-oidc
-
-      - name: Publish server.json
-        run: ./mcp-publisher publish
-
-  # -------------------------------------------------------------------
-  # Notify dynoxide.dev so the marketing site rebuilds and the banner /
-  # changelog pick up the new version.
-  #
-  # The site resolves the shipped version from npm's `latest` dist-tag, so
-  # it has to be dispatched *after* the package is live, not merely after
-  # publish-npm returns: that job only dispatches npm.yml and exits, leaving
-  # the actual publish to finish asynchronously. Without the wait below the
-  # site would rebuild against the previous version and nothing would
-  # re-trigger it. Same poll as publish-mcp-registry, for the same reason.
-  # -------------------------------------------------------------------
-  notify-site:
-    name: Trigger dynoxide.dev rebuild
-    needs: [validate, publish-crate, publish-homebrew, publish-npm]
-    runs-on: ubuntu-latest
-    # Covers the 20-minute poll below plus the dispatch itself.
-    timeout-minutes: 25
-
-    steps:
-      - uses: actions/setup-node@v5
-        with:
-          node-version: "24"
-
-      # Waits on the dist-tag, not on the version existing. The site resolves
-      # its version from `dist-tags.latest`, and a version can be published
-      # while the tag still points at the previous one, so polling for existence
-      # would let the dispatch fire early - the thing this step exists to
-      # prevent. The budget is deliberately longer than npm.yml's own 15-minute
-      # publish job, since the clock here starts before that job is even queued.
-      - name: Wait for the npm dist-tag to move
-        env:
-          VERSION: ${{ needs.validate.outputs.version }}
-        run: |
-          DEADLINE=$(( $(date +%s) + 1200 ))
-          ATTEMPT=0
-          while :; do
-            ATTEMPT=$(( ATTEMPT + 1 ))
-            # Keep stderr, so a genuine failure (auth, DNS, a 500) is
-            # distinguishable from "not published yet" rather than both looking
-            # like a timeout twenty minutes later.
-            LATEST=$(npm view dynoxide dist-tags.latest 2>/tmp/npm-view-err) || true
-            if [ "$LATEST" = "$VERSION" ]; then
-              echo "npm dist-tags.latest is now $VERSION after $ATTEMPT attempt(s)"
-              exit 0
+          if [ -z "$FOUND" ]; then
+            echo "::error::dynoxide@$VERSION did not appear on npm. Check the Publish to npm run."
+            exit 1
+          fi
+          FAILED=""
+          for PKG in $PACKAGES; do
+            echo "$PKG: $(npm view "$PKG" dist-tags --json 2>/dev/null | tr -d ' \n')"
+            if ! check "$PKG"; then
+              echo "::error::$PKG: expected dist-tag $DIST_TAG to be $VERSION and latest to be another version"
+              FAILED=yes
             fi
-            if [ "$(date +%s)" -ge "$DEADLINE" ]; then
-              echo "::error::npm dist-tags.latest is '${LATEST:-unreadable}' after 20 minutes, expected $VERSION"
-              if [ -s /tmp/npm-view-err ]; then echo "Last npm error:"; cat /tmp/npm-view-err; fi
-              exit 1
-            fi
-            echo "Attempt $ATTEMPT: dist-tags.latest is '${LATEST:-unreadable}', waiting for $VERSION"
-            sleep 10
           done
-
-      - name: Dispatch dynoxide.dev deploy
-        env:
-          GH_TOKEN: ${{ secrets.DYNOXIDE_SITE_DISPATCH_TOKEN }}
-          VERSION: ${{ needs.validate.outputs.version }}
-          TAG: ${{ needs.validate.outputs.tag }}
-        run: |
-          gh api repos/nubo-db/dynoxide.dev/dispatches \
-            -X POST \
-            -f event_type=dynoxide-release \
-            -f "client_payload[version]=$VERSION" \
-            -f "client_payload[tag]=$TAG"
-          echo "Dispatched dynoxide-release event for $TAG"
+          [ -z "$FAILED" ] || exit 1
+          echo "All six packages have $VERSION under $DIST_TAG, and latest did not move"

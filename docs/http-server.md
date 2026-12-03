@@ -118,9 +118,9 @@ yourself with `--cors-allow-origin` and point the page at it.
 
 A response to an allowed origin names that origin in
 `Access-Control-Allow-Origin` and carries `Vary: Origin`. When a request is
-refused, the `403` body says why and names the flag, and you can read it in
-the browser's network tab. The first refusal of each origin also writes an
-error line to the server's log, for up to 16 origins in one run. After the
+refused, the `403` body says why and names the flag. A browser may not show
+the body of a refused preflight, so look at the server's log: the first
+refusal of each origin writes an error line to the server's log, for up to 16 origins in one run. After the
 sixteenth, one more line says that later refusals are logged at debug level
 only, so set `RUST_LOG=debug` to see them.
 
@@ -129,14 +129,19 @@ only, so set `RUST_LOG=debug` to see them.
 A page opened from a `file://` URL, or running in a sandboxed iframe, sends
 `Origin: null`. `null` can't be allowed by name, and
 `--cors-allow-origin null` is refused at startup. Serve the page from a
-loopback port instead, for example with `python3 -m http.server 8080`, and it
-gets an origin Dynoxide allows.
+loopback port instead, for example with
+`python3 -m http.server 8080 --bind 127.0.0.1`, and open it as
+`http://localhost:8080`. That origin is one Dynoxide allows.
 
 ### Answering every origin
 
 ```sh
 dynoxide --cors-allow-origin '*'
 ```
+
+The quotes stop a POSIX shell or PowerShell expanding the `*`. In Windows
+`cmd.exe`, write `"*"`: it passes single quotes through as part of the value,
+and Dynoxide then refuses it.
 
 `*` restores the behaviour of releases before 1.8.2: every origin is
 answered, `null` included, with `Access-Control-Allow-Origin: *`. It wins

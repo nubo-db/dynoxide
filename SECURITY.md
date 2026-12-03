@@ -60,7 +60,7 @@ The `Host` header is not checked. A loopback-only `Host` rule would refuse reque
 
 A page opened from a `file://` URL or running in a sandboxed iframe sends `Origin: null`. `null` cannot be allowed by name, because every such page sends the same value. Serve the page from a loopback port instead, with a local dev server for example. `--cors-allow-origin '*'` does admit `null`, along with every other origin.
 
-The DynamoDB listener allows `https` loopback origins by default. The MCP transport allows only `http` ones.
+The DynamoDB listener allows `http` and `https` origins on `localhost`, `127.0.0.1` and `[::1]` by default. The MCP transport is narrower: `http` on `localhost` and `127.0.0.1` only.
 
 ## Known advisories
 

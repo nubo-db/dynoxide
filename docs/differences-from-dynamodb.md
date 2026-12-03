@@ -29,8 +29,9 @@ summary.
   separate database per access key and region unless you pass `-sharedDb`.
   Dynoxide has one database, so a table created under one set of credentials
   is visible under any other.
-- **Signatures aren't checked.** The `Authorization` header has to be present
-  and well formed, but any credentials are accepted.
+- **Signatures aren't checked.** SigV4 auth material has to be present and
+  well formed, in the `Authorization` header or the query string, but any
+  credentials are accepted.
 - **Browser pages are answered from loopback origins only, unless you allow
   more.** DynamoDB answers a request from any origin, and so does DynamoDB
   Local, whose `-cors` option

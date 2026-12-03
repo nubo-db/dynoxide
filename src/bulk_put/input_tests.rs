@@ -942,3 +942,24 @@ fn the_rest_of_an_object_is_drained_a_budget_at_a_time_and_hashed_whole() {
         }
     );
 }
+
+#[test]
+fn the_budget_runs_across_lines_so_short_runs_of_blank_lines_still_pause() {
+    // Each record follows 3,000 blank lines, under the 4 KiB budget, so a
+    // count that started again at each line would never pause.
+    let text = format!(
+        "{}{{\"Item\":{{\"pk\":{{\"S\":\"a\"}}}}}}\n",
+        "\n".repeat(3000)
+    )
+    .repeat(200);
+    let mut reader = ObjectReader::new(
+        std::io::Cursor::new(text.into_bytes()),
+        Format::DynamoDbJson,
+        Compression::None,
+    );
+    let seen = steps(&mut reader, 4096);
+    let pauses: usize = seen.iter().map(|(pauses, _)| pauses).sum();
+    assert_eq!(seen.len(), 201);
+    // About 600 KiB in 4 KiB steps.
+    assert!(pauses >= 100, "{pauses}");
+}

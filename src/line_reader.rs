@@ -55,6 +55,10 @@ pub(crate) enum LineRead {
 /// the line is over the limit it stops keeping bytes and only counts them
 /// until the newline, so memory is bounded by `limit` however long the line
 /// runs.
+///
+/// Bulk put reads through [`scan_bounded_line`] instead, so this is only in
+/// builds with the import.
+#[cfg(any(feature = "import", test))]
 pub(crate) fn read_bounded_line<R: BufRead>(
     reader: &mut R,
     buf: &mut Vec<u8>,

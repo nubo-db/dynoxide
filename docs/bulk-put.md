@@ -206,9 +206,10 @@ lease on it while it runs. If that process dies, the operation reads `FAILED`,
 stopped before it finished. Items it wrote stay in the table.` once the
 lease runs out, so after a crash a new operation on the same table can start
 within 60 seconds. A restarted Dynoxide counts as another process. The
-worker renews the lease every 10 seconds, and reads at most 16 MiB of an
-object between looks at its lease, a cancel and a shutdown, so a long run of
-blank lines or one very long line can't hold it up.
+worker renews the lease every 10 seconds. It reads an object 16 MiB at a
+time, and between reads checks for a shutdown and renews the lease when it's
+due, which is also when it sees a cancel. So a long run of blank lines or one
+very long line can't hold it up for more than about 10 seconds.
 
 The `dynoxide` binary stops its operations when its server shuts down, on
 Ctrl-C or SIGTERM: each reads `FAILED`, `InternalServerError`, `Dynoxide shut

@@ -1583,8 +1583,9 @@ fn a_cancel_is_seen_while_a_run_of_blank_lines_is_read() {
 
 /// Start a run whose first object, `a.json`, fails at its second page
 /// because its table is deleted, leaving `b.json`, of a megabyte, to be
-/// hashed for the manifest. `at_hash` is called the first time the hashing
-/// pauses.
+/// hashed for the manifest. `at_hash` is called the third time the hashing
+/// pauses: once before `a.json`, which ended part-way and so has no ETag
+/// yet, once before `b.json`, then after some of `b.json` has been read.
 fn run_ending_with_an_unread_object(
     folder: &Folder,
     db: &Database,
@@ -1598,7 +1599,7 @@ fn run_ending_with_an_unread_object(
         l.read_budget = 4096;
     });
     let hashing = AtomicBool::new(false);
-    let fired = AtomicBool::new(false);
+    let pauses = AtomicUsize::new(0);
     let other = db.clone();
     set_hook(db, move |point| {
         match point {
@@ -1609,7 +1610,7 @@ fn run_ending_with_an_unread_object(
                 hashing.store(true, Ordering::SeqCst);
             }
             Point::BetweenReads
-                if hashing.load(Ordering::SeqCst) && !fired.swap(true, Ordering::SeqCst) =>
+                if hashing.load(Ordering::SeqCst) && pauses.fetch_add(1, Ordering::SeqCst) == 2 =>
             {
                 at_hash()
             }
@@ -1731,4 +1732,40 @@ fn an_index_made_again_under_its_name_with_the_same_definition_is_not_an_added_i
     let ended = wait(&db, &arn);
     assert_eq!(ended["BulkOperationStatus"], "COMPLETED", "{ended}");
     assert_eq!(count(&db, "Things"), 3);
+}
+
+/// Records each after a run of blank lines shorter than 4 KiB: 600 KiB in all.
+fn records_after_short_blank_runs() -> String {
+    let record = json!({"Item": {"pk": {"S": "a"}}});
+    format!("{}{record}\n", "\n".repeat(3000)).repeat(200)
+}
+
+#[test]
+fn reads_pause_by_the_bytes_read_across_lines_not_within_each_line() {
+    let folder = Folder::new();
+    let db = folder.file_db();
+    table(&db, "Things");
+    std::fs::write(
+        folder.root().join("in/a.json"),
+        records_after_short_blank_runs(),
+    )
+    .unwrap();
+    set_limits(&db, |l| {
+        l.read_budget = 4096;
+        l.renew_every = Duration::ZERO;
+    });
+    let writes = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::clone(&writes);
+    set_hook(&db, move |point| {
+        if point == Point::InRowWrite {
+            seen.fetch_add(1, Ordering::SeqCst);
+        }
+        Act::Go
+    });
+    let arn = start(&db, "Things");
+    assert_eq!(wait(&db, &arn)["BulkOperationStatus"], "COMPLETED");
+    // No line comes after 4 KiB of reading, but 600 KiB in 4 KiB pauses
+    // still renews at each.
+    let writes = writes.load(Ordering::SeqCst);
+    assert!(writes > 100, "{writes} writes to the row");
 }

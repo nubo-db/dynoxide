@@ -15,9 +15,10 @@
 //! Every write to the row re-reads it and checks its nonce and lease first,
 //! and stops the worker if either shows the row was changed under it.
 //!
-//! Reading returns to the worker after at most 16 MiB of an object, however
-//! the object is made, so a run of blank lines or a line far over the limit
-//! can't keep it from renewing its lease, or from seeing a cancel or a stop.
+//! Reading returns to the worker after each 16 MiB of an object, give or
+//! take a buffer, however the object is made. There it checks the stop flag
+//! and renews the lease when due, which reads the cancel flag, so a run of
+//! blank lines or a line far over the limit can't hold it up.
 //!
 //! A storage fault (`InternalServerError` or a SQLite error, such as the busy
 //! timeout running out while another process holds the file) ends the page

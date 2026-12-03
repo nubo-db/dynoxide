@@ -246,16 +246,16 @@ impl<R: Read + 'static> ObjectReader<R> {
     }
 
     /// The next record, record fault or stop, or the end of the object, or a
-    /// pause once `budget` bytes of the decompressed object have been read in
-    /// this step without finding one. Blank lines, lines skipped and the
-    /// rest of a line over the limit all count, so a step returns to its
-    /// caller after a bounded amount of reading however the object is made.
+    /// pause once `budget` bytes of the decompressed object have been read
+    /// since the last pause. The count runs across steps and lines, and
+    /// blank lines, lines skipped and the rest of a line over the limit all
+    /// count, so the caller gets a pause after each `budget` bytes, give or
+    /// take one buffer, however the object is made.
     ///
     /// An error is the stored bytes themselves failing to read, which is a
     /// file Dynoxide can't read and fails the operation, not the object. A
     /// decompressor's own failure stops the object instead.
     pub(crate) fn step(&mut self, budget: u64) -> std::io::Result<Step> {
-        self.scan.scanned = 0;
         while !self.done {
             if !self.partial {
                 self.buf.clear();
@@ -273,6 +273,7 @@ impl<R: Read + 'static> ObjectReader<R> {
                 }
                 Ok(None) => {
                     self.partial = true;
+                    self.scan.scanned = 0;
                     return Ok(Step::Pause);
                 }
                 Err(e) => {

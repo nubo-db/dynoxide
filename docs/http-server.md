@@ -120,7 +120,9 @@ A response to an allowed origin names that origin in
 `Access-Control-Allow-Origin` and carries `Vary: Origin`. When a request is
 refused, the `403` body says why and names the flag, and you can read it in
 the browser's network tab. The first refusal of each origin also writes an
-error line to the server's log, for up to 16 origins in one run.
+error line to the server's log, for up to 16 origins in one run. After the
+sixteenth, one more line says that later refusals are logged at debug level
+only, so set `RUST_LOG=debug` to see them.
 
 ### Pages opened from a file
 

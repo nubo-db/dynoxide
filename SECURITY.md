@@ -38,7 +38,7 @@ None of the above applies to the stdio transport. It is scoped to the process an
 
 ## The DynamoDB HTTP listener
 
-`dynoxide`, `dynoxide serve` and `dynoxide import --serve` open the DynamoDB listener, on `127.0.0.1:8000` by default. It has no authentication. A request has to carry an `Authorization` header in the SigV4 shape, but dynoxide never verifies the signature, so anything that can reach the port can read and write every table.
+`dynoxide`, `dynoxide serve` and `dynoxide import --serve` open the DynamoDB listener, on `127.0.0.1:8000` by default. It has no authentication. A request has to carry SigV4 auth material, in an `Authorization` header or the query string, but dynoxide never verifies the signature, so anything that can reach the port can read and write every table.
 
 A web page open in a browser on the same machine can reach a loopback port. From 1.8.2 the listener decides whether to answer a page from the `Origin` header. The browser sets it, and a page cannot make it name another site's origin:
 

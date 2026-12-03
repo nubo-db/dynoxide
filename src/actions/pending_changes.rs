@@ -69,7 +69,7 @@
 //! handler run outside one sees nothing pending and arms nothing, so its
 //! changes are finished at once.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -895,10 +895,39 @@ pub(crate) fn served(table_name: &str) {
 }
 
 fn counted(table_name: &str, found: Option<&TableMetadata>, kind: Request) -> PendingOn {
+    if BACKGROUND.with(Cell::get) {
+        // Work the engine does by itself is not a request: it answers with
+        // what is pending and moves nothing on.
+        return found
+            .and_then(|meta| in_force(|registry| registry.on_table(meta)))
+            .unwrap_or_default();
+    }
     in_force_for_request(|registry, request| {
         registry.count_request(table_name, found, request, kind)
     })
     .unwrap_or_default()
+}
+
+thread_local! {
+    /// Whether the work on this thread is the engine's own, which counts as
+    /// no request about the tables it touches.
+    static BACKGROUND: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Run `work` as the engine's own work rather than a caller's request, so
+/// what it does to a table doesn't move on what strict timing holds pending
+/// there. A bulk put's worker writes its items this way: a load running in
+/// the background shouldn't end a table's creation for the caller.
+#[cfg(feature = "bulk-put")]
+pub(crate) fn as_background<T>(work: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            BACKGROUND.with(|cell| cell.set(self.0));
+        }
+    }
+    let _restore = Restore(BACKGROUND.with(|cell| cell.replace(true)));
+    work()
 }
 
 #[cfg(test)]

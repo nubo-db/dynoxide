@@ -187,12 +187,7 @@ impl Source {
 /// 14 digits, a hyphen and eight hex digits.
 fn backup_id(arn: &str) -> Option<&str> {
     let (_, id) = arn.rsplit_once("/backup/")?;
-    let (time, suffix) = id.split_once('-')?;
-    let shaped = time.len() == 14
-        && time.bytes().all(|b| b.is_ascii_digit())
-        && suffix.len() == 8
-        && suffix.bytes().all(|b| b.is_ascii_hexdigit());
-    shaped.then_some(id)
+    super::is_operation_id(id).then_some(id)
 }
 
 fn backup_not_found(arn: &str) -> DynoxideError {
@@ -615,8 +610,7 @@ pub async fn create<S: StorageBackend>(
         };
         let now = storage.clock().now_unix_secs_f64();
         let millis = (now * 1000.0) as u64;
-        let suffix = uuid::Uuid::new_v4().simple().to_string();
-        let id = format!("{millis:014}-{}", &suffix[..8]);
+        let id = super::operation_id(now);
         let (item_count, size_bytes) = storage
             .copy_into_backup(&BackupTable::for_backup(&id), meta.data_table())
             .await?;

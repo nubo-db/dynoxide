@@ -11,6 +11,7 @@
 //!
 //! [`Database::with_s3_root`]: crate::Database::with_s3_root
 
+#[cfg(feature = "bulk-put")]
 pub(crate) mod folder;
 #[cfg(feature = "bulk-put")]
 pub(crate) mod input;
@@ -18,15 +19,92 @@ pub(crate) mod input;
 mod input_tests;
 #[cfg(feature = "bulk-put-ion")]
 mod ion;
+pub(crate) mod record;
+#[cfg(feature = "bulk-put")]
+pub(crate) mod report;
+#[cfg(all(test, feature = "bulk-put"))]
+mod tests;
+#[cfg(feature = "bulk-put")]
+pub(crate) mod worker;
 
-use std::sync::{Arc, RwLock};
+#[cfg(feature = "bulk-put")]
+use std::collections::HashMap;
+#[cfg(feature = "bulk-put")]
+use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(feature = "bulk-put")]
+use std::sync::{Arc, Mutex, RwLock};
+#[cfg(feature = "bulk-put")]
+use std::thread::JoinHandle;
 
 /// What one engine (a `Database` and its clones) holds for bulk put.
-#[derive(Debug, Default)]
+///
+/// A build without `bulk-put` starts no workers and has no S3 root, so it
+/// holds only the engine's owner name, which tells another engine's
+/// operations from its own.
+#[derive(Debug)]
 pub(crate) struct EngineState {
+    #[cfg(feature = "bulk-put")]
     s3_root: RwLock<Option<Arc<folder::S3Root>>>,
+    /// This engine's name in the operations it starts.
+    owner: String,
+    /// The worker of each operation this engine started that may still be
+    /// running. Never held while waiting for a worker or for the engine lock.
+    #[cfg(feature = "bulk-put")]
+    workers: Mutex<HashMap<String, WorkerHandle>>,
+    #[cfg(all(test, feature = "bulk-put"))]
+    test_controls: Mutex<worker::TestControls>,
 }
 
+/// One worker thread and the flag that asks it to stop.
+#[cfg(feature = "bulk-put")]
+#[derive(Debug)]
+struct WorkerHandle {
+    stop: Arc<AtomicBool>,
+    thread: JoinHandle<()>,
+}
+
+impl Default for EngineState {
+    fn default() -> Self {
+        Self {
+            #[cfg(feature = "bulk-put")]
+            s3_root: RwLock::new(None),
+            owner: uuid::Uuid::new_v4().to_string(),
+            #[cfg(feature = "bulk-put")]
+            workers: Mutex::new(HashMap::new()),
+            #[cfg(all(test, feature = "bulk-put"))]
+            test_controls: Mutex::default(),
+        }
+    }
+}
+
+impl EngineState {
+    /// This engine's owner name.
+    pub(crate) fn owner(&self) -> &str {
+        &self.owner
+    }
+
+    /// Whether this engine's worker for operation `id` is still running.
+    pub(crate) fn is_running(&self, id: &str) -> bool {
+        #[cfg(feature = "bulk-put")]
+        return self
+            .workers()
+            .get(id)
+            .is_some_and(|w| !w.thread.is_finished());
+        #[cfg(not(feature = "bulk-put"))]
+        {
+            let _ = id;
+            false
+        }
+    }
+
+    /// Forget the workers that have finished.
+    pub(crate) fn prune_finished(&self) {
+        #[cfg(feature = "bulk-put")]
+        self.workers().retain(|_, w| !w.thread.is_finished());
+    }
+}
+
+#[cfg(feature = "bulk-put")]
 impl EngineState {
     /// Set the folder that stands in for S3, for this engine and its clones.
     pub(crate) fn set_s3_root(&self, root: folder::S3Root) {
@@ -34,50 +112,61 @@ impl EngineState {
     }
 
     /// The folder that stands in for S3, if one was given.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the bulk put worker is the caller, added with the operations"
-        )
-    )]
     pub(crate) fn s3_root(&self) -> Option<Arc<folder::S3Root>> {
         self.s3_root
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
     }
-}
 
-#[cfg(test)]
-mod tests {
-    use crate::Database;
+    fn workers(&self) -> std::sync::MutexGuard<'_, HashMap<String, WorkerHandle>> {
+        self.workers.lock().unwrap_or_else(|e| e.into_inner())
+    }
 
-    #[test]
-    fn with_s3_root_takes_a_folder_and_refuses_a_file_or_a_missing_path() {
-        let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("file");
-        std::fs::write(&file, "x").unwrap();
-        let missing = dir.path().join("missing");
-        for path in [&file, &missing] {
-            let err = Database::memory()
-                .unwrap()
-                .with_s3_root(path)
-                .err()
-                .expect("refused");
-            assert!(
-                err.to_string().contains(&*path.to_string_lossy()),
-                "the error names the path: {err}"
-            );
-        }
+    /// Record the worker for operation `id`.
+    pub(crate) fn register(&self, id: &str, stop: Arc<AtomicBool>, thread: JoinHandle<()>) {
+        self.workers()
+            .insert(id.to_string(), WorkerHandle { stop, thread });
+    }
 
-        let db = Database::memory().unwrap();
-        let clone = db.clone();
-        assert!(clone.bulk_put.s3_root().is_none());
-        let db = db.with_s3_root(dir.path()).unwrap();
-        let root = db.bulk_put.s3_root().unwrap();
-        assert_eq!(root.path(), std::fs::canonicalize(dir.path()).unwrap());
-        // The setting belongs to the engine: a clone made before shares it.
-        assert_eq!(clone.bulk_put.s3_root().unwrap().path(), root.path());
+    /// Forget the worker for operation `id`, whose start was not committed.
+    pub(crate) fn unregister(&self, id: &str) {
+        self.workers().remove(id);
+    }
+
+    /// Ask every running worker to stop, and say whether any was running.
+    pub(crate) fn ask_all_to_stop(&self) -> bool {
+        self.workers()
+            .values()
+            .filter(|w| !w.thread.is_finished())
+            .map(|w| w.stop.store(true, Ordering::SeqCst))
+            .count()
+            > 0
+    }
+
+    /// Whether every worker has finished.
+    pub(crate) fn all_finished(&self) -> bool {
+        self.workers().values().all(|w| w.thread.is_finished())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn worker_count(&self) -> usize {
+        self.workers().len()
+    }
+
+    /// Whether every worker still running has been asked to stop.
+    #[cfg(test)]
+    pub(crate) fn all_asked_to_stop(&self) -> bool {
+        self.workers()
+            .values()
+            .filter(|w| !w.thread.is_finished())
+            .all(|w| w.stop.load(Ordering::SeqCst))
+    }
+
+    /// The limits, hook and spawn fault a test has set for this engine's
+    /// workers.
+    #[cfg(test)]
+    pub(crate) fn test_controls(&self) -> std::sync::MutexGuard<'_, worker::TestControls> {
+        self.test_controls.lock().unwrap_or_else(|e| e.into_inner())
     }
 }

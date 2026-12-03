@@ -1469,13 +1469,15 @@ pub(crate) fn conditions_read_on_older_layer(conditions: &serde_json::Value) -> 
 #[derive(Clone, Copy)]
 enum Shape {
     /// A request's root object: its keys are the request's members, so the
-    /// legacy ones hold condition maps. Only a wire seam reads a whole
-    /// request (see [`reads_on_older_layer`]).
+    /// legacy ones hold condition maps. Only a wire seam, and a bulk put
+    /// reading a record as a PutItem request, reads a whole request (see
+    /// [`reads_on_older_layer`]).
     #[cfg_attr(
         not(any(
             feature = "http-server",
             feature = "wasm-sqlite",
             feature = "mcp-server",
+            feature = "bulk-put",
             test
         )),
         expect(dead_code, reason = "only a wire seam reads a whole request")

@@ -2,11 +2,17 @@ pub mod backups;
 pub mod batch_execute_statement;
 pub mod batch_get_item;
 pub mod batch_write_item;
+// The four bulk put operations reach the engine's bulk operation records and
+// worker, which only the native builds have.
+#[cfg(any(feature = "native-sqlite", feature = "_has-encryption"))]
+pub mod cancel_bulk_operation;
 pub mod continuous_backups;
 pub mod contributor_insights;
 pub mod create_table;
 pub mod delete_item;
 pub mod delete_table;
+#[cfg(any(feature = "native-sqlite", feature = "_has-encryption"))]
+pub mod describe_bulk_operation;
 pub mod describe_endpoints;
 pub mod describe_limits;
 pub mod describe_stream;
@@ -23,6 +29,8 @@ pub mod import_items;
 // Public because `partiql::executor::StatementPage` carries a `WriteCapacity`
 // on a public field, and a consumer reading it has to be able to name the type.
 pub mod index_capacity;
+#[cfg(any(feature = "native-sqlite", feature = "_has-encryption"))]
+pub mod list_bulk_operations;
 pub mod list_streams;
 pub mod list_tables;
 pub mod list_tags_of_resource;
@@ -45,6 +53,8 @@ pub mod scan;
 pub(crate) mod schema_migrations;
 pub mod search_vectors;
 pub(crate) mod setting_changes;
+#[cfg(any(feature = "native-sqlite", feature = "_has-encryption"))]
+pub mod start_bulk_put_items;
 #[cfg(all(test, any(feature = "native-sqlite", feature = "_has-encryption")))]
 mod stored_names_tests;
 #[cfg(all(test, any(feature = "native-sqlite", feature = "_has-encryption")))]
@@ -367,6 +377,28 @@ fn table_id_for(table_name: &str, created_at: i64) -> String {
         format!("dynoxide:table:{table_name}:{created_at}").as_bytes(),
     )
     .to_string()
+}
+
+/// A new id for a backup or a bulk operation made at `now`, in epoch seconds:
+/// the time in milliseconds zero-padded to 14 digits, a hyphen and eight
+/// random hex digits. Ids made later sort after earlier ones as text. DynamoDB
+/// gives both kinds of ARN an id of this shape.
+pub(crate) fn operation_id(now: f64) -> String {
+    let millis = (now * 1000.0) as u64;
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    format!("{millis:014}-{}", &suffix[..8])
+}
+
+/// Whether `id` has the shape [`operation_id`] gives: 14 digits, a hyphen
+/// and eight hex digits.
+pub(crate) fn is_operation_id(id: &str) -> bool {
+    let Some((time, suffix)) = id.split_once('-') else {
+        return false;
+    };
+    time.len() == 14
+        && time.bytes().all(|b| b.is_ascii_digit())
+        && suffix.len() == 8
+        && suffix.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 /// The `TableId` a table is described with: the one assigned when it was

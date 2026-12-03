@@ -657,6 +657,46 @@ fn check_types(operation: &str, json: &serde_json::Value) -> crate::Result<()> {
         // type (eu-west-2 and us-west-2, 2 December 2026; `false` by the
         // pattern of `true`, not captured).
         "GetShardIterator" => check_field_is_integer_typed(obj, "Timestamp", "Date")?,
+        // The two S3 configurations are structures, and the output's report
+        // types a list of strings. Not captured: the messages are the ones
+        // these checks give every other structure, list and string.
+        "StartBulkPutItems" => {
+            check_field_is_struct(obj, "InputS3Configuration")?;
+            check_field_is_struct(obj, "OutputS3Configuration")?;
+            for member in ["InputS3Configuration", "OutputS3Configuration"] {
+                if let Some(serde_json::Value::Object(config)) = obj.get(member) {
+                    for field in [
+                        "S3BucketOwner",
+                        "S3Bucket",
+                        "S3KeyPrefix",
+                        "InputFormat",
+                        "InputCompressionType",
+                        "S3SseAlgorithm",
+                        "S3SseKmsKeyId",
+                    ] {
+                        check_field_is_string(config, field)?;
+                    }
+                    check_field_is_list(config, "OutputType")?;
+                    if let Some(serde_json::Value::Array(types)) = config.get("OutputType")
+                        && types.iter().any(|t| !t.is_string() && !t.is_null())
+                    {
+                        return Err(crate::DynoxideError::SerializationException(
+                            "Unexpected field type".to_string(),
+                        ));
+                    }
+                }
+            }
+            check_field_is_string(obj, "ClientToken")?;
+            check_field_is_integer(obj, "MaxWriteRequestUnits")?;
+            check_field_is_string(obj, "PerformanceTier")?;
+        }
+        "DescribeBulkOperation" | "CancelBulkOperation" => {
+            check_field_is_string(obj, "BulkOperationArn")?;
+        }
+        "ListBulkOperations" => {
+            check_field_is_int(obj, "MaxResults")?;
+            check_field_is_string(obj, "NextToken")?;
+        }
         "UpdateTimeToLive"
         | "BatchExecuteStatement"
         | "ExecuteTransaction"

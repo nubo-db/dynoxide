@@ -1891,6 +1891,10 @@ mod tests {
             "UpdateContinuousBackups",
             "RestoreTableToPointInTime",
             "ListStreams",
+            "StartBulkPutItems",
+            "DescribeBulkOperation",
+            "ListBulkOperations",
+            "CancelBulkOperation",
         ] {
             let target = format!("DynamoDB_20120810.{op}");
             let out = http(&backend, Some(&target), "{}");

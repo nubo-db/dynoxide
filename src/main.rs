@@ -847,8 +847,22 @@ async fn run_serve(args: ServeArgs) -> Result<(), Box<dyn std::error::Error>> {
         .await;
     }
 
-    dynoxide::server::serve_with_options(listener, db, server_options).await?;
+    let workers = db.clone();
+    let served = dynoxide::server::serve_with_options(listener, db, server_options).await;
+    stop_bulk_operations(&workers);
+    served?;
     Ok(())
+}
+
+/// End the bulk operations `db` is running once its server has stopped, so
+/// each reads as shut down at once rather than once its lease runs out.
+#[cfg(any(feature = "http-server", feature = "mcp-server"))]
+fn stop_bulk_operations(db: &Database) {
+    if let Err(e) = db.stop_bulk_operations() {
+        dynoxide::stderr_line(format_args!(
+            "Couldn't end the running bulk operations: {e}"
+        ));
+    }
 }
 
 /// Bind the DynamoDB listener, then the MCP one if `mcp` names its host and
@@ -903,6 +917,7 @@ async fn serve_dynamodb_and_mcp(
     mcp_options: dynoxide::ServerOptions,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let mcp_db = db.clone();
+    let workers = db.clone();
     let mcp_shutdown = tokio_util::sync::CancellationToken::new();
     let mcp_shutdown_clone = mcp_shutdown.clone();
     // Biased, so the DynamoDB side is always polled first and its listening
@@ -924,6 +939,7 @@ async fn serve_dynamodb_and_mcp(
             mcp_options,
         ),
     );
+    stop_bulk_operations(&workers);
     http_result?;
     mcp_result?;
     Ok(())
@@ -1364,7 +1380,8 @@ async fn run_mcp(args: McpArgs) -> Result<(), Box<dyn std::error::Error>> {
         import: None,
     };
 
-    if let Some(listener) = listener {
+    let workers = db.clone();
+    let served = if let Some(listener) = listener {
         let opts = resolve_mcp_http_options(
             &args.host,
             args.port,
@@ -1383,7 +1400,9 @@ async fn run_mcp(args: McpArgs) -> Result<(), Box<dyn std::error::Error>> {
         .await
     } else {
         dynoxide::mcp::serve_stdio(db, mcp_config).await
-    }
+    };
+    stop_bulk_operations(&workers);
+    served
 }
 
 // ---------------------------------------------------------------------------
@@ -1602,7 +1621,10 @@ async fn run_import(args: ImportArgs) -> Result<(), Box<dyn std::error::Error>> 
         #[cfg(feature = "http-server")]
         if let Some((listener, _)) = served {
             let options = dynamodb_server_options(args.log, &args.cors_allow_origin)?;
-            dynoxide::server::serve_with_options(listener, db, options).await?;
+            let workers = db.clone();
+            let result = dynoxide::server::serve_with_options(listener, db, options).await;
+            stop_bulk_operations(&workers);
+            result?;
             return Ok(());
         }
 
@@ -1618,7 +1640,10 @@ async fn run_import(args: ImportArgs) -> Result<(), Box<dyn std::error::Error>> 
                 import: Some(import_report(&summary, args.accept_exposure)),
                 ..Default::default()
             };
-            dynoxide::mcp::serve_stdio(db, mcp_config).await?;
+            let workers = db.clone();
+            let result = dynoxide::mcp::serve_stdio(db, mcp_config).await;
+            stop_bulk_operations(&workers);
+            result?;
             return Ok(());
         }
     } else if args.output.is_some() {

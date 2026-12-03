@@ -308,6 +308,10 @@ pub async fn serve_on(listener: tokio::net::TcpListener, db: Database) {
 ///   connection tasks are detached and keep their clones until they end.
 /// - Dropping the last clone closes SQLite, which may checkpoint the
 ///   write-ahead log, on the runtime thread that drops it.
+/// - A bulk put started through the server keeps running on its own thread,
+///   with its own clone of `db`, after this returns. Call
+///   [`Database::stop_bulk_operations`](crate::Database::stop_bulk_operations)
+///   once it has returned to end them.
 ///
 /// Unlike [`start`], this installs no signal handler: `shutdown` is the only
 /// thing that stops it. A `shutdown` future that panics, or is dropped, stops
@@ -883,6 +887,26 @@ fn dispatch_operation(db: &Database, operation: &str, body: &str) -> crate::Resu
         "DeleteResourcePolicy" => {
             let req = deserialize(body)?;
             let resp = db.delete_resource_policy(req)?;
+            serialize(&resp)
+        }
+        "StartBulkPutItems" => {
+            let req = deserialize(body)?;
+            let resp = db.start_bulk_put_items(req)?;
+            serialize(&resp)
+        }
+        "DescribeBulkOperation" => {
+            let req = deserialize(body)?;
+            let resp = db.describe_bulk_operation(req)?;
+            serialize(&resp)
+        }
+        "ListBulkOperations" => {
+            let req = deserialize(body)?;
+            let resp = db.list_bulk_operations(req)?;
+            serialize(&resp)
+        }
+        "CancelBulkOperation" => {
+            let req = deserialize(body)?;
+            let resp = db.cancel_bulk_operation(req)?;
             serialize(&resp)
         }
         "CreateBackup" => {

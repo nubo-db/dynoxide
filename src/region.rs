@@ -30,7 +30,7 @@ pub(crate) fn with_current<T>(read: impl FnOnce(&str) -> T) -> T {
 /// `request` ends, a panic included, so a thread that goes on to answer
 /// another request never carries this one's region into it. `request` must
 /// not await: the region belongs to the thread.
-#[cfg(any(feature = "http-server", test))]
+#[cfg(any(feature = "http-server", feature = "bulk-put", test))]
 pub(crate) fn with_region<T>(region: Option<String>, request: impl FnOnce() -> T) -> T {
     struct Restore(Option<String>);
     impl Drop for Restore {

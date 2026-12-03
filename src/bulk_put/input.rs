@@ -8,17 +8,6 @@
 //! a capture pins them (eu-west-2 and us-west-2, 2 December 2026) and
 //! Dynoxide's own where none does, as each constant says.
 
-// The worker that drives the reader arrives with the operations themselves.
-// Until then only the tests call it, and this expectation goes when the
-// worker does.
-#![cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the bulk put worker is the caller, added with the operations"
-    )
-)]
-
 use crate::actions::put_item::PutItemRequest;
 use crate::errors::DynoxideError;
 use crate::line_reader::{
@@ -80,6 +69,7 @@ pub(super) struct Fields {
 /// What one line parsed to, before it is given an item index.
 pub(super) enum Parsed {
     /// Nothing to read: a line holding only an Ion version marker.
+    #[cfg(feature = "bulk-put-ion")]
     Skip,
     Record(Fields),
     RecordFault(String),
@@ -253,6 +243,7 @@ impl<R: Read + 'static> ObjectReader<R> {
                 LineRead::Line => parse(self.format, &self.buf),
             };
             match parsed {
+                #[cfg(feature = "bulk-put-ion")]
                 Parsed::Skip => continue,
                 Parsed::Record(fields) => {
                     let index = self.take_index();
@@ -272,6 +263,7 @@ impl<R: Read + 'static> ObjectReader<R> {
     }
 
     /// How many records have been given an item index so far.
+    #[cfg(test)]
     pub(crate) fn records_read(&self) -> u64 {
         self.next_index
     }
@@ -396,7 +388,8 @@ impl Record {
     /// The PutItem request body this record stands for, on `table_name`.
     ///
     /// It asks for the existing item on a condition failure, for the
-    /// condition report's old image.
+    /// condition report's old image, and for the capacity by index, for the
+    /// bytes the operation wrote to each vector index.
     pub(crate) fn put_item_body(&self, table_name: &str) -> String {
         let fields = &self.fields;
         let mut body = String::with_capacity(fields.item.len() + 128);
@@ -416,7 +409,9 @@ impl Record {
                 body.push_str(value);
             }
         }
-        body.push_str(",\"ReturnValuesOnConditionCheckFailure\":\"ALL_OLD\"}");
+        body.push_str(
+            ",\"ReturnValuesOnConditionCheckFailure\":\"ALL_OLD\",\"ReturnConsumedCapacity\":\"INDEXES\"}",
+        );
         body
     }
 

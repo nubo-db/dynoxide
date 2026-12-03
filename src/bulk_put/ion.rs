@@ -18,16 +18,6 @@
 //! of another shape reads as, so it refuses that record as it would refuse
 //! the same mistake in DynamoDB JSON.
 
-// Reached only through the object reader, whose caller, the bulk put worker,
-// arrives with the operations themselves.
-#![cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the bulk put worker is the caller, added with the operations"
-    )
-)]
-
 use super::input::{Fields, NO_ITEM, Parsed, UNKNOWN_FIELD};
 use base64::Engine as _;
 use ion_rs::{Element, IonType, Struct, Value};

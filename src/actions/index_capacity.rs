@@ -60,6 +60,14 @@ pub(crate) fn entry_for(
     })
 }
 
+impl IndexEntry {
+    /// The entry's size in bytes, as an index's capacity is worked out from.
+    #[cfg(feature = "bulk-put")]
+    pub(crate) fn size(&self) -> usize {
+        self.size
+    }
+}
+
 /// Write capacity units one index consumes for a single write, or `None` when
 /// the index's stored view does not change.
 ///

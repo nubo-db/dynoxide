@@ -579,7 +579,7 @@ fn a_record_body_names_the_table_and_keeps_each_member_as_written() {
     };
     assert_eq!(
         record.put_item_body("t\"1"),
-        r#"{"TableName":"t\"1","Item":{"pk":{"S":"a"},"pk":{"S":"b"}},"ConditionExpression":"attribute_not_exists(pk)","ExpressionAttributeValues":{":v":{"N":"1.0"}},"ReturnValuesOnConditionCheckFailure":"ALL_OLD"}"#
+        r#"{"TableName":"t\"1","Item":{"pk":{"S":"a"},"pk":{"S":"b"}},"ConditionExpression":"attribute_not_exists(pk)","ExpressionAttributeValues":{":v":{"N":"1.0"}},"ReturnValuesOnConditionCheckFailure":"ALL_OLD","ReturnConsumedCapacity":"INDEXES"}"#
     );
     assert_eq!(record.item_json(), r#"{"pk":{"S":"a"},"pk":{"S":"b"}}"#);
 }

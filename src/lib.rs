@@ -937,6 +937,9 @@ impl Database<RusqliteBackend> {
     /// every clone shares it. Only this builder and the `--s3-root` flag set
     /// it; no request can.
     ///
+    /// A build without the `bulk-put` feature can't read the folder, and
+    /// refuses the setting with a `ValidationException` naming the feature.
+    ///
     /// ```
     /// # fn main() -> dynoxide::errors::Result<()> {
     /// let folder = std::env::temp_dir();
@@ -946,10 +949,22 @@ impl Database<RusqliteBackend> {
     /// # }
     /// ```
     pub fn with_s3_root(self, path: impl AsRef<std::path::Path>) -> Result<Self> {
-        let root = bulk_put::folder::S3Root::open(path.as_ref())
-            .map_err(DynoxideError::ValidationException)?;
-        self.bulk_put.set_s3_root(root);
-        Ok(self)
+        #[cfg(feature = "bulk-put")]
+        {
+            let root = bulk_put::folder::S3Root::open(path.as_ref())
+                .map_err(DynoxideError::ValidationException)?;
+            self.bulk_put.set_s3_root(root);
+            Ok(self)
+        }
+        #[cfg(not(feature = "bulk-put"))]
+        {
+            let _ = path;
+            Err(DynoxideError::ValidationException(
+                "This Dynoxide build was compiled without the bulk-put feature, which the S3 \
+                 root folder needs"
+                    .to_string(),
+            ))
+        }
     }
 
     /// Execute a closure with exclusive access to the storage layer.
@@ -978,6 +993,127 @@ impl Database<RusqliteBackend> {
             .lock()
             .map_err(|e| DynoxideError::InternalServerError(format!("Lock poisoned: {e}")))?;
         actions::pending_changes::scope(&self.pending_changes, || f(&mut guard))
+    }
+
+    // -------------------------------------------------------------------
+    // Bulk put
+    // -------------------------------------------------------------------
+
+    /// Start a bulk put: load the items under an S3 prefix into a table, in
+    /// the background.
+    ///
+    /// S3 is the folder set with [`with_s3_root`](Self::with_s3_root). The
+    /// call checks the request, records the operation and starts a thread
+    /// that writes each record through PutItem, then returns with the
+    /// operation `IN_PROGRESS`.
+    /// [`describe_bulk_operation`](Self::describe_bulk_operation) shows how
+    /// it goes. The thread holds a
+    /// clone of this database, so the file stays open until it ends; call
+    /// [`stop_bulk_operations`](Self::stop_bulk_operations) to end it sooner.
+    /// See `docs/bulk-put.md`.
+    pub fn start_bulk_put_items(
+        &self,
+        request: actions::start_bulk_put_items::StartBulkPutItemsRequest,
+    ) -> Result<actions::start_bulk_put_items::StartBulkPutItemsResponse> {
+        let started = std::cell::RefCell::new(None::<String>);
+        let result = self.with_storage(|s| {
+            pollster::block_on(actions::start_bulk_put_items::execute(
+                s,
+                request,
+                &self.bulk_put,
+                &self.vector_lifecycle,
+                |id, nonce| {
+                    #[cfg(feature = "bulk-put")]
+                    {
+                        bulk_put::worker::spawn(self, id, nonce)?;
+                        *started.borrow_mut() = Some(id.to_string());
+                        Ok(())
+                    }
+                    // The parameter checks refuse every start on a build
+                    // without the feature, before this is reached.
+                    #[cfg(not(feature = "bulk-put"))]
+                    {
+                        let _ = (id, nonce, &started);
+                        Err(DynoxideError::InternalServerError(
+                            "this build can't run a bulk operation".to_string(),
+                        ))
+                    }
+                },
+            ))
+        });
+        // A start that spawned its worker and then failed to commit leaves
+        // no row, so the worker finds none and exits: forget it now.
+        #[cfg(feature = "bulk-put")]
+        if result.is_err()
+            && let Some(id) = started.take()
+        {
+            self.bulk_put.unregister(&id);
+        }
+        result
+    }
+
+    /// Describe a bulk operation.
+    pub fn describe_bulk_operation(
+        &self,
+        request: actions::describe_bulk_operation::DescribeBulkOperationRequest,
+    ) -> Result<actions::describe_bulk_operation::DescribeBulkOperationResponse> {
+        self.with_storage(|s| {
+            pollster::block_on(actions::describe_bulk_operation::execute(
+                s,
+                request,
+                &self.bulk_put,
+            ))
+        })
+    }
+
+    /// List the bulk operations started in the last 90 days, newest first.
+    pub fn list_bulk_operations(
+        &self,
+        request: actions::list_bulk_operations::ListBulkOperationsRequest,
+    ) -> Result<actions::list_bulk_operations::ListBulkOperationsResponse> {
+        self.with_storage(|s| {
+            pollster::block_on(actions::list_bulk_operations::execute(
+                s,
+                request,
+                &self.bulk_put,
+            ))
+        })
+    }
+
+    /// Ask a running bulk operation to stop. It reads `CANCELLING` at once
+    /// and `CANCELLED` once its worker has stopped, keeping the items it
+    /// wrote.
+    pub fn cancel_bulk_operation(
+        &self,
+        request: actions::cancel_bulk_operation::CancelBulkOperationRequest,
+    ) -> Result<actions::cancel_bulk_operation::CancelBulkOperationResponse> {
+        self.with_storage(|s| {
+            pollster::block_on(actions::cancel_bulk_operation::execute(
+                s,
+                request,
+                &self.bulk_put,
+            ))
+        })
+    }
+
+    /// Stop every bulk operation this database (and its clones) is running,
+    /// and wait for their threads.
+    ///
+    /// Each worker is asked to stop at its next record. Any still running
+    /// after five seconds has its operation ended anyway. Either way the
+    /// operation reads `FAILED`, with the message "Dynoxide shut down before
+    /// this bulk operation finished. Items it wrote stay in the table.", and
+    /// a new operation can start on its table at once. The `dynoxide` binary
+    /// calls this once its server has stopped. An application that embeds
+    /// the server, or runs bulk puts through this API, calls it before
+    /// dropping its last handle: a running worker keeps the database open
+    /// until it ends. Without it, the operation reads `FAILED` with a
+    /// stopped-process message once its lease has run out.
+    pub fn stop_bulk_operations(&self) -> Result<()> {
+        #[cfg(feature = "bulk-put")]
+        return bulk_put::worker::stop_all(self);
+        #[cfg(not(feature = "bulk-put"))]
+        Ok(())
     }
 
     // -------------------------------------------------------------------

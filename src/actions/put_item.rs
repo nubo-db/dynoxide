@@ -190,17 +190,68 @@ pub async fn execute<S: StorageBackend>(
     // boundary, so every early return inside is covered and the tagged
     // variant never escapes. A request read on the older layer never gets it.
     let layer = crate::validation::single_write_layer(request.expected.as_ref());
-    let mut response = execute_inner(storage, request, layer)
+    let mut response = execute_inner(storage, request, layer, None)
         .await
         .map_err(|e| crate::validation::resolve_for_layer(layer, e))?;
     spelling.echo(&mut response.consumed_capacity);
     Ok(response)
 }
 
+/// PutItem for a bulk put's worker, writing only to the table `pinned`
+/// describes, as the worker last checked it.
+///
+/// Inside PutItem's own write transaction, before anything is read, the
+/// table is read again from the file. A table that has gone, or that is now
+/// another table of the same name, is `ResourceNotFoundException`, so a table
+/// deleted and made again by another process mid-run receives nothing. The
+/// same table with other keys or indexes than `pinned`, or than PutItem
+/// looked up, is `ResourceInUseException`, which the worker answers by
+/// checking the table again: an index added fails the operation, and any
+/// other change has the record tried again.
+#[cfg(feature = "bulk-put")]
+pub(crate) async fn execute_for_bulk<S: StorageBackend>(
+    storage: &S,
+    request: PutItemRequest,
+    pinned: &crate::storage::TableMetadata,
+) -> Result<PutItemResponse> {
+    let layer = crate::validation::single_write_layer(request.expected.as_ref());
+    execute_inner(storage, request, layer, Some(pinned))
+        .await
+        .map_err(|e| crate::validation::resolve_for_layer(layer, e))
+}
+
+/// The check [`execute_for_bulk`] makes first inside the write transaction.
+async fn check_pinned_table<S: StorageBackend>(
+    storage: &S,
+    looked_up: &crate::storage::TableMetadata,
+    pinned: &crate::storage::TableMetadata,
+) -> Result<()> {
+    let gone =
+        || DynoxideError::ResourceNotFoundException("Requested resource not found".to_string());
+    let current = storage
+        .fresh_table_metadata(&looked_up.table_name)
+        .await?
+        .ok_or_else(gone)?;
+    if super::table_id_of(&current) != super::table_id_of(pinned) {
+        return Err(gone());
+    }
+    if !helpers::same_table_and_indexes(looked_up, &current)
+        || !helpers::same_table_and_indexes(pinned, &current)
+    {
+        return Err(DynoxideError::ResourceInUseException(format!(
+            "Attempt to change a resource which is still in use: Table {} was changed by \
+             another request while this one was being processed",
+            looked_up.table_name
+        )));
+    }
+    Ok(())
+}
+
 async fn execute_inner<S: StorageBackend>(
     storage: &S,
     mut request: PutItemRequest,
     layer: crate::validation::ValueLayer,
+    pinned: Option<&crate::storage::TableMetadata>,
 ) -> Result<PutItemResponse> {
     // Validate table name format before checking existence (DynamoDB validates input first)
     crate::validation::validate_item_table_name(&request.table_name)?;
@@ -455,6 +506,9 @@ async fn execute_inner<S: StorageBackend>(
     // single-item write.
     let (old_item, gsi_units, lsi_units, vector_bytes) =
         helpers::with_write_transaction(storage, async {
+            if let Some(pinned) = pinned {
+                check_pinned_table(storage, &meta, pinned).await?;
+            }
             // Evaluate ConditionExpression against existing item (if any)
             let old_json = if request.condition_expression.is_some() {
                 let existing_json = storage.get_item(meta.data_table(), &pk, &sk).await?;

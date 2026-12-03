@@ -6,17 +6,6 @@
 //! keys as strings, and output folders are made one checked part at a time, so
 //! no request can reach a file outside the root.
 
-// The worker that calls the listing, the opening and the output folders
-// arrives with the operations themselves. Until then only `S3Root::open` has a
-// caller outside the tests, and this expectation goes when the rest do.
-#![cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the bulk put worker is the caller, added with the operations"
-    )
-)]
-
 use std::fs::{File, Metadata};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -41,6 +30,7 @@ impl S3Root {
     }
 
     /// The root folder, canonical.
+    #[cfg(test)]
     pub(crate) fn path(&self) -> &Path {
         &self.path
     }
@@ -78,7 +68,7 @@ impl S3Root {
 }
 
 /// One bucket's folder, checked by [`S3Root::bucket`].
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) struct Bucket {
     name: String,
     path: PathBuf,
@@ -382,7 +372,7 @@ impl Bucket {
         })
     }
 
-    fn unreadable(&self, key: &str, e: std::io::Error) -> FolderFault {
+    pub(crate) fn unreadable(&self, key: &str, e: std::io::Error) -> FolderFault {
         FolderFault::Unreadable {
             bucket: self.name.clone(),
             key: key.to_string(),
@@ -390,7 +380,7 @@ impl Bucket {
         }
     }
 
-    fn cannot_write(&self, key: &str, e: std::io::Error) -> FolderFault {
+    pub(crate) fn cannot_write(&self, key: &str, e: std::io::Error) -> FolderFault {
         FolderFault::CannotWrite {
             bucket: self.name.clone(),
             key: key.to_string(),

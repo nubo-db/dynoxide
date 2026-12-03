@@ -177,6 +177,10 @@ fn test_tools_list() {
     assert!(tool_names.contains(&"sweep_ttl"));
     // Bulk operations
     assert!(tool_names.contains(&"bulk_put_items"));
+    assert!(tool_names.contains(&"start_bulk_put_items"));
+    assert!(tool_names.contains(&"describe_bulk_operation"));
+    assert!(tool_names.contains(&"list_bulk_operations"));
+    assert!(tool_names.contains(&"cancel_bulk_operation"));
     // Vector search
     assert!(tool_names.contains(&"search_vectors"));
     // Account
@@ -200,7 +204,7 @@ fn test_tools_list() {
     assert!(tool_names.contains(&"describe_continuous_backups"));
     assert!(tool_names.contains(&"update_continuous_backups"));
     assert!(tool_names.contains(&"restore_table_to_point_in_time"));
-    assert_eq!(tool_names.len(), 51);
+    assert_eq!(tool_names.len(), 55);
 
     drop(child.stdin.take());
     let _ = child.wait();
@@ -9876,4 +9880,256 @@ fn the_restore_tool_applies_its_overrides() {
 
     drop(child.stdin.take());
     let _ = child.wait();
+}
+
+// ---------------------------------------------------------------------------
+// Bulk operations
+// ---------------------------------------------------------------------------
+
+#[cfg(feature = "bulk-put")]
+/// A folder for `--s3-root` with the buckets `in` and `out`, and `count`
+/// tiny records in `in/a.json`.
+fn bulk_root(count: usize) -> tempfile::TempDir {
+    let root = tempfile::tempdir().unwrap();
+    for bucket in ["in", "out"] {
+        std::fs::create_dir_all(root.path().join(bucket)).unwrap();
+    }
+    let text: String = (0..count)
+        .map(|i| format!("{{\"Item\": {{\"pk\": {{\"S\": \"p{i}\"}}}}}}\n"))
+        .collect();
+    std::fs::write(root.path().join("in/a.json"), text).unwrap();
+    root
+}
+
+#[cfg(feature = "bulk-put")]
+fn bulk_table(child: &mut std::process::Child, id: u64, name: &str) {
+    let resp = call_tool(
+        child,
+        id,
+        "create_table",
+        json!({
+            "table_name": name,
+            "key_schema": [{"attribute_name": "pk", "key_type": "HASH"}],
+            "attribute_definitions": [{"attribute_name": "pk", "attribute_type": "S"}]
+        }),
+    );
+    assert!(!is_tool_error(&resp), "{resp}");
+}
+
+#[cfg(feature = "bulk-put")]
+fn bulk_start_args(table: &str) -> Value {
+    json!({
+        "table_name": table,
+        "input_s3_configuration": {"S3Bucket": "in", "InputFormat": "DYNAMODB_JSON"},
+        "output_s3_configuration": {"S3Bucket": "out", "OutputType": ["ERROR"]}
+    })
+}
+
+#[cfg(feature = "bulk-put")]
+/// Describe the operation through the tool until it has ended.
+fn bulk_wait(child: &mut std::process::Child, first_id: u64, arn: &str) -> Value {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let mut id = first_id;
+    loop {
+        let resp = call_tool(
+            child,
+            id,
+            "describe_bulk_operation",
+            json!({"bulk_operation_arn": arn}),
+        );
+        id += 1;
+        let description = tool_content(&resp)["BulkOperationDescription"].clone();
+        let status = description["BulkOperationStatus"].as_str().unwrap();
+        if status != "IN_PROGRESS" && status != "CANCELLING" {
+            return description;
+        }
+        assert!(std::time::Instant::now() < deadline, "{description}");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+#[cfg(feature = "bulk-put")]
+#[test]
+fn the_four_bulk_operation_tools_run_an_operation_end_to_end() {
+    let root = bulk_root(3);
+    let root_arg = root.path().to_str().unwrap().to_string();
+    let mut child = spawn_mcp_with_args(&["--s3-root", &root_arg]);
+    init_mcp(&mut child);
+    bulk_table(&mut child, 1, "Loaded");
+
+    let resp = call_tool(
+        &mut child,
+        2,
+        "start_bulk_put_items",
+        bulk_start_args("Loaded"),
+    );
+    assert!(!is_tool_error(&resp), "{resp}");
+    let started = tool_content(&resp)["BulkOperationDescription"].clone();
+    assert_eq!(started["BulkOperationStatus"], "IN_PROGRESS");
+    // A token is made when none is given.
+    assert!(
+        started["ClientToken"]
+            .as_str()
+            .is_some_and(|t| !t.is_empty())
+    );
+    let arn = started["BulkOperationArn"].as_str().unwrap().to_string();
+
+    let ended = bulk_wait(&mut child, 10, &arn);
+    assert_eq!(ended["BulkOperationStatus"], "COMPLETED", "{ended}");
+    assert_eq!(ended["ProcessedItemCount"], 3);
+    let resp = call_tool(&mut child, 100, "scan", json!({"table_name": "Loaded"}));
+    assert_eq!(tool_content(&resp)["Count"], 3);
+
+    let resp = call_tool(
+        &mut child,
+        101,
+        "list_bulk_operations",
+        json!({"max_results": 5}),
+    );
+    assert!(!is_tool_error(&resp), "{resp}");
+    assert_eq!(
+        tool_content(&resp)["BulkOperationsSummaryList"][0]["BulkOperationArn"],
+        arn
+    );
+    let resp = call_tool(
+        &mut child,
+        102,
+        "list_bulk_operations",
+        json!({"max_results": 26}),
+    );
+    assert!(is_tool_error(&resp), "{resp}");
+
+    let resp = call_tool(
+        &mut child,
+        103,
+        "cancel_bulk_operation",
+        json!({"bulk_operation_arn": arn}),
+    );
+    assert!(is_tool_error(&resp), "{resp}");
+    assert!(
+        resp["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Operation already in terminal state: COMPLETED"),
+        "{resp}"
+    );
+
+    drop(child.stdin.take());
+    let _ = child.wait();
+}
+
+#[cfg(feature = "bulk-put")]
+#[test]
+fn read_only_refuses_the_two_bulk_operation_writes_and_answers_the_reads() {
+    let root = bulk_root(1);
+    let root_arg = root.path().to_str().unwrap().to_string();
+    let mut child = spawn_mcp_with_args(&["--read-only", "--s3-root", &root_arg]);
+    init_mcp(&mut child);
+    for (id, tool, args) in [
+        (1, "start_bulk_put_items", bulk_start_args("Any")),
+        (
+            2,
+            "cancel_bulk_operation",
+            json!({"bulk_operation_arn": "arn:aws:dynamodb:dynoxide:000000000000:bulk-operation/01796228296813-0a1b2c3d"}),
+        ),
+    ] {
+        let resp = call_tool(&mut child, id, tool, args);
+        assert!(is_tool_error(&resp), "{tool}: {resp}");
+        assert!(
+            resp["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("read-only"),
+            "{tool}: {resp}"
+        );
+    }
+    let resp = call_tool(&mut child, 3, "list_bulk_operations", json!({}));
+    assert!(!is_tool_error(&resp), "{resp}");
+    drop(child.stdin.take());
+    let _ = child.wait();
+}
+
+#[test]
+fn the_instructions_list_bulk_put_and_the_two_bulk_tools_name_each_other() {
+    let mut child = spawn_mcp();
+    let init = init_mcp(&mut child);
+    let instructions = init["result"]["instructions"].as_str().unwrap();
+    assert!(
+        instructions.contains(
+            "Bulk put: start_bulk_put_items, describe_bulk_operation, list_bulk_operations, \
+             cancel_bulk_operation"
+        ),
+        "{instructions}"
+    );
+    let resp = send(
+        &mut child,
+        &json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}),
+    );
+    let tools = resp["result"]["tools"].as_array().unwrap();
+    let description = |name: &str| {
+        tools.iter().find(|t| t["name"] == name).unwrap()["description"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    assert!(description("bulk_put_items").contains("start_bulk_put_items"));
+    assert!(description("start_bulk_put_items").contains("bulk_put_items"));
+    drop(child.stdin.take());
+    let _ = child.wait();
+}
+
+#[cfg(feature = "bulk-put")]
+#[test]
+fn a_snapshot_restored_through_the_tool_after_a_worker_write_stops_the_operation() {
+    let name = format!("bulk-restore-{}", std::process::id());
+    let root = bulk_root(50_000);
+    let root_arg = root.path().to_str().unwrap().to_string();
+    let mut child = spawn_mcp_with_args(&["--s3-root", &root_arg]);
+    init_mcp(&mut child);
+    bulk_table(&mut child, 1, "Restored");
+    let resp = call_tool(
+        &mut child,
+        2,
+        "start_bulk_put_items",
+        bulk_start_args("Restored"),
+    );
+    let arn = tool_content(&resp)["BulkOperationDescription"]["BulkOperationArn"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let processed = |child: &mut std::process::Child, id: u64| {
+        let resp = call_tool(
+            child,
+            id,
+            "describe_bulk_operation",
+            json!({"bulk_operation_arn": arn}),
+        );
+        tool_content(&resp)["BulkOperationDescription"]["ProcessedItemCount"]
+            .as_u64()
+            .unwrap()
+    };
+    let mut id = 10;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while processed(&mut child, id) == 0 {
+        id += 1;
+        assert!(std::time::Instant::now() < deadline);
+    }
+    let resp = call_tool(&mut child, 1000, "create_snapshot", json!({"name": name}));
+    assert!(!is_tool_error(&resp), "{resp}");
+    // At least one worker write after the snapshot.
+    let at_snapshot = processed(&mut child, 1001);
+    id = 1002;
+    while processed(&mut child, id) == at_snapshot {
+        id += 1;
+        assert!(std::time::Instant::now() < deadline);
+    }
+    let resp = call_tool(&mut child, 5000, "restore_snapshot", json!({"name": name}));
+    assert!(!is_tool_error(&resp), "{resp}");
+    let ended = bulk_wait(&mut child, 5001, &arn);
+    assert_eq!(ended["BulkOperationStatus"], "FAILED", "{ended}");
+    assert_eq!(ended["FailureCode"], "InternalServerError");
+    assert!(ended["ProcessedItemCount"].as_u64().unwrap() < 50_000);
+    drop(child.stdin.take());
+    let _ = child.wait();
+    let _ = std::fs::remove_file(format!(".dynoxide/snapshots/{name}.db"));
 }

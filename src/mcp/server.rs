@@ -1195,6 +1195,57 @@ pub struct BulkPutItemsParams {
     pub record_streams: bool,
 }
 
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct StartBulkPutItemsParams {
+    #[schemars(description = "Name or ARN of the table to load")]
+    pub table_name: String,
+
+    #[schemars(
+        description = "Where to read: {\"S3Bucket\": \"in\", \"S3KeyPrefix\": \"exports/\", \"InputFormat\": \"DYNAMODB_JSON\" or \"ION\", \"InputCompressionType\": \"NONE\", \"GZIP\" or \"ZSTD\"}. The bucket is a folder under the server's --s3-root."
+    )]
+    pub input_s3_configuration: serde_json::Value,
+
+    #[schemars(
+        description = "Where to write the reports: {\"S3Bucket\": \"out\", \"S3KeyPrefix\": \"reports/\", \"OutputType\": [\"ERROR\", \"CONDITION_CHECK_FAILURE\"]}"
+    )]
+    pub output_s3_configuration: serde_json::Value,
+
+    #[schemars(
+        description = "Idempotency token. Sending the same token again within 8 hours returns the same operation. Default: a new token."
+    )]
+    pub client_token: Option<String>,
+
+    #[schemars(description = "STANDARD (the default) or ACCELERATED")]
+    pub performance_tier: Option<String>,
+
+    /// Passed to the operation's own decoder as given, as the HTTP API reads
+    /// it; the schema still advertises an integer.
+    #[schemars(
+        description = "Write rate cap, 1,024 or more. Dynoxide accepts it and does not throttle.",
+        with = "Option<i64>"
+    )]
+    pub max_write_request_units: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct BulkOperationArnParams {
+    #[schemars(description = "ARN of the bulk operation, as start_bulk_put_items returned it")]
+    pub bulk_operation_arn: String,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct ListBulkOperationsParams {
+    /// Passed to the operation's own decoder as given, as on `list_streams`.
+    #[schemars(
+        description = "Most operations to return, 1 to 25. Default: 10.",
+        with = "Option<i64>"
+    )]
+    pub max_results: Option<serde_json::Value>,
+
+    #[schemars(description = "The next_token of the page before, to list the older operations")]
+    pub next_token: Option<String>,
+}
+
 // ---------------------------------------------------------------------------
 // Helper: convert serde_json::Value → HashMap<String, AttributeValue>
 // ---------------------------------------------------------------------------
@@ -3425,7 +3476,7 @@ impl McpServer {
     }
 
     #[tool(
-        description = "[WRITE] Bulk-insert items into a table. Faster than repeated put_item calls. Maximum 10,000 items per call. Existing items with the same key are overwritten."
+        description = "[WRITE] Bulk-insert items given in the call into a table. Faster than repeated put_item calls. Maximum 10,000 items per call. Existing items with the same key are overwritten. To load files from a folder as DynamoDB's StartBulkPutItems does, use start_bulk_put_items."
     )]
     fn bulk_put_items(
         &self,
@@ -3471,6 +3522,106 @@ impl McpServer {
                 "items_imported": result.items_imported,
                 "bytes_imported": result.bytes_imported,
             })),
+            Err(err) => Ok(to_tool_error(err)),
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Bulk operations
+    // -----------------------------------------------------------------------
+
+    #[tool(
+        description = "[WRITE] Load the DynamoDB JSON or Ion files under a prefix of a bucket into a table, in the background (StartBulkPutItems). A bucket is a folder under the server's --s3-root. Each record is written as put_item writes it, with its condition if it has one; records that fail are listed in gzip reports in the output bucket. Returns the operation IN_PROGRESS; follow it with describe_bulk_operation. To insert items given in the call instead, use bulk_put_items."
+    )]
+    fn start_bulk_put_items(
+        &self,
+        Parameters(params): Parameters<StartBulkPutItemsParams>,
+    ) -> Result<CallToolResult, McpError> {
+        if let Some(err) = self.reject_if_read_only("start_bulk_put_items") {
+            return Ok(err);
+        }
+        let token = params
+            .client_token
+            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        let request: crate::actions::start_bulk_put_items::StartBulkPutItemsRequest =
+            match decode_wire_request(
+                "StartBulkPutItems",
+                vec![
+                    ("ClientToken", Some(token.into())),
+                    ("TableName", Some(params.table_name.into())),
+                    ("InputS3Configuration", Some(params.input_s3_configuration)),
+                    (
+                        "OutputS3Configuration",
+                        Some(params.output_s3_configuration),
+                    ),
+                    ("PerformanceTier", string_member(params.performance_tier)),
+                    ("MaxWriteRequestUnits", params.max_write_request_units),
+                ],
+            ) {
+                Ok(request) => request,
+                Err(err) => return Ok(err),
+            };
+        match self.db.start_bulk_put_items(request) {
+            Ok(resp) => json_result(&resp),
+            Err(err) => Ok(to_tool_error(err)),
+        }
+    }
+
+    #[tool(
+        description = "Get a bulk operation's status, counts, byte totals and usage (DescribeBulkOperation). Status is IN_PROGRESS or CANCELLING while it runs, then COMPLETED, COMPLETED_WITH_ERRORS, CANCELLED or FAILED with a FailureCode and FailureMessage."
+    )]
+    fn describe_bulk_operation(
+        &self,
+        Parameters(params): Parameters<BulkOperationArnParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let request = crate::actions::describe_bulk_operation::DescribeBulkOperationRequest {
+            bulk_operation_arn: Some(params.bulk_operation_arn),
+        };
+        match self.db.describe_bulk_operation(request) {
+            Ok(resp) => json_result(&resp),
+            Err(err) => Ok(to_tool_error(err)),
+        }
+    }
+
+    #[tool(
+        description = "List the bulk operations started in the last 90 days, newest first (ListBulkOperations), with each one's ARN, status, start time and end time."
+    )]
+    fn list_bulk_operations(
+        &self,
+        Parameters(params): Parameters<ListBulkOperationsParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let request: crate::actions::list_bulk_operations::ListBulkOperationsRequest =
+            match decode_wire_request(
+                "ListBulkOperations",
+                vec![
+                    ("MaxResults", params.max_results),
+                    ("NextToken", string_member(params.next_token)),
+                ],
+            ) {
+                Ok(request) => request,
+                Err(err) => return Ok(err),
+            };
+        match self.db.list_bulk_operations(request) {
+            Ok(resp) => json_result(&resp),
+            Err(err) => Ok(to_tool_error(err)),
+        }
+    }
+
+    #[tool(
+        description = "[WRITE] Ask a running bulk operation to stop (CancelBulkOperation). It answers CANCELLING; the operation stops at its next page and reads CANCELLED, keeping the items already written. An operation that has ended is refused."
+    )]
+    fn cancel_bulk_operation(
+        &self,
+        Parameters(params): Parameters<BulkOperationArnParams>,
+    ) -> Result<CallToolResult, McpError> {
+        if let Some(err) = self.reject_if_read_only("cancel_bulk_operation") {
+            return Ok(err);
+        }
+        let request = crate::actions::cancel_bulk_operation::CancelBulkOperationRequest {
+            bulk_operation_arn: Some(params.bulk_operation_arn),
+        };
+        match self.db.cancel_bulk_operation(request) {
+            Ok(resp) => json_result(&resp),
             Err(err) => Ok(to_tool_error(err)),
         }
     }
@@ -3530,6 +3681,10 @@ fn tool_operation(tool: &str) -> Option<&'static str> {
         "describe_continuous_backups" => "DescribeContinuousBackups",
         "update_continuous_backups" => "UpdateContinuousBackups",
         "restore_table_to_point_in_time" => "RestoreTableToPointInTime",
+        "start_bulk_put_items" => "StartBulkPutItems",
+        "describe_bulk_operation" => "DescribeBulkOperation",
+        "list_bulk_operations" => "ListBulkOperations",
+        "cancel_bulk_operation" => "CancelBulkOperation",
         _ => return None,
     })
 }
@@ -3620,6 +3775,8 @@ impl ServerHandler for McpServer {
             restore_table_from_backup\n\
             Point-in-time recovery: describe_continuous_backups, update_continuous_backups, \
             restore_table_to_point_in_time\n\
+            Bulk put: start_bulk_put_items, describe_bulk_operation, list_bulk_operations, \
+            cancel_bulk_operation\n\
             Account: describe_limits, describe_endpoints\n\
             Snapshots: create_snapshot, restore_snapshot, list_snapshots, delete_snapshot\n\
             Info: get_database_info";

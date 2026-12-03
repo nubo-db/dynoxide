@@ -40,9 +40,9 @@ changes behaviour in a patch because it is a security fix:
   and every Dynoxide operation is a POST, on which browsers always send
   `Origin`, so a rebound page is refused by its origin.
   [SECURITY.md](SECURITY.md#the-dynamodb-http-listener) lists what the check
-  doesn't cover. Older release lines don't receive this fix. There is no
-  back-port, so move to 1.8.2, or to crate 4.2.0. Reported by
-  @hgrgr.
+  doesn't cover. The 0.9, 0.12 and 0.13 lines get the same fix in 0.9.14,
+  0.12.1 and 0.13.1. No other older line does, so from anything else move to
+  1.8.2, or to crate 4.2.0. Reported by @hgrgr.
 
 ### Behaviour changes
 

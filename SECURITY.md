@@ -47,7 +47,7 @@ A web page open in a browser on the same machine can reach a loopback port. From
 - **Any other origin gets `403` before any operation runs**, on every method and path, CORS preflights included. That covers `null`, a value that isn't an origin, and a host that only starts with a loopback name, such as `http://localhost.evil.example`.
 - **`--cors-allow-origin <origin>` allows one more origin** and can be repeated. `--cors-allow-origin '*'` answers every origin, as releases before 1.8.2 did.
 
-Releases from 0.9.5 to 1.8.1 answered every origin with `Access-Control-Allow-Origin: *`, so any page open in the browser could read and change the database while the server was running ([GHSA-9hqg-j4p2-jj98](https://github.com/nubo-db/dynoxide/security/advisories/GHSA-9hqg-j4p2-jj98)).
+Releases from 0.9.5 to 1.8.1, apart from the back-ported 0.9.14, 0.12.1 and 0.13.1, answered every origin with `Access-Control-Allow-Origin: *`, so any page open in the browser could read and change the database while the server was running ([GHSA-9hqg-j4p2-jj98](https://github.com/nubo-db/dynoxide/security/advisories/GHSA-9hqg-j4p2-jj98)).
 
 What this does not cover:
 

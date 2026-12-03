@@ -47,6 +47,14 @@ struct Cli {
     #[arg(short, long)]
     port: Option<u16>,
 
+    /// Browser origin the DynamoDB listener answers besides pages on
+    /// localhost, such as http://dev.example:3000 (repeatable). '*' answers
+    /// every origin, which lets any page open in a browser on this machine
+    /// reach the database
+    #[cfg(feature = "http-server")]
+    #[arg(long, value_name = "ORIGIN", value_parser = parse_cors_origin)]
+    cors_allow_origin: Vec<String>,
+
     /// Path to SQLite database file (omit for in-memory)
     #[arg(long)]
     db_path: Option<String>,
@@ -90,6 +98,14 @@ struct ServeArgs {
     /// Port to listen on
     #[arg(short, long, default_value_t = 8000)]
     port: u16,
+
+    /// Browser origin the DynamoDB listener answers besides pages on
+    /// localhost, such as http://dev.example:3000 (repeatable). '*' answers
+    /// every origin, which lets any page open in a browser on this machine
+    /// reach the database
+    #[cfg(feature = "http-server")]
+    #[arg(long, value_name = "ORIGIN", value_parser = parse_cors_origin)]
+    cors_allow_origin: Vec<String>,
 
     /// Path to SQLite database file (omit for in-memory)
     #[arg(long)]
@@ -279,6 +295,14 @@ struct ImportArgs {
     #[arg(long, default_value_t = 8000, requires = "serve")]
     port: u16,
 
+    /// Browser origin the DynamoDB listener answers besides pages on
+    /// localhost when using --serve, such as http://dev.example:3000
+    /// (repeatable). '*' answers every origin, which lets any page open in a
+    /// browser on this machine reach the database
+    #[cfg(feature = "http-server")]
+    #[arg(long, value_name = "ORIGIN", value_parser = parse_cors_origin, requires = "serve")]
+    cors_allow_origin: Vec<String>,
+
     /// After import, start an MCP server with the imported data (in-memory)
     ///
     /// Can be combined with --serve to run both HTTP and MCP servers.
@@ -322,6 +346,14 @@ struct ImportArgs {
     #[cfg(feature = "mcp-server")]
     #[arg(long, value_name = "HOST", requires = "mcp")]
     mcp_allowed_host: Vec<String>,
+}
+
+/// Check one `--cors-allow-origin` value as the arguments are parsed, so a
+/// value the server would refuse stops the command before anything starts.
+/// The library holds the rules; this asks it and keeps the text as given.
+#[cfg(feature = "http-server")]
+fn parse_cors_origin(value: &str) -> Result<String, String> {
+    dynoxide::server::validate_allowed_origin(value).map(|()| value.to_owned())
 }
 
 /// Returns the after_help text. Encryption builds include key guidance.
@@ -396,6 +428,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             let args = ServeArgs {
                 host: cli.host.unwrap_or_else(|| "127.0.0.1".to_string()),
                 port: cli.port.unwrap_or(8000),
+                cors_allow_origin: cli.cors_allow_origin,
                 db_path: cli.db_path,
                 encryption_key_file: cli.encryption_key_file,
                 #[cfg(feature = "mcp-server")]
@@ -524,7 +557,13 @@ async fn run_serve(args: ServeArgs) -> Result<(), Box<dyn std::error::Error>> {
 
         let (http_result, mcp_result) = tokio::join!(
             async {
-                let r = dynoxide::server::start(&args.host, args.port, db).await;
+                let r = dynoxide::server::start_allowing_origins(
+                    &args.host,
+                    args.port,
+                    db,
+                    &args.cors_allow_origin,
+                )
+                .await;
                 // HTTP server exited (Ctrl+C) — tell MCP to shut down too
                 mcp_shutdown_clone.cancel();
                 r
@@ -536,7 +575,8 @@ async fn run_serve(args: ServeArgs) -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
 
-    dynoxide::server::start(&args.host, args.port, db).await?;
+    dynoxide::server::start_allowing_origins(&args.host, args.port, db, &args.cors_allow_origin)
+        .await?;
     Ok(())
 }
 
@@ -975,7 +1015,13 @@ async fn run_import(args: ImportArgs) -> Result<(), Box<dyn std::error::Error>> 
 
             let (http_result, mcp_result) = tokio::join!(
                 async {
-                    let r = dynoxide::server::start(&args.host, args.port, db).await;
+                    let r = dynoxide::server::start_allowing_origins(
+                        &args.host,
+                        args.port,
+                        db,
+                        &args.cors_allow_origin,
+                    )
+                    .await;
                     mcp_shutdown_clone.cancel();
                     r
                 },
@@ -993,7 +1039,13 @@ async fn run_import(args: ImportArgs) -> Result<(), Box<dyn std::error::Error>> 
 
         #[cfg(feature = "http-server")]
         if wants_serve {
-            dynoxide::server::start(&args.host, args.port, db).await?;
+            dynoxide::server::start_allowing_origins(
+                &args.host,
+                args.port,
+                db,
+                &args.cors_allow_origin,
+            )
+            .await?;
             return Ok(());
         }
 
@@ -1210,6 +1262,167 @@ mod tests {
             match cli.command {
                 Some(Commands::Serve(args)) => assert_eq!(args.port, 8893),
                 _ => panic!("expected serve subcommand"),
+            }
+        }
+    }
+
+    #[cfg(feature = "http-server")]
+    mod cors_allow_origin_tests {
+        use super::super::*;
+
+        fn parse_error<const N: usize>(argv: [&str; N]) -> String {
+            match Cli::try_parse_from(argv) {
+                Ok(_) => panic!("expected a parse error for {argv:?}"),
+                Err(e) => e.to_string(),
+            }
+        }
+
+        #[test]
+        fn repeats_on_serve() {
+            let cli = Cli::try_parse_from([
+                "dynoxide",
+                "serve",
+                "--cors-allow-origin",
+                "http://a.example",
+                "--cors-allow-origin",
+                "http://b.example:3000",
+            ])
+            .unwrap();
+            match cli.command {
+                Some(Commands::Serve(args)) => assert_eq!(
+                    args.cors_allow_origin,
+                    ["http://a.example", "http://b.example:3000"]
+                ),
+                _ => panic!("expected serve subcommand"),
+            }
+
+            match Cli::try_parse_from(["dynoxide", "serve"]).unwrap().command {
+                Some(Commands::Serve(args)) => assert!(args.cors_allow_origin.is_empty()),
+                _ => panic!("expected serve subcommand"),
+            }
+        }
+
+        /// The bare form copies its arguments into the ones `serve` takes by
+        /// hand, so a flag can parse here and still never reach the server.
+        /// This pins the parse; `tests/cors_allow_origin_flag.rs` starts the
+        /// bare form and pins that the server acts on it.
+        #[test]
+        fn parses_without_a_subcommand_and_not_before_one() {
+            let cli = Cli::try_parse_from([
+                "dynoxide",
+                "--cors-allow-origin",
+                "http://a.example",
+                "--cors-allow-origin",
+                "*",
+            ])
+            .unwrap();
+            assert!(cli.command.is_none());
+            assert_eq!(cli.cors_allow_origin, ["http://a.example", "*"]);
+
+            // Given before a subcommand the value would be dropped, so it is
+            // an error, as it is for the other top-level arguments.
+            let err = parse_error(["dynoxide", "--cors-allow-origin", "*", "serve"]);
+            assert!(err.contains("--cors-allow-origin"), "{err}");
+        }
+
+        #[cfg(feature = "import")]
+        #[test]
+        fn on_import_needs_serve() {
+            let cli = Cli::try_parse_from([
+                "dynoxide",
+                "import",
+                "--source",
+                "s",
+                "--schema",
+                "f.json",
+                "--serve",
+                "--cors-allow-origin",
+                "*",
+            ])
+            .unwrap();
+            match cli.command {
+                Some(Commands::Import(args)) => assert_eq!(args.cors_allow_origin, ["*"]),
+                _ => panic!("expected import subcommand"),
+            }
+
+            let err = parse_error([
+                "dynoxide",
+                "import",
+                "--source",
+                "s",
+                "--schema",
+                "f.json",
+                "--cors-allow-origin",
+                "*",
+            ]);
+            assert!(err.contains("--serve"), "{err}");
+        }
+
+        #[test]
+        fn a_value_that_is_not_an_origin_is_refused_by_name() {
+            for value in ["dev.example", "http://dev.example/app", "null", ""] {
+                for err in [
+                    parse_error(["dynoxide", "serve", "--cors-allow-origin", value]),
+                    parse_error(["dynoxide", "--cors-allow-origin", value]),
+                ] {
+                    assert!(
+                        err.contains(&format!("'{value}'")) && err.contains("--cors-allow-origin"),
+                        "the error should name the value and the flag: {err}"
+                    );
+                }
+            }
+        }
+
+        /// `mcp` and `healthcheck` never start the DynamoDB listener, so the
+        /// flag would be accepted and then do nothing.
+        #[test]
+        fn commands_that_start_no_listener_do_not_take_it() {
+            assert!(Cli::try_parse_from(["dynoxide", "healthcheck"]).is_ok());
+            parse_error(["dynoxide", "healthcheck", "--cors-allow-origin", "*"]);
+            parse_error(["dynoxide", "--cors-allow-origin", "*", "healthcheck"]);
+
+            #[cfg(feature = "mcp-server")]
+            {
+                assert!(Cli::try_parse_from(["dynoxide", "mcp", "--http"]).is_ok());
+                parse_error(["dynoxide", "mcp", "--http", "--cors-allow-origin", "*"]);
+                parse_error(["dynoxide", "--cors-allow-origin", "*", "mcp", "--http"]);
+            }
+        }
+
+        #[test]
+        fn help_lists_it_on_every_command_that_starts_the_listener() {
+            use clap::CommandFactory;
+
+            let mut root = Cli::command();
+            let mut commands = vec!["serve"];
+            if cfg!(feature = "import") {
+                commands.push("import");
+            }
+            for name in commands {
+                let help = root
+                    .find_subcommand_mut(name)
+                    .unwrap_or_else(|| panic!("no {name} subcommand"))
+                    .render_help()
+                    .to_string();
+                assert!(
+                    help.contains("--cors-allow-origin <ORIGIN>"),
+                    "{name}:\n{help}"
+                );
+            }
+            let help = root.render_help().to_string();
+            assert!(help.contains("--cors-allow-origin <ORIGIN>"), "{help}");
+
+            let mut silent = vec!["healthcheck"];
+            if cfg!(feature = "mcp-server") {
+                silent.push("mcp");
+            }
+            for name in silent {
+                let help = root
+                    .find_subcommand_mut(name)
+                    .unwrap_or_else(|| panic!("no {name} subcommand"))
+                    .render_help()
+                    .to_string();
+                assert!(!help.contains("--cors-allow-origin"), "{name}:\n{help}");
             }
         }
     }

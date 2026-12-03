@@ -11,17 +11,27 @@
 //! `ResourceNotFoundException` "Requested resource not found: Table: <name>
 //! not found", ahead of anything else about the table.
 //!
+//! Captured on DynamoDB in eu-west-2 and us-west-2 on 3 December 2026:
+//! - The answer to an ENABLE of a table says `ENABLING`.
+//! - ListContributorInsights naming a table whose contributor insights were
+//!   never enabled answers an empty `ContributorInsightsSummaries`, leaving
+//!   out the table and its global secondary index.
+//!
 //! Not from a capture, and following DynamoDB's API reference instead:
-//! - ENABLE and DISABLE take effect at once: the answer and every later
-//!   describe say `ENABLED` or `DISABLED`, never `ENABLING` or `DISABLING`.
+//! - ENABLE and DISABLE take effect at once, with strict timing on or off:
+//!   every describe after an ENABLE says `ENABLED`. Nothing captured says
+//!   how long `ENABLING` lasts or what it refuses, so it is only ever the
+//!   ENABLE's own answer. That answer is `ENABLING` for an index too, and
+//!   for a table already enabled, and it carries the mode; a DISABLE answers
+//!   `DISABLED`, never `DISABLING`. Each of these is inference.
 //! - An `IndexName` names a global secondary index of the table, and one the
 //!   table doesn't have is refused as `ResourceNotFoundException`
 //!   "Requested resource not found: Index: <name> not found".
 //! - `ContributorInsightsMode` is `ACCESSED_AND_THROTTLED_KEYS` unless the
 //!   ENABLE names `THROTTLED_KEYS`, and is reported only while enabled.
-//! - ListContributorInsights with a `TableName` lists the table and each of
-//!   its global secondary indexes, whatever their status. Without one it
-//!   lists every table and index whose status isn't `DISABLED`.
+//! - ListContributorInsights lists only the tables and indexes that are on,
+//!   with a `TableName` or without. Leaving out one that was enabled and then
+//!   disabled is inference: DynamoDB was asked only about one never enabled.
 //! - `MaxResults` runs from 1 to 100, and the `NextToken` a page gives back
 //!   is where the next page starts.
 
@@ -35,6 +45,8 @@ use crate::storage::TableMetadata;
 use crate::storage_backend::StorageBackend;
 
 const ENABLED: &str = "ENABLED";
+/// What the answer to an ENABLE says.
+const ENABLING: &str = "ENABLING";
 const DISABLED: &str = "DISABLED";
 const DEFAULT_MODE: &str = "ACCESSED_AND_THROTTLED_KEYS";
 const MODES: [&str; 2] = ["ACCESSED_AND_THROTTLED_KEYS", "THROTTLED_KEYS"];
@@ -362,7 +374,12 @@ pub async fn update<S: StorageBackend>(
     })
     .await?;
 
-    let (status, mode) = reported(Some(&switch));
+    // The switch is stored ENABLED, so every describe after this says so;
+    // only this answer says ENABLING.
+    let (mut status, mode) = reported(Some(&switch));
+    if status == ENABLED {
+        status = ENABLING.to_string();
+    }
     Ok(UpdateContributorInsightsResponse {
         table_name: request.table_name,
         index_name: request.index_name,
@@ -446,17 +463,16 @@ pub struct ListContributorInsightsResponse {
 }
 
 /// The summaries for one table: the table, then each index in the table's
-/// order, with `include_disabled` deciding whether a `DISABLED` one is listed.
+/// order, each only while it is on.
 fn summaries_for(
     meta: &TableMetadata,
     insights: &Insights,
-    include_disabled: bool,
 ) -> Result<Vec<ContributorInsightsSummary>> {
     let entries = std::iter::once(None).chain(index_names(meta)?.into_iter().map(Some));
     Ok(entries
         .filter_map(|index| {
             let (status, mode) = reported(insights.switch(index.as_deref()));
-            (include_disabled || status != DISABLED).then(|| ContributorInsightsSummary {
+            (status != DISABLED).then(|| ContributorInsightsSummary {
                 table_name: meta.table_name.clone(),
                 index_name: index,
                 contributor_insights_status: status,
@@ -498,7 +514,7 @@ pub async fn list<S: StorageBackend>(
             let insights: Insights = table_records::load(storage, Kind::ContributorInsights, &meta)
                 .await?
                 .unwrap_or_default();
-            summaries_for(&meta, &insights, true)?
+            summaries_for(&meta, &insights)?
         }
         None => {
             let mut all = Vec::new();
@@ -512,7 +528,7 @@ pub async fn list<S: StorageBackend>(
                 if super::table_id_of(&meta) != listed.table_id {
                     continue;
                 }
-                all.extend(summaries_for(&meta, &listed.record, false)?);
+                all.extend(summaries_for(&meta, &listed.record)?);
             }
             all
         }

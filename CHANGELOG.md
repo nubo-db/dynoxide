@@ -1667,11 +1667,17 @@ you upgrade. See the second entry under Behaviour changes. The crate moves to
   Dynoxide has no CloudWatch, so it keeps the switch and publishes nothing.
   Each of the three refuses a table that doesn't exist with
   `ResourceNotFoundException` `Requested resource not found: Table: <name>
-  not found`, ahead of anything else. The rest follows DynamoDB's API
-  reference rather than a capture:
+  not found`, ahead of anything else. Captured on DynamoDB in eu-west-2 and
+  us-west-2 on 3 December 2026, UpdateContributorInsights ENABLE answers
+  `ENABLING`, and ListContributorInsights naming a table never enabled
+  answers an empty `ContributorInsightsSummaries`, listing neither the table
+  nor its global secondary index. The rest follows DynamoDB's API reference
+  rather than a capture:
   - A table, and each of its global secondary indexes, starts `DISABLED`.
-  - ENABLE and DISABLE apply at once, so the answer and every describe after
-    it say `ENABLED` or `DISABLED`, never `ENABLING` or `DISABLING`.
+  - ENABLE and DISABLE apply at once, with strict timing on or off, so every
+    describe after an ENABLE says `ENABLED`. Only the ENABLE's own answer
+    says `ENABLING`, for an index or a table already on as well, and a
+    DISABLE answers `DISABLED`, never `DISABLING`: both are inference.
     DescribeContributorInsights gives `LastUpdateDateTime` once the switch
     has been changed.
   - `ContributorInsightsMode` is `ACCESSED_AND_THROTTLED_KEYS` unless the
@@ -1679,9 +1685,10 @@ you upgrade. See the second entry under Behaviour changes. The crate moves to
   - An `IndexName` the table has no global secondary index of is refused
     with `ResourceNotFoundException` `Requested resource not found: Index:
     <name> not found`.
-  - ListContributorInsights with a `TableName` lists the table and each of
-    its global secondary indexes, whatever their status. Without one it lists
-    every table and index that is on. `MaxResults` runs up to 100.
+  - ListContributorInsights lists only the tables and indexes that are on,
+    with a `TableName` or without. Leaving out one enabled and then disabled
+    is inference: DynamoDB was asked only about one never enabled.
+    `MaxResults` runs up to 100.
 
   The status is stored with the database, goes when the table is deleted,
   and a table created again under the name starts `DISABLED`. Each operation

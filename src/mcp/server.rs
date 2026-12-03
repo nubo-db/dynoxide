@@ -872,7 +872,7 @@ pub struct UpdateContributorInsightsParams {
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct ListContributorInsightsParams {
     #[schemars(
-        description = "List this table and its indexes, whatever their status. Without it, every table and index with contributor insights on is listed."
+        description = "List only this table and those of its indexes with contributor insights on. Without it, every table and index with contributor insights on is listed."
     )]
     pub table_name: Option<String>,
 

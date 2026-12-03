@@ -2,9 +2,13 @@
 //! ListContributorInsights.
 //!
 //! A missing table is refused by all three with `ResourceNotFoundException`
-//! "Requested resource not found: Table: <name> not found". The rest follows
-//! DynamoDB's API reference: a table starts DISABLED, a change applies at
-//! once, and a list with no table names the tables and indexes that are on.
+//! "Requested resource not found: Table: <name> not found". Captured on
+//! DynamoDB in eu-west-2 and us-west-2 on 3 December 2026: an ENABLE answers
+//! `ENABLING`, and ListContributorInsights naming a table whose contributor
+//! insights were never enabled lists nothing, neither the table nor its
+//! index. The rest follows DynamoDB's API reference: a table starts DISABLED,
+//! a describe after an ENABLE says `ENABLED`, and a list names only the tables
+//! and indexes that are on.
 
 #![cfg(feature = "http-server")]
 
@@ -88,11 +92,12 @@ async fn a_table_starts_disabled_and_an_enable_applies_at_once() {
         json!({"TableName": "insights", "ContributorInsightsAction": "ENABLE"}),
     )
     .await;
+    // Captured: the answer to an ENABLE says ENABLING.
     assert_eq!(
         updated,
         json!({
             "TableName": "insights",
-            "ContributorInsightsStatus": "ENABLED",
+            "ContributorInsightsStatus": "ENABLING",
             "ContributorInsightsMode": "ACCESSED_AND_THROTTLED_KEYS"
         })
     );
@@ -118,7 +123,7 @@ async fn a_table_starts_disabled_and_an_enable_applies_at_once() {
 }
 
 #[tokio::test]
-async fn a_list_with_no_table_names_what_is_on_and_one_with_a_table_names_all_of_it() {
+async fn a_list_names_only_what_is_on_with_or_without_a_table() {
     let url = start_server().await;
     ok(&url, "CreateTable", table("aaa")).await;
     ok(&url, "CreateTable", table("bbb")).await;
@@ -147,11 +152,11 @@ async fn a_list_with_no_table_names_what_is_on_and_one_with_a_table_names_all_of
         ]})
     );
 
+    // The table itself was never enabled, so only its index is listed.
     let of_b = ok(&url, "ListContributorInsights", json!({"TableName": "bbb"})).await;
     assert_eq!(
         of_b,
         json!({"ContributorInsightsSummaries": [
-            {"TableName": "bbb", "ContributorInsightsStatus": "DISABLED"},
             {"TableName": "bbb", "IndexName": "by-g", "ContributorInsightsStatus": "ENABLED",
              "ContributorInsightsMode": "THROTTLED_KEYS"}
         ]})
@@ -186,6 +191,101 @@ async fn a_list_with_no_table_names_what_is_on_and_one_with_a_table_names_all_of
         .map(|s| s["TableName"].as_str().unwrap())
         .collect();
     assert_eq!(names, ["bbb"]);
+    // Leaving out a table that was enabled and then disabled is inference:
+    // DynamoDB was not asked, and a never-enabled table is left out.
+    let of_a = ok(&url, "ListContributorInsights", json!({"TableName": "aaa"})).await;
+    assert_eq!(of_a, json!({"ContributorInsightsSummaries": []}));
+}
+
+/// Captured on DynamoDB in eu-west-2 and us-west-2 on 3 December 2026: a
+/// table with a global secondary index, neither ever enabled, is listed
+/// with an empty `ContributorInsightsSummaries` when the list names it.
+#[tokio::test]
+async fn a_list_naming_a_table_never_enabled_is_empty() {
+    let url = start_server().await;
+    ok(&url, "CreateTable", table("quiet")).await;
+    let listed = ok(
+        &url,
+        "ListContributorInsights",
+        json!({"TableName": "quiet"}),
+    )
+    .await;
+    assert_eq!(listed, json!({"ContributorInsightsSummaries": []}));
+    let all = ok(&url, "ListContributorInsights", json!({})).await;
+    assert_eq!(all, json!({"ContributorInsightsSummaries": []}));
+}
+
+/// The answer to an ENABLE says ENABLING, as captured on DynamoDB in
+/// eu-west-2 and us-west-2 on 3 December 2026. A describe straight after
+/// says ENABLED with strict timing on or off: nothing captured says how long
+/// ENABLING lasts or what it refuses. The ENABLING answer for an index, the
+/// mode it reports, and a DISABLE still answering DISABLED are inference.
+#[tokio::test]
+async fn an_enable_answers_enabling_and_a_describe_after_it_says_enabled() {
+    for strict in [false, true] {
+        let db = Database::memory().unwrap().with_strict_timing(strict);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(dynoxide::server::serve_on(listener, db));
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+        ok(&url, "CreateTable", table("insights")).await;
+        for index in [None, Some("by-g")] {
+            let mut body = json!({"TableName": "insights", "ContributorInsightsAction": "ENABLE"});
+            let mut describe = json!({"TableName": "insights"});
+            if let Some(index) = index {
+                body["IndexName"] = json!(index);
+                describe["IndexName"] = json!(index);
+            }
+            let updated = ok(&url, "UpdateContributorInsights", body.clone()).await;
+            assert_eq!(
+                updated["ContributorInsightsStatus"], "ENABLING",
+                "{strict} {updated}"
+            );
+            let described = ok(&url, "DescribeContributorInsights", describe.clone()).await;
+            assert_eq!(
+                described["ContributorInsightsStatus"], "ENABLED",
+                "{strict} {described}"
+            );
+
+            body["ContributorInsightsAction"] = json!("DISABLE");
+            let updated = ok(&url, "UpdateContributorInsights", body).await;
+            assert_eq!(
+                updated["ContributorInsightsStatus"], "DISABLED",
+                "{strict} {updated}"
+            );
+        }
+    }
+}
+
+#[test]
+fn an_enable_through_the_rust_api_answers_enabling() {
+    let db = Database::memory().unwrap();
+    db.create_table(serde_json::from_value(table("insights")).unwrap())
+        .unwrap();
+    let updated = db
+        .update_contributor_insights(UpdateContributorInsightsRequest {
+            table_name: "insights".to_string(),
+            contributor_insights_action: "ENABLE".to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(updated.contributor_insights_status, "ENABLING");
+    let described = db
+        .describe_contributor_insights(DescribeContributorInsightsRequest {
+            table_name: "insights".to_string(),
+            index_name: None,
+        })
+        .unwrap();
+    assert_eq!(described.contributor_insights_status, "ENABLED");
+    let listed = db
+        .list_contributor_insights(ListContributorInsightsRequest {
+            table_name: Some("insights".to_string()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(listed.contributor_insights_summaries.len(), 1);
+    assert_eq!(listed.contributor_insights_summaries[0].index_name, None);
 }
 
 #[tokio::test]

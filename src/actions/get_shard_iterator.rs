@@ -12,6 +12,22 @@ pub struct GetShardIteratorRequest {
     pub shard_iterator_type: String,
     #[serde(rename = "SequenceNumber", default)]
     pub sequence_number: Option<String>,
+    /// For `AT_TIMESTAMP`, the time to start reading at, in seconds since the
+    /// epoch with a fraction, as the wire gives it. Refused with any other
+    /// iterator type.
+    #[serde(rename = "Timestamp", default)]
+    pub timestamp: Option<f64>,
+}
+
+/// Where an iterator starts, once the request has been checked.
+enum Start {
+    /// After this stored sequence number.
+    After(i64),
+    /// After the shard's last record.
+    Latest,
+    /// At the shard's first record written at or after this time, in
+    /// milliseconds since the epoch.
+    AtTimestamp(i64),
 }
 
 #[derive(Debug, Default, Serialize)]
@@ -99,6 +115,7 @@ pub async fn execute<S: StorageBackend>(
     if let Some(value) = &request.sequence_number {
         check_sequence_number_length(value)?;
     }
+    check_iterator_type(&request.shard_iterator_type)?;
 
     // A stream ARN that names no stream is answered in DynamoDB's words for
     // one whose table does not exist, which do not repeat the ARN as
@@ -131,27 +148,34 @@ pub async fn execute<S: StorageBackend>(
 
     let kind = request.shard_iterator_type.as_str();
     if matches!(kind, "TRIM_HORIZON" | "LATEST") && request.sequence_number.is_some() {
+        return Err(sequence_number_not_wanted());
+    }
+    // A Timestamp with any other iterator type is refused, past or future
+    // (eu-west-2 and us-west-2, 2 December 2026). Which of this and the
+    // SequenceNumber refusal above DynamoDB gives when a request earns both
+    // was not captured.
+    if matches!(
+        kind,
+        "TRIM_HORIZON" | "LATEST" | "AT_SEQUENCE_NUMBER" | "AFTER_SEQUENCE_NUMBER"
+    ) && request.timestamp.is_some()
+    {
         return Err(DynoxideError::ValidationException(
-            "One or more parameter values were invalid: SequenceNumber should not be passed for this iterator type"
+            "One or more parameter values were invalid: Timestamp should not be passed for this iterator type"
                 .to_string(),
         ));
     }
 
     // Validate the request before looking up its shard, so a malformed request
-    // gets the same answer whether or not the shard exists. `None` is LATEST,
-    // whose position needs the shard.
-    let requested_position = match kind {
+    // gets the same answer whether or not the shard exists. LATEST and
+    // AT_TIMESTAMP need the shard for their position.
+    let start = match kind {
         // The oldest record the stream holds: the first after its start.
-        "TRIM_HORIZON" => Some(stream.starts_after),
-        "LATEST" => None,
+        "TRIM_HORIZON" => Start::After(stream.starts_after),
+        "LATEST" => Start::Latest,
         // AT includes the named record, so position just before it.
-        "AT_SEQUENCE_NUMBER" => Some(requested_sequence_number(&request)? - 1),
-        "AFTER_SEQUENCE_NUMBER" => Some(requested_sequence_number(&request)?),
-        other => {
-            return Err(DynoxideError::ValidationException(format!(
-                "Invalid ShardIteratorType: {other}"
-            )));
-        }
+        "AT_SEQUENCE_NUMBER" => Start::After(requested_sequence_number(&request)? - 1),
+        "AFTER_SEQUENCE_NUMBER" => Start::After(requested_sequence_number(&request)?),
+        _ => Start::AtTimestamp(requested_time(storage, &request)?),
     };
 
     // A ShardId the stream doesn't answer to is refused as DynamoDB refuses it,
@@ -184,12 +208,12 @@ pub async fn execute<S: StorageBackend>(
         request.shard_id.clone()
     };
 
-    let position = match (requested_position, stream.ends_at) {
-        (Some(position), _) => position,
+    let position = match (start, stream.ends_at) {
+        (Start::After(position), _) => position,
         // LATEST on a stream that has ended, which was not captured: its
         // end, after which it holds nothing, so the read ends at once.
-        (None, Some(end)) => end,
-        (None, None) => {
+        (Start::Latest, Some(end)) => end,
+        (Start::Latest, None) => {
             // LATEST: position at the shard's last record, so only later ones
             // return, and at the stream's start when it has taken none.
             let (_, last) = storage
@@ -198,6 +222,41 @@ pub async fn execute<S: StorageBackend>(
             last.and_then(|seq| seq.parse().ok())
                 .unwrap_or(0)
                 .max(stream.starts_after)
+        }
+        (Start::AtTimestamp(at_ms), ends_at) => {
+            // The first record of the stream, in sequence order, written at
+            // or after the time: DynamoDB compares the Timestamp with the
+            // record's real write time, not the ApproximateCreationDateTime
+            // it shows, which is rounded down to the second (eu-west-2 and
+            // us-west-2, 2 December 2026). A file below schema version 18
+            // open read-only holds whole seconds only, and its records count
+            // as written at the last millisecond of their second.
+            let with_ms_column = storage
+                .recorded_schema_version()
+                .await?
+                .is_none_or(|version| {
+                    version >= crate::storage_backend::schema::STREAM_RECORD_ORDER
+                });
+            let (first, last) = storage
+                .stream_position_at(
+                    table_name,
+                    &shard_id,
+                    stream.starts_after,
+                    ends_at,
+                    at_ms,
+                    with_ms_column,
+                )
+                .await?;
+            match (first, ends_at) {
+                // AT includes the record, so position just before it.
+                (Some(first), _) => first - 1,
+                // None written at or after the time. A stream that has ended
+                // reads nothing from there and gives no next iterator; an
+                // enabled one reads the next record written, as after LATEST
+                // (eu-west-2 and us-west-2, 2 December 2026).
+                (None, Some(end)) => end,
+                (None, None) => last.unwrap_or(0).max(stream.starts_after),
+            }
         }
     };
 
@@ -208,6 +267,26 @@ pub async fn execute<S: StorageBackend>(
     Ok(GetShardIteratorResponse {
         shard_iterator: Some(iterator),
     })
+}
+
+/// The iterator types DynamoDB accepts, in the order its refusal lists them
+/// (eu-west-2 and us-west-2, 2 December 2026, for `AT_TIME`). The refusal is
+/// a constraint fault, so it is given before the stream is looked up, as the
+/// `SequenceNumber` length fault is; that order, and the answer for a request
+/// with both faults, were not captured.
+fn check_iterator_type(kind: &str) -> Result<()> {
+    if matches!(
+        kind,
+        "AFTER_SEQUENCE_NUMBER" | "LATEST" | "AT_TIMESTAMP" | "AT_SEQUENCE_NUMBER" | "TRIM_HORIZON"
+    ) {
+        return Ok(());
+    }
+    Err(DynoxideError::ValidationException(
+        "1 validation error detected: Value at 'shardIteratorType' failed to satisfy constraint: \
+         Member must satisfy enum value set: [AFTER_SEQUENCE_NUMBER, LATEST, AT_TIMESTAMP, \
+         AT_SEQUENCE_NUMBER, TRIM_HORIZON]"
+            .to_string(),
+    ))
 }
 
 /// DynamoDB's 21 to 40 character constraint on `SequenceNumber`.
@@ -224,6 +303,55 @@ fn check_sequence_number_length(value: &str) -> Result<()> {
         "1 validation error detected: Value at 'sequenceNumber' failed to satisfy constraint: Member must have length {bound}"
     )))
 }
+
+fn sequence_number_not_wanted() -> DynoxideError {
+    DynoxideError::ValidationException(
+        "One or more parameter values were invalid: SequenceNumber should not be passed for this iterator type"
+            .to_string(),
+    )
+}
+
+/// The time an AT_TIMESTAMP request starts at, in milliseconds since the
+/// epoch, rounded to the nearest as a stream record's write time is.
+///
+/// The answers are DynamoDB's (eu-west-2 and us-west-2, 2 December 2026),
+/// apart from the two inferences named below. A missing Timestamp, `null`, `0` or a negative one is refused as
+/// missing, also when a SequenceNumber is sent with it. A SequenceNumber with
+/// a usable Timestamp is refused. A time more than a second ahead of the
+/// clock is refused: DynamoDB accepted one 1 second ahead and refused one 2
+/// seconds ahead, so the allowance of exactly 1 second is an inference, as is
+/// checking the SequenceNumber before the time. A time before the stream's
+/// first record, `1` included, starts where TRIM_HORIZON does. A Timestamp in
+/// epoch milliseconds is far in the future, and is refused as such.
+fn requested_time<S: StorageBackend>(
+    storage: &S,
+    request: &GetShardIteratorRequest,
+) -> Result<i64> {
+    // NaN, which only the typed API can send, is not a usable time either.
+    let Some(timestamp) = request.timestamp.filter(|t| *t > 0.0) else {
+        return Err(DynoxideError::ValidationException(
+            "One or more parameter values were invalid: Valid timestamp must be provided when the iterator type is AT_TIMESTAMP"
+                .to_string(),
+        ));
+    };
+    if request.sequence_number.is_some() {
+        return Err(sequence_number_not_wanted());
+    }
+    let at_ms = crate::storage_backend::clock::unix_millis(timestamp);
+    let now_ms = crate::storage_backend::clock::now_unix_millis(storage.clock());
+    if at_ms > now_ms.saturating_add(FUTURE_ALLOWANCE_MS) {
+        return Err(DynoxideError::ValidationException(
+            "One or more parameter values were invalid: Timestamp parameter cannot be greater than the current timestamp"
+                .to_string(),
+        ));
+    }
+    Ok(at_ms)
+}
+
+/// How far ahead of the clock an AT_TIMESTAMP time may be. DynamoDB accepted
+/// a time 1 second ahead of a clock within 0.15 seconds of its own, and
+/// refused one 2 seconds ahead (eu-west-2 and us-west-2, 2 December 2026).
+const FUTURE_ALLOWANCE_MS: i64 = 1_000;
 
 /// The stored sequence number an AT_ or AFTER_SEQUENCE_NUMBER request names.
 fn requested_sequence_number(request: &GetShardIteratorRequest) -> Result<i64> {

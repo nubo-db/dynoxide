@@ -1119,14 +1119,19 @@ pub struct GetShardIteratorParams {
     pub shard_id: String,
 
     #[schemars(
-        description = "Iterator type: TRIM_HORIZON, LATEST, AT_SEQUENCE_NUMBER, or AFTER_SEQUENCE_NUMBER"
+        description = "Iterator type: TRIM_HORIZON, LATEST, AT_SEQUENCE_NUMBER, AFTER_SEQUENCE_NUMBER, or AT_TIMESTAMP"
     )]
     pub shard_iterator_type: String,
 
     #[schemars(
-        description = "Sequence number, 21 to 40 digits (required for AT/AFTER_SEQUENCE_NUMBER, refused for TRIM_HORIZON and LATEST)"
+        description = "Sequence number, 21 to 40 digits (required for AT/AFTER_SEQUENCE_NUMBER, refused for the other types)"
     )]
     pub sequence_number: Option<String>,
+
+    #[schemars(
+        description = "Time to start reading at, in seconds since the epoch with a fraction (required for AT_TIMESTAMP, refused for the other types). The iterator starts at the first record written at or after it; a time before the stream's first record starts where TRIM_HORIZON does, and one more than a second ahead of now is refused"
+    )]
+    pub timestamp: Option<f64>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -3376,7 +3381,7 @@ impl McpServer {
     }
 
     #[tool(
-        description = "Get a shard iterator for reading stream records. Use TRIM_HORIZON for all records or LATEST for new records only."
+        description = "Get a shard iterator for reading stream records. Use TRIM_HORIZON for all records, LATEST for new records only, or AT_TIMESTAMP with timestamp for the records written from a time on."
     )]
     fn get_shard_iterator(
         &self,
@@ -3387,6 +3392,7 @@ impl McpServer {
             shard_id: params.shard_id,
             shard_iterator_type: params.shard_iterator_type,
             sequence_number: params.sequence_number,
+            timestamp: params.timestamp,
         };
         match self.db.get_shard_iterator(request) {
             Ok(resp) => json_result(&resp),

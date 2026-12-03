@@ -524,6 +524,7 @@ fn import_one_and_read_its_record(view_type: &str) -> dynoxide::actions::get_rec
             shard_id: shard.shard_id,
             shard_iterator_type: "TRIM_HORIZON".to_string(),
             sequence_number: None,
+            timestamp: None,
         })
         .unwrap()
         .shard_iterator
@@ -582,6 +583,7 @@ fn all_stream_records(db: &Database, table: &str) -> Vec<dynoxide::actions::get_
             shard_id: shard.shard_id,
             shard_iterator_type: "TRIM_HORIZON".to_string(),
             sequence_number: None,
+            timestamp: None,
         })
         .unwrap()
         .shard_iterator
@@ -732,6 +734,7 @@ fn import_with_record_streams() {
             shard_id: shard.shard_id,
             shard_iterator_type: "TRIM_HORIZON".to_string(),
             sequence_number: None,
+            timestamp: None,
         })
         .unwrap();
 

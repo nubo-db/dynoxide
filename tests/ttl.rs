@@ -298,6 +298,7 @@ fn test_ttl_deletion_generates_stream_remove_record() {
             shard_id: shard_id(&db, stream_arn.clone()),
             shard_iterator_type: "TRIM_HORIZON".to_string(),
             sequence_number: None,
+            timestamp: None,
         })
         .unwrap();
 
@@ -341,6 +342,7 @@ fn stream_events(db: &Database, stream_arn: &str) -> Vec<(String, String, bool)>
             shard_id: shard_id(db, stream_arn.to_string()),
             shard_iterator_type: "TRIM_HORIZON".to_string(),
             sequence_number: None,
+            timestamp: None,
         })
         .unwrap()
         .shard_iterator
@@ -738,6 +740,7 @@ fn test_sweep_across_pages_records_one_stream_remove_per_item() {
             stream_arn,
             shard_iterator_type: "TRIM_HORIZON".to_string(),
             sequence_number: None,
+            timestamp: None,
         })
         .unwrap()
         .shard_iterator

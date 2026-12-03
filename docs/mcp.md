@@ -131,6 +131,12 @@ describe gives, counts as none and is dropped. Given a
 units, the table is refused for its missing throughput. DynamoDB, and
 Dynoxide's own API, refuse a CreateTable with neither.
 
+`get_shard_iterator` takes `shard_iterator_type` `AT_TIMESTAMP` with
+`timestamp`, in seconds since the epoch with a fraction, and starts at the
+first record written at or after that time. It gives the same answers as
+GetShardIterator over HTTP: see [Reading from a
+time](streams.md#reading-from-a-time).
+
 ## Strict timing
 
 By default a table is ready as soon as `create_table` returns and a GSI as soon as the `update_table` that adds it returns, so an agent can use either in its next call. Start the server with `--strict-timing`, or with `DYNOXIDE_STRICT_TIMING=1` in its environment, and both pass through DynamoDB's transient states instead, with the refusals DynamoDB gives meanwhile. That is for checking that code waits where it has to. The rest of this section applies only with the setting on.

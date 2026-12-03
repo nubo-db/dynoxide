@@ -1422,6 +1422,25 @@ you upgrade. See the second entry under Behaviour changes. The crate moves to
 
 ### Added
 
+- **GetShardIterator takes `AT_TIMESTAMP`.** With a `Timestamp` in seconds
+  since the epoch, the iterator starts at the first record written at or
+  after that time, compared with each record's write time to the millisecond
+  as DynamoDB compares it, not with the whole second its
+  `ApproximateCreationDateTime` shows. A record a release before 1.9.0 wrote
+  holds whole seconds only, and counts as written at the last millisecond of
+  its second. A time before the stream's first record starts where
+  `TRIM_HORIZON` does. After the last record, an enabled stream returns no
+  records and a `NextShardIterator` that reads the next one written, and a
+  disabled stream returns no records and no `NextShardIterator`. A missing,
+  `null`, zero or negative `Timestamp`, one more than a second after the
+  clock, a `Timestamp` with another iterator type, a `SequenceNumber` with
+  `AT_TIMESTAMP`, and a `Timestamp` that isn't a JSON number each get
+  DynamoDB's answer. All of these were captured in eu-west-2 and us-west-2 on
+  2 December 2026, except the allowance of exactly 1 second, which is an
+  inference: DynamoDB accepted a time 1 second ahead and refused one 2
+  seconds ahead. The MCP `get_shard_iterator` tool takes `timestamp`.
+  [streams.md](docs/streams.md#reading-from-a-time) has the details.
+
 - **CreateBackup, DescribeBackup, ListBackups, DeleteBackup and
   RestoreTableFromBackup.** These used to get `UnknownOperationException`. A
   backup copies its table's items into the database file, with what a
@@ -1989,6 +2008,10 @@ you upgrade. See the second entry under Behaviour changes. The crate moves to
 
 The next crate release is `dynoxide-rs` 5.0.0.
 
+- `actions::get_shard_iterator::GetShardIteratorRequest` gains a public
+  `timestamp: Option<f64>` field, the `Timestamp` an `AT_TIMESTAMP` request
+  needs. Code that builds the request with a struct literal needs to set it
+  to `None` or add `..Default::default()`.
 - `actions::TableDescription` gains a public `restore_summary` field, of the
   new type `actions::RestoreSummary`. It is `None` for a table no restore
   made. Code that builds a `TableDescription` with a struct literal needs to
@@ -2189,7 +2212,17 @@ The next crate release is `dynoxide-rs` 5.0.0.
   seconds. With the index the step to schema version 18 adds they take 9.9
   seconds, the last 10,000 of them 1.1 seconds. The same calls to a table
   without a stream took 6.2 to 6.5 seconds before and 6.5 to 6.7 seconds
-  after. GetRecords reads the records through the index too.
+  after. GetRecords reads the records through the index too, and so does
+  GetShardIterator's `AT_TIMESTAMP` lookup.
+
+- **GetShardIterator refuses an unknown `ShardIteratorType` in DynamoDB's
+  words.** `AT_TIME`, for one, answered `Invalid ShardIteratorType: AT_TIME`.
+  It now gets `1 validation error detected: Value at 'shardIteratorType'
+  failed to satisfy constraint: Member must satisfy enum value set:
+  [AFTER_SEQUENCE_NUMBER, LATEST, AT_TIMESTAMP, AT_SEQUENCE_NUMBER,
+  TRIM_HORIZON]`, as in eu-west-2 and us-west-2 on 2 December 2026, before
+  the stream is looked up. That order is an inference, from the
+  `SequenceNumber` length fault, which is given first too.
 
 - **A deeply nested PartiQL statement is read on a small stack.** Brackets,
   NOT, AND and OR in a WHERE clause, list, map and bag literals, a SET

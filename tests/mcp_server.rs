@@ -9331,6 +9331,114 @@ fn the_shard_id_describe_stream_returns_reads_the_stream_through_mcp() {
 }
 
 #[test]
+fn get_shard_iterator_takes_a_timestamp_for_at_timestamp() {
+    let mut child = spawn_mcp();
+    init_mcp(&mut child);
+
+    let resp = call_tool(
+        &mut child,
+        1,
+        "create_table",
+        json!({
+            "table_name": "Evt",
+            "key_schema": [{"attribute_name": "pk", "key_type": "HASH"}],
+            "attribute_definitions": [{"attribute_name": "pk", "attribute_type": "S"}],
+            "stream_specification": {"stream_enabled": true, "stream_view_type": "KEYS_ONLY"}
+        }),
+    );
+    assert!(!is_tool_error(&resp), "{resp}");
+    let now = || {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs_f64()
+    };
+    let resp = call_tool(
+        &mut child,
+        2,
+        "put_item",
+        json!({"table_name": "Evt", "item": {"pk": {"S": "a"}}}),
+    );
+    assert!(!is_tool_error(&resp), "{resp}");
+    // A time after the first write and before the second.
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    let between = now();
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    let resp = call_tool(
+        &mut child,
+        3,
+        "put_item",
+        json!({"table_name": "Evt", "item": {"pk": {"S": "b"}}}),
+    );
+    assert!(!is_tool_error(&resp), "{resp}");
+
+    let streams = tool_content(&call_tool(&mut child, 4, "list_streams", json!({})));
+    let arn = streams["Streams"][0]["StreamArn"].clone();
+    let described = tool_content(&call_tool(
+        &mut child,
+        5,
+        "describe_stream",
+        json!({"stream_arn": arn}),
+    ));
+    let shard_id = described["StreamDescription"]["Shards"][0]["ShardId"].clone();
+
+    let mut id = 6;
+    let mut keys_from = |child: &mut std::process::Child, timestamp: f64| -> Vec<String> {
+        let iterator = tool_content(&call_tool(
+            child,
+            id,
+            "get_shard_iterator",
+            json!({
+                "stream_arn": arn,
+                "shard_id": shard_id,
+                "shard_iterator_type": "AT_TIMESTAMP",
+                "timestamp": timestamp
+            }),
+        ));
+        let records = tool_content(&call_tool(
+            child,
+            id + 1,
+            "get_records",
+            json!({"shard_iterator": iterator["ShardIterator"]}),
+        ));
+        id += 2;
+        records["Records"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{records}"))
+            .iter()
+            .map(|r| {
+                r["dynamodb"]["Keys"]["pk"]["S"]
+                    .as_str()
+                    .unwrap()
+                    .to_string()
+            })
+            .collect()
+    };
+    assert_eq!(keys_from(&mut child, 1.0), ["a", "b"]);
+    assert_eq!(keys_from(&mut child, between), ["b"]);
+
+    let resp = call_tool(
+        &mut child,
+        100,
+        "get_shard_iterator",
+        json!({
+            "stream_arn": arn,
+            "shard_id": shard_id,
+            "shard_iterator_type": "AT_TIMESTAMP"
+        }),
+    );
+    assert!(is_tool_error(&resp), "{resp}");
+    let body = resp["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        body.contains("Valid timestamp must be provided when the iterator type is AT_TIMESTAMP"),
+        "{body}"
+    );
+
+    drop(child.stdin.take());
+    let _ = child.wait();
+}
+
+#[test]
 fn the_tools_reach_the_right_table_of_a_case_only_pair() {
     let mut child = spawn_mcp();
     init_mcp(&mut child);

@@ -194,10 +194,25 @@ fn read(db: &Database, body: Value) -> Vec<String> {
         .collect()
 }
 
-/// The records a file from before the step holds, read from the start.
+fn read_at(db: &Database, timestamp: f64) -> Vec<String> {
+    read(
+        db,
+        json!({"ShardIteratorType": "AT_TIMESTAMP", "Timestamp": timestamp}),
+    )
+}
+
+/// The answers a file from before the step gives, from the start and by
+/// time: a record without a time in milliseconds counts as written at the
+/// last millisecond of its second, so a time anywhere in that second still
+/// returns it, and the start of the next second does not.
 fn assert_records(db: &Database) {
     let all = ["r0", "r1", "r2"];
     assert_eq!(read(db, json!({"ShardIteratorType": "TRIM_HORIZON"})), all);
+    assert_eq!(read_at(db, 1.0), all);
+    assert_eq!(read_at(db, WRITTEN[0] as f64), all);
+    assert_eq!(read_at(db, WRITTEN[1] as f64 + 0.999), ["r1", "r2"]);
+    assert_eq!(read_at(db, WRITTEN[2] as f64), ["r2"]);
+    assert_eq!(read_at(db, WRITTEN[2] as f64 + 1.0), Vec::<String>::new());
 }
 
 #[test]
@@ -230,6 +245,7 @@ fn a_file_before_the_step_opens_with_the_index_and_the_write_time_column() {
             read(&db, json!({"ShardIteratorType": "TRIM_HORIZON"})),
             ["r0", "r1", "r2", "r3"]
         );
+        assert_eq!(read_at(&db, WRITTEN[1] as f64 + 0.999), ["r1", "r2", "r3"]);
     }
     assert_eq!(everything(&path), before);
 }
@@ -249,10 +265,11 @@ fn set_mode(path: &str, mode: u32) {
 }
 
 /// A missing index changes no answer, only how fast it comes, so a read-only
-/// file before the step opens as it is and reads its records.
+/// file before the step opens as it is, reads its records, and finds them by
+/// time through their whole seconds.
 #[cfg(unix)]
 #[test]
-fn a_read_only_file_before_the_step_opens_as_it_is_and_reads_its_records() {
+fn a_read_only_file_before_the_step_opens_as_it_is_and_answers_by_time() {
     let (_dir, path) = temp_path();
     file_before_the_step(&path);
     set_mode(&path, 0o444);

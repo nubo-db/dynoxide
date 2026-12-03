@@ -652,6 +652,11 @@ fn check_types(operation: &str, json: &serde_json::Value) -> crate::Result<()> {
             check_field_is_list(obj, "Tags")?;
             check_list_elements_are_structs(obj, "Tags")?;
         }
+        // Timestamp is a date, sent as a JSON number of epoch seconds. Any
+        // other JSON type is refused as it is decoded, whatever the iterator
+        // type (eu-west-2 and us-west-2, 2 December 2026; `false` by the
+        // pattern of `true`, not captured).
+        "GetShardIterator" => check_field_is_integer_typed(obj, "Timestamp", "Date")?,
         "UpdateTimeToLive"
         | "BatchExecuteStatement"
         | "ExecuteTransaction"

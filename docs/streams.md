@@ -72,6 +72,48 @@ below the number of the first record written to it, and no
 `EndingSequenceNumber` while the stream is enabled. `TRIM_HORIZON` starts there,
 and `AT_SEQUENCE_NUMBER` and `AFTER_SEQUENCE_NUMBER` accept that number too.
 
+### Reading from a time
+
+`AT_TIMESTAMP` with a `Timestamp`, in seconds since the epoch, starts at the
+first record written at or after that time:
+
+```sh
+aws dynamodbstreams get-shard-iterator \
+  --endpoint-url http://localhost:8000 \
+  --stream-arn <stream-arn> \
+  --shard-id <shard-id> \
+  --shard-iterator-type AT_TIMESTAMP \
+  --timestamp 1796000000.25
+```
+
+DynamoDB compares the time with each record's write time to the millisecond,
+not with the whole second its `ApproximateCreationDateTime` shows, so a record
+written at 12:00:00.200 is returned for a time of 12:00:00.200 and not for
+12:00:00.201. Dynoxide does the same. Records written by a release before
+1.9.0 hold whole seconds only, and count as written at the last millisecond of
+their second, so a time anywhere in that second still returns them.
+
+- A time before the stream's first record, `1` included, starts where
+  `TRIM_HORIZON` does.
+- A time after the last record of an enabled stream returns no records and a
+  `NextShardIterator` that reads the next record written. On a disabled
+  stream it returns no records and no `NextShardIterator`.
+- A missing `Timestamp`, `null`, `0` or a negative one is refused with `Valid
+  timestamp must be provided when the iterator type is AT_TIMESTAMP`, and a
+  time more than a second after the server's clock with `Timestamp parameter
+  cannot be greater than the current timestamp`. A time in epoch milliseconds
+  is in the far future, so it gets the second refusal.
+- A `Timestamp` with any other iterator type, and a `SequenceNumber` with
+  `AT_TIMESTAMP`, are refused, as DynamoDB refuses them. A `Timestamp` that
+  isn't a JSON number is refused as the request is read, with a
+  `SerializationException` such as `STRING_VALUE cannot be converted to
+  Date`.
+
+These answers were captured on DynamoDB in eu-west-2 and us-west-2 on 2
+December 2026. DynamoDB accepted a time 1 second ahead of its clock and
+refused one 2 seconds ahead; Dynoxide's allowance of exactly 1 second is an
+inference from that.
+
 ## Disabling a stream and enabling another
 
 To change a stream's view type, disable the stream and enable it again. Enabling

@@ -320,8 +320,9 @@ you upgrade. See the second entry under Behaviour changes. The crate moves to
   this rule has passed: `BEGINS_WITH(sk, :n)` with a number in a key
   condition is still refused for the number's type. `UpdateExpression` still
   reads `LIST_APPEND` in any case, where DynamoDB refuses it. A SearchVectors
-  `SearchConditionExpression` refuses every function and reads its name in
-  any case, so `Size(a)` is refused as `size`.
+  `SearchConditionExpression` refuses `begins_with`, `contains`,
+  `attribute_type` and `size` whatever case they are written in, and names
+  them in lower case, so `Size(a) > :v` is refused as `size`.
 - **A condition or filter is held to 300 operators and an `IN` to 100
   operands.** One with more used to run. It is now refused with `The
   expression contains too many operators; operator count: 301` or `The IN
@@ -338,7 +339,7 @@ you upgrade. See the second entry under Behaviour changes. The crate moves to
   `match` is read by the same parser, so both limits apply to it too, and it
   gets the operand checks and the function names above. A SearchVectors
   `SearchConditionExpression` has limits of its own, captured on 2 December
-  2026 and described in the SearchVectors entries below. An import rule
+  2026 and described in the SearchVectors entry below. An import rule
   whose `match` has `BETWEEN` bounds it refuses no longer puts `Invalid ConditionExpression: ` in front
   of the reason.
 - **A legacy `ScanFilter` or `QueryFilter` with `BETWEEN` bounds the wrong way
@@ -798,8 +799,8 @@ you upgrade. See the second entry under Behaviour changes. The crate moves to
   be accepted, and DescribeTable gave the projection back as `INCLUDE` with no
   attributes. Captured against eu-west-2 on 29 November 2026. Adding a vector
   index through UpdateTable hasn't been captured and is unchanged.
-- **SearchVectors answers a comparison in `SearchConditionExpression` by
-  DynamoDB's current rules.** Any comparator other than `=` used to be refused
+- **SearchVectors answers `SearchConditionExpression` by DynamoDB's current
+  filter rules.** Any comparator other than `=` used to be refused
   with `Invalid SearchConditionExpression: Invalid comparator used in
   SearchConditionExpression`, before the table was looked up. That was
   DynamoDB's answer until November 2026. In eu-west-2 and us-west-2 on 30
@@ -832,8 +833,14 @@ you upgrade. See the second entry under Behaviour changes. The crate moves to
     the attribute fails `=`, a range, BETWEEN, IN and `attribute_exists`, and
     passes `<>` and `attribute_not_exists`, wherever the condition stands, so
     `category <> :c` and `NOT category = :c` keep the same items. Captured in
-    eu-west-2 and us-west-2 on 2 December 2026. An item without the attribute
-    used to fail any comparison joined to the rest by AND, `<>` included.
+    eu-west-2 and us-west-2 on 2 December 2026.
+  - Numbers on an INLINE_FILTER attribute compare as doubles, so `price = :v`
+    with 20 matches a stored 20.000000000000001 and `price > :v` doesn't, as
+    DynamoDB's documentation says and the 2 December captures show. Dynoxide
+    used to compare them exactly, to 38 digits. The `=` on a Number HASH
+    attribute still matches exactly, as DynamoDB does: `2E1` and `20.0` find
+    an item stored as 20, and 20.000000000000001 doesn't. Query, Scan and the
+    item writes keep their exact comparison.
   - A value whose type isn't the attribute's declared one is refused on an
     INLINE_FILTER attribute too, with `Type of 'price' attribute in
     SearchConditionExpression (S) does not match type in search schema (N)`.
@@ -872,40 +879,31 @@ you upgrade. See the second entry under Behaviour changes. The crate moves to
   condition per attribute` before the table was looked up, DynamoDB's answer
   in August and October 2026. Captured in eu-west-2 and us-west-2 on 30
   November and 2 December 2026.
-- **SearchVectors holds `SearchConditionExpression` to DynamoDB's limits and
-  reports the first fault as written.** Captured in eu-west-2 and us-west-2
-  on 2 December 2026, identical in both regions and on repeats. All of these
-  are checked before the table is looked up.
-  - An expression holds at most 50 conditions. The HASH condition counts, an
-    IN counts as one however many values it lists, and AND groups nested
-    inside each other count every condition in them. The 51st answers
-    `Invalid SearchConditionExpression: The expression contains too many
-    conditions; number of conditions: 51, maximum: 50`. `size` counts as one
-    too, by DynamoDB's documentation, though it is refused anyway.
-  - The 300-operator limit reports the real total, so 301 NOTs answer
-    `operator count: 302`. It used to report the count reached when the
-    parser stopped. An IN of 101 values, an expression over 4,096 bytes and
-    parentheses that group nothing are refused as before.
+
+  The expression has limits of its own, checked before the table is looked
+  up (captured in eu-west-2 and us-west-2 on 2 December 2026):
+  - At most 50 conditions. The HASH condition counts, an IN counts as one
+    however many values it lists, and AND groups nested inside each other
+    count every condition in them. The 51st answers `Invalid
+    SearchConditionExpression: The expression contains too many conditions;
+    number of conditions: 51, maximum: 50`. `size` counts as one too, by
+    DynamoDB's documentation, though it is refused anyway.
+  - At most 300 operators, reported with the real total, so 301 NOTs answer
+    `The expression contains too many operators; operator count: 302`.
+  - At most 100 values in an IN and 4,096 bytes in all, and no parentheses
+    that group nothing, with the messages Query and Scan give.
   - An `ExpressionAttributeValues` key may be 255 characters long, colon
     included. A longer one answers `ExpressionAttributeValues contains
     invalid key: The expression attribute map contains a key that is too
-    long; size of key: 256`. Where this sits beside a malformed key or a
-    map with no expression wasn't captured.
-  - The first fault in the expression as it is written is the one reported,
-    whatever kind each fault is. A reserved word written after an undefined
-    value used to be reported first, as was an IN of 101 values written after
-    a BETWEEN with its bounds the wrong way round. A syntax error still
-    comes ahead of everything else.
+    long; size of key: 256`. Where this sits beside a malformed key or a map
+    with no expression wasn't captured.
 
-  Query, Scan and the other operations keep their own order and counts.
-- **SearchVectors compares numbers on an INLINE_FILTER attribute as
-  doubles.** `price = :v` with 20 matches a stored 20.000000000000001, and
-  `price > :v` doesn't, as DynamoDB's documentation says and the 2 December
-  2026 captures in eu-west-2 and us-west-2 show. Dynoxide used to compare
-  them exactly, to 38 digits. The `=` on a Number HASH attribute still
-  matches exactly, as DynamoDB does: `2E1` and `20.0` find an item stored as
-  20, and 20.000000000000001 doesn't. Query, Scan and the item writes keep
-  their exact comparison.
+  The first fault in the expression as it is written is the one reported,
+  whatever kind each fault is, so an undefined value written before a
+  reserved word is the one named, and a BETWEEN with its bounds the wrong way
+  round is named before an IN of 101 values written after it. A syntax error
+  comes ahead of everything else. Unused names and values are reported after
+  a syntax error or a function.
 - **`VectorSearchRequestBytes` follows DynamoDB's formula.** It used to be
   the size of every entry the search scanned, so it grew with the number of
   items in the index and took no account of `TopK`: a `TopK` of 1 over 25

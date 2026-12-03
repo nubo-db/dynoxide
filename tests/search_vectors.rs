@@ -4072,10 +4072,10 @@ async fn not_around_a_group_is_evaluated_as_written() {
 /// Numbers on a filter attribute compare as doubles, so 20,
 /// 20.000000000000001 and 19.999999999999999 are one value there, and BETWEEN
 /// 20 AND 20 takes all three (captured eu-west-2 and us-west-2, 2 December
-/// 2026; the Developer Guide's filter reference). A Scan's FilterExpression
-/// over the same stored values still compares them exactly.
+/// 2026; the Developer Guide's filter reference). A Scan's or a Query's
+/// FilterExpression over the same stored values still compares them exactly.
 #[tokio::test(flavor = "current_thread")]
-async fn number_filter_values_compare_as_doubles_while_scan_compares_exactly() {
+async fn number_filter_values_compare_as_doubles_while_scan_and_query_compare_exactly() {
     let storage = Storage::memory().unwrap();
     create_inline_filter_fixture(&storage, "VecDoubles").await;
     for (pk, tier) in [("d", "19.999999999999999"), ("e", "20.000000000000001")] {
@@ -4168,6 +4168,29 @@ async fn number_filter_values_compare_as_doubles_while_scan_compares_exactly() {
     assert_eq!(scanned("20").await, ["f"]);
     assert_eq!(scanned("20.000000000000001").await, ["e"]);
     assert_eq!(scanned("19.999999999999999").await, ["d"]);
+
+    for (pk, value, matches) in [
+        ("d", "20", 0),
+        ("e", "20", 0),
+        ("f", "20.000000000000001", 0),
+        ("f", "20", 1),
+    ] {
+        let req: dynoxide::actions::query::QueryRequest = serde_json::from_value(json!({
+            "TableName": "VecDoubles",
+            "KeyConditionExpression": "pk = :k",
+            "FilterExpression": "tier = :p",
+            "ExpressionAttributeValues": {":k": {"S": pk}, ":p": {"N": value}}
+        }))
+        .unwrap();
+        let resp = dynoxide::actions::query::execute(&storage, req)
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.items.unwrap_or_default().len(),
+            matches,
+            "{pk} against {value}"
+        );
+    }
 }
 
 /// The HASH `=` on a Number attribute matches the number exactly, not as a
@@ -5015,6 +5038,11 @@ async fn expression_faults_are_reported_ahead_of_a_missing_table_or_index() {
         (
             "tenant = :t AND NOT contains(category, :s1)",
             invalid("The function is not allowed in a search condition; function: contains"),
+        ),
+        // A function's name is read in any case and named in lower case.
+        (
+            "tenant = :t AND Size(category) > :n10",
+            invalid("The function is not allowed in a search condition; function: size"),
         ),
         (
             "tenant = :t AND category = :undefined AND contains(category, :s1)",

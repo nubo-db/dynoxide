@@ -56,6 +56,23 @@ each input file opened must be the file the listing found (same device and
 inode). Windows has no stable file id in the standard library, so there the
 path is checked again after the open, which is weaker.
 
+Dynoxide also checks that a path hasn't been swapped for a link between the
+check and its use:
+
+- Each folder the listing reads must still be the folder it found once it
+  has been read, or the listing fails with `S3AccessDenied`.
+- Report and manifest files are always new files. A file or link already at
+  the name is refused, so nothing is written through it.
+- Once a file has been made, every folder on the way to it must still be the
+  one checked, or the operation fails before anything is written to the file.
+
+The standard library opens by path, so these checks don't close the gap
+entirely. A folder swapped for a link and back again between a check and an
+open goes unnoticed. A swap caught after a file is made can still leave that
+file, empty, wherever the link pointed. Either needs someone with write
+access inside the root while the operation runs, so treat write access to the
+root as write access to whatever the Dynoxide process can write.
+
 ## Formats
 
 Each object is one record per line. Blank lines are skipped and take no item
@@ -177,7 +194,8 @@ before the final status is stored.
 
 Each page of a report is appended as its own gzip member and synced before
 the page's counts are stored, so a report never misses an item the counts
-include. If the process dies, the reports keep every member synced so far
+include, unless the report couldn't be written at all (see below). If the
+process dies, the reports keep every member synced so far
 (the last one may be torn), and there may be no manifest.
 
 ## What a crash or shutdown leaves
@@ -187,7 +205,10 @@ lease on it while it runs. If that process dies, the operation reads `FAILED`,
 `InternalServerError`, `The Dynoxide process running this bulk operation
 stopped before it finished. Items it wrote stay in the table.` once the
 lease runs out, so after a crash a new operation on the same table can start
-within 60 seconds. A restarted Dynoxide counts as another process.
+within 60 seconds. A restarted Dynoxide counts as another process. The
+worker renews the lease every 10 seconds, and reads at most 16 MiB of an
+object between looks at its lease, a cancel and a shutdown, so a long run of
+blank lines or one very long line can't hold it up.
 
 The `dynoxide` binary stops its operations when its server shuts down, on
 Ctrl-C or SIGTERM: each reads `FAILED`, `InternalServerError`, `Dynoxide shut
@@ -240,7 +261,10 @@ or are Dynoxide's own choices where DynamoDB's answer hasn't been captured.
   written from it stay, and nothing past its size at the listing is read.
 - **An index added during a run ends the run,** however late, with
   `ResourceInUseException`. DynamoDB was captured doing so for a GSI added
-  before any item was written; Dynoxide applies it at any point.
+  before any item was written; Dynoxide applies it at any point. An index
+  dropped and made again under its name with a different key schema or
+  projection counts as added. One made again with the same definition
+  doesn't, because nothing in the table's record tells the two apart.
 - **A storage fault** (another process holding the file locked) is retried
   for up to 35 seconds, then ends the operation `FAILED` with
   `InternalServerError`. An internal error in the worker ends it the same
@@ -293,12 +317,16 @@ Where DynamoDB's answer hasn't been captured, Dynoxide makes these choices:
   operation has ended, if its input was listed, and are left out for
   `CANCELLED` and for an index added during the run.
 - **The manifest.** The object an operation ended in is
-  `PARTIALLY_PROCESSED` with the range of the records read before the end,
-  or `NOT_PROCESSED` with `[]` when none was; objects never reached are
-  `NOT_PROCESSED` with `[]`. An object that can't be read when it is hashed
-  has no `etag`. After an internal error in the worker there is no manifest.
-- **A report that can't be written** ends the operation before that page's
-  counts are stored, so the page's items are in the table but not counted.
+  `PARTIALLY_PROCESSED` with the range of the records written or refused
+  before the end, however it ended, or `NOT_PROCESSED` with `[]` when none
+  was; objects never reached are `NOT_PROCESSED` with `[]`. An object that
+  can't be read when it is hashed has no `etag`, and after a cancel or a
+  shutdown the objects not read to their end aren't hashed, so have none.
+  After an internal error in the worker there is no manifest, and none is
+  written once a shutdown has ended the operation without its worker.
+- **A report that can't be written** ends the operation, and the page whose
+  report failed is still counted, since its items are in the table. Its
+  report lines are lost.
 - **Ion.** A line holding only `$ion_1_0` is skipped like a blank line. Typed
   nulls follow the captured message's list: `null.list` and `null.struct`
   are NULL, and `null.bool`, `null.decimal`, `null.blob` and the rest stop

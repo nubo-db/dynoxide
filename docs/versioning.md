@@ -15,8 +15,8 @@ lives in `Cargo.toml`.
 They were one number until 1.1.0. The split happened because a change to a
 public Rust type forced a major on every artefact whose users never touch the
 Rust API. Stranding everyone on `^1.x` and `dynoxide:1` to report a change
-they cannot observe is a poor trade. The current mapping is product **1.8.1**,
-crate **4.1.1**.
+they cannot observe is a poor trade. The current mapping is product **1.8.2**,
+crate **4.2.0**.
 
 This page says what each number promises. It is not a claim that conformance is
 finished.
@@ -108,7 +108,7 @@ reads one line instead of parsing the startup line. Once the listener is
 bound, the server prints a single JSON object to **stdout**:
 
 ```json
-{"event":"ready","schema":1,"version":"1.8.1","endpoint":"http://127.0.0.1:54321","host":"127.0.0.1","port":54321,"pid":4242}
+{"event":"ready","schema":1,"version":"1.8.2","endpoint":"http://127.0.0.1:54321","host":"127.0.0.1","port":54321,"pid":4242}
 ```
 
 With the flag, stdout carries this line and nothing else: tracing goes to
@@ -207,7 +207,7 @@ and why listing it as a behaviour change was not enough.
 `^1.0.0` accepts every 1.x release. It does not freeze behaviour.
 
 Behaviour moves inside 1.x, even between patches, because conformance fixes
-ship as patches and a security fix may. A test passing against 1.8.1 can fail against 1.8.2 if 1.8.2
+ship as patches and a security fix may. A test passing against 1.8.2 can fail against 1.8.3 if 1.8.3
 corrected a divergence that test had come to depend on. That is the deliberate
 trade of this policy:
 for an emulator, an answer closer to DynamoDB is usually the one you wanted, and
@@ -215,14 +215,14 @@ the alternative is a new major every few weeks.
 
 If you would rather behaviour held still:
 
-- **npm:** an exact version, `1.8.1`, which
-  `npm install dynoxide@1.8.1 --save-exact` writes.
-- **pip:** `dynoxide==1.8.1.*` accepts that release and its post-releases, which
+- **npm:** an exact version, `1.8.2`, which
+  `npm install dynoxide@1.8.2 --save-exact` writes.
+- **pip:** `dynoxide==1.8.2.*` accepts that release and its post-releases, which
   change only the Python package, never the engine.
-- **Containers:** `dynoxide:1.8.1` is exact. `dynoxide:1.8` floats across
+- **Containers:** `dynoxide:1.8.2` is exact. `dynoxide:1.8` floats across
   patches and `dynoxide:1` across the whole major line, and both receive
   conformance fixes.
-- **Cargo:** `=4.1.1`, or rely on your lockfile. That pins the crate, which is
+- **Cargo:** `=4.2.0`, or rely on your lockfile. That pins the crate, which is
   a different number from the product version the binary reports.
 
 `npm install dynoxide` writes a caret range for you. If you want an exact

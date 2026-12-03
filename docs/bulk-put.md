@@ -264,7 +264,7 @@ or are Dynoxide's own choices where DynamoDB's answer hasn't been captured.
   `ResourceInUseException`. DynamoDB was captured doing so for a GSI added
   before any item was written; Dynoxide applies it at any point. An index
   dropped and made again under its name with a different key schema or
-  projection counts as added. One made again with the same definition
+  projection counts as added, which DynamoDB hasn't been captured doing. One made again with the same definition
   doesn't, because nothing in the table's record tells the two apart.
 - **A storage fault** (another process holding the file locked) is retried
   for up to 35 seconds, then ends the operation `FAILED` with

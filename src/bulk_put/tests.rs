@@ -1769,3 +1769,33 @@ fn reads_pause_by_the_bytes_read_across_lines_not_within_each_line() {
     let writes = writes.load(Ordering::SeqCst);
     assert!(writes > 100, "{writes} writes to the row");
 }
+
+#[test]
+fn a_stop_is_seen_while_a_run_of_blank_lines_is_read() {
+    let folder = Folder::new();
+    let db = folder.file_db();
+    table(&db, "Things");
+    std::fs::write(folder.root().join("in/a.json"), "\n".repeat(1 << 20)).unwrap();
+    set_limits(&db, |l| l.read_budget = 4096);
+    let stopper = Arc::new(std::sync::Mutex::new(None));
+    let (db2, slot) = (db.clone(), Arc::clone(&stopper));
+    set_hook(&db, move |point| {
+        if point == Point::BetweenReads && slot.lock().unwrap().is_none() {
+            let db3 = db2.clone();
+            *slot.lock().unwrap() = Some(std::thread::spawn(move || {
+                let began = Instant::now();
+                db3.stop_bulk_operations().unwrap();
+                began.elapsed()
+            }));
+            until(|| db2.bulk_put.all_asked_to_stop());
+        }
+        Act::Go
+    });
+    let arn = start(&db, "Things");
+    let ended = wait(&db, &arn);
+    // The object has no records, so no page is ever reached: only a read
+    // that returns to the worker sees the stop.
+    assert_failed(&ended, "InternalServerError", super::worker::SHUT_DOWN);
+    let took = stopper.lock().unwrap().take().unwrap().join().unwrap();
+    assert!(took < Duration::from_secs(5), "{took:?}");
+}

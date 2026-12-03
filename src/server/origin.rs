@@ -62,6 +62,15 @@ impl OriginGate {
         reported.push(origin.into());
         true
     }
+
+    /// Whether the last origin this server will report has been reported.
+    fn reports_are_used_up(&self) -> bool {
+        self.reported
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len()
+            >= REPORTED_ORIGINS
+    }
 }
 
 /// Refuse a request whose `Origin` the policy doesn't allow, and tell an
@@ -120,24 +129,34 @@ fn refuse(gate: &OriginGate, headers: &HeaderMap) -> Response {
     // someone whose page has just stopped working needs to see why.
     let shown = shown(&origin);
     let is_null = origin == b"null";
-    if !gate.first_refusal(&origin) {
+    let first = gate.first_refusal(&origin);
+    if !first {
         tracing::debug!(
-            origin = %shown,
+            origin = %format_args!("\"{shown}\""),
             "refused a request from a browser origin that is not allowed"
         );
     } else if is_null {
         // Not the same advice as below: `null` is not a value the flag takes.
         tracing::error!(
-            origin = %shown,
+            origin = %format_args!("\"{shown}\""),
             "refused a request from a page with a null origin, as one opened from a file \
              or running in a sandboxed frame has; only {ALLOW_ORIGIN_FLAG} '*' admits it, \
              along with every other origin"
         );
     } else {
         tracing::error!(
-            origin = %shown,
+            origin = %format_args!("\"{shown}\""),
             "refused a request from a browser origin that is not allowed; \
              to allow it, start Dynoxide with {ALLOW_ORIGIN_FLAG} <origin>"
+        );
+    }
+
+    // Say so once the budget is spent, so the quiet that follows reads as
+    // deliberate and not as "nothing was refused".
+    if first && gate.reports_are_used_up() {
+        tracing::error!(
+            "{REPORTED_ORIGINS} refused origins have been reported; later ones are logged \
+             at debug level only, so set RUST_LOG=debug to see them"
         );
     }
 
@@ -205,6 +224,16 @@ mod tests {
         assert!(!gate.first_refusal(b"http://one-too-many.example"));
         assert!(!gate.first_refusal(b"http://0.example"));
         assert_eq!(gate.reported.lock().unwrap().len(), REPORTED_ORIGINS);
+    }
+
+    #[test]
+    fn the_reports_are_used_up_only_once_the_cap_is_reached() {
+        let gate = OriginGate::new(OriginPolicy::default());
+        for n in 0..REPORTED_ORIGINS {
+            assert!(!gate.reports_are_used_up(), "after {n} origins");
+            gate.first_refusal(format!("http://{n}.example").as_bytes());
+        }
+        assert!(gate.reports_are_used_up());
     }
 
     #[test]

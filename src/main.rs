@@ -54,9 +54,10 @@ struct Cli {
     #[arg(short, long)]
     port: Option<u16>,
 
-    /// Browser origin to answer besides pages on localhost, such as
-    /// http://dev.example:3000 (repeatable). '*' answers every origin, which
-    /// lets any page open in a browser on this machine reach the database
+    /// Browser origin the DynamoDB listener answers besides pages on
+    /// localhost, such as http://dev.example:3000 (repeatable). '*' answers
+    /// every origin, which lets any page open in a browser on this machine
+    /// reach the database
     #[cfg(feature = "http-server")]
     #[arg(long, value_name = "ORIGIN", value_parser = parse_cors_origin)]
     cors_allow_origin: Vec<String>,
@@ -135,9 +136,10 @@ struct ServeArgs {
     #[arg(short, long, default_value_t = 8000)]
     port: u16,
 
-    /// Browser origin to answer besides pages on localhost, such as
-    /// http://dev.example:3000 (repeatable). '*' answers every origin, which
-    /// lets any page open in a browser on this machine reach the database
+    /// Browser origin the DynamoDB listener answers besides pages on
+    /// localhost, such as http://dev.example:3000 (repeatable). '*' answers
+    /// every origin, which lets any page open in a browser on this machine
+    /// reach the database
     #[cfg(feature = "http-server")]
     #[arg(long, value_name = "ORIGIN", value_parser = parse_cors_origin)]
     cors_allow_origin: Vec<String>,
@@ -392,9 +394,10 @@ struct ImportArgs {
     #[arg(long, default_value_t = 8000, requires = "serve")]
     port: u16,
 
-    /// Browser origin to answer besides pages on localhost when using --serve,
-    /// such as http://dev.example:3000 (repeatable). '*' answers every origin,
-    /// which lets any page open in a browser on this machine reach the database
+    /// Browser origin the DynamoDB listener answers besides pages on
+    /// localhost when using --serve, such as http://dev.example:3000
+    /// (repeatable). '*' answers every origin, which lets any page open in a
+    /// browser on this machine reach the database
     #[cfg(feature = "http-server")]
     #[arg(long, value_name = "ORIGIN", value_parser = parse_cors_origin, requires = "serve")]
     cors_allow_origin: Vec<String>,

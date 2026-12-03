@@ -404,8 +404,9 @@ async fn any_origin_serves_every_origin_with_the_wildcard() {
     assert_eq!(cors_headers(response.headers()), Vec::<String>::new());
 }
 
-/// Someone who asks for every origin gets the answers earlier releases gave.
-/// This is the full header set of their preflight answer on `/`, apart from
+/// Someone who asks for every origin gets the headers and values earlier
+/// releases gave, in whatever order. This is the full header set of their
+/// preflight answer on `/`, apart from
 /// `date` and the request ID, which differ on every response.
 #[tokio::test]
 async fn any_origin_answers_a_preflight_as_earlier_releases_did() {

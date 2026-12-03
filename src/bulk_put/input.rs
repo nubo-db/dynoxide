@@ -111,19 +111,40 @@ struct Stored<R> {
     /// Whether reading the stored bytes themselves failed, which is the file,
     /// not its compression.
     failed: bool,
+    /// Stored bytes the decompressor may take before the step pauses.
+    allowance: u64,
+    /// Stored bytes the decompressor has taken since the last pause.
+    since_pause: u64,
+    /// Whether the allowance ran out, as opposed to the file itself saying
+    /// it would block.
+    held: bool,
 }
 
 /// A reader over [`Stored`] that the decompressor owns while the object
 /// reader keeps a second handle, to drain and hash the rest at the end.
+///
+/// Once the decompressor has taken a step's allowance of stored bytes it
+/// gets `WouldBlock`, which both decompressors pass straight back without
+/// losing their place, so the step can pause. Input that decompresses to
+/// nothing, such as empty gzip members or a zstd skippable frame, would
+/// otherwise keep a decompressor reading inside one call to the end of the
+/// object, with no decompressed bytes for the line budget to count.
 struct StoredReader<R>(Rc<RefCell<Stored<R>>>);
 
 impl<R: Read> Read for StoredReader<R> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         let mut stored = self.0.borrow_mut();
-        match stored.inner.read(buf) {
+        let left = stored.allowance.saturating_sub(stored.since_pause);
+        if left == 0 && !buf.is_empty() {
+            stored.held = true;
+            return Err(ErrorKind::WouldBlock.into());
+        }
+        let want = usize::try_from(left).map_or(buf.len(), |left| left.min(buf.len()));
+        match stored.inner.read(&mut buf[..want]) {
             Ok(n) => {
                 stored.md5.consume(&buf[..n]);
                 stored.bytes += n as u64;
+                stored.since_pause += n as u64;
                 Ok(n)
             }
             Err(e) => {
@@ -208,6 +229,9 @@ impl<R: Read + 'static> ObjectReader<R> {
             md5: md5::Context::new(),
             bytes: 0,
             failed: false,
+            allowance: u64::MAX,
+            since_pause: 0,
+            held: false,
         }));
         let source = StoredReader(Rc::clone(&stored));
         let decoded: Box<dyn Read> = match compression {
@@ -246,9 +270,10 @@ impl<R: Read + 'static> ObjectReader<R> {
     }
 
     /// The next record, record fault or stop, or the end of the object, or a
-    /// pause once `budget` bytes of the decompressed object have been read
-    /// since the last pause. The count runs across steps and lines, and
-    /// blank lines, lines skipped and the rest of a line over the limit all
+    /// pause once `budget` bytes of the decompressed object, or `budget` of
+    /// its stored bytes, have been read since the last pause. The counts run
+    /// across steps and lines, and blank lines, lines skipped, the rest of a
+    /// line over the limit and stored bytes that decompress to nothing all
     /// count, so the caller gets a pause after each `budget` bytes, give or
     /// take one buffer, however the object is made.
     ///
@@ -256,6 +281,7 @@ impl<R: Read + 'static> ObjectReader<R> {
     /// file Dynoxide can't read and fails the operation, not the object. A
     /// decompressor's own failure stops the object instead.
     pub(crate) fn step(&mut self, budget: u64) -> std::io::Result<Step> {
+        self.stored.borrow_mut().allowance = budget;
         while !self.done {
             if !self.partial {
                 self.buf.clear();
@@ -271,10 +297,9 @@ impl<R: Read + 'static> ObjectReader<R> {
                     self.partial = false;
                     read
                 }
-                Ok(None) => {
-                    self.partial = true;
-                    self.scan.scanned = 0;
-                    return Ok(Step::Pause);
+                Ok(None) => return Ok(self.pause()),
+                Err(e) if e.kind() == ErrorKind::WouldBlock && self.stored.borrow().held => {
+                    return Ok(self.pause());
                 }
                 Err(e) => {
                     self.done = true;
@@ -311,6 +336,17 @@ impl<R: Read + 'static> ObjectReader<R> {
             }
         }
         Ok(Step::End)
+    }
+
+    /// End a step part-way, keeping the unfinished line, and start both
+    /// counts again for the next.
+    fn pause(&mut self) -> Step {
+        self.partial = true;
+        self.scan.scanned = 0;
+        let mut stored = self.stored.borrow_mut();
+        stored.since_pause = 0;
+        stored.held = false;
+        Step::Pause
     }
 
     /// How many records have been given an item index so far.

@@ -963,3 +963,114 @@ fn the_budget_runs_across_lines_so_short_runs_of_blank_lines_still_pause() {
     // About 600 KiB in 4 KiB steps.
     assert!(pauses >= 100, "{pauses}");
 }
+
+const ONE_RECORD: &str = "{\"Item\":{\"pk\":{\"S\":\"a\"}}}\n";
+
+/// Empty gzip members joined together to about `size` bytes, then a member
+/// holding one record.
+fn empty_gzip_members(size: usize) -> Vec<u8> {
+    let empty = compress("", Compression::Gzip);
+    let mut out = Vec::with_capacity(size + 64);
+    while out.len() < size {
+        out.extend_from_slice(&empty);
+    }
+    out.extend_from_slice(&compress(ONE_RECORD, Compression::Gzip));
+    out
+}
+
+/// One gzip member whose deflate stream is about `size` bytes of empty
+/// stored blocks, then a last stored block holding one record.
+fn empty_stored_blocks(size: usize) -> Vec<u8> {
+    let mut out = vec![0x1f, 0x8b, 0x08, 0, 0, 0, 0, 0, 0, 0xff];
+    while out.len() < size {
+        out.extend_from_slice(&[0x00, 0x00, 0x00, 0xff, 0xff]);
+    }
+    let data = ONE_RECORD.as_bytes();
+    let len = data.len() as u16;
+    out.push(0x01);
+    out.extend_from_slice(&len.to_le_bytes());
+    out.extend_from_slice(&(!len).to_le_bytes());
+    out.extend_from_slice(data);
+    let mut crc = flate2::Crc::new();
+    crc.update(data);
+    out.extend_from_slice(&crc.sum().to_le_bytes());
+    out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    out
+}
+
+/// A zstd skippable frame of `size` bytes, then a frame holding one record.
+fn zstd_skippable_frame(size: usize) -> Vec<u8> {
+    let mut out = vec![0x50, 0x2a, 0x4d, 0x18];
+    out.extend_from_slice(&(size as u32).to_le_bytes());
+    out.resize(8 + size, 0);
+    out.extend_from_slice(&compress(ONE_RECORD, Compression::Zstd));
+    out
+}
+
+/// Every record `reader` gives, as its index and item, with the pauses.
+fn records_and_pauses<R: Read + 'static>(
+    reader: &mut ObjectReader<R>,
+    budget: u64,
+) -> (Vec<(u64, String)>, u64) {
+    let mut records = Vec::new();
+    let mut pauses = 0;
+    loop {
+        match reader.step(budget).unwrap() {
+            Step::Pause => pauses += 1,
+            Step::End => return (records, pauses),
+            Step::Line(Line::Record(record)) => records.push((record.index, record.fields.item)),
+            Step::Line(Line::RecordFault { index, message }) => panic!("fault {index}: {message}"),
+            Step::Line(Line::Stop { message }) => panic!("stop: {message}"),
+        }
+    }
+}
+
+#[test]
+fn stored_bytes_that_decompress_to_nothing_are_read_a_budget_at_a_time() {
+    const BUDGET: u64 = 32 * 1024;
+    let size = 2 << 20;
+    let mut short = Vec::new();
+    for (what, bytes, compression) in [
+        (
+            "empty gzip members",
+            empty_gzip_members(size),
+            Compression::Gzip,
+        ),
+        (
+            "empty stored blocks",
+            empty_stored_blocks(size),
+            Compression::Gzip,
+        ),
+        (
+            "a zstd skippable frame",
+            zstd_skippable_frame(size),
+            Compression::Zstd,
+        ),
+    ] {
+        let stored = bytes.len() as u64;
+        let etag = format!("{:x}", md5::compute(&bytes));
+        let open = || {
+            ObjectReader::new(
+                std::io::Cursor::new(bytes.clone()),
+                Format::DynamoDbJson,
+                compression,
+            )
+        };
+        let (whole, _) = records_and_pauses(&mut open(), u64::MAX);
+        assert_eq!(whole.len(), 1, "{what}");
+
+        let mut reader = open();
+        let (records, pauses) = records_and_pauses(&mut reader, BUDGET);
+        // Nothing decompressed counts towards the budget, so every pause
+        // here is the stored bytes reaching it.
+        if pauses < stored / BUDGET - 1 {
+            short.push(format!(
+                "{what}: {pauses} pauses over {stored} stored bytes"
+            ));
+        }
+        assert_eq!(records, whole, "{what}");
+        let end = reader.finish().unwrap();
+        assert_eq!((end.etag, end.bytes), (etag, stored), "{what}");
+    }
+    assert!(short.is_empty(), "{short:#?}");
+}

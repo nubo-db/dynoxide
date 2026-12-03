@@ -1799,3 +1799,101 @@ fn a_stop_is_seen_while_a_run_of_blank_lines_is_read() {
     let took = stopper.lock().unwrap().take().unwrap().join().unwrap();
     assert!(took < Duration::from_secs(5), "{took:?}");
 }
+
+/// Two megabytes of empty gzip members, then a member holding one record.
+fn empty_gzip_members_then_a_record() -> Vec<u8> {
+    let gzip = |text: &str| {
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        std::io::Write::write_all(&mut encoder, text.as_bytes()).unwrap();
+        encoder.finish().unwrap()
+    };
+    let empty = gzip("");
+    let mut bytes = Vec::new();
+    while bytes.len() < 2 << 20 {
+        bytes.extend_from_slice(&empty);
+    }
+    bytes.extend_from_slice(&gzip(&format!("{}\n", json!({"Item": {"pk": {"S": "a"}}}))));
+    bytes
+}
+
+fn start_gzip(db: &Database, table: &str) -> String {
+    let mut request = start_request(table);
+    request["InputS3Configuration"]["InputCompressionType"] = json!("GZIP");
+    db.start_bulk_put_items(from(request))
+        .unwrap()
+        .bulk_operation_description
+        .bulk_operation_arn
+}
+
+#[test]
+fn a_run_of_empty_gzip_members_renews_the_lease_as_it_is_read() {
+    let folder = Folder::new();
+    let db = folder.file_db();
+    table(&db, "Things");
+    std::fs::write(
+        folder.root().join("in/a.json.gz"),
+        empty_gzip_members_then_a_record(),
+    )
+    .unwrap();
+    set_limits(&db, |l| {
+        l.read_budget = 4096;
+        l.renew_every = Duration::ZERO;
+    });
+    let writes = Arc::new(AtomicUsize::new(0));
+    let reading = Arc::new(AtomicBool::new(false));
+    let (seen, flag) = (Arc::clone(&writes), Arc::clone(&reading));
+    set_hook(&db, move |point| {
+        match point {
+            Point::AfterListing => flag.store(true, Ordering::SeqCst),
+            Point::LineRead => flag.store(false, Ordering::SeqCst),
+            Point::InRowWrite if flag.load(Ordering::SeqCst) => {
+                seen.fetch_add(1, Ordering::SeqCst);
+            }
+            _ => {}
+        }
+        Act::Go
+    });
+    let arn = start_gzip(&db, "Things");
+    assert_eq!(wait(&db, &arn)["BulkOperationStatus"], "COMPLETED");
+    assert_eq!(count(&db, "Things"), 1);
+    // Two megabytes of stored bytes in 4 KiB reads, with a renewal after
+    // each, before the record is reached.
+    let writes = writes.load(Ordering::SeqCst);
+    assert!(writes > 200, "{writes} writes to the row");
+}
+
+#[test]
+fn a_cancel_is_seen_while_a_run_of_empty_gzip_members_is_read() {
+    let folder = Folder::new();
+    let db = folder.file_db();
+    table(&db, "Things");
+    std::fs::write(
+        folder.root().join("in/a.json.gz"),
+        empty_gzip_members_then_a_record(),
+    )
+    .unwrap();
+    set_limits(&db, |l| {
+        l.read_budget = 4096;
+        l.renew_every = Duration::ZERO;
+    });
+    let asked = Arc::new(AtomicBool::new(false));
+    let started = Arc::new(std::sync::OnceLock::<String>::new());
+    let (other, once, slot) = (db.clone(), Arc::clone(&asked), Arc::clone(&started));
+    set_hook(&db, move |point| {
+        if point == Point::BetweenReads && !once.swap(true, Ordering::SeqCst) {
+            until(|| slot.get().is_some());
+            other
+                .cancel_bulk_operation(from(json!({"BulkOperationArn": slot.get().unwrap()})))
+                .unwrap();
+        }
+        Act::Go
+    });
+    let arn = start_gzip(&db, "Things");
+    started.set(arn.clone()).unwrap();
+    let ended = wait(&db, &arn);
+    // The cancel is asked at the first pause, a few kilobytes in, and seen
+    // at the next, long before the record at the end is reached.
+    assert!(asked.load(Ordering::SeqCst), "the read never paused");
+    assert_eq!(ended["BulkOperationStatus"], "CANCELLED", "{ended}");
+    assert_eq!(count(&db, "Things"), 0);
+}

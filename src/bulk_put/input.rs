@@ -11,7 +11,8 @@
 use crate::actions::put_item::PutItemRequest;
 use crate::errors::DynoxideError;
 use crate::line_reader::{
-    BUF_READER_CAPACITY, Capped, LineRead, MAX_FILE_BYTES, MAX_LINE_LENGTH, read_bounded_line,
+    BUF_READER_CAPACITY, Capped, LineRead, LineScan, MAX_FILE_BYTES, MAX_LINE_LENGTH,
+    scan_bounded_line,
 };
 use serde_json::value::RawValue;
 use std::cell::RefCell;
@@ -158,6 +159,17 @@ pub(crate) struct ObjectEnd {
     pub(crate) bytes: u64,
 }
 
+/// What one bounded step of reading an object gave.
+pub(crate) enum Step {
+    /// A record, record fault or stop.
+    Line(Line),
+    /// The object has ended or stopped.
+    End,
+    /// The step's budget ran out before a line was finished. The next step
+    /// carries on from where this one left off.
+    Pause,
+}
+
 /// Reads one object a line at a time.
 ///
 /// Lines are read through the shared bounded reader, so no line is held past
@@ -170,6 +182,10 @@ pub(crate) struct ObjectReader<R> {
     lines: BufReader<Box<dyn Read>>,
     format: Format,
     buf: Vec<u8>,
+    /// How far the bounded reader got in a line a step left unfinished.
+    scan: LineScan,
+    /// Whether `buf` holds the start of a line a step left unfinished.
+    partial: bool,
     next_index: u64,
     done: bool,
 }
@@ -209,34 +225,68 @@ impl<R: Read + 'static> ObjectReader<R> {
             lines: BufReader::with_capacity(BUF_READER_CAPACITY, decoded),
             format,
             buf: Vec::with_capacity(4096),
+            scan: LineScan::default(),
+            partial: false,
             next_index: 0,
             done: false,
         }
     }
 
     /// The next record, record fault or stop, or `None` once the object has
-    /// ended or stopped.
+    /// ended or stopped, however much has to be read to find it.
+    #[cfg(test)]
+    pub(crate) fn next_line(&mut self) -> std::io::Result<Option<Line>> {
+        loop {
+            match self.step(u64::MAX)? {
+                Step::Line(line) => return Ok(Some(line)),
+                Step::End => return Ok(None),
+                Step::Pause => continue,
+            }
+        }
+    }
+
+    /// The next record, record fault or stop, or the end of the object, or a
+    /// pause once `budget` bytes of the decompressed object have been read in
+    /// this step without finding one. Blank lines, lines skipped and the
+    /// rest of a line over the limit all count, so a step returns to its
+    /// caller after a bounded amount of reading however the object is made.
     ///
     /// An error is the stored bytes themselves failing to read, which is a
     /// file Dynoxide can't read and fails the operation, not the object. A
     /// decompressor's own failure stops the object instead.
-    pub(crate) fn next_line(&mut self) -> std::io::Result<Option<Line>> {
+    pub(crate) fn step(&mut self, budget: u64) -> std::io::Result<Step> {
+        self.scan.scanned = 0;
         while !self.done {
-            self.buf.clear();
-            let read = match read_bounded_line(&mut self.lines, &mut self.buf, MAX_LINE_LENGTH) {
-                Ok(read) => read,
+            if !self.partial {
+                self.buf.clear();
+            }
+            let read = match scan_bounded_line(
+                &mut self.lines,
+                &mut self.buf,
+                MAX_LINE_LENGTH,
+                &mut self.scan,
+                budget,
+            ) {
+                Ok(Some(read)) => {
+                    self.partial = false;
+                    read
+                }
+                Ok(None) => {
+                    self.partial = true;
+                    return Ok(Step::Pause);
+                }
                 Err(e) => {
                     self.done = true;
                     if self.stored.borrow().failed {
                         return Err(e);
                     }
-                    return Ok(Some(stop(CANT_DECOMPRESS)));
+                    return Ok(Step::Line(stop(CANT_DECOMPRESS)));
                 }
             };
             let parsed = match read {
                 LineRead::Eof => {
                     self.done = true;
-                    return Ok(None);
+                    return Ok(Step::End);
                 }
                 LineRead::TooLong(_) => Parsed::RecordFault(LINE_TOO_LONG.to_string()),
                 LineRead::Line if self.buf.iter().all(u8::is_ascii_whitespace) => continue,
@@ -247,19 +297,19 @@ impl<R: Read + 'static> ObjectReader<R> {
                 Parsed::Skip => continue,
                 Parsed::Record(fields) => {
                     let index = self.take_index();
-                    return Ok(Some(Line::Record(Record { index, fields })));
+                    return Ok(Step::Line(Line::Record(Record { index, fields })));
                 }
                 Parsed::RecordFault(message) => {
                     let index = self.take_index();
-                    return Ok(Some(Line::RecordFault { index, message }));
+                    return Ok(Step::Line(Line::RecordFault { index, message }));
                 }
                 Parsed::Stop(reason) => {
                     self.done = true;
-                    return Ok(Some(stop(reason)));
+                    return Ok(Step::Line(stop(reason)));
                 }
             }
         }
-        Ok(None)
+        Ok(Step::End)
     }
 
     /// How many records have been given an item index so far.
@@ -277,24 +327,37 @@ impl<R: Read + 'static> ObjectReader<R> {
         }
     }
 
-    /// Read the rest of the stored bytes, so the ETag covers the whole object
-    /// however far its lines were read, and return it with the byte count.
-    pub(crate) fn finish(self) -> std::io::Result<ObjectEnd> {
-        // The decompressor holds the other handle on the stored bytes.
-        drop(self.lines);
+    /// Read up to about `budget` more of the stored bytes the lines haven't
+    /// taken, for the ETag, and say whether they have all been read. Once
+    /// this has been called, no more lines are read.
+    pub(crate) fn drain(&mut self, budget: u64) -> std::io::Result<bool> {
+        // The decompressor holds the other handle on the stored bytes, and
+        // is done with.
+        self.lines = BufReader::with_capacity(0, Box::new(std::io::empty()));
+        self.done = true;
         let mut stored = self.stored.borrow_mut();
         let mut buf = vec![0u8; 64 * 1024];
-        loop {
+        let mut read = 0u64;
+        while read < budget {
             match stored.inner.read(&mut buf) {
-                Ok(0) => break,
+                Ok(0) => return Ok(true),
                 Ok(n) => {
                     stored.md5.consume(&buf[..n]);
                     stored.bytes += n as u64;
+                    read += n as u64;
                 }
                 Err(e) if e.kind() == ErrorKind::Interrupted => continue,
                 Err(e) => return Err(e),
             }
         }
+        Ok(false)
+    }
+
+    /// Read the rest of the stored bytes, so the ETag covers the whole object
+    /// however far its lines were read, and return it with the byte count.
+    pub(crate) fn finish(mut self) -> std::io::Result<ObjectEnd> {
+        while !self.drain(u64::MAX)? {}
+        let mut stored = self.stored.borrow_mut();
         let md5 = std::mem::replace(&mut stored.md5, md5::Context::new());
         Ok(ObjectEnd {
             etag: format!("{:x}", md5.compute()),

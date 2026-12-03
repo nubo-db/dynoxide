@@ -840,3 +840,105 @@ mod ion {
         assert_eq!(get(&db, "ion1").unwrap()["n"], json!({"N": "1"}));
     }
 }
+
+/// Step through `reader` with `budget`, counting the pauses before each line
+/// and the end.
+fn steps<R: Read + 'static>(reader: &mut ObjectReader<R>, budget: u64) -> Vec<(usize, String)> {
+    let mut seen = Vec::new();
+    let mut pauses = 0;
+    loop {
+        match reader.step(budget).unwrap() {
+            Step::Pause => pauses += 1,
+            Step::End => {
+                seen.push((pauses, "end".to_string()));
+                return seen;
+            }
+            Step::Line(line) => {
+                let what = match line {
+                    Line::Record(record) => format!("record {}", record.index),
+                    Line::RecordFault { index, message } => format!("fault {index}: {message}"),
+                    Line::Stop { message } => format!("stop: {message}"),
+                };
+                seen.push((std::mem::take(&mut pauses), what));
+            }
+        }
+    }
+}
+
+#[test]
+fn a_run_of_blank_lines_is_read_a_budget_at_a_time() {
+    let text = format!(
+        "{}{{\"Item\":{{\"pk\":{{\"S\":\"a\"}}}}}}\n",
+        "\n".repeat(1 << 20)
+    );
+    for compression in COMPRESSIONS {
+        let mut reader = ObjectReader::new(
+            std::io::Cursor::new(compress(&text, compression)),
+            Format::DynamoDbJson,
+            compression,
+        );
+        let seen = steps(&mut reader, 64 * 1024);
+        assert_eq!(seen.len(), 2, "{compression:?}: {seen:?}");
+        assert_eq!(seen[0].1, "record 0", "{compression:?}");
+        // A megabyte of newlines in 64 KiB steps.
+        assert!(seen[0].0 >= 15, "{compression:?}: {seen:?}");
+        assert_eq!(seen[1], (0, "end".to_string()), "{compression:?}");
+    }
+}
+
+#[test]
+fn a_line_over_the_limit_read_in_steps_is_still_one_record() {
+    let text = format!(
+        "{}\n{{\"Item\":{{\"pk\":{{\"S\":\"a\"}}}}}}\n",
+        // Twice the limit, so steps go on reading it after it is known to be
+        // too long.
+        "x".repeat(2 * crate::line_reader::MAX_LINE_LENGTH + 10)
+    );
+    for compression in COMPRESSIONS {
+        let mut reader = ObjectReader::new(
+            std::io::Cursor::new(compress(&text, compression)),
+            Format::DynamoDbJson,
+            compression,
+        );
+        let seen = steps(&mut reader, 256 * 1024);
+        let what: Vec<&str> = seen.iter().map(|(_, what)| what.as_str()).collect();
+        assert_eq!(
+            what,
+            [
+                "fault 0: Item size has exceeded the maximum allowed size",
+                "record 1",
+                "end"
+            ],
+            "{compression:?}"
+        );
+        // Over 4 MiB in steps of 256 KiB, give or take the decompressor's
+        // chunks.
+        assert!(seen[0].0 >= 8, "{compression:?}: {seen:?}");
+    }
+}
+
+#[test]
+fn the_rest_of_an_object_is_drained_a_budget_at_a_time_and_hashed_whole() {
+    let mut text = "{\"Item\":{\"pk\":{\"S\":\"a\"}}}\n{\"Item\":\n".to_string();
+    text.push_str(&"{\"Item\":{\"pk\":{\"S\":\"b\"}}}\n".repeat(40_000));
+    let bytes = text.into_bytes();
+    let mut reader = ObjectReader::new(
+        std::io::Cursor::new(bytes.clone()),
+        Format::DynamoDbJson,
+        Compression::None,
+    );
+    // Read to the stop on the second line, then drain the rest.
+    while !matches!(reader.next_line().unwrap(), Some(Line::Stop { .. })) {}
+    let mut calls = 1;
+    while !reader.drain(64 * 1024).unwrap() {
+        calls += 1;
+    }
+    assert!(calls >= 10, "{calls}");
+    assert_eq!(
+        reader.finish().unwrap(),
+        ObjectEnd {
+            etag: format!("{:x}", md5::compute(&bytes)),
+            bytes: bytes.len() as u64,
+        }
+    );
+}

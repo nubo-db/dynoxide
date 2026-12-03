@@ -15,6 +15,10 @@
 //! Every write to the row re-reads it and checks its nonce and lease first,
 //! and stops the worker if either shows the row was changed under it.
 //!
+//! Reading returns to the worker after at most 16 MiB of an object, however
+//! the object is made, so a run of blank lines or a line far over the limit
+//! can't keep it from renewing its lease, or from seeing a cancel or a stop.
+//!
 //! A storage fault (`InternalServerError` or a SQLite error, such as the busy
 //! timeout running out while another process holds the file) ends the page
 //! at that record. The record is tried again after pauses that double from
@@ -30,7 +34,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use super::folder::{FolderFault, ListedObject};
-use super::input::{self, Compression, Format, Line, ObjectReader};
+use super::input::{self, Compression, Format, Line, ObjectReader, Step};
 use super::record::{
     self, CANCELLED, COMPLETED, COMPLETED_WITH_ERRORS, FAILED, OperationRow, Usage,
 };
@@ -72,6 +76,9 @@ pub(crate) struct Limits {
     pub(crate) page_records: usize,
     pub(crate) page_bytes: usize,
     pub(crate) renew_every: Duration,
+    /// Bytes of an object read, or of an unread one hashed, before the
+    /// worker looks at its lease and its flags again.
+    pub(crate) read_budget: u64,
 }
 
 impl Default for Limits {
@@ -87,6 +94,7 @@ impl Default for Limits {
             page_records: 100,
             page_bytes: 1024 * 1024,
             renew_every: Duration::from_secs(10),
+            read_budget: 16 * 1024 * 1024,
         }
     }
 }
@@ -104,6 +112,8 @@ pub(crate) enum Point {
     AfterListing,
     /// After a line has been read, outside the lock.
     LineRead,
+    /// When reading or hashing has paused, outside the lock.
+    BetweenReads,
     /// Inside a page's lock, before the record at `item` (from 0) is written.
     BeforeItem { page: u64, item: usize },
     /// Inside a page's lock, between its writes and its step 4.
@@ -352,7 +362,7 @@ struct Worker {
     region: String,
     table_name: String,
     table_id: String,
-    index_names: Vec<String>,
+    index_shapes: Vec<String>,
     page: u64,
     /// Records of the object being read that have been written or refused.
     object_records: u64,
@@ -393,7 +403,7 @@ impl Worker {
             region: String::new(),
             table_name: String::new(),
             table_id: String::new(),
-            index_names: Vec::new(),
+            index_shapes: Vec::new(),
             page: 0,
             object_records: 0,
             last_renewal: Instant::now(),
@@ -596,6 +606,43 @@ impl Worker {
         Ok(())
     }
 
+    /// Between two bounded reads of an object: stop if the stop flag is
+    /// set, and renew the lease when it is due, ending the operation if a
+    /// cancel has been asked for.
+    fn between_reads(&mut self) -> std::result::Result<(), Halt> {
+        #[cfg(test)]
+        self.hook(Point::BetweenReads);
+        if self.stop.load(Ordering::SeqCst) {
+            return Err(Ending::shut_down().into());
+        }
+        if self.last_renewal.elapsed() >= self.limits.renew_every
+            && self.write_retrying(|row, _| row.cancel_requested)?
+        {
+            return Err(Ending::cancelled().into());
+        }
+        Ok(())
+    }
+
+    /// The next line of `reader`, returning to the worker between bounded
+    /// reads.
+    fn next_line<R: Read + 'static>(
+        &mut self,
+        reader: &mut ObjectReader<R>,
+        bucket: &super::folder::Bucket,
+        key: &str,
+    ) -> std::result::Result<Option<Line>, Halt> {
+        loop {
+            let step = reader
+                .step(self.limits.read_budget)
+                .map_err(|e| Ending::folder(&bucket.unreadable(key, e)))?;
+            match step {
+                Step::Line(line) => return Ok(Some(line)),
+                Step::End => return Ok(None),
+                Step::Pause => self.between_reads()?,
+            }
+        }
+    }
+
     /// Step 1, inside the lock: the table is still the one the operation
     /// started on and has gained no index, and no cancel has been asked for.
     /// The row's write is made whatever the checks find, so the nonce moves
@@ -605,14 +652,14 @@ impl Worker {
         let fault = match &meta {
             None => Some(table_gone()),
             Some(meta) if crate::actions::table_id_of(meta) != self.table_id => Some(table_gone()),
-            Some(meta) => {
-                let (gsi, lsi, vector) = record::index_names(meta)?;
-                gsi.iter()
-                    .chain(&lsi)
-                    .chain(&vector)
-                    .any(|name| !self.index_names.contains(name))
-                    .then(|| Ending::failed("ResourceInUseException", INDEX_ADDED))
-            }
+            // An index made again under the same name with another
+            // definition counts as added. DynamoDB's answer for that isn't
+            // captured, so this follows the captured index added.
+            Some(meta) => record::indexes(meta)?
+                .shapes
+                .iter()
+                .any(|shape| !self.index_shapes.contains(shape))
+                .then(|| Ending::failed("ResourceInUseException", INDEX_ADDED)),
         };
         let row = match self.write(s, |row, _| row.clone())? {
             Rule::Done(row) => row,
@@ -643,7 +690,7 @@ impl Worker {
                     w.region = row.region.clone();
                     w.table_name = row.table_name.clone();
                     w.table_id = row.table_id.clone();
-                    w.index_names = row.index_names.clone();
+                    w.index_shapes = row.index_shapes.clone();
                     w.check(s)
                 })
                 .and_then(|r| r);
@@ -787,17 +834,55 @@ impl Worker {
         Ok(())
     }
 
-    /// Read object `index` and write its records, a page at a time. Reading
-    /// and decompressing happen outside the lock.
+    /// Read object `index` and write its records, a page at a time, and note
+    /// what the manifest says of it. Reading and decompressing happen outside
+    /// the lock.
     fn read_object(
         &mut self,
         index: usize,
         format: Format,
         compression: Compression,
     ) -> std::result::Result<(), Halt> {
+        self.object_records = 0;
+        match self.read_object_pages(index, format, compression) {
+            Ok(progress) => {
+                self.progress[index] = progress;
+                Ok(())
+            }
+            Err(halt) => {
+                // What the manifest says of an object the operation ended in,
+                // however it ended: the records written or refused before
+                // the end, and none that had been read but not reached.
+                let done = self.object_records;
+                self.progress[index] = ObjectProgress {
+                    status: if done == 0 {
+                        report::NOT_PROCESSED
+                    } else {
+                        report::PARTIALLY_PROCESSED
+                    },
+                    ranges: if done == 0 {
+                        Vec::new()
+                    } else {
+                        vec![[0, done - 1]]
+                    },
+                    etag: None,
+                };
+                Err(halt)
+            }
+        }
+    }
+
+    /// The body of [`read_object`](Self::read_object): what the manifest says
+    /// of an object read to its end.
+    fn read_object_pages(
+        &mut self,
+        index: usize,
+        format: Format,
+        compression: Compression,
+    ) -> std::result::Result<ObjectProgress, Halt> {
         let object = self.objects[index].clone();
         let Some(bucket) = self.bucket.clone() else {
-            return Ok(());
+            return Ok(self.progress[index].clone());
         };
         let file = bucket.open(&object).map_err(|f| Ending::folder(&f))?;
         let check = file
@@ -807,7 +892,6 @@ impl Worker {
         // Only the bytes the listing saw are read, so a record added to the
         // object after it was listed is never written.
         let mut reader = ObjectReader::new(file.take(object.size), format, compression);
-        self.object_records = 0;
         let mut pending: VecDeque<Line> = VecDeque::new();
         let mut ended = false;
         let mut stopped = false;
@@ -815,9 +899,7 @@ impl Worker {
             if pending.is_empty() && !ended {
                 let mut bytes = 0;
                 while pending.len() < self.limits.page_records && bytes < self.limits.page_bytes {
-                    let line = reader
-                        .next_line()
-                        .map_err(|e| Ending::folder(&bucket.unreadable(&object.key, e)))?;
+                    let line = self.next_line(&mut reader, &bucket, &object.key)?;
                     #[cfg(test)]
                     self.hook(Point::LineRead);
                     let Some(line) = line else {
@@ -843,36 +925,18 @@ impl Worker {
             bucket
                 .check_unchanged(&object, &check)
                 .map_err(|f| Ending::folder(&f))?;
-            let written = self.write_page(&mut pending, &source_arn, index);
-            if let Err(halt) = written {
-                // What the manifest says of an object the operation ended in:
-                // the records written or refused before it ended, and none
-                // that had been read but not reached.
-                let done = self.object_records;
-                self.progress[index] = ObjectProgress {
-                    status: if done == 0 {
-                        report::NOT_PROCESSED
-                    } else {
-                        report::PARTIALLY_PROCESSED
-                    },
-                    ranges: if done == 0 {
-                        Vec::new()
-                    } else {
-                        vec![[0, done - 1]]
-                    },
-                    etag: None,
-                };
-                return Err(halt);
-            }
+            self.write_page(&mut pending, &source_arn, index)?;
         }
         let ranges = reader.processed_ranges();
-        let end = reader
-            .finish()
-            .map_err(|e| Ending::folder(&bucket.unreadable(&object.key, e)))?;
+        let unreadable = |e| Ending::folder(&bucket.unreadable(&object.key, e));
+        while !reader.drain(self.limits.read_budget).map_err(unreadable)? {
+            self.between_reads()?;
+        }
+        let end = reader.finish().map_err(unreadable)?;
         bucket
             .check_unchanged(&object, &check)
             .map_err(|f| Ending::folder(&f))?;
-        self.progress[index] = ObjectProgress {
+        Ok(ObjectProgress {
             status: if stopped {
                 report::PARTIALLY_PROCESSED
             } else {
@@ -880,8 +944,7 @@ impl Worker {
             },
             ranges,
             etag: Some(end.etag),
-        };
-        Ok(())
+        })
     }
 
     /// Write the lines in `pending` a page at a time, until each has been
@@ -1002,13 +1065,14 @@ impl Worker {
             pending.pop_front();
         }
 
-        // Step 3.
+        // Step 3. A report that can't be written ends the operation, but the
+        // page's records are in the table, so step 4 still stores its counts.
         if let Some(output) = self.output.as_mut() {
             let appended = output
                 .append(Kind::Error, &errors)
                 .and_then(|()| output.append(Kind::ConditionCheckFailure, &conditions));
             if let Err(fault) = appended {
-                return Ok(Err(Ending::folder(&fault).into()));
+                then = PageEnd::End(Ending::folder(&fault));
             }
         }
 
@@ -1126,13 +1190,19 @@ impl Worker {
         }
     }
 
-    /// End the operation: the manifest first, when the input was listed,
-    /// then the final status by the write rule.
-    fn finish(&mut self, mut ending: Ending) {
-        if self.listed
+    /// End the operation: the manifest, when the input was listed, then the
+    /// final status, both in one write by the write rule. The manifest is
+    /// written only while the row is still this worker's, so never after
+    /// the engine's shutdown has ended the operation.
+    fn finish(&mut self, ending: Ending) {
+        let manifest = if self.listed
             && let Some(output) = self.output.take()
         {
-            self.hash_unread();
+            // After a cancel or a shutdown the unread objects aren't hashed:
+            // they could be most of the input, and the run is meant to stop.
+            if ending.status != CANCELLED && !self.stop.load(Ordering::SeqCst) {
+                self.hash_unread();
+            }
             let bucket = self.bucket.as_ref().map_or("", |b| b.name());
             let lines: Vec<ManifestLine> = self
                 .objects
@@ -1145,19 +1215,25 @@ impl Worker {
                     etag: progress.etag.clone(),
                 })
                 .collect();
-            if let Err(fault) = output.write_manifest(&lines) {
-                ending = Ending::failed(
-                    fault.failure_code(),
-                    format!("Manifest is not available. {}", fault.message()),
-                );
-            }
-        }
+            Some((output, lines))
+        } else {
+            None
+        };
         // The final write has a retry budget of its own. One that can't be
         // made leaves the lease to run out, and the operation then reads as
         // stopped.
         self.faulting = None;
         let unstored = self.unstored.take();
         let _ = self.write_retrying(|row, now| {
+            let mut ending = ending.clone();
+            if let Some((output, lines)) = &manifest
+                && let Err(fault) = output.write_manifest(lines)
+            {
+                ending = Ending::failed(
+                    fault.failure_code(),
+                    format!("Manifest is not available. {}", fault.message()),
+                );
+            }
             if let Some((tally, object)) = &unstored {
                 add_tally(row, tally, *object);
             }
@@ -1166,33 +1242,44 @@ impl Worker {
             } else {
                 ending.status
             };
-            row.end(status, ending.failure.clone(), now);
+            row.end(status, ending.failure, now);
         });
     }
 
     /// Work out the ETag of each object not read to its end, for the
     /// manifest, renewing the lease on time. An object that can't be read
-    /// is left without one.
+    /// is left without one. Hashing stops when the stop flag is set or the
+    /// row is no longer this worker's.
     fn hash_unread(&mut self) {
         let Some(bucket) = self.bucket.clone() else {
             return;
         };
+        let mut buf = vec![0u8; 64 * 1024];
         for index in 0..self.objects.len() {
             if self.progress[index].etag.is_some() {
                 continue;
-            }
-            if self.renew_if_due().is_err() {
-                return;
             }
             let Ok(mut file) = bucket.open(&self.objects[index]) else {
                 continue;
             };
             let mut md5 = md5::Context::new();
-            let mut buf = vec![0u8; 64 * 1024];
+            let mut since_check = u64::MAX;
             let hashed = loop {
-                match std::io::Read::read(&mut file, &mut buf) {
+                if since_check >= self.limits.read_budget {
+                    since_check = 0;
+                    #[cfg(test)]
+                    self.hook(Point::BetweenReads);
+                    if self.stop.load(Ordering::SeqCst) || self.renew_if_due().is_err() {
+                        return;
+                    }
+                }
+                match file.read(&mut buf) {
                     Ok(0) => break true,
-                    Ok(n) => md5.consume(&buf[..n]),
+                    Ok(n) => {
+                        md5.consume(&buf[..n]);
+                        since_check += n as u64;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                     Err(_) => break false,
                 }
             };

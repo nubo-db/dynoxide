@@ -60,9 +60,59 @@ pub(crate) fn read_bounded_line<R: BufRead>(
     buf: &mut Vec<u8>,
     limit: usize,
 ) -> std::io::Result<LineRead> {
-    let mut discarded = 0usize;
-    let mut too_long = false;
+    let mut scan = LineScan::default();
     loop {
+        if let Some(read) = scan_bounded_line(reader, buf, limit, &mut scan, u64::MAX)? {
+            return Ok(read);
+        }
+    }
+}
+
+/// Where [`scan_bounded_line`] got to in a line it hasn't finished.
+#[derive(Debug, Default)]
+pub(crate) struct LineScan {
+    discarded: usize,
+    too_long: bool,
+    /// Bytes consumed since the caller last set this to 0.
+    pub(crate) scanned: u64,
+}
+
+/// [`read_bounded_line`] that gives up for now once `scan.scanned` reaches
+/// `budget`, returning `None` with the line's progress kept in `buf` and
+/// `scan`. The next call with the same `buf` and `scan` carries on with the
+/// same line, so the reader can be left between calls without the rest of a
+/// long line being read as a new one.
+pub(crate) fn scan_bounded_line<R: BufRead>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    limit: usize,
+    scan: &mut LineScan,
+    budget: u64,
+) -> std::io::Result<Option<LineRead>> {
+    let found = scan_line(reader, buf, limit, scan, budget)?;
+    if found.is_some() {
+        scan.discarded = 0;
+        scan.too_long = false;
+    }
+    Ok(found)
+}
+
+fn scan_line<R: BufRead>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    limit: usize,
+    scan: &mut LineScan,
+    budget: u64,
+) -> std::io::Result<Option<LineRead>> {
+    let LineScan {
+        discarded,
+        too_long,
+        scanned,
+    } = scan;
+    loop {
+        if *scanned >= budget {
+            return Ok(None);
+        }
         // Retried rather than failed, as `read_line` does: a signal landing
         // mid-read on a network mount is not a reason to abandon the file.
         let available = match reader.fill_buf() {
@@ -71,37 +121,38 @@ pub(crate) fn read_bounded_line<R: BufRead>(
             Err(e) => return Err(e),
         };
         if available.is_empty() {
-            return Ok(if too_long {
-                LineRead::TooLong(buf.len() + discarded)
+            return Ok(Some(if *too_long {
+                LineRead::TooLong(buf.len() + *discarded)
             } else if buf.is_empty() {
                 LineRead::Eof
             } else {
                 LineRead::Line
-            });
+            }));
         }
         let (chunk, done) = match available.iter().position(|&b| b == b'\n') {
             Some(i) => (&available[..i], true),
             None => (available, false),
         };
         let used = chunk.len() + usize::from(done);
-        if !too_long {
+        if !*too_long {
             if buf.len() + chunk.len() > limit {
-                too_long = true;
-                discarded += buf.len() + chunk.len();
+                *too_long = true;
+                *discarded += buf.len() + chunk.len();
                 buf.clear();
             } else {
                 buf.extend_from_slice(chunk);
             }
         } else {
-            discarded += chunk.len();
+            *discarded += chunk.len();
         }
         reader.consume(used);
+        *scanned += used as u64;
         if done {
-            return Ok(if too_long {
-                LineRead::TooLong(discarded)
+            return Ok(Some(if *too_long {
+                LineRead::TooLong(*discarded)
             } else {
                 LineRead::Line
-            });
+            }));
         }
     }
 }

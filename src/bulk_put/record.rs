@@ -77,9 +77,11 @@ pub(crate) struct OperationRow {
     pub(crate) failure_code: Option<String>,
     pub(crate) failure_message: Option<String>,
     pub(crate) usage: Usage,
-    /// The table's indexes when the operation started, for the check that
-    /// fails an operation whose table gains an index while it runs.
-    pub(crate) index_names: Vec<String>,
+    /// The table's index definitions when the operation started, as
+    /// [`Indexes::shapes`] gives them, for the check that fails an operation
+    /// whose table gains an index while it runs.
+    #[serde(default)]
+    pub(crate) index_shapes: Vec<String>,
     /// Where the worker had got to: the object it was reading, counted from
     /// 0 in the listing's order, and the records it had read from it.
     pub(crate) checkpoint: Checkpoint,
@@ -167,21 +169,72 @@ impl Usage {
     }
 }
 
-/// The names of every index `meta` defines: global, local and vector.
-pub(crate) fn index_names(meta: &TableMetadata) -> Result<(Vec<String>, Vec<String>, Vec<String>)> {
-    let gsi = crate::actions::gsi::parse_gsi_defs(meta)?
-        .into_iter()
-        .map(|d| d.index_name)
-        .collect();
-    let lsi = crate::actions::lsi::parse_lsi_defs(meta)?
-        .into_iter()
-        .map(|d| d.index_name)
-        .collect();
-    let vector = crate::actions::vector_index::parse_vector_defs(meta)?
-        .into_iter()
-        .map(|d| d.index_name)
-        .collect();
-    Ok((gsi, lsi, vector))
+/// Every index `meta` defines.
+pub(crate) struct Indexes {
+    /// The names of the global, local and vector indexes.
+    pub(crate) gsi: Vec<String>,
+    pub(crate) lsi: Vec<String>,
+    pub(crate) vector: Vec<String>,
+    /// Each index's definition, as text, sorted: its kind and name, its key
+    /// attributes with their types, and its projection, or for a vector
+    /// index its whole definition. An index dropped and made again under
+    /// its name with another definition reads as a new index.
+    pub(crate) shapes: Vec<String>,
+}
+
+/// Every index `meta` defines: global, local and vector.
+pub(crate) fn indexes(meta: &TableMetadata) -> Result<Indexes> {
+    let types: BTreeMap<String, String> =
+        serde_json::from_str::<Vec<crate::types::AttributeDefinition>>(&meta.attribute_definitions)
+            .map_err(|e| {
+                DynoxideError::InternalServerError(format!("Bad attribute definitions JSON: {e}"))
+            })?
+            .into_iter()
+            .map(|d| (d.attribute_name, format!("{:?}", d.attribute_type)))
+            .collect();
+    let typed = |attrs: &[String]| -> Vec<[String; 2]> {
+        attrs
+            .iter()
+            .map(|a| [a.clone(), types.get(a).cloned().unwrap_or_default()])
+            .collect()
+    };
+    let mut shapes = Vec::new();
+    let mut names = |kind: &str, defs: Vec<crate::actions::gsi::IndexDef>| {
+        defs.into_iter()
+            .map(|d| {
+                let mut non_key = d.non_key_attributes.clone().unwrap_or_default();
+                non_key.sort();
+                shapes.push(
+                    serde_json::json!({
+                        "kind": kind,
+                        "name": d.index_name,
+                        "hash": typed(&d.hash_attrs),
+                        "range": typed(&d.range_attrs),
+                        "projection": format!("{:?}", d.projection_type),
+                        "nonKey": non_key,
+                    })
+                    .to_string(),
+                );
+                d.index_name
+            })
+            .collect::<Vec<_>>()
+    };
+    let gsi = names("gsi", crate::actions::gsi::parse_gsi_defs(meta)?);
+    let lsi = names("lsi", crate::actions::lsi::parse_lsi_defs(meta)?);
+    let mut vector = Vec::new();
+    for def in crate::actions::vector_index::parse_vector_defs(meta)? {
+        let definition = serde_json::to_value(&def)
+            .map_err(|e| DynoxideError::InternalServerError(e.to_string()))?;
+        shapes.push(serde_json::json!({"kind": "vector", "definition": definition}).to_string());
+        vector.push(def.index_name);
+    }
+    shapes.sort();
+    Ok(Indexes {
+        gsi,
+        lsi,
+        vector,
+        shapes,
+    })
 }
 
 /// Which answer a description is for.
@@ -229,15 +282,13 @@ impl OperationRow {
         owner: &str,
         now: f64,
     ) -> Result<Self> {
-        let (gsi, lsi, vector) = index_names(meta)?;
+        let indexes = indexes(meta)?;
         let usage = Usage {
             table: 0,
-            gsi: Usage::named(&gsi),
-            lsi: Usage::named(&lsi),
-            vector: Usage::named(&vector),
+            gsi: Usage::named(&indexes.gsi),
+            lsi: Usage::named(&indexes.lsi),
+            vector: Usage::named(&indexes.vector),
         };
-        let mut index_names: Vec<String> = gsi.into_iter().chain(lsi).chain(vector).collect();
-        index_names.sort();
         // The bucket owner is filled in when not sent, as DynamoDB fills in
         // the caller's account, and so is no compression.
         let mut input = checked.input.clone();
@@ -271,7 +322,7 @@ impl OperationRow {
             failure_code: None,
             failure_message: None,
             usage,
-            index_names,
+            index_shapes: indexes.shapes,
             checkpoint: Checkpoint::default(),
             owner: owner.to_string(),
             lease_until: now + LEASE_SECS,

@@ -305,9 +305,8 @@ fn a_cancel_at_a_page_boundary_ends_the_run_cancelled_and_keeps_what_was_written
         ["FULLY_PROCESSED", "NOT_PROCESSED", "NOT_PROCESSED"]
     );
     assert_eq!(manifest[1]["processedRanges"], json!([]));
-    // A never-reached object still has its ETag, the MD5 of its bytes.
-    let bytes = std::fs::read(folder.root().join("in/c.json")).unwrap();
-    assert_eq!(manifest[2]["etag"], format!("{:x}", md5::compute(bytes)));
+    // After a cancel, objects never reached aren't hashed, so have no ETag.
+    assert!(manifest[2].get("etag").is_none(), "{manifest:?}");
 }
 
 #[test]
@@ -1406,4 +1405,330 @@ fn an_object_that_changes_mid_run_fails_the_operation() {
     assert_eq!(ended["BulkOperationStatus"], "FAILED", "{ended}");
     assert_eq!(ended["FailureCode"], "ObjectModifiedInS3DuringImport");
     assert_eq!(count(&db, "Things"), 1);
+}
+
+#[test]
+fn a_report_that_cannot_be_written_still_counts_the_page_written_before_it() {
+    let folder = Folder::new();
+    let db = folder.file_db();
+    table(&db, "Things");
+    folder.object(
+        "a.json",
+        &[
+            json!({"Item": {"pk": {"S": "a"}}}),
+            json!({"Item": {"pk": {"S": "b"}}}),
+            json!({"Item": {"x": {"N": "1"}}}),
+        ],
+    );
+    let barrier = gate(&db, |p| p == Point::AfterListing);
+    let arn = start(&db, "Things");
+    held(&barrier, || {
+        // A file where the job's report folder goes, so the page's error
+        // report can't be written after its two items are.
+        std::fs::write(job(&folder, &arn, "-0"), "x").unwrap();
+    });
+    let ended = wait(&db, &arn);
+    assert_eq!(ended["BulkOperationStatus"], "FAILED", "{ended}");
+    assert_eq!(ended["FailureCode"], "S3AccessDenied");
+    assert_eq!(count(&db, "Things"), 2);
+    assert_eq!(ended["ProcessedItemCount"], 3, "{ended}");
+    assert_eq!(ended["FailedItemCount"], 1, "{ended}");
+    assert_eq!(
+        ended["BulkOperationUsage"][0]["Table"]["BulkPutBytes"], 2048,
+        "{ended}"
+    );
+    let manifest = manifest(&folder, &arn);
+    assert_eq!(manifest[0]["fileProcessingStatus"], "PARTIALLY_PROCESSED");
+    assert_eq!(manifest[0]["processedRanges"], json!([[0, 2]]));
+}
+
+/// Append a record to object `a.json` in bucket `in`.
+fn append_to_a(folder: &Folder) {
+    use std::io::Write;
+    let mut file = std::fs::OpenOptions::new()
+        .append(true)
+        .open(folder.root().join("in/a.json"))
+        .unwrap();
+    writeln!(file, "{}", json!({"Item": {"pk": {"S": "added"}}})).unwrap();
+}
+
+#[test]
+fn an_object_changed_between_its_pages_shows_the_records_written_in_the_manifest() {
+    let folder = Folder::new();
+    let db = folder.file_db();
+    table(&db, "Things");
+    folder.items("a.json", 0, 3);
+    set_limits(&db, |l| l.page_records = 1);
+    let barrier = gate(&db, |p| p == Point::BetweenPages { page: 1 });
+    let arn = start(&db, "Things");
+    held(&barrier, || append_to_a(&folder));
+    let ended = wait(&db, &arn);
+    assert_eq!(ended["FailureCode"], "ObjectModifiedInS3DuringImport");
+    assert_eq!(ended["ProcessedItemCount"], 1);
+    assert_eq!(count(&db, "Things"), 1);
+    let manifest = manifest(&folder, &arn);
+    assert_eq!(manifest[0]["fileProcessingStatus"], "PARTIALLY_PROCESSED");
+    assert_eq!(manifest[0]["processedRanges"], json!([[0, 0]]));
+    assert!(manifest[0].get("etag").is_none(), "{manifest:?}");
+}
+
+#[test]
+fn an_object_changed_after_its_last_page_shows_every_record_written_in_the_manifest() {
+    let folder = Folder::new();
+    let db = folder.file_db();
+    table(&db, "Things");
+    folder.items("a.json", 0, 2);
+    let barrier = gate(&db, |p| p == Point::BetweenPages { page: 1 });
+    let arn = start(&db, "Things");
+    held(&barrier, || append_to_a(&folder));
+    let ended = wait(&db, &arn);
+    assert_eq!(ended["FailureCode"], "ObjectModifiedInS3DuringImport");
+    assert_eq!(count(&db, "Things"), 2);
+    let manifest = manifest(&folder, &arn);
+    assert_eq!(manifest[0]["fileProcessingStatus"], "PARTIALLY_PROCESSED");
+    assert_eq!(manifest[0]["processedRanges"], json!([[0, 1]]));
+}
+
+#[cfg(unix)]
+#[test]
+fn the_manifest_is_never_written_through_a_link_at_its_temporary_name() {
+    // A link to a file outside the root, and a link to nothing.
+    for target_exists in [true, false] {
+        let folder = Folder::new();
+        let db = folder.file_db();
+        table(&db, "Things");
+        folder.items("a.json", 0, 1);
+        let outside = folder.dir.path().join("outside.txt");
+        if target_exists {
+            std::fs::write(&outside, "kept\n").unwrap();
+        }
+        let barrier = gate(&db, |p| p == Point::AfterListing);
+        let arn = start(&db, "Things");
+        held(&barrier, || {
+            let link = job(&folder, &arn, "").join(".manifest-files.json");
+            std::os::unix::fs::symlink(&outside, link).unwrap();
+        });
+        let ended = wait(&db, &arn);
+        assert_eq!(ended["FailureCode"], "S3AccessDenied", "{ended}");
+        assert!(
+            ended["FailureMessage"]
+                .as_str()
+                .unwrap()
+                .starts_with("Manifest is not available."),
+            "{ended}"
+        );
+        if target_exists {
+            assert_eq!(std::fs::read_to_string(&outside).unwrap(), "kept\n");
+        } else {
+            assert!(!outside.exists());
+        }
+    }
+}
+
+#[test]
+fn a_run_of_blank_lines_renews_the_lease_as_it_is_read() {
+    let folder = Folder::new();
+    let db = folder.file_db();
+    table(&db, "Things");
+    let text = format!(
+        "{}{}\n",
+        "\n".repeat(1 << 20),
+        json!({"Item": {"pk": {"S": "a"}}})
+    );
+    std::fs::write(folder.root().join("in/a.json"), text).unwrap();
+    set_limits(&db, |l| {
+        l.read_budget = 4096;
+        l.renew_every = Duration::ZERO;
+    });
+    let writes = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::clone(&writes);
+    set_hook(&db, move |point| {
+        if point == Point::InRowWrite {
+            seen.fetch_add(1, Ordering::SeqCst);
+        }
+        Act::Go
+    });
+    let arn = start(&db, "Things");
+    assert_eq!(wait(&db, &arn)["BulkOperationStatus"], "COMPLETED");
+    // A megabyte in 4 KiB reads, with a renewal after each.
+    let writes = writes.load(Ordering::SeqCst);
+    assert!(writes > 200, "{writes} writes to the row");
+}
+
+#[test]
+fn a_cancel_is_seen_while_a_run_of_blank_lines_is_read() {
+    let folder = Folder::new();
+    let db = folder.file_db();
+    table(&db, "Things");
+    std::fs::write(folder.root().join("in/a.json"), "\n".repeat(1 << 20)).unwrap();
+    set_limits(&db, |l| {
+        l.read_budget = 4096;
+        l.renew_every = Duration::ZERO;
+    });
+    let barrier = gate(&db, |p| p == Point::AfterListing);
+    let arn = start(&db, "Things");
+    held(&barrier, || {
+        db.cancel_bulk_operation(from(json!({"BulkOperationArn": arn})))
+            .unwrap();
+    });
+    let ended = wait(&db, &arn);
+    // The object has no records, so no page is ever written: only a read
+    // that returns to the worker sees the cancel.
+    assert_eq!(ended["BulkOperationStatus"], "CANCELLED", "{ended}");
+    assert_eq!(
+        manifest(&folder, &arn)[0]["fileProcessingStatus"],
+        "NOT_PROCESSED"
+    );
+}
+
+/// Start a run whose first object, `a.json`, fails at its second page
+/// because its table is deleted, leaving `b.json`, of a megabyte, to be
+/// hashed for the manifest. `at_hash` is called the first time the hashing
+/// pauses.
+fn run_ending_with_an_unread_object(
+    folder: &Folder,
+    db: &Database,
+    at_hash: impl Fn() + Send + Sync + 'static,
+) -> String {
+    table(db, "Things");
+    folder.items("a.json", 0, 2);
+    std::fs::write(folder.root().join("in/b.json"), "x".repeat(1 << 20)).unwrap();
+    set_limits(db, |l| {
+        l.page_records = 1;
+        l.read_budget = 4096;
+    });
+    let hashing = AtomicBool::new(false);
+    let fired = AtomicBool::new(false);
+    let other = db.clone();
+    set_hook(db, move |point| {
+        match point {
+            Point::BetweenPages { page: 1 } => {
+                other
+                    .delete_table(from(json!({"TableName": "Things"})))
+                    .unwrap();
+                hashing.store(true, Ordering::SeqCst);
+            }
+            Point::BetweenReads
+                if hashing.load(Ordering::SeqCst) && !fired.swap(true, Ordering::SeqCst) =>
+            {
+                at_hash()
+            }
+            _ => {}
+        }
+        Act::Go
+    });
+    start(db, "Things")
+}
+
+#[test]
+fn a_stop_while_unread_objects_are_hashed_ends_the_hashing() {
+    let folder = Folder::new();
+    let db = folder.file_db();
+    let stopper = Arc::new(std::sync::Mutex::new(None));
+    let (db2, slot) = (db.clone(), Arc::clone(&stopper));
+    let arn = run_ending_with_an_unread_object(&folder, &db, move || {
+        let db3 = db2.clone();
+        *slot.lock().unwrap() = Some(std::thread::spawn(move || {
+            let began = Instant::now();
+            db3.stop_bulk_operations().unwrap();
+            began.elapsed()
+        }));
+        until(|| db2.bulk_put.all_asked_to_stop());
+    });
+    let ended = wait(&db, &arn);
+    assert_eq!(ended["FailureCode"], "DynamoDBResourceNotFoundException");
+    let took = stopper.lock().unwrap().take().unwrap().join().unwrap();
+    assert!(took < Duration::from_secs(5), "{took:?}");
+    let manifest = manifest(&folder, &arn);
+    assert_eq!(manifest[1]["fileProcessingStatus"], "NOT_PROCESSED");
+    assert!(manifest[1].get("etag").is_none(), "{manifest:?}");
+}
+
+#[test]
+fn no_manifest_is_written_once_a_stop_has_ended_the_operation() {
+    let folder = Folder::new();
+    let db = folder.file_db();
+    let db2 = db.clone();
+    // The worker is held in its hashing until the engine's stop has given
+    // up waiting for it and ended the operation itself.
+    let arn = run_ending_with_an_unread_object(&folder, &db, move || {
+        db2.stop_bulk_operations().unwrap();
+    });
+    let ended = wait(&db, &arn);
+    assert_failed(&ended, "InternalServerError", super::worker::SHUT_DOWN);
+    until(|| db.bulk_put.all_finished());
+    assert!(
+        !job(&folder, &arn, "").join("manifest-files.json").exists(),
+        "a manifest was written after the stop ended the operation"
+    );
+}
+
+fn table_with_gsi(db: &Database, name: &str, index: &str, key: &str) {
+    db.create_table(from(json!({
+        "TableName": name,
+        "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
+        "AttributeDefinitions": [
+            {"AttributeName": "pk", "AttributeType": "S"},
+            {"AttributeName": key, "AttributeType": "S"}
+        ],
+        "GlobalSecondaryIndexes": [{
+            "IndexName": index,
+            "KeySchema": [{"AttributeName": key, "KeyType": "HASH"}],
+            "Projection": {"ProjectionType": "ALL"}
+        }],
+        "BillingMode": "PAY_PER_REQUEST"
+    })))
+    .unwrap();
+}
+
+fn add_gsi_on(db: &Database, table: &str, index: &str, key: &str) {
+    db.update_table(from(json!({
+        "TableName": table,
+        "AttributeDefinitions": [{"AttributeName": key, "AttributeType": "S"}],
+        "GlobalSecondaryIndexUpdates": [{"Create": {
+            "IndexName": index,
+            "KeySchema": [{"AttributeName": key, "KeyType": "HASH"}],
+            "Projection": {"ProjectionType": "ALL"}
+        }}]
+    })))
+    .unwrap();
+}
+
+#[test]
+fn an_index_made_again_under_its_name_with_another_key_fails_the_operation() {
+    // Inferred from the capture of an index added before any write.
+    let folder = Folder::new();
+    let db = folder.file_db();
+    table_with_gsi(&db, "Things", "gsi1", "g");
+    folder.items("a.json", 0, 3);
+    set_limits(&db, |l| l.page_records = 1);
+    let barrier = gate(&db, |p| p == Point::BetweenPages { page: 1 });
+    let arn = start(&db, "Things");
+    held(&barrier, || {
+        drop_gsi(&db, "Things", "gsi1");
+        add_gsi_on(&db, "Things", "gsi1", "h");
+    });
+    let ended = wait(&db, &arn);
+    assert_failed(&ended, "ResourceInUseException", INDEX_ADDED);
+    assert_eq!(ended["ProcessedItemCount"], 1);
+    assert_eq!(count(&db, "Things"), 1);
+}
+
+#[test]
+fn an_index_made_again_under_its_name_with_the_same_definition_is_not_an_added_index() {
+    // The table's record holds nothing that tells the two apart.
+    let folder = Folder::new();
+    let db = folder.file_db();
+    table_with_gsi(&db, "Things", "gsi1", "g");
+    folder.items("a.json", 0, 3);
+    set_limits(&db, |l| l.page_records = 1);
+    let barrier = gate(&db, |p| p == Point::BetweenPages { page: 1 });
+    let arn = start(&db, "Things");
+    held(&barrier, || {
+        drop_gsi(&db, "Things", "gsi1");
+        add_gsi_on(&db, "Things", "gsi1", "g");
+    });
+    let ended = wait(&db, &arn);
+    assert_eq!(ended["BulkOperationStatus"], "COMPLETED", "{ended}");
+    assert_eq!(count(&db, "Things"), 3);
 }

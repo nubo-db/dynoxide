@@ -4236,7 +4236,7 @@ mod tool_operation_tests {
     /// Each tool's operation, spelt as `ValueLayer::for_operation` and the
     /// HTTP dispatch spell it. A misspelt name would read on the current layer
     /// without a word, so the whole map is pinned.
-    const OPERATIONS: [(&str, &str); 44] = [
+    const OPERATIONS: [(&str, &str); 48] = [
         ("list_tables", "ListTables"),
         ("describe_table", "DescribeTable"),
         ("create_table", "CreateTable"),
@@ -4287,6 +4287,10 @@ mod tool_operation_tests {
             "restore_table_to_point_in_time",
             "RestoreTableToPointInTime",
         ),
+        ("start_bulk_put_items", "StartBulkPutItems"),
+        ("describe_bulk_operation", "DescribeBulkOperation"),
+        ("list_bulk_operations", "ListBulkOperations"),
+        ("cancel_bulk_operation", "CancelBulkOperation"),
     ];
 
     /// The tools whose operation reads values on the older layer.

@@ -18,8 +18,9 @@ DYNOXIDE_S3_ROOT=./s3 dynoxide --port 8000
 The flag works on the top-level command, `serve`, `mcp`, and `import` with
 `--serve` or `--mcp`. A library sets it with `Database::with_s3_root` (see
 [the library guide](library.md#bulk-put)). A path that isn't an existing
-folder stops Dynoxide from starting, naming the path. No request can change
-the folder.
+folder stops Dynoxide from starting, naming the path, and so does the
+setting itself on a build without the `bulk-put` feature. No request can
+change the folder.
 
 Anyone who can send requests to the server can load any file under the
 folder into a table, and can make Dynoxide write report files below it.
@@ -161,7 +162,8 @@ runs/AWSDynamoDB/BulkOperation/000000000000:<id>-0/output/errors/output-00000.js
 runs/AWSDynamoDB/BulkOperation/000000000000:<id>-0/output/condition-check-failures/output-00000.json.gz
 ```
 
-A report file is written only when a record belongs in it, and only for the
+With no output prefix, `AWSDynamoDB/` sits at the top of the bucket. A
+report file is written only when a record belongs in it, and only for the
 types `OutputType` asks for. Each report is gzip JSON Lines, one line per
 record with its `itemLocation` (`inputSourceArn` and `itemIndex`), its
 `errorMessages`, and `newImage` and `oldImage` where DynamoDB gives them. A
@@ -232,7 +234,8 @@ or are Dynoxide's own choices where DynamoDB's answer hasn't been captured.
   or `SizeLimitExceeded` and messages of Dynoxide's own.
 - **An unreachable bucket or object, or a report that can't be written,**
   ends the operation `FAILED` with `S3AccessDenied` and a message naming the
-  bucket and key. An object that changes size or modification time while
+  bucket and key, starting `Manifest is not available.` when the manifest is
+  the file that couldn't be written. An object that changes size or modification time while
   the operation runs ends it with `ObjectModifiedInS3DuringImport`; records
   written from it stay, and nothing past its size at the listing is read.
 - **An index added during a run ends the run,** however late, with
@@ -258,8 +261,60 @@ or are Dynoxide's own choices where DynamoDB's answer hasn't been captured.
   bytes as `BulkPutVectorBytes`. A condition failure counts the existing
   item's size, or 1,024 bytes when there is none, on the table and no index.
 - **Messages Dynoxide writes itself,** where DynamoDB's haven't been
-  captured: invalid Ion text and two Ion values on a line (`Invalid Ion
-  text.`), a decompression error (`Unable to decompress the object.`), each
-  followed by `Remainder of the file will not be processed.`, and a line over
-  4 MiB, which takes PutItem's `Item size has exceeded the maximum allowed
-  size`.
+  captured: invalid Ion text, two Ion values on a line and a `$ion_1_1`
+  marker (`Invalid Ion text.`), a decompression error (`Unable to decompress
+  the object.`), each followed by `Remainder of the file will not be
+  processed.`, and a line over 4 MiB, which takes PutItem's `Item size has
+  exceeded the maximum allowed size`.
+
+Where DynamoDB's answer hasn't been captured, Dynoxide makes these choices:
+
+- **Starting.** A start on a table still being created, or with an LSI being
+  created (both under strict timing), or with a vector index in its creation
+  window, gets the captured answer for a GSI being created:
+  `ResourceInUseException`, `Table has ongoing index operations, please wait
+  and try again`. `ClientToken` has no length limit (tokens of 1,000
+  characters were accepted). Two starts with one token are the same start
+  when their table name, input, output (report types as a set), write units
+  and tier match, with `InputCompressionType` `NONE` and `PerformanceTier`
+  `STANDARD` standing in for absent ones. Parameter faults not captured use
+  the model's `1 validation error detected` form, with enum values listed in
+  the order the captured ones are, and a request with several faults is
+  answered for the first in the model's member order.
+- **ARNs.** `arn:aws:dynamodb:<region>:<12 digits>:bulk-operation/<14
+  digits>-<8 hex>` is a well-formed ARN, answered `ResourceNotFoundException`
+  when unknown. Anything else is `Invalid Bulk operation ARN`.
+- **Cancelling.** A second cancel of a running operation answers
+  `CANCELLING` again. A cancel of an operation that ended with another status
+  is refused as for `COMPLETED`, naming that status. Cancelling an operation
+  whose process stopped stores its `FAILED` status and is refused the same
+  way.
+- **Byte counts.** `TotalInputBytes` and `ProcessedInputBytes` appear once an
+  operation has ended, if its input was listed, and are left out for
+  `CANCELLED` and for an index added during the run.
+- **The manifest.** The object an operation ended in is
+  `PARTIALLY_PROCESSED` with the range of the records read before the end,
+  or `NOT_PROCESSED` with `[]` when none was; objects never reached are
+  `NOT_PROCESSED` with `[]`. An object that can't be read when it is hashed
+  has no `etag`. After an internal error in the worker there is no manifest.
+- **A report that can't be written** ends the operation before that page's
+  counts are stored, so the page's items are in the table but not counted.
+- **Ion.** A line holding only `$ion_1_0` is skipped like a blank line. Typed
+  nulls follow the captured message's list: `null.list` and `null.struct`
+  are NULL, and `null.bool`, `null.decimal`, `null.blob` and the rest stop
+  the object as `null.string` does. A duplicate attribute inside a nested
+  struct is refused like a top-level one, naming its path.
+- **Record faults not captured,** a mistyped AttributeValue and a line over
+  4 MiB, carry no images. Invalid UTF-8 in a DynamoDB JSON object takes
+  `Unexpected token.` Every condition expression message drops PutItem's
+  `Invalid ConditionExpression: ` prefix, as the two captured ones do.
+- **Strict timing.** A bulk put's writes aren't requests about the table, so
+  they don't move a strict-timing state on.
+- **Lists.** Operations that started in the same millisecond are listed by
+  id, highest first.
+- **Reports.** The job folder is always `<id>-0`, report files are numbered
+  from `output-00000` up, and the 200 MiB at which a new one starts is
+  measured before compression.
+- **Streams.** Records a bulk put writes carry their write time to the
+  millisecond for `AT_TIMESTAMP`, as PutItem's do, and show it in whole
+  seconds as `ApproximateCreationDateTime`.

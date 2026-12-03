@@ -160,7 +160,8 @@ in DynamoDB's member names:
 `--read-only` refuses `start_bulk_put_items` and `cancel_bulk_operation`.
 
 `bulk_put_items` is a different tool: it writes up to 10,000 items given in
-the call straight away, overwriting, with no stream records. Use it for items
+the call straight away, overwriting, with no stream records unless
+`record_streams` is set. Use it for items
 an agent already has, and `start_bulk_put_items` for files.
 [Bulk put](bulk-put.md) covers the folder, the formats and the reports.
 

@@ -1481,8 +1481,9 @@ you upgrade. See the second entry under Behaviour changes. The crate moves to
   Start Dynoxide with `--s3-root <folder>` or `DYNOXIDE_S3_ROOT` (on the
   top-level command, `serve`, `mcp`, and `import` with `--serve` or `--mcp`),
   or call `Database::with_s3_root` on a library database. A path that isn't
-  an existing folder stops Dynoxide from starting, naming the path. The
-  setting exists on every native build, with or without the features.
+  an existing folder stops Dynoxide from starting, naming the path. Every
+  native build has the flag, but one without `bulk-put` refuses it and stops,
+  naming the feature.
   `bulk-put` reads DynamoDB JSON input, plain or compressed with GZIP or ZSTD,
   using the `flate2` and `zstd` crates the import already uses.
   `bulk-put-ion` adds Amazon Ion text input and the `ion-rs` dependency

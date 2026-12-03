@@ -548,6 +548,47 @@ async fn with_strict_timing_a_restored_table_is_held_as_being_created() {
     .await;
 }
 
+/// A client that only resends a point-in-time restore refused because the
+/// table it names is still being restored gets through in the end, with no
+/// DescribeTable: each refusal counts as a request about that table. The
+/// seven before the last are refused, and the last finds the table there.
+#[tokio::test]
+async fn with_strict_timing_a_resent_restore_to_a_name_being_restored_finds_the_table_in_the_end() {
+    let clock = ManualClock::new(START);
+    let url = start(
+        Database::memory_with_clock(clock.arc())
+            .unwrap()
+            .with_strict_timing(true),
+    )
+    .await;
+    hash_table(&url, "src").await;
+    ok(&url, "DescribeTable", json!({"TableName": "src"})).await;
+    ok(&url, "DescribeTable", json!({"TableName": "src"})).await;
+    enable(&url, "src").await;
+    let latest = json!({"SourceTableName": "src", "TargetTableName": "copy", "UseLatestRestorableTime": true});
+    ok(&url, "RestoreTableToPointInTime", latest.clone()).await;
+    for _ in 1..8 {
+        refused(
+            &url,
+            "RestoreTableToPointInTime",
+            latest.clone(),
+            "TableInUseException",
+            "Table is in the process of being created: copy",
+        )
+        .await;
+    }
+    refused(
+        &url,
+        "RestoreTableToPointInTime",
+        latest,
+        "TableAlreadyExistsException",
+        "Table already exists: copy",
+    )
+    .await;
+    let table = ok(&url, "DescribeTable", json!({"TableName": "copy"})).await["Table"].clone();
+    assert_eq!(table["TableStatus"], "ACTIVE");
+}
+
 /// Without strict timing the restore has finished when it answers, so a
 /// second restore to its name finds the table there.
 #[tokio::test]

@@ -661,9 +661,11 @@ pub async fn restore_to_point_in_time<S: StorageBackend>(
         let table =
             restore::restored_request(target, &SourceSchema::of(&source), &request.overrides)?;
         // With strict timing on, a table still being created, by a restore
-        // or otherwise, is held as such.
+        // or otherwise, is held as such. The request counts against the table
+        // found, as any request about a table does, so resending it finds
+        // the creation over in the end.
         if let Some(found) = storage.get_table_metadata(target).await?
-            && pending_changes::table_is_creating(&found)
+            && pending_changes::request_about(target, Some(&found)).creating()
         {
             return Err(DynoxideError::TableInUseException(format!(
                 "Table is in the process of being created: {target}"

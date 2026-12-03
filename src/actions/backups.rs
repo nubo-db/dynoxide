@@ -727,8 +727,9 @@ pub async fn delete<S: StorageBackend>(
             .await?
             .ok_or_else(|| backup_not_found(arn))?;
         // With strict timing on, a restore from the backup runs until its
-        // table is active, and the backup can't go before then.
-        if pending_changes::table_restoring_from(&backup.arn).is_some() {
+        // table is active, and the backup can't go before then. The request
+        // counts towards the restore's end, so resending it gets through.
+        if pending_changes::count_request_about_restore_from(&backup.arn).is_some() {
             return Err(DynoxideError::BackupInUseException(format!(
                 "Backup is being used to restore table: {arn}"
             )));
@@ -1097,14 +1098,17 @@ pub async fn restore<S: StorageBackend>(
         // With strict timing on, a table still being restored is held as
         // being created, and names the backup it is being restored from. A
         // table a point-in-time restore holds has no backup to name, and the
-        // one asked for is named instead.
-        if let Some(found) = storage.get_table_metadata(target).await?
-            && let Some(from) = pending_changes::on_table(&found).restoring_from()
-        {
-            let from = if backup_id(from).is_some() { from } else { arn };
-            return Err(DynoxideError::TableInUseException(format!(
-                "Table: {target} is already being restored from backup: {from}"
-            )));
+        // one asked for is named instead. The request counts against the
+        // table found, as any request about a table does, so resending it
+        // finds the restore over in the end.
+        if let Some(found) = storage.get_table_metadata(target).await? {
+            let pending = pending_changes::request_about(target, Some(&found));
+            if let Some(from) = pending.restoring_from() {
+                let from = if backup_id(from).is_some() { from } else { arn };
+                return Err(DynoxideError::TableInUseException(format!(
+                    "Table: {target} is already being restored from backup: {from}"
+                )));
+            }
         }
         if storage.table_exists(target).await? || pending_changes::table_is_deleting(target) {
             return Err(table_already_exists(target));
@@ -1112,8 +1116,9 @@ pub async fn restore<S: StorageBackend>(
         // With strict timing on, a restore from the backup to another name
         // still running holds the backup. Captured on DynamoDB in eu-west-2
         // and us-west-2 on 3 December 2026; the conformance suite's file pins
-        // the two refusals above as coming first.
-        if pending_changes::table_restoring_from(&backup.arn).is_some() {
+        // the two refusals above as coming first. The request counts towards
+        // the running restore's end, as one about its table.
+        if pending_changes::count_request_about_restore_from(&backup.arn).is_some() {
             return Err(DynoxideError::BackupInUseException(format!(
                 "Backup is being used to restore another table: {arn}"
             )));

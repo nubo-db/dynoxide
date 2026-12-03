@@ -600,6 +600,65 @@ async fn with_strict_timing_a_second_restore_from_a_backup_in_use_is_refused() {
     .await;
 }
 
+/// How many requests about a table still being created, other than
+/// describes, end its creation: the seven before the last are refused and
+/// the last finds the table active (see the strict timing table in
+/// `docs/differences-from-dynamodb.md`).
+const OTHER_REQUESTS: usize = 8;
+
+/// A client that only resends a request refused because a restore is still
+/// running gets through in the end, with no DescribeTable of the restored
+/// table: each refusal counts as a request about that table, as any other
+/// request about a table still being created does. That holds for a
+/// DeleteBackup of the backup, a second restore from it to another name and
+/// a second restore to the name being restored.
+#[tokio::test]
+async fn with_strict_timing_a_request_refused_for_a_running_restore_gets_through_when_resent() {
+    for (operation, target, error) in [
+        ("DeleteBackup", "", "BackupInUseException"),
+        ("RestoreTableFromBackup", "second", "BackupInUseException"),
+        ("RestoreTableFromBackup", "first", "TableInUseException"),
+    ] {
+        let url = start(Database::memory().unwrap().with_strict_timing(true)).await;
+        hash_table(&url, "source").await;
+        describe_table(&url, "source").await;
+        describe_table(&url, "source").await;
+        let arn = backup(&url, "source", "held").await;
+        ok(
+            &url,
+            "RestoreTableFromBackup",
+            json!({"TargetTableName": "first", "BackupArn": arn}),
+        )
+        .await;
+        let body = if operation == "DeleteBackup" {
+            json!({"BackupArn": arn})
+        } else {
+            json!({"TargetTableName": target, "BackupArn": arn})
+        };
+        for attempt in 1..OTHER_REQUESTS {
+            let (status, answer) = call(&url, operation, body.clone()).await;
+            assert_eq!(
+                status, 400,
+                "{operation} {target} attempt {attempt}: {answer}"
+            );
+            assert!(
+                answer["__type"].as_str().unwrap().ends_with(error),
+                "{operation} {target} attempt {attempt}: {answer}"
+            );
+        }
+        // The last of the count finds the restore over.
+        let (status, answer) = call(&url, operation, body).await;
+        if target == "first" {
+            assert_eq!(status, 400, "{answer}");
+            assert_eq!(answer["message"], "Table already exists: first");
+        } else {
+            assert_eq!(status, 200, "{operation} {target}: {answer}");
+        }
+        let restored = describe_table(&url, "first").await;
+        assert_eq!(restored["TableStatus"], "ACTIVE", "{operation} {target}");
+    }
+}
+
 /// With strict timing off a restore is over when it answers, so a second
 /// restore from the same backup goes ahead at once.
 #[tokio::test]

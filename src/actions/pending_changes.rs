@@ -767,6 +767,20 @@ pub(crate) fn table_restoring_from(source: &str) -> Option<String> {
     in_force(|registry| registry.restoring_from(source)).flatten()
 }
 
+/// The table still being restored from `source`, once this request has been
+/// counted against it as a request about it, if one is. A request refused
+/// because the restore is running is a request about the restored table, so
+/// it counts as any other does, and the one that uses up the count finds
+/// the restore over. A client that only resends the refused request gets
+/// through in the end.
+pub(crate) fn count_request_about_restore_from(source: &str) -> Option<String> {
+    let table = table_restoring_from(source)?;
+    request_about(&table, None)
+        .restoring_from()
+        .is_some()
+        .then_some(table)
+}
+
 /// Whether the table is still being created: `CreateTable` has answered and
 /// the table has not yet been described as `ACTIVE`.
 pub(crate) fn table_is_creating(meta: &TableMetadata) -> bool {

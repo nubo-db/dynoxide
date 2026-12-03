@@ -1517,7 +1517,9 @@ you upgrade. See the second entry under Behaviour changes. The crate moves to
     `CREATING`, and DescribeTable gives the table's `RestoreSummary` for the
     rest of its life.
   - With strict timing on, a restored table is `CREATING` until its second
-    DescribeTable. Until then another restore to its name gets
+    DescribeTable or the eighth other request about it, each of the three
+    refusals below counting as one, so a client that only resends a refused
+    request gets through. Until then another restore to its name gets
     `TableInUseException` `Table: <name> is already being restored from
     backup: <arn>`, and DeleteBackup of its backup gets
     `BackupInUseException` `Backup is being used to restore table: <arn>`.
@@ -1602,8 +1604,10 @@ you upgrade. See the second entry under Behaviour changes. The crate moves to
     both ends of the window, before the target's name is checked; a target
     that exists gets `TableAlreadyExistsException`.
   - With strict timing on, a restored table is `CREATING` until its second
-    DescribeTable, and another restore to its name gets `TableInUseException`
-    `Table is in the process of being created: <name>`.
+    DescribeTable or the eighth other request about it, and another restore
+    to its name gets `TableInUseException` `Table is in the process of being
+    created: <name>`. That refusal counts as a request about the table, so
+    resending it gets through in the end.
 
   Beyond the file, following DynamoDB's API reference:
   `ContinuousBackupsStatus` is always `ENABLED`. `UseLatestRestorableTime`

@@ -51,9 +51,9 @@
 //!   `SSESpecificationOverride` is accepted and ignored, as Dynoxide keeps no
 //!   encryption settings. The wording of each refusal particular to a
 //!   restore is Dynoxide's.
-//! - A table whose row stores no throughput, which only a release from before
-//!   CreateTable required a billing mode or a throughput can have made, is
-//!   restored on demand.
+//! - A table whose row stores no throughput and no index with units, which
+//!   only a release from before CreateTable required a billing mode or a
+//!   throughput can have made, is restored on demand.
 
 use serde::{Deserialize, Serialize};
 

@@ -81,7 +81,10 @@ you upgrade. See the second entry under Behaviour changes. The crate moves to
     index it creates there is in the old layout, and this release can't read
     it until its next start, which copies it. An item it writes keeps the
     shorter key digest, and a Scan can return that item out of DynamoDB's
-    order.
+    order. Once this release turns point-in-time recovery on for a table, an
+    earlier release still running on the file fails every write to that
+    table with SQLite's `no such function: dynoxide_journal_ms`, and writes
+    nothing.
   - **The first open can take a while.** Each index is copied in a
     transaction of its own, and each table's items are written again in
     another. On one laptop that took about 3 seconds for a 255 MB file
@@ -1458,13 +1461,21 @@ you upgrade. See the second entry under Behaviour changes. The crate moves to
   and `OnDemandThroughputOverride` replace the source's settings, and
   `GlobalSecondaryIndexOverride`, `LocalSecondaryIndexOverride` and
   `VectorIndexOverride` list the source's indexes to keep, an empty list
-  keeping none. The table they make is checked as CreateTable checks one and
-  refused in CreateTable's words. An index the source doesn't have and a
-  `WarmThroughput` in a global index override are refused with
-  `ValidationException` in Dynoxide's own words. `SSESpecificationOverride`
-  is accepted and ignored. A source whose row stores no throughput, which
-  only a release from before CreateTable required one can have made, is
-  restored on demand. A restore writes the table in one write transaction and holds the write lock
+  keeping none. Each index kept is the source's as it is: a global index
+  takes only its `ProvisionedThroughput` from the override, and an entry
+  that gives an index another key schema or projection, or a vector index
+  another attribute, search schema, dimension count or distance function, is
+  refused. The table a restore makes is checked as CreateTable checks one,
+  with or without overrides, and refused in CreateTable's words, so a
+  provisioned source with units on its indexes but none of its own needs a
+  `ProvisionedThroughputOverride` or `BillingModeOverride`. An index the
+  source doesn't have, one given another structure and a `WarmThroughput` in
+  a global index override are refused with `ValidationException` in
+  Dynoxide's own words. `SSESpecificationOverride` is accepted and ignored. A
+  source whose row stores no throughput and no index with units, which only
+  a release from before CreateTable required one can have made, is restored
+  on demand. Each item is sized for the restored table's own vector indexes,
+  so `TableSizeBytes` is what a table made with those indexes reports. A restore writes the table in one write transaction and holds the write lock
   until it has finished; a restored table's rows are stored as writes store
   them, so every Scan, parallel Scan segment and index Query returns what it
   returns from the source, in the same order. `TableInUseException`,
@@ -1515,8 +1526,11 @@ you upgrade. See the second entry under Behaviour changes. The crate moves to
   `SourceTableName` does, and a request naming the source both ways, or
   neither, is refused with `ValidationException` in Dynoxide's own words.
   The restore overrides are those of a restore from a backup, applied and
-  checked the same way. Turning recovery off, or deleting the table, discards
-  its journal.
+  checked the same way. The restored table takes the source's indexes and
+  throughput as they are when the restore runs, which the API reference's
+  page for the operation says; the developer guide's page on restoring to a
+  point in time says the settings at the restore point. Turning recovery
+  off, or deleting the table, discards its journal.
 
   The journal costs time and room. Triggers on each table with recovery on
   write one row for every item written, holding the item as it was before,
@@ -2137,10 +2151,10 @@ The next crate release is `dynoxide-rs` 5.0.0.
   columns past the item's. The schema version doesn't move.
 - Not breaking, but new: `StorageBackend` gains `data_items_page`,
   `create_journal_triggers`, `stop_journal`, `journal_triggers_on`,
-  `journal_cut`, `trim_journal`, `journal_changes_page` and
-  `recreate_restore_journal`, with the new
-  `storage_backend::JournalChange` type, and `Storage` has methods of the
-  same names. Every connection Dynoxide opens to write a file registers the
+  `drop_every_journal_trigger`, `journal_cut`, `trim_journal`,
+  `journal_rows_page` and `recreate_restore_journal`, with the new
+  `storage_backend::JournalChange` type, one journal row, and `Storage` has
+  methods of the same names. Every connection Dynoxide opens to write a file registers the
   SQL function `dynoxide_journal_ms`, which the journal's triggers call, so
   SQL run through `Storage::conn()` that writes a table with point-in-time
   recovery on is journalled too; a connection opened some other way can't

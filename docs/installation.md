@@ -98,12 +98,16 @@ Before upgrading:
    that refuses a newer file runs only when a process opens it, so a process
    that already has it open would carry on writing to it in the old way, and
    its writes that put an entry into a secondary index fail once that index
-   has been copied.
+   has been copied. Once 1.9.0 turns point-in-time recovery on for a table,
+   such a process also fails every write to that table, with SQLite's
+   `no such function: dynoxide_journal_ms`.
 2. Copy the file (and its `-wal` file, if there is one) if you might need to
    go back to an older release.
 
-On a healthy file the upgrade adds two columns to `_tables` and one table,
-`_dynoxide::streams`, which records each table's stream. Stream records are
+On a healthy file the upgrade adds two columns to `_tables` and two tables:
+`_dynoxide::streams`, which records each table's stream, and
+`_dynoxide::restore_journal`, which stays empty until point-in-time recovery
+is turned on for a table. Stream records are
 left as they are. Each GSI and LSI table an earlier release made is copied
 into a table keyed on the digest that orders rows sharing an index key, which
 also holds the digest of each row's partition key. Every item is then written

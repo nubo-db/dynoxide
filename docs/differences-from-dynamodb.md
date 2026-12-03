@@ -53,10 +53,12 @@ summary.
 - **Restore overrides follow the documentation.** The billing mode,
   throughput and index overrides are applied as DynamoDB's API reference
   describes them and checked as CreateTable checks a table, but haven't been
-  compared with DynamoDB. The refusals particular to a restore, an index
-  override naming an index the backup doesn't have and a `WarmThroughput` in
-  a global index override, use Dynoxide's own wording.
-  `SSESpecificationOverride` is accepted and has no effect.
+  compared with DynamoDB. An index override keeps the source's indexes as
+  they are, taking only a global index's provisioned throughput from it. The
+  refusals particular to a restore, an index override naming an index the
+  backup doesn't have or giving one another key schema, projection or vector
+  setting, and a `WarmThroughput` in a global index override, use Dynoxide's
+  own wording. `SSESpecificationOverride` is accepted and has no effect.
 - **Point-in-time recovery costs every write.** With it on for a table,
   each write to the table also writes the item as it was before into a
   journal in the database file, which took 20 to 25 µs longer a put in two
@@ -67,6 +69,11 @@ summary.
   a backup does. Times are read from the database's clock: set it back and
   a restore follows the order the writes were made in, holding every write
   up to the last one stamped at or before the time asked for.
+- **A point-in-time restore takes the source's settings as they are now.**
+  The restored table gets the source's indexes and throughput as they are
+  when the restore runs, as the API reference's `RestoreTableToPointInTime`
+  page says, not as they were at the time restored to, which the developer
+  guide's page on restoring says.
 - **Point-in-time restore details follow the documentation.**
   `UseLatestRestorableTime` restores to the latest restorable time
   reported, five minutes behind the clock, as the API reference describes

@@ -106,6 +106,31 @@ pub fn parse(expr: &str) -> Result<ConditionExpr, String> {
     Ok(parsed)
 }
 
+/// Read a SearchVectors `SearchConditionExpression` as [`parse`] reads a
+/// condition, with two differences. A reserved word used as a name is read
+/// as a name, and no limit is applied to the operators or to an `IN`'s
+/// operands. SearchVectors reports those faults itself, the first in the
+/// order the expression is written, and counts the operators in full: 301
+/// `NOT`s before a comparison are `operator count: 302` there (captured in
+/// eu-west-2 and us-west-2, 2 December 2026). An expression that can't be
+/// read at all gets the answer [`parse`] gives it.
+///
+/// Nothing bounds the depth of what comes back, so a caller that refuses it
+/// takes it apart with [`dismantle`].
+pub(crate) fn parse_search_condition(expr: &str) -> Result<ConditionExpr, String> {
+    super::check_expression_size(expr)?;
+    let tokens = tokenize(expr).map_err(|e| tokenizer_syntax_error(expr, &e))?;
+    check_redundant_parens(&tokens)?;
+    let mut stream = TokenStream::new(tokens).with_reserved_words_as_names();
+    parse_stream(expr, &mut stream).map_err(|lenient| match parse(expr) {
+        Ok(parsed) => {
+            dismantle(parsed);
+            lenient
+        }
+        Err(e) => e,
+    })
+}
+
 /// Run `visit` on every comparison and function of a condition in the order
 /// they were written, stopping at the first error. The ANDs, ORs and NOTs
 /// between them are walked through a list, not by one call per level.
@@ -993,7 +1018,8 @@ pub fn parse_raw_path_with(
 fn path_name(stream: &mut TokenStream, expected: &str) -> Result<PathElement, String> {
     let element = match stream.peek() {
         Some(Token::Identifier(name)) => {
-            if super::reserved::is_reserved_keyword(name) {
+            if !stream.reads_reserved_words_as_names() && super::reserved::is_reserved_keyword(name)
+            {
                 return Err(format!(
                     "Attribute name is a reserved keyword; reserved keyword: {name}"
                 ));

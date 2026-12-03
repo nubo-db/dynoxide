@@ -319,8 +319,9 @@ you upgrade. See the second entry under Behaviour changes. The crate moves to
   not captured, so the name is looked at only once everything checked before
   this rule has passed: `BEGINS_WITH(sk, :n)` with a number in a key
   condition is still refused for the number's type. `UpdateExpression` still
-  reads `LIST_APPEND` in any case, where DynamoDB refuses it, and so does a
-  SearchVectors `SearchConditionExpression` read every function name.
+  reads `LIST_APPEND` in any case, where DynamoDB refuses it. A SearchVectors
+  `SearchConditionExpression` refuses every function and reads its name in
+  any case, so `Size(a)` is refused as `size`.
 - **A condition or filter is held to 300 operators and an `IN` to 100
   operands.** One with more used to run. It is now refused with `The
   expression contains too many operators; operator count: 301` or `The IN
@@ -333,12 +334,12 @@ you upgrade. See the second entry under Behaviour changes. The crate moves to
   operation, and what `NOT`, `OR`, `BETWEEN` and each function count, are
   taken from DynamoDB's documentation and were not captured. The
   documentation gives the 300 for an `UpdateExpression` too, and Dynoxide
-  does not apply it to one. PartiQL's limits are unchanged. A SearchVectors
-  `SearchConditionExpression` and an import rule's `match` are read by the
-  same parser, so both limits apply to them too, and an import rule's
-  `match` gets the operand checks and the function names above. Nothing was
-  captured for SearchVectors. An import rule whose `match` has `BETWEEN`
-  bounds it refuses no longer puts `Invalid ConditionExpression: ` in front
+  does not apply it to one. PartiQL's limits are unchanged. An import rule's
+  `match` is read by the same parser, so both limits apply to it too, and it
+  gets the operand checks and the function names above. A SearchVectors
+  `SearchConditionExpression` has limits of its own, captured on 2 December
+  2026 and described in the SearchVectors entries below. An import rule
+  whose `match` has `BETWEEN` bounds it refuses no longer puts `Invalid ConditionExpression: ` in front
   of the reason.
 - **A legacy `ScanFilter` or `QueryFilter` with `BETWEEN` bounds the wrong way
   round is refused.** It used to match nothing. The message is `One or more
@@ -824,42 +825,87 @@ you upgrade. See the second entry under Behaviour changes. The crate moves to
     category, attribute type: S`, naming the first such operator in the
     expression as it is written.
   - Range operators and BETWEEN on a Number INLINE_FILTER attribute, `<>`,
-    IN and `attribute_exists` on any INLINE_FILTER attribute, OR and NOT
-    around them, a comparison written value first (`:lo < price`) and `=`
-    beside a range operator on one Number attribute are accepted, and every
-    condition is applied as stated. An item without the attribute fails a
-    comparison joined to the rest by AND, whatever the operator; inside OR or
-    NOT the condition is evaluated as a FilterExpression would be, so `NOT
-    category = :c` keeps it. No capture covers an item missing the attribute.
+    IN, `attribute_exists` and `attribute_not_exists` on any INLINE_FILTER
+    attribute, OR and NOT around them, a comparison written value first
+    (`:lo < price`) and `=` beside a range operator on one Number attribute
+    are accepted, and every condition is applied as stated. An item without
+    the attribute fails `=`, a range, BETWEEN, IN and `attribute_exists`, and
+    passes `<>` and `attribute_not_exists`, wherever the condition stands, so
+    `category <> :c` and `NOT category = :c` keep the same items. Captured in
+    eu-west-2 and us-west-2 on 2 December 2026. An item without the attribute
+    used to fail any comparison joined to the rest by AND, `<>` included.
   - A value whose type isn't the attribute's declared one is refused on an
     INLINE_FILTER attribute too, with `Type of 'price' attribute in
     SearchConditionExpression (S) does not match type in search schema (N)`.
     It used to be accepted and match nothing.
 
   Some shapes are refused before the table is looked up, as the generic
-  message was. `begins_with` answers `Invalid SearchConditionExpression: The
-  function is not allowed in a search condition; function: begins_with`. A
+  message was. Each function (`begins_with`, `contains`, `attribute_type` and
+  `size`) answers `Invalid SearchConditionExpression: The function is not
+  allowed in a search condition; function: begins_with`, naming it. A
   comparison between two values answers `Invalid SearchConditionExpression:
   Invalid condition in SearchConditionExpression: No attribute names used in a
   condition`, and one between two attributes ends `Multiple attribute names
-  used in one condition` instead. The shapes no capture covers keep the
-  generic message: the other functions, `size`, a BETWEEN or IN against an
-  attribute, and a range on a nested path.
+  used in one condition` instead. A nested path answers `cannot have
+  conditions on nested attributes` inside OR, NOT, IN and BETWEEN too. The
+  attribute itself as an IN value or a BETWEEN bound (`price IN (:v,
+  price)`) answers `The first operand must be distinct from the remaining
+  operands for this operator or function; operator: IN, first operand:
+  [price]`, and another attribute there answers `The IN operator list must
+  contain only expression attribute values (:value), not attribute names` or
+  `The BETWEEN operator bounds must be expression attribute values (:value),
+  not attribute names`. Those two messages come from DynamoDB's
+  documentation and weren't captured. Only a BETWEEN or IN whose first
+  operand is a value (`:a IN (:b)`) keeps the generic message.
 
   Faults found before the table is looked up are still reported first: a
-  syntax error, an undefined name or value, an unused one, a nested path, a
-  second `=` on one attribute and a faulty `ProjectionExpression`. Where a
-  request has two faults and no capture says which DynamoDB reports first,
-  the index's rules come after all of these and after a missing table or
-  index, the order Dynoxide already used for an attribute outside the
-  SearchSchema and a HASH value of the wrong type. The 30 November captures
-  retire the generic message those requests used to get, so there is no
-  older answer to keep. Two `=` on one attribute keep
-  `SearchConditionExpression must only contain one condition per attribute`,
-  on the HASH attribute and on an INLINE_FILTER attribute alike. DynamoDB gave
-  that answer in August and October 2026. On 30 November it accepted two on
-  an INLINE_FILTER attribute and gave two on the HASH attribute a message of
-  their own, and with the captures split the earlier answer stays.
+  syntax error, an undefined name or value, an unused one, a nested path and
+  a faulty `ProjectionExpression`. With the index in hand, the partition key
+  checks come before the checks on each attribute, as DynamoDB's
+  documentation says. Two `=` on the HASH attribute answer
+  `SearchConditionExpression must contain only one condition on the HASH
+  attribute; to search more than one HASH value, make one SearchVectors call
+  for each value`, after a missing table or index and after `must use =`
+  however the conditions are ordered. Two `=` on an INLINE_FILTER attribute
+  are accepted and both applied, so two different values match nothing.
+  Both used to answer `SearchConditionExpression must only contain one
+  condition per attribute` before the table was looked up, DynamoDB's answer
+  in August and October 2026. Captured in eu-west-2 and us-west-2 on 30
+  November and 2 December 2026.
+- **SearchVectors holds `SearchConditionExpression` to DynamoDB's limits and
+  reports the first fault as written.** Captured in eu-west-2 and us-west-2
+  on 2 December 2026, identical in both regions and on repeats. All of these
+  are checked before the table is looked up.
+  - An expression holds at most 50 conditions. The HASH condition counts, an
+    IN counts as one however many values it lists, and AND groups nested
+    inside each other count every condition in them. The 51st answers
+    `Invalid SearchConditionExpression: The expression contains too many
+    conditions; number of conditions: 51, maximum: 50`. `size` counts as one
+    too, by DynamoDB's documentation, though it is refused anyway.
+  - The 300-operator limit reports the real total, so 301 NOTs answer
+    `operator count: 302`. It used to report the count reached when the
+    parser stopped. An IN of 101 values, an expression over 4,096 bytes and
+    parentheses that group nothing are refused as before.
+  - An `ExpressionAttributeValues` key may be 255 characters long, colon
+    included. A longer one answers `ExpressionAttributeValues contains
+    invalid key: The expression attribute map contains a key that is too
+    long; size of key: 256`. Where this sits beside a malformed key or a
+    map with no expression wasn't captured.
+  - The first fault in the expression as it is written is the one reported,
+    whatever kind each fault is. A reserved word written after an undefined
+    value used to be reported first, as was an IN of 101 values written after
+    a BETWEEN with its bounds the wrong way round. A syntax error still
+    comes ahead of everything else.
+
+  Query, Scan and the other operations keep their own order and counts.
+- **SearchVectors compares numbers on an INLINE_FILTER attribute as
+  doubles.** `price = :v` with 20 matches a stored 20.000000000000001, and
+  `price > :v` doesn't, as DynamoDB's documentation says and the 2 December
+  2026 captures in eu-west-2 and us-west-2 show. Dynoxide used to compare
+  them exactly, to 38 digits. The `=` on a Number HASH attribute still
+  matches exactly, as DynamoDB does: `2E1` and `20.0` find an item stored as
+  20, and 20.000000000000001 doesn't. Query, Scan and the item writes keep
+  their exact comparison.
 - **`VectorSearchRequestBytes` follows DynamoDB's formula.** It used to be
   the size of every entry the search scanned, so it grew with the number of
   items in the index and took no account of `TopK`: a `TopK` of 1 over 25

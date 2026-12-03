@@ -312,6 +312,9 @@ pub struct TokenStream {
     /// Whether a condition's operand may stand in parentheses. See
     /// [`TokenStream::without_parenthesised_operands`].
     parenthesised_operands: bool,
+    /// Whether a reserved word is read as a name. See
+    /// [`TokenStream::with_reserved_words_as_names`].
+    reserved_words_as_names: bool,
 }
 
 impl TokenStream {
@@ -320,6 +323,7 @@ impl TokenStream {
             tokens,
             pos: 0,
             parenthesised_operands: true,
+            reserved_words_as_names: false,
         }
     }
 
@@ -336,6 +340,20 @@ impl TokenStream {
     /// Whether an operand may stand in parentheses.
     pub fn takes_parenthesised_operands(&self) -> bool {
         self.parenthesised_operands
+    }
+
+    /// Have a path read a reserved word as a name, for a caller that reports
+    /// reserved words itself once the expression has been read. SearchVectors
+    /// does: it reports the first fault in the order the expression is
+    /// written, and a reserved word is one of those faults.
+    pub fn with_reserved_words_as_names(mut self) -> Self {
+        self.reserved_words_as_names = true;
+        self
+    }
+
+    /// Whether a path reads a reserved word as a name.
+    pub fn reads_reserved_words_as_names(&self) -> bool {
+        self.reserved_words_as_names
     }
 
     pub fn peek(&self) -> Option<&Token> {

@@ -2941,10 +2941,14 @@ async fn test_search_vectors_top_k_of_the_wrong_type() {
 async fn test_search_vectors_condition_shape_is_refused_before_unused_names() {
     let (url, _handle) = start_test_server().await;
 
-    // A condition on a nested attribute, or two on one attribute, is refused
-    // before an unused name or value is, and before the table is looked up. Every response is the body DynamoDB's search
-    // endpoint gave for the same request (captured eu-west-2 and us-east-1,
-    // 23 October 2026, identical apart from columns).
+    // A condition on a nested attribute is refused before an unused name or
+    // value is, and before the table is looked up. Every response but the
+    // last is the body DynamoDB's search endpoint gave for the same request
+    // (captured eu-west-2 and us-east-1, 23 October 2026, identical apart
+    // from columns). Two conditions on one attribute were refused the same
+    // way then; they are no longer refused before the table is looked up
+    // (captured eu-west-2 and us-west-2, 2 December 2026), so the unused name
+    // is reported.
     assert_search_vectors_answers(
         &url,
         &[
@@ -2988,7 +2992,73 @@ async fn test_search_vectors_condition_shape_is_refused_before_unused_names() {
                 "n_twice_unused",
                 r##"{"TableName":"_capture_20261023_absent_x9","IndexName":"vix","SearchVector":[{"N":"1"}],"TopK":1,"SearchConditionExpression":"#t = :t AND #t = :t","ExpressionAttributeNames":{"#t":"tenant","#c":"c"},"ExpressionAttributeValues":{":t":{"S":"t1"}}}"##,
                 400,
-                r#"{"__type":"com.amazon.coral.validate#ValidationException","message":"Invalid SearchConditionExpression: SearchConditionExpression must only contain one condition per attribute"}"#,
+                r#"{"__type":"com.amazon.coral.validate#ValidationException","message":"Value provided in ExpressionAttributeNames unused in expressions: keys: {#c}"}"#,
+            ),
+        ],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn test_search_vectors_filter_grammar_refusals() {
+    let (url, _handle) = start_test_server().await;
+
+    // The SearchConditionExpression checks made before the table is looked
+    // up, each body as DynamoDB's search endpoint gave it for a table that
+    // doesn't exist (captured eu-west-2 and us-west-2, 2 December 2026).
+    let long_key = format!(":{}", "v".repeat(255));
+    let long_key_body = format!(
+        r#"{{"TableName":"_absent_grammar","IndexName":"vix","SearchVector":[{{"N":"1"}}],"TopK":1,"SearchConditionExpression":"price > {long_key}","ExpressionAttributeValues":{{"{long_key}":{{"N":"1"}}}}}}"#
+    );
+    let conditions: Vec<String> = (0..51).map(|_| "price = :v".to_string()).collect();
+    let too_many_body = format!(
+        r#"{{"TableName":"_absent_grammar","IndexName":"vix","SearchVector":[{{"N":"1"}}],"TopK":1,"SearchConditionExpression":"{}","ExpressionAttributeValues":{{":v":{{"N":"1"}}}}}}"#,
+        conditions.join(" AND ")
+    );
+    assert_search_vectors_answers(
+        &url,
+        &[
+            (
+                "function",
+                r#"{"TableName":"_absent_grammar","IndexName":"vix","SearchVector":[{"N":"1"}],"TopK":1,"SearchConditionExpression":"contains(category, :v)","ExpressionAttributeValues":{":v":{"S":"c"}}}"#,
+                400,
+                r#"{"__type":"com.amazon.coral.validate#ValidationException","message":"Invalid SearchConditionExpression: The function is not allowed in a search condition; function: contains"}"#,
+            ),
+            (
+                "reserved_word",
+                r#"{"TableName":"_absent_grammar","IndexName":"vix","SearchVector":[{"N":"1"}],"TopK":1,"SearchConditionExpression":"name = :v","ExpressionAttributeValues":{":v":{"S":"c"}}}"#,
+                400,
+                r#"{"__type":"com.amazon.coral.validate#ValidationException","message":"Invalid SearchConditionExpression: Attribute name is a reserved keyword; reserved keyword: name"}"#,
+            ),
+            (
+                "same_attribute_operand",
+                r#"{"TableName":"_absent_grammar","IndexName":"vix","SearchVector":[{"N":"1"}],"TopK":1,"SearchConditionExpression":"price IN (:v, price)","ExpressionAttributeValues":{":v":{"N":"1"}}}"#,
+                400,
+                r#"{"__type":"com.amazon.coral.validate#ValidationException","message":"Invalid SearchConditionExpression: The first operand must be distinct from the remaining operands for this operator or function; operator: IN, first operand: [price]"}"#,
+            ),
+            (
+                "redundant_parentheses",
+                r#"{"TableName":"_absent_grammar","IndexName":"vix","SearchVector":[{"N":"1"}],"TopK":1,"SearchConditionExpression":"((price = :v))","ExpressionAttributeValues":{":v":{"N":"1"}}}"#,
+                400,
+                r#"{"__type":"com.amazon.coral.validate#ValidationException","message":"Invalid SearchConditionExpression: The expression has redundant parentheses;"}"#,
+            ),
+            (
+                "duplicate_equality",
+                r#"{"TableName":"_absent_grammar","IndexName":"vix","SearchVector":[{"N":"1"}],"TopK":1,"SearchConditionExpression":"price = :v AND price = :v","ExpressionAttributeValues":{":v":{"N":"1"}}}"#,
+                400,
+                r#"{"__type":"com.amazonaws.dynamodb.v20120810#ResourceNotFoundException","message":"Requested resource not found"}"#,
+            ),
+            (
+                "too_many_conditions",
+                too_many_body.as_str(),
+                400,
+                r#"{"__type":"com.amazon.coral.validate#ValidationException","message":"Invalid SearchConditionExpression: The expression contains too many conditions; number of conditions: 51, maximum: 50"}"#,
+            ),
+            (
+                "long_value_key",
+                long_key_body.as_str(),
+                400,
+                r#"{"__type":"com.amazon.coral.validate#ValidationException","message":"ExpressionAttributeValues contains invalid key: The expression attribute map contains a key that is too long; size of key: 256"}"#,
             ),
         ],
     )

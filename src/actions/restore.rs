@@ -3,10 +3,10 @@
 //!
 //! A restore makes the table CreateTable would make from the source's schema
 //! with the request's overrides applied ([`restored_request`]), creates it
-//! through CreateTable's own storage function, writes the items, and builds
-//! every index from them with the functions that build an index added to a
-//! table with items ([`build_indexes`]), all inside the restore's write
-//! transaction.
+//! through CreateTable's own storage function, writes the items, sizes them
+//! for the table's own vector indexes and builds every index from them with
+//! the functions that build an index added to a table with items
+//! ([`settle_items`]), all inside the restore's write transaction.
 //!
 //! A table a restore made says so in its description for the rest of its
 //! life: `RestoreSummary` names the backup (or the source table) and the time
@@ -358,13 +358,27 @@ pub(crate) async fn create_restored<S: StorageBackend>(
     .await
 }
 
-/// Build each of `meta`'s indexes from the items its data table holds, as an
-/// index added to a table with items is built.
-pub(crate) async fn build_indexes<S: StorageBackend>(
+/// Size the items `meta`'s data table holds as its own vector indexes bill
+/// them, then build each of its indexes from them, as an index added to a
+/// table with items is built.
+///
+/// An item's billed size depends on the table's vector indexes, and the
+/// sizes a restore copies were worked out for the source's indexes: those
+/// of a backup's table when it was taken, or, for an item put back from the
+/// journal, the source's when it was written. A restore that leaves out a
+/// vector index, or a source whose indexes changed since, would otherwise
+/// keep sizes another index set billed.
+pub(crate) async fn settle_items<S: StorageBackend>(
     storage: &S,
     meta: &TableMetadata,
 ) -> Result<()> {
     let data = meta.data_table();
+    super::vector_index::recompute_billed_sizes(
+        storage,
+        data,
+        &super::vector_index::parse_vector_defs(meta)?,
+    )
+    .await?;
     let key_schema = super::helpers::parse_key_schema(meta)?;
     for def in super::gsi::parse_gsi_defs(meta)? {
         let into = meta.index_table(IndexKind::Gsi, &def.index_name)?;
@@ -635,6 +649,71 @@ mod tests {
         };
         let request = restored_request("copy", &source, &on_demand).unwrap();
         assert_eq!(request.billing_mode.as_deref(), Some("PAY_PER_REQUEST"));
+    }
+
+    /// A restore that leaves out the backup's vector index sizes each item
+    /// as a table without the index does, not as the backup's table billed
+    /// it.
+    #[test]
+    fn a_restore_without_the_vector_index_sizes_items_without_it() {
+        let db = Database::memory().unwrap();
+        let vector_table = |name: &str, with_index: bool| {
+            let mut table = json!({
+                "TableName": name,
+                "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
+                "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}],
+                "BillingMode": "PAY_PER_REQUEST"
+            });
+            if with_index {
+                table["VectorIndexes"] = json!([{
+                    "IndexName": "cosine",
+                    "VectorAttribute": {"AttributeName": "embedding"},
+                    "Dimensions": 3,
+                    "DistanceFunction": "COSINE",
+                    "Projection": {"ProjectionType": "ALL"}
+                }]);
+            }
+            db.create_table(serde_json::from_value(table).unwrap())
+                .unwrap();
+            db.put_item(
+                serde_json::from_value(json!({
+                    "TableName": name,
+                    "Item": {
+                        "pk": {"S": "a"},
+                        "embedding": {"L": [
+                            {"N": "0.123456789012345"},
+                            {"N": "0.223456789012345"},
+                            {"N": "0.323456789012345"}
+                        ]}
+                    }
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        };
+        vector_table("source", true);
+        vector_table("plain", false);
+        let backup = db
+            .create_backup(
+                serde_json::from_value(json!({"TableName": "source", "BackupName": "nightly"}))
+                    .unwrap(),
+            )
+            .unwrap();
+        db.restore_table_from_backup(
+            serde_json::from_value(json!({
+                "TargetTableName": "copy",
+                "BackupArn": backup.backup_details.backup_arn,
+                "VectorIndexOverride": []
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let sized = |name: &str| {
+            let table = describe(&db, name);
+            (table.table_size_bytes, table.item_count)
+        };
+        assert_ne!(sized("source"), sized("plain"), "the sizes must differ");
+        assert_eq!(sized("copy"), sized("plain"));
     }
 
     #[test]

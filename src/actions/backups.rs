@@ -1160,7 +1160,7 @@ async fn write_restored_table<S: StorageBackend>(
             .collect();
         storage.put_base_items(data, &rows).await?;
     }
-    restore::build_indexes(storage, &meta).await?;
+    restore::settle_items(storage, &meta).await?;
 
     super::table_records::store(
         storage,

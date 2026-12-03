@@ -489,3 +489,87 @@ fn a_restore_after_the_clock_was_set_back_follows_the_order_of_the_writes() {
         "{err}"
     );
 }
+
+/// A table with a vector index, whose items are billed at a size that
+/// depends on it.
+fn create_with_vectors(db: &Database, name: &str, with_index: bool) {
+    let mut table = json!({
+        "TableName": name,
+        "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
+        "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}],
+        "BillingMode": "PAY_PER_REQUEST"
+    });
+    if with_index {
+        table["VectorIndexes"] = json!([{
+            "IndexName": "cosine",
+            "VectorAttribute": {"AttributeName": "embedding"},
+            "Dimensions": 3,
+            "DistanceFunction": "COSINE",
+            "Projection": {"ProjectionType": "ALL"}
+        }]);
+    }
+    db.create_table(req(table)).unwrap();
+}
+
+fn put_vector(db: &Database, table: &str, pk: &str, tag: &str) {
+    db.put_item(req(json!({
+        "TableName": table,
+        "Item": {
+            "pk": {"S": pk},
+            "tag": {"S": tag},
+            "embedding": {"L": [
+                {"N": "0.123456789012345"},
+                {"N": "0.223456789012345"},
+                {"N": "0.323456789012345"}
+            ]}
+        }
+    })))
+    .unwrap();
+}
+
+fn size_and_count(db: &Database, table: &str) -> (Value, Value) {
+    let table = serde_json::to_value(
+        db.describe_table(req(json!({"TableName": table})))
+            .unwrap()
+            .table,
+    )
+    .unwrap();
+    (table["TableSizeBytes"].clone(), table["ItemCount"].clone())
+}
+
+/// An item put back from the journal was sized for the vector indexes the
+/// source had when it was written. A restore made after the index was
+/// deleted sizes it as a table without the index does, and one with the
+/// index kept as a table with it does.
+#[test]
+fn a_restored_item_is_sized_for_the_restored_tables_own_vector_indexes() {
+    for delete_the_index in [true, false] {
+        let (db, clock) = open_memory();
+        create_with_vectors(&db, "Vectors", true);
+        put_vector(&db, "Vectors", "a", "one");
+        set_recovery(&db, "Vectors", true, None);
+        tick(&clock, 10_000);
+        let at = now(&clock);
+        tick(&clock, 10_000);
+        put_vector(&db, "Vectors", "a", "two");
+        tick(&clock, 10_000);
+        if delete_the_index {
+            db.update_table(req(json!({
+                "TableName": "Vectors",
+                "VectorIndexUpdates": [{"Delete": {"IndexName": "cosine"}}]
+            })))
+            .unwrap();
+        }
+        tick(&clock, 10_000);
+        restore(&db, "Vectors", "Copy", at).unwrap();
+
+        create_with_vectors(&db, "Control", !delete_the_index);
+        put_vector(&db, "Control", "a", "one");
+        let (with_index, _) = size_and_count(&db, "Vectors");
+        assert_eq!(
+            size_and_count(&db, "Copy"),
+            size_and_count(&db, "Control"),
+            "index deleted: {delete_the_index}, source now {with_index}"
+        );
+    }
+}

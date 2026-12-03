@@ -1532,22 +1532,32 @@ you upgrade. See the second entry under Behaviour changes. The crate moves to
   `LastEvaluatedBackupArn` and `ExclusiveStartBackupArn`, the two time
   bounds (the lower inclusive, the upper exclusive) and `BackupType`
   (`USER` when absent; `SYSTEM` and `AWS_BACKUP` list nothing). The restore
-  overrides are applied as the API reference describes them, untested
-  against DynamoDB: `BillingModeOverride`, `ProvisionedThroughputOverride`
-  and `OnDemandThroughputOverride` replace the source's settings, and
+  overrides are applied as the API reference describes them:
+  `BillingModeOverride`, `ProvisionedThroughputOverride` and
+  `OnDemandThroughputOverride` replace the source's settings, and
   `GlobalSecondaryIndexOverride`, `LocalSecondaryIndexOverride` and
   `VectorIndexOverride` list the source's indexes to keep, an empty list
-  keeping none. Each index kept is the source's as it is: a global index
-  takes only its `ProvisionedThroughput` from the override, and an entry
-  that gives an index another key schema or projection, or a vector index
-  another attribute, search schema, dimension count or distance function, is
-  refused. The table a restore makes is checked as CreateTable checks one,
-  with or without overrides, and refused in CreateTable's words, so a
-  provisioned source with units on its indexes but none of its own needs a
-  `ProvisionedThroughputOverride` or `BillingModeOverride`. An index the
-  source doesn't have, one given another structure and a `WarmThroughput` in
-  a global index override are refused with `ValidationException` in
-  Dynoxide's own words. `SSESpecificationOverride` is accepted and ignored. A
+  keeping none. Captured on DynamoDB in eu-west-2 and us-west-2 on 3
+  December 2026, a global index named as in the source may take another key
+  schema, and the restored index is built on it, so its Query and Scan
+  return what they return from a table made with that index; another
+  projection is refused with `ValidationException` `Invalid Request: Index
+  <name> does not match a secondary index that existed in the source table
+  and cannot be created during the restore operation`; and a change to its
+  `ProvisionedThroughput` alone is applied. A local index follows the same
+  rule, and a vector index given another attribute, search schema,
+  dimension count, distance function or projection is refused, since it
+  would start without the source's vectors: both are inference. The table a
+  restore makes is checked as CreateTable checks one, with or without
+  overrides, and refused in CreateTable's words, so a provisioned source
+  with units on its indexes but none of its own needs a
+  `ProvisionedThroughputOverride` or `BillingModeOverride`, and an index
+  override keyed on an attribute the source doesn't define is refused as
+  CreateTable refuses an undefined key attribute. An index the source
+  doesn't have, a vector index given another structure and a
+  `WarmThroughput` in a global index override are refused with
+  `ValidationException` in Dynoxide's own words. `SSESpecificationOverride`
+  is accepted and ignored. A
   source whose row stores no throughput and no index with units, which only
   a release from before CreateTable required one can have made, is restored
   on demand. Each item is sized for the restored table's own vector indexes,

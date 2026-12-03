@@ -50,15 +50,18 @@ summary.
   transaction, so nothing else writes to the database file until it has
   finished. Backups are kept in the same file, so a large one makes the file
   larger by about the size of its table.
-- **Restore overrides follow the documentation.** The billing mode,
+- **Restore overrides mostly follow the documentation.** The billing mode,
   throughput and index overrides are applied as DynamoDB's API reference
-  describes them and checked as CreateTable checks a table, but haven't been
-  compared with DynamoDB. An index override keeps the source's indexes as
-  they are, taking only a global index's provisioned throughput from it. The
-  refusals particular to a restore, an index override naming an index the
-  backup doesn't have or giving one another key schema, projection or vector
-  setting, and a `WarmThroughput` in a global index override, use Dynoxide's
-  own wording. `SSESpecificationOverride` is accepted and has no effect.
+  describes them and checked as CreateTable checks a table. Only the global
+  index override has been compared with DynamoDB: an index may take another
+  key schema and throughput, and is built on them, and another projection is
+  refused in DynamoDB's words. A local index override follows the same rule
+  without having been compared. The other refusals particular to a restore,
+  an index override naming an index the backup doesn't have, a vector index
+  given another attribute, dimension count, distance function, search schema
+  or projection, and a `WarmThroughput` in a global index override, use
+  Dynoxide's own wording. `SSESpecificationOverride` is accepted and has no
+  effect.
 - **Point-in-time recovery costs every write.** With it on for a table,
   each write to the table also writes the item as it was before into a
   journal in the database file, which took 20 to 25 µs longer a put in two

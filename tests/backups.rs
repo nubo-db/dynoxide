@@ -3,9 +3,11 @@
 //!
 //! The statuses, errors and messages, and what a restored table keeps of its
 //! source, follow the conformance suite's on-demand backup file, which was run
-//! on DynamoDB. The ListBackups filters, the restore overrides and the way a
-//! restored table stores its rows follow DynamoDB's API reference and
-//! Dynoxide's own write path, and say so where they are tested.
+//! on DynamoDB. What a global secondary index override may change was
+//! captured on DynamoDB in eu-west-2 and us-west-2 on 3 December 2026. The
+//! ListBackups filters, the other restore overrides and the way a restored
+//! table stores its rows follow DynamoDB's API reference and Dynoxide's own
+//! write path, and say so where they are tested.
 
 #![cfg(feature = "http-server")]
 
@@ -616,7 +618,9 @@ async fn restore_overrides_change_the_table_as_documented() {
         ok(&url, "Query", by_l("indexed")).await["Items"]
     );
 
-    // A global index with its own units, as a provisioned table needs.
+    // A global index with its own units, as a provisioned table needs. That
+    // an override changing only the throughput is applied was captured on
+    // DynamoDB in eu-west-2 and us-west-2 on 3 December 2026.
     ok(
         &url,
         "RestoreTableFromBackup",
@@ -637,12 +641,15 @@ async fn restore_overrides_change_the_table_as_documented() {
     assert_eq!(gsi["Projection"]["ProjectionType"], "ALL");
 }
 
-/// An index override keeps one of the source's indexes as it is: an entry
-/// that gives it another key schema or projection, or a vector index other
-/// dimensions, is refused, following DynamoDB's API reference, which says
-/// the indexes given must match the source's. The wording is Dynoxide's.
+/// An index override that gives one of the source's indexes another
+/// projection is refused. For a global secondary index this and its wording
+/// were captured on DynamoDB in eu-west-2 and us-west-2 on 3 December 2026;
+/// a local secondary index is refused alike by inference. A vector index
+/// given other dimensions is refused in Dynoxide's own words, following
+/// DynamoDB's API reference, which says the indexes given must match the
+/// source's.
 #[tokio::test]
-async fn an_index_override_that_changes_an_index_is_refused() {
+async fn an_index_override_that_changes_a_projection_or_a_vector_index_is_refused() {
     let url = start_server().await;
     indexed_source(&url).await;
     let arn = backup(&url, "indexed", "indexed").await;
@@ -665,27 +672,28 @@ async fn an_index_override_that_changes_an_index_is_refused() {
         &url,
         "RestoreTableFromBackup",
         restore(gsi(
-            json!([
-                {"AttributeName": "g", "KeyType": "HASH"},
-                {"AttributeName": "pk", "KeyType": "RANGE"}
-            ]),
-            json!({"ProjectionType": "ALL"}),
-        )),
-        "ValidationException",
-        "One or more parameter values were invalid: GlobalSecondaryIndexOverride gives index \
-         by_g another key schema than the source's",
-    )
-    .await;
-    refused(
-        &url,
-        "RestoreTableFromBackup",
-        restore(gsi(
             json!([{"AttributeName": "g", "KeyType": "HASH"}]),
             json!({"ProjectionType": "KEYS_ONLY"}),
         )),
         "ValidationException",
-        "One or more parameter values were invalid: GlobalSecondaryIndexOverride gives index \
-         by_g another projection than the source's",
+        "Invalid Request: Index by_g does not match a secondary index that existed in the \
+         source table and cannot be created during the restore operation",
+    )
+    .await;
+    // Another key schema as well doesn't change the answer.
+    refused(
+        &url,
+        "RestoreTableFromBackup",
+        restore(gsi(
+            json!([
+                {"AttributeName": "g", "KeyType": "HASH"},
+                {"AttributeName": "pk", "KeyType": "RANGE"}
+            ]),
+            json!({"ProjectionType": "KEYS_ONLY"}),
+        )),
+        "ValidationException",
+        "Invalid Request: Index by_g does not match a secondary index that existed in the \
+         source table and cannot be created during the restore operation",
     )
     .await;
     refused(
@@ -700,8 +708,8 @@ async fn an_index_override_that_changes_an_index_is_refused() {
             "Projection": {"ProjectionType": "INCLUDE", "NonKeyAttributes": ["round"]}
         }]})),
         "ValidationException",
-        "One or more parameter values were invalid: LocalSecondaryIndexOverride gives index \
-         by_l another projection than the source's",
+        "Invalid Request: Index by_l does not match a secondary index that existed in the \
+         source table and cannot be created during the restore operation",
     )
     .await;
     let (status, _) = call(&url, "DescribeTable", json!({"TableName": "restored"})).await;
@@ -746,6 +754,297 @@ async fn an_index_override_that_changes_an_index_is_refused() {
         }),
     )
     .await;
+}
+
+/// Captured on DynamoDB in eu-west-2 and us-west-2 on 3 December 2026: a
+/// global secondary index override naming one of the source's indexes with
+/// another key schema is accepted, and the restored index is built on the
+/// override's key schema. Every Scan and index read of the restored table
+/// returns what it returns from a table made with that index and given the
+/// same writes. A local secondary index override with another key schema is
+/// accepted alike by inference.
+#[tokio::test]
+async fn an_index_override_with_another_key_schema_builds_the_index_on_it() {
+    let url = start_server().await;
+    indexed_source(&url).await;
+    let arn = backup(&url, "indexed", "indexed").await;
+    let source_lsi_key = json!([
+        {"AttributeName": "pk", "KeyType": "HASH"},
+        {"AttributeName": "l", "KeyType": "RANGE"}
+    ]);
+    let cases = [
+        // The same hash key, with a range key added.
+        (
+            json!([
+                {"AttributeName": "g", "KeyType": "HASH"},
+                {"AttributeName": "sk", "KeyType": "RANGE"}
+            ]),
+            "g",
+            source_lsi_key.clone(),
+        ),
+        // Another hash key, and the local index on another range key.
+        (
+            json!([
+                {"AttributeName": "l", "KeyType": "HASH"},
+                {"AttributeName": "g", "KeyType": "RANGE"}
+            ]),
+            "l",
+            json!([
+                {"AttributeName": "pk", "KeyType": "HASH"},
+                {"AttributeName": "g", "KeyType": "RANGE"}
+            ]),
+        ),
+    ];
+    for (n, (gsi_key, gsi_hash, lsi_key)) in cases.into_iter().enumerate() {
+        let restored = format!("rekeyed_{n}");
+        let fresh = format!("fresh_{n}");
+        ok(
+            &url,
+            "RestoreTableFromBackup",
+            json!({
+                "TargetTableName": restored,
+                "BackupArn": arn,
+                "GlobalSecondaryIndexOverride": [{
+                    "IndexName": "by_g",
+                    "KeySchema": gsi_key,
+                    "Projection": {"ProjectionType": "ALL"},
+                    "ProvisionedThroughput": {"ReadCapacityUnits": 3, "WriteCapacityUnits": 4}
+                }],
+                "LocalSecondaryIndexOverride": [{
+                    "IndexName": "by_l",
+                    "KeySchema": lsi_key,
+                    "Projection": {"ProjectionType": "KEYS_ONLY"}
+                }]
+            }),
+        )
+        .await;
+        let table = describe_table(&url, &restored).await;
+        assert_eq!(table["GlobalSecondaryIndexes"][0]["KeySchema"], gsi_key);
+        assert_eq!(table["LocalSecondaryIndexes"][0]["KeySchema"], lsi_key);
+
+        indexed_table(&url, &fresh, gsi_key.clone(), lsi_key.clone()).await;
+        let made = index_reads(&url, &fresh, gsi_hash).await;
+        assert!(
+            made.iter()
+                .any(|(read, items)| read.starts_with("by_g") && items != &json!([])),
+            "the reads compared must find something"
+        );
+        assert_eq!(index_reads(&url, &restored, gsi_hash).await, made);
+    }
+}
+
+/// Each Scan, index Scan and index Query of a table shaped as the indexed
+/// source, with `by_g` hashed on `gsi_hash`, as the items it returns in
+/// order.
+async fn index_reads(url: &str, table: &str, gsi_hash: &str) -> Vec<(String, Value)> {
+    let mut reads = Vec::new();
+    for index in [None, Some("by_g"), Some("by_l")] {
+        let mut body = json!({"TableName": table});
+        if let Some(index) = index {
+            body["IndexName"] = json!(index);
+        }
+        reads.push((
+            format!("scan {index:?}"),
+            ok(url, "Scan", body).await["Items"].clone(),
+        ));
+    }
+    let partitions: Vec<String> = (0..PARTITIONS).map(|p| format!("p{p}")).collect();
+    let hashes: Vec<String> = ["even", "odd", "tie"].map(String::from).to_vec();
+    for (index, hash, values) in [("by_g", gsi_hash, &hashes), ("by_l", "pk", &partitions)] {
+        for value in values {
+            for forward in [true, false] {
+                reads.push((
+                    format!("{index} {value} {forward}"),
+                    ok(
+                        url,
+                        "Query",
+                        json!({
+                            "TableName": table,
+                            "IndexName": index,
+                            "KeyConditionExpression": "#h = :v",
+                            "ExpressionAttributeNames": {"#h": hash},
+                            "ExpressionAttributeValues": {":v": {"S": value}},
+                            "ScanIndexForward": forward
+                        }),
+                    )
+                    .await["Items"]
+                        .clone(),
+                ));
+            }
+        }
+    }
+    reads
+}
+
+/// A key schema an index override gives is checked as CreateTable checks
+/// one, and refused in CreateTable's words. That DynamoDB refuses such an
+/// override, and how, is inference: only an override keyed on attributes the
+/// source defines was captured.
+#[tokio::test]
+async fn an_index_override_keyed_on_an_undefined_attribute_is_refused_as_createtable_refuses_it() {
+    let url = start_server().await;
+    indexed_source(&url).await;
+    let arn = backup(&url, "indexed", "indexed").await;
+    let undefined_key = json!([{"AttributeName": "nope", "KeyType": "HASH"}]);
+    let (error, message) = create_refusal(
+        &url,
+        json!({
+            "TableName": "restored",
+            "AttributeDefinitions": [
+                {"AttributeName": "pk", "AttributeType": "S"},
+                {"AttributeName": "sk", "AttributeType": "S"},
+                {"AttributeName": "l", "AttributeType": "S"}
+            ],
+            "KeySchema": [
+                {"AttributeName": "pk", "KeyType": "HASH"},
+                {"AttributeName": "sk", "KeyType": "RANGE"}
+            ],
+            "GlobalSecondaryIndexes": [{
+                "IndexName": "by_g",
+                "KeySchema": undefined_key,
+                "Projection": {"ProjectionType": "ALL"},
+                "ProvisionedThroughput": {"ReadCapacityUnits": 3, "WriteCapacityUnits": 4}
+            }],
+            "LocalSecondaryIndexes": [{
+                "IndexName": "by_l",
+                "KeySchema": [
+                    {"AttributeName": "pk", "KeyType": "HASH"},
+                    {"AttributeName": "l", "KeyType": "RANGE"}
+                ],
+                "Projection": {"ProjectionType": "KEYS_ONLY"}
+            }],
+            "ProvisionedThroughput": {"ReadCapacityUnits": 5, "WriteCapacityUnits": 6}
+        }),
+    )
+    .await;
+    let (status, answer) = call(
+        &url,
+        "RestoreTableFromBackup",
+        json!({
+            "TargetTableName": "restored",
+            "BackupArn": arn,
+            "GlobalSecondaryIndexOverride": [{
+                "IndexName": "by_g",
+                "KeySchema": undefined_key,
+                "Projection": {"ProjectionType": "ALL"},
+                "ProvisionedThroughput": {"ReadCapacityUnits": 3, "WriteCapacityUnits": 4}
+            }]
+        }),
+    )
+    .await;
+    assert_eq!(status, 400, "{answer}");
+    assert_eq!(
+        (answer["__type"].clone(), answer["message"].clone()),
+        (error, message)
+    );
+    let (status, _) = call(&url, "DescribeTable", json!({"TableName": "restored"})).await;
+    assert_eq!(status, 400, "a refused restore left a table");
+}
+
+/// The same rule through the Rust API: an override's key schema is taken,
+/// and another projection is refused in the words captured on DynamoDB in
+/// eu-west-2 and us-west-2 on 3 December 2026.
+#[test]
+fn through_the_rust_api_an_index_override_takes_its_key_schema_and_not_another_projection() {
+    use dynoxide::actions::backups::{RestoreOverrides, RestoreTableFromBackupRequest};
+    use dynoxide::types::GlobalSecondaryIndex;
+
+    let db = Database::memory().unwrap();
+    db.create_table(
+        serde_json::from_value(json!({
+            "TableName": "source",
+            "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
+            "AttributeDefinitions": [
+                {"AttributeName": "pk", "AttributeType": "S"},
+                {"AttributeName": "g", "AttributeType": "S"}
+            ],
+            "BillingMode": "PAY_PER_REQUEST",
+            "GlobalSecondaryIndexes": [{
+                "IndexName": "by_g",
+                "KeySchema": [{"AttributeName": "g", "KeyType": "HASH"}],
+                "Projection": {"ProjectionType": "KEYS_ONLY"}
+            }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    for pk in ["b", "a"] {
+        db.put_item(
+            serde_json::from_value(json!({
+                "TableName": "source",
+                "Item": {"pk": {"S": pk}, "g": {"S": "x"}}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    }
+    let arn = db
+        .create_backup(
+            serde_json::from_value(json!({"TableName": "source", "BackupName": "typed"})).unwrap(),
+        )
+        .unwrap()
+        .backup_details
+        .backup_arn;
+    let gsi = |key: Value, projection: &str| -> GlobalSecondaryIndex {
+        serde_json::from_value(json!({
+            "IndexName": "by_g",
+            "KeySchema": key,
+            "Projection": {"ProjectionType": projection}
+        }))
+        .unwrap()
+    };
+    let restore = |target: &str, index: GlobalSecondaryIndex| {
+        db.restore_table_from_backup(RestoreTableFromBackupRequest {
+            target_table_name: target.to_string(),
+            backup_arn: arn.clone(),
+            overrides: RestoreOverrides {
+                global_secondary_indexes: Some(vec![index]),
+                ..Default::default()
+            },
+        })
+    };
+
+    let refused = restore(
+        "projected",
+        gsi(json!([{"AttributeName": "g", "KeyType": "HASH"}]), "ALL"),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(&refused, dynoxide::DynoxideError::ValidationException(msg)
+            if msg == "Invalid Request: Index by_g does not match a secondary index that \
+                       existed in the source table and cannot be created during the restore \
+                       operation"),
+        "{refused:?}"
+    );
+
+    let key = json!([
+        {"AttributeName": "g", "KeyType": "HASH"},
+        {"AttributeName": "pk", "KeyType": "RANGE"}
+    ]);
+    restore("rekeyed", gsi(key.clone(), "KEYS_ONLY")).unwrap();
+    let table = db
+        .describe_table(serde_json::from_value(json!({"TableName": "rekeyed"})).unwrap())
+        .unwrap()
+        .table;
+    let described = serde_json::to_value(&table).unwrap();
+    assert_eq!(described["GlobalSecondaryIndexes"][0]["KeySchema"], key);
+    let found = db
+        .query(
+            serde_json::from_value(json!({
+                "TableName": "rekeyed",
+                "IndexName": "by_g",
+                "KeyConditionExpression": "g = :g AND pk > :a",
+                "ExpressionAttributeValues": {":g": {"S": "x"}, ":a": {"S": "a"}}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    let found = serde_json::to_value(&found).unwrap();
+    assert_eq!(
+        found["Items"],
+        json!([{"pk": {"S": "b"}, "g": {"S": "x"}}]),
+        "the index is keyed on the override's range key"
+    );
 }
 
 fn vector_index(dimensions: u32) -> Value {
@@ -872,11 +1171,26 @@ const PARTITIONS: usize = 17;
 /// A provisioned source with a global and a local index, whose rows share
 /// index keys and fill several Scan segments.
 async fn indexed_source(url: &str) {
+    indexed_table(
+        url,
+        "indexed",
+        json!([{"AttributeName": "g", "KeyType": "HASH"}]),
+        json!([
+            {"AttributeName": "pk", "KeyType": "HASH"},
+            {"AttributeName": "l", "KeyType": "RANGE"}
+        ]),
+    )
+    .await;
+}
+
+/// The indexed source's table and write history under `name`, with `by_g`
+/// keyed on `gsi_key` and `by_l` on `lsi_key`.
+async fn indexed_table(url: &str, name: &str, gsi_key: Value, lsi_key: Value) {
     ok(
         url,
         "CreateTable",
         json!({
-            "TableName": "indexed",
+            "TableName": name,
             "AttributeDefinitions": [
                 {"AttributeName": "pk", "AttributeType": "S"},
                 {"AttributeName": "sk", "AttributeType": "S"},
@@ -889,16 +1203,13 @@ async fn indexed_source(url: &str) {
             ],
             "GlobalSecondaryIndexes": [{
                 "IndexName": "by_g",
-                "KeySchema": [{"AttributeName": "g", "KeyType": "HASH"}],
+                "KeySchema": gsi_key,
                 "Projection": {"ProjectionType": "ALL"},
                 "ProvisionedThroughput": {"ReadCapacityUnits": 3, "WriteCapacityUnits": 4}
             }],
             "LocalSecondaryIndexes": [{
                 "IndexName": "by_l",
-                "KeySchema": [
-                    {"AttributeName": "pk", "KeyType": "HASH"},
-                    {"AttributeName": "l", "KeyType": "RANGE"}
-                ],
+                "KeySchema": lsi_key,
                 "Projection": {"ProjectionType": "KEYS_ONLY"}
             }],
             "ProvisionedThroughput": {"ReadCapacityUnits": 5, "WriteCapacityUnits": 6}
@@ -920,7 +1231,7 @@ async fn indexed_source(url: &str) {
             if n % 5 != 0 {
                 item["g"] = json!({"S": if n % 2 == 0 { "even" } else { "odd" }});
             }
-            put(url, "indexed", item).await;
+            put(url, name, item).await;
         }
     }
 }

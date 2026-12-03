@@ -976,12 +976,12 @@ pub struct RestoreTableFromBackupParams {
     pub on_demand_throughput_override: Option<serde_json::Value>,
 
     #[schemars(
-        description = "Optional list of the backup's global secondary indexes to keep, each as create_table takes one; an empty list keeps none. A warm throughput is refused"
+        description = "Optional list of the backup's global secondary indexes to keep, each as create_table takes one; an empty list keeps none. An index may take another key schema and throughput, and is built on them; another projection, or a warm throughput, is refused"
     )]
     pub global_secondary_index_override: Option<serde_json::Value>,
 
     #[schemars(
-        description = "Optional list of the backup's local secondary indexes to keep, each as create_table takes one; an empty list keeps none"
+        description = "Optional list of the backup's local secondary indexes to keep, each as create_table takes one; an empty list keeps none. An index may take another key schema; another projection is refused"
     )]
     pub local_secondary_index_override: Option<serde_json::Value>,
 
@@ -1052,12 +1052,12 @@ pub struct RestoreTableToPointInTimeParams {
     pub on_demand_throughput_override: Option<serde_json::Value>,
 
     #[schemars(
-        description = "Optional list of the source's global secondary indexes to keep, each as create_table takes one; an empty list keeps none. A warm throughput is refused"
+        description = "Optional list of the source's global secondary indexes to keep, each as create_table takes one; an empty list keeps none. An index may take another key schema and throughput, and is built on them; another projection, or a warm throughput, is refused"
     )]
     pub global_secondary_index_override: Option<serde_json::Value>,
 
     #[schemars(
-        description = "Optional list of the source's local secondary indexes to keep, each as create_table takes one; an empty list keeps none"
+        description = "Optional list of the source's local secondary indexes to keep, each as create_table takes one; an empty list keeps none. An index may take another key schema; another projection is refused"
     )]
     pub local_secondary_index_override: Option<serde_json::Value>,
 

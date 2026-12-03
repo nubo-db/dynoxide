@@ -28,6 +28,11 @@
 //! `BackupInUseException`. With strict timing off the restore is finished
 //! when it answers.
 //!
+//! Captured on DynamoDB in eu-west-2 and us-west-2 on 3 December 2026: a
+//! global secondary index override may give an index another key schema,
+//! and the index is built on it; another projection is refused (see
+//! [`restore::restored_request`]).
+//!
 //! Not from a capture, and following DynamoDB's API reference instead:
 //! - A restored table takes the source's provisioned throughput, on-demand
 //!   throughput and secondary and vector indexes, and not its table class,
@@ -42,15 +47,14 @@
 //!   `ProvisionedThroughputOverride`, `OnDemandThroughputOverride` and the
 //!   three index overrides are applied, and the table they make is checked as
 //!   CreateTable checks one (see [`restore::restored_request`]). An index
-//!   override keeps some of the source's indexes as they are: one that gives
-//!   an index another key schema or projection, or a vector index another
-//!   attribute, search schema, dimension count or distance function, is
-//!   refused, and a global index takes only its provisioned throughput from
-//!   the override. A `WarmThroughput` in a `GlobalSecondaryIndexOverride` is
-//!   refused.
+//!   override keeps some of the source's indexes: a local secondary index
+//!   takes its key schema from the override as a global one does, which is
+//!   inference, and a vector index given another attribute, search schema,
+//!   dimension count, distance function or projection is refused. A
+//!   `WarmThroughput` in a `GlobalSecondaryIndexOverride` is refused.
 //!   `SSESpecificationOverride` is accepted and ignored, as Dynoxide keeps no
 //!   encryption settings. The wording of each refusal particular to a
-//!   restore is Dynoxide's.
+//!   restore, other than an index given another projection, is Dynoxide's.
 //! - A table whose row stores no throughput and no index with units, which
 //!   only a release from before CreateTable required a billing mode or a
 //!   throughput can have made, is restored on demand.

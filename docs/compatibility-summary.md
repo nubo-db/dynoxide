@@ -294,7 +294,7 @@ the ones worth knowing.
 | **Vector search** | SearchVectors | Full (native and wasm) | Not supported |
 | **Contributor insights** | DescribeContributorInsights, UpdateContributorInsights, ListContributorInsights | The switch only: an ENABLE answers `ENABLING` and applies at once, a list names only what is on, and nothing is published to CloudWatch | Not compared |
 | **Resource policies** | PutResourcePolicy, GetResourcePolicy, DeleteResourcePolicy | Kept with their revisions on tables and their streams, and enforced nowhere; an index takes none | Not compared |
-| **On-demand backups** | CreateBackup, DescribeBackup, ListBackups, DeleteBackup, RestoreTableFromBackup | Backups are kept in the database file and outlive their table. A restore copies the schema, indexes and items, holds the write lock until it has written them, and applies the restore overrides as documented | Not compared |
+| **On-demand backups** | CreateBackup, DescribeBackup, ListBackups, DeleteBackup, RestoreTableFromBackup | Backups are kept in the database file and outlive their table. A restore copies the schema, indexes and items, holds the write lock until it has written them, and applies the restore overrides, a global index's new key schema included | Not compared |
 | **Point-in-time recovery** | DescribeContinuousBackups, UpdateContinuousBackups, RestoreTableToPointInTime | Every write to a table with it on is journalled in the database file, and a restore makes a table holding the items as they were at any time in the window. Rows older than the period are removed when the setting is updated | Not compared |
 | **Account** | DescribeLimits, DescribeEndpoints | DynamoDB's default quotas, which nothing is held to; the address the request was sent to | Not compared |
 

@@ -820,3 +820,87 @@ async fn a_table_restored_to_a_past_time_reads_in_the_order_its_source_did_then(
         assert_eq!(table["GlobalSecondaryIndexes"][0]["IndexStatus"], "ACTIVE");
     }
 }
+
+/// A point-in-time restore reads its index overrides as a restore from a
+/// backup does: a global secondary index named as in the source with another
+/// key schema is built on that key schema, and one with another projection
+/// is refused. The rule was captured for RestoreTableFromBackup on DynamoDB
+/// in eu-west-2 and us-west-2 on 3 December 2026; that a point-in-time
+/// restore follows it is inference.
+#[tokio::test]
+async fn a_point_in_time_restore_takes_an_index_override_key_schema_and_not_another_projection() {
+    let (url, _clock) = start_at(START).await;
+    ok(
+        &url,
+        "CreateTable",
+        json!({
+            "TableName": "source",
+            "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
+            "AttributeDefinitions": [
+                {"AttributeName": "pk", "AttributeType": "S"},
+                {"AttributeName": "data", "AttributeType": "S"}
+            ],
+            "BillingMode": "PAY_PER_REQUEST",
+            "GlobalSecondaryIndexes": [{
+                "IndexName": "by_data",
+                "KeySchema": [{"AttributeName": "data", "KeyType": "HASH"}],
+                "Projection": {"ProjectionType": "ALL"}
+            }]
+        }),
+    )
+    .await;
+    enable(&url, "source").await;
+    put(&url, "source", "b", "x").await;
+    put(&url, "source", "a", "x").await;
+    let restore = |target: &str, projection: &str| {
+        json!({
+            "SourceTableName": "source",
+            "TargetTableName": target,
+            "RestoreDateTime": START as f64,
+            "GlobalSecondaryIndexOverride": [{
+                "IndexName": "by_data",
+                "KeySchema": [
+                    {"AttributeName": "data", "KeyType": "HASH"},
+                    {"AttributeName": "pk", "KeyType": "RANGE"}
+                ],
+                "Projection": {"ProjectionType": projection}
+            }]
+        })
+    };
+
+    refused(
+        &url,
+        "RestoreTableToPointInTime",
+        restore("projected", "KEYS_ONLY"),
+        "ValidationException",
+        "Invalid Request: Index by_data does not match a secondary index that existed in the \
+         source table and cannot be created during the restore operation",
+    )
+    .await;
+
+    ok(&url, "RestoreTableToPointInTime", restore("rekeyed", "ALL")).await;
+    let table = ok(&url, "DescribeTable", json!({"TableName": "rekeyed"})).await;
+    assert_eq!(
+        table["Table"]["GlobalSecondaryIndexes"][0]["KeySchema"],
+        json!([
+            {"AttributeName": "data", "KeyType": "HASH"},
+            {"AttributeName": "pk", "KeyType": "RANGE"}
+        ])
+    );
+    let found = ok(
+        &url,
+        "Query",
+        json!({
+            "TableName": "rekeyed",
+            "IndexName": "by_data",
+            "KeyConditionExpression": "#d = :x AND pk > :a",
+            "ExpressionAttributeNames": {"#d": "data"},
+            "ExpressionAttributeValues": {":x": {"S": "x"}, ":a": {"S": "a"}}
+        }),
+    )
+    .await;
+    assert_eq!(
+        found["Items"],
+        json!([{"pk": {"S": "b"}, "data": {"S": "x"}}])
+    );
+}

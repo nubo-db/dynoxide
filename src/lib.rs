@@ -47,6 +47,10 @@ pub mod macros;
 pub mod mcp;
 pub mod partiql;
 pub mod schema;
+// Which browser origins the DynamoDB HTTP server answers. Only the server
+// uses it.
+#[cfg(feature = "http-server")]
+mod origin_policy;
 #[cfg(feature = "http-server")]
 pub mod server;
 #[cfg(feature = "mcp-server")]

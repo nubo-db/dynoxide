@@ -41,8 +41,13 @@
 //! - The restore overrides: `BillingModeOverride`,
 //!   `ProvisionedThroughputOverride`, `OnDemandThroughputOverride` and the
 //!   three index overrides are applied, and the table they make is checked as
-//!   CreateTable checks one (see [`restore::restored_request`]). A
-//!   `WarmThroughput` in a `GlobalSecondaryIndexOverride` is refused.
+//!   CreateTable checks one (see [`restore::restored_request`]). An index
+//!   override keeps some of the source's indexes as they are: one that gives
+//!   an index another key schema or projection, or a vector index another
+//!   attribute, search schema, dimension count or distance function, is
+//!   refused, and a global index takes only its provisioned throughput from
+//!   the override. A `WarmThroughput` in a `GlobalSecondaryIndexOverride` is
+//!   refused.
 //!   `SSESpecificationOverride` is accepted and ignored, as Dynoxide keeps no
 //!   encryption settings. The wording of each refusal particular to a
 //!   restore is Dynoxide's.

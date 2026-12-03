@@ -626,7 +626,7 @@ async fn restore_overrides_change_the_table_as_documented() {
             "GlobalSecondaryIndexOverride": [{
                 "IndexName": "by_g",
                 "KeySchema": [{"AttributeName": "g", "KeyType": "HASH"}],
-                "Projection": {"ProjectionType": "KEYS_ONLY"},
+                "Projection": {"ProjectionType": "ALL"},
                 "ProvisionedThroughput": {"ReadCapacityUnits": 9, "WriteCapacityUnits": 10}
             }]
         }),
@@ -634,7 +634,128 @@ async fn restore_overrides_change_the_table_as_documented() {
     .await;
     let gsi = &describe_table(&url, "regeared").await["GlobalSecondaryIndexes"][0];
     assert_eq!(gsi["ProvisionedThroughput"]["ReadCapacityUnits"], 9);
-    assert_eq!(gsi["Projection"]["ProjectionType"], "KEYS_ONLY");
+    assert_eq!(gsi["Projection"]["ProjectionType"], "ALL");
+}
+
+/// An index override keeps one of the source's indexes as it is: an entry
+/// that gives it another key schema or projection, or a vector index other
+/// dimensions, is refused, following DynamoDB's API reference, which says
+/// the indexes given must match the source's. The wording is Dynoxide's.
+#[tokio::test]
+async fn an_index_override_that_changes_an_index_is_refused() {
+    let url = start_server().await;
+    indexed_source(&url).await;
+    let arn = backup(&url, "indexed", "indexed").await;
+    let restore = |overrides: Value| {
+        let mut body = json!({"TargetTableName": "restored", "BackupArn": arn});
+        body.as_object_mut()
+            .unwrap()
+            .extend(overrides.as_object().unwrap().clone());
+        body
+    };
+    let gsi = |key: Value, projection: Value| {
+        json!({"GlobalSecondaryIndexOverride": [{
+            "IndexName": "by_g",
+            "KeySchema": key,
+            "Projection": projection,
+            "ProvisionedThroughput": {"ReadCapacityUnits": 1, "WriteCapacityUnits": 1}
+        }]})
+    };
+    refused(
+        &url,
+        "RestoreTableFromBackup",
+        restore(gsi(
+            json!([
+                {"AttributeName": "g", "KeyType": "HASH"},
+                {"AttributeName": "pk", "KeyType": "RANGE"}
+            ]),
+            json!({"ProjectionType": "ALL"}),
+        )),
+        "ValidationException",
+        "One or more parameter values were invalid: GlobalSecondaryIndexOverride gives index \
+         by_g another key schema than the source's",
+    )
+    .await;
+    refused(
+        &url,
+        "RestoreTableFromBackup",
+        restore(gsi(
+            json!([{"AttributeName": "g", "KeyType": "HASH"}]),
+            json!({"ProjectionType": "KEYS_ONLY"}),
+        )),
+        "ValidationException",
+        "One or more parameter values were invalid: GlobalSecondaryIndexOverride gives index \
+         by_g another projection than the source's",
+    )
+    .await;
+    refused(
+        &url,
+        "RestoreTableFromBackup",
+        restore(json!({"LocalSecondaryIndexOverride": [{
+            "IndexName": "by_l",
+            "KeySchema": [
+                {"AttributeName": "pk", "KeyType": "HASH"},
+                {"AttributeName": "l", "KeyType": "RANGE"}
+            ],
+            "Projection": {"ProjectionType": "INCLUDE", "NonKeyAttributes": ["round"]}
+        }]})),
+        "ValidationException",
+        "One or more parameter values were invalid: LocalSecondaryIndexOverride gives index \
+         by_l another projection than the source's",
+    )
+    .await;
+    let (status, _) = call(&url, "DescribeTable", json!({"TableName": "restored"})).await;
+    assert_eq!(status, 400, "a refused restore left a table");
+
+    // A vector index given other dimensions would come up with none of the
+    // source's vectors in it.
+    ok(
+        &url,
+        "CreateTable",
+        json!({
+            "TableName": "vectors",
+            "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
+            "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}],
+            "BillingMode": "PAY_PER_REQUEST",
+            "VectorIndexes": [vector_index(3)]
+        }),
+    )
+    .await;
+    let vectors = backup(&url, "vectors", "vectors").await;
+    refused(
+        &url,
+        "RestoreTableFromBackup",
+        json!({
+            "TargetTableName": "restored",
+            "BackupArn": vectors,
+            "VectorIndexOverride": [vector_index(4)]
+        }),
+        "ValidationException",
+        "One or more parameter values were invalid: VectorIndexOverride gives index cosine \
+         another dimensions than the source's",
+    )
+    .await;
+    // The same index is kept.
+    ok(
+        &url,
+        "RestoreTableFromBackup",
+        json!({
+            "TargetTableName": "restored",
+            "BackupArn": vectors,
+            "VectorIndexOverride": [vector_index(3)]
+        }),
+    )
+    .await;
+}
+
+fn vector_index(dimensions: u32) -> Value {
+    json!({
+        "IndexName": "cosine",
+        "VectorAttribute": {"AttributeName": "embedding"},
+        "Dimensions": dimensions,
+        "DistanceFunction": "COSINE",
+        "Projection": {"ProjectionType": "ALL"}
+    })
 }
 
 /// A table an override makes is refused where CreateTable would refuse it,

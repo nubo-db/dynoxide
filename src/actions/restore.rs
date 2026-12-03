@@ -28,7 +28,10 @@ use super::table_records::{self, Kind};
 use crate::errors::{DynoxideError, Result};
 use crate::storage::{CreateTableMetadata, TableMetadata};
 use crate::storage_backend::{IndexKind, StorageBackend};
-use crate::types::{GlobalSecondaryIndex, LocalSecondaryIndex, ProvisionedThroughput, VectorIndex};
+use crate::types::{
+    GlobalSecondaryIndex, LocalSecondaryIndex, Projection, ProjectionType, ProvisionedThroughput,
+    VectorIndex,
+};
 
 const PROVISIONED: &str = "PROVISIONED";
 const PAY_PER_REQUEST: &str = "PAY_PER_REQUEST";
@@ -105,24 +108,56 @@ fn not_the_sources(member: &str, index: &str) -> DynoxideError {
     ))
 }
 
-/// `overriding`, the indexes an override keeps, each of which must be one of
-/// the source's `names`. An empty list keeps none.
-fn kept<T>(
+/// The refusal of an index override that names one of the source's indexes
+/// but gives it another structure. DynamoDB's documentation says the indexes
+/// given must match the source's; its wording for one that doesn't was not
+/// captured.
+fn not_as_the_sources(member: &str, index: &str, what: &str) -> DynoxideError {
+    DynoxideError::ValidationException(format!(
+        "One or more parameter values were invalid: {member} gives index {index} another \
+         {what} than the source's"
+    ))
+}
+
+/// Whether two projections are the same: the same type, `ALL` when none is
+/// given, and the same non-key attributes in any order.
+fn same_projection(a: &Projection, b: &Projection) -> bool {
+    let kind = |p: &Projection| p.projection_type.clone().unwrap_or(ProjectionType::ALL);
+    let attributes = |p: &Projection| {
+        let mut names = p.non_key_attributes.clone().unwrap_or_default();
+        names.sort();
+        names.dedup();
+        names
+    };
+    kind(a) == kind(b) && attributes(a) == attributes(b)
+}
+
+/// The indexes an override keeps, each built as the source's index of its
+/// name is, with `settings` taking what the override may change from the
+/// override's entry. `differs` names the first part of an entry's structure
+/// that isn't the source's, if any. An empty list keeps none.
+fn kept<T: Clone>(
     member: &str,
     overriding: &[T],
-    names: &[String],
+    source: &[T],
     name_of: impl Fn(&T) -> &str,
-) -> Result<Option<Vec<T>>>
-where
-    T: Clone,
-{
-    if let Some(stray) = overriding
-        .iter()
-        .find(|i| !names.iter().any(|n| n == name_of(i)))
-    {
-        return Err(not_the_sources(member, name_of(stray)));
+    differs: impl Fn(&T, &T) -> Option<&'static str>,
+    settings: impl Fn(&T, &mut T),
+) -> Result<Option<Vec<T>>> {
+    let mut kept = Vec::with_capacity(overriding.len());
+    for given in overriding {
+        let name = name_of(given);
+        let Some(index) = source.iter().find(|i| name_of(i) == name) else {
+            return Err(not_the_sources(member, name));
+        };
+        if let Some(what) = differs(given, index) {
+            return Err(not_as_the_sources(member, name, what));
+        }
+        let mut index = index.clone();
+        settings(given, &mut index);
+        kept.push(index);
     }
-    Ok((!overriding.is_empty()).then(|| overriding.to_vec()))
+    Ok((!kept.is_empty()).then_some(kept))
 }
 
 /// The CreateTable request for the table a restore of `source` to `target`
@@ -132,8 +167,11 @@ where
 ///
 /// Following DynamoDB's documentation, not a capture: each override replaces
 /// the source's setting; an index override lists the indexes kept, each one
-/// of the source's, and an empty list keeps none; a table switched to on
-/// demand drops its throughputs, and one switched to provisioned takes its
+/// of the source's with the same structure (key schema and projection, and
+/// for a vector index its attribute, search schema, dimensions and distance
+/// function), and an empty list keeps none; a kept global index takes its
+/// provisioned throughput from the override; a table switched to on demand
+/// drops its throughputs, and one switched to provisioned takes its
 /// throughputs from the overrides; `SSESpecificationOverride` is accepted
 /// and ignored, as encryption settings are everywhere.
 pub(crate) fn restored_request(
@@ -180,30 +218,67 @@ pub(crate) fn restored_request(
         return Ok(request);
     }
 
-    let names = |indexes: Option<Vec<String>>| indexes.unwrap_or_default();
     if let Some(ref kept_gsis) = overrides.global_secondary_indexes {
-        let source_names = names(gsis.map(|g| g.into_iter().map(|g| g.index_name).collect()));
         request.global_secondary_indexes = kept(
             "GlobalSecondaryIndexOverride",
             kept_gsis,
-            &source_names,
+            &gsis.unwrap_or_default(),
             |g| &g.index_name,
+            |given, source| {
+                if given.key_schema != source.key_schema {
+                    Some("key schema")
+                } else if !same_projection(&given.projection, &source.projection) {
+                    Some("projection")
+                } else {
+                    None
+                }
+            },
+            |given, kept| kept.provisioned_throughput = given.provisioned_throughput.clone(),
         )?;
     }
     if let Some(ref kept_lsis) = overrides.local_secondary_indexes {
-        let source_names = names(lsis.map(|l| l.into_iter().map(|l| l.index_name).collect()));
         request.local_secondary_indexes = kept(
             "LocalSecondaryIndexOverride",
             kept_lsis,
-            &source_names,
+            &lsis.unwrap_or_default(),
             |l| &l.index_name,
+            |given, source| {
+                if given.key_schema != source.key_schema {
+                    Some("key schema")
+                } else if !same_projection(&given.projection, &source.projection) {
+                    Some("projection")
+                } else {
+                    None
+                }
+            },
+            |_, _| {},
         )?;
     }
     if let Some(ref kept_vectors) = overrides.vector_indexes {
-        let source_names = names(vectors.map(|v| v.into_iter().map(|v| v.index_name).collect()));
-        request.vector_indexes = kept("VectorIndexOverride", kept_vectors, &source_names, |v| {
-            &v.index_name
-        })?;
+        request.vector_indexes = kept(
+            "VectorIndexOverride",
+            kept_vectors,
+            &vectors.unwrap_or_default(),
+            |v| &v.index_name,
+            |given, source| {
+                if given.vector_attribute != source.vector_attribute {
+                    Some("vector attribute")
+                } else if given.search_schema.as_deref().unwrap_or_default()
+                    != source.search_schema.as_deref().unwrap_or_default()
+                {
+                    Some("search schema")
+                } else if given.dimensions != source.dimensions {
+                    Some("dimensions")
+                } else if given.distance_function != source.distance_function {
+                    Some("distance function")
+                } else if !same_projection(&given.projection, &source.projection) {
+                    Some("projection")
+                } else {
+                    None
+                }
+            },
+            |_, _| {},
+        )?;
     }
     if let Some(ref throughput) = overrides.provisioned_throughput {
         request.provisioned_throughput = Some(throughput.clone());

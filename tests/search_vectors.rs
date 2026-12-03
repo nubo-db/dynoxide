@@ -5222,3 +5222,151 @@ async fn a_scan_filter_keeps_its_own_answers() {
          301"
     );
 }
+
+/// Fault orders captured on an index with `tenant` as HASH and `category`
+/// and `price` as filter attributes (eu-west-2 and us-west-2, 3 December
+/// 2026, the same in both regions and on an immediate repeat):
+///
+/// - a syntax error written after a reserved word or an undefined value is
+///   the fault reported, but an unknown function is not a syntax error, so a
+///   reserved word before one is;
+/// - a comparison's first operand is checked for its own fault before the
+///   comparison is checked for its count of attribute names, and a nested
+///   path is no fault there;
+/// - a reserved word inside `size()` comes before the `size` function.
+#[tokio::test(flavor = "current_thread")]
+async fn faults_captured_on_3_december_are_reported_in_their_captured_order() {
+    let storage = Storage::memory().unwrap();
+    create_grammar_fixture(&storage, "VecGrammar").await;
+    let invalid = |reason: &str| format!("Invalid SearchConditionExpression: {reason}");
+    let syntax = invalid(r#"Syntax error; token: "<EOF>", near: "AND""#);
+    let reserved = invalid("Attribute name is a reserved keyword; reserved keyword: name");
+    let t = json!({"S": "t1"});
+    let p = json!({"N": "20"});
+
+    let cases = [
+        (
+            "tenant = :t AND name = :p AND",
+            json!({":t": t, ":p": p}),
+            syntax.clone(),
+        ),
+        (
+            "tenant = :t AND price = :nope AND",
+            json!({":t": t}),
+            syntax.clone(),
+        ),
+        (
+            "tenant = :t AND price = :p AND name = :p AND",
+            json!({":t": t, ":p": p}),
+            syntax.clone(),
+        ),
+        (
+            "tenant = :t AND name = :p AND foo(price)",
+            json!({":t": t, ":p": p}),
+            reserved.clone(),
+        ),
+        ("name = category", json!({}), reserved.clone()),
+        (
+            "#nope = category",
+            json!({}),
+            invalid(
+                "An expression attribute name used in the document path is not defined; \
+                 attribute name: #nope",
+            ),
+        ),
+        (
+            ":nope = :p",
+            json!({":p": p}),
+            invalid(
+                "An expression attribute value used in expression is not defined; attribute \
+                 value: :nope",
+            ),
+        ),
+        (
+            "category.x = price",
+            json!({}),
+            invalid(
+                "Invalid condition in SearchConditionExpression: Multiple attribute names used \
+                 in one condition",
+            ),
+        ),
+        ("size(name) > :p", json!({":p": p}), reserved.clone()),
+    ];
+    let mut wrong = Vec::new();
+    for (expression, values, expected) in &cases {
+        let got = grammar_refusal(&storage, "VecGrammar", "fil", expression, values).await;
+        if got != *expected {
+            wrong.push(format!("{expression}\n  got:  {got}\n  want: {expected}"));
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} of {} answered otherwise:\n{}",
+        wrong.len(),
+        cases.len(),
+        wrong.join("\n")
+    );
+}
+
+/// A fault in any condition, written before or after the HASH condition, is
+/// reported ahead of the 50-condition limit, and 51 conditions without one
+/// still get the limit's message (captured eu-west-2 and us-west-2, 3
+/// December 2026). The operator limit is held to the same order; that was not
+/// captured.
+#[tokio::test(flavor = "current_thread")]
+async fn a_fault_in_any_condition_is_reported_ahead_of_the_limits() {
+    let storage = Storage::memory().unwrap();
+    create_grammar_fixture(&storage, "VecGrammar").await;
+    let invalid = |reason: &str| format!("Invalid SearchConditionExpression: {reason}");
+    let undefined = invalid(
+        "An expression attribute value used in expression is not defined; attribute value: :nope",
+    );
+    let reserved = invalid("Attribute name is a reserved keyword; reserved keyword: name");
+
+    // `tenant = :t`, 49 valid conditions and one faulty one: 51 in all, the
+    // faulty one first, straight after the HASH condition, or last.
+    for (faulty, expected) in [("price = :nope", &undefined), ("name = :c0", &reserved)] {
+        for at in [0, 1, 50] {
+            let (mut parts, mut values) = price_conditions(49);
+            parts.insert(0, "tenant = :t".to_string());
+            values.insert(":t".to_string(), json!({"S": "t1"}));
+            parts.insert(at, faulty.to_string());
+            let expression = parts.join(" AND ");
+            assert_eq!(
+                grammar_refusal(&storage, "VecGrammar", "fil", &expression, &json!(values)).await,
+                *expected,
+                "{faulty} at {at}"
+            );
+        }
+    }
+
+    let (mut parts, mut values) = price_conditions(50);
+    parts.insert(0, "tenant = :t".to_string());
+    values.insert(":t".to_string(), json!({"S": "t1"}));
+    assert_eq!(
+        grammar_refusal(
+            &storage,
+            "VecGrammar",
+            "fil",
+            &parts.join(" AND "),
+            &json!(values)
+        )
+        .await,
+        invalid(
+            "The expression contains too many conditions; number of conditions: 51, maximum: 50"
+        )
+    );
+
+    let v = json!({":v": {"N": "20"}});
+    assert_eq!(
+        grammar_refusal(
+            &storage,
+            "VecGrammar",
+            "nohash",
+            &format!("{}price = :nope AND price = :v", "NOT ".repeat(301)),
+            &v
+        )
+        .await,
+        undefined
+    );
+}

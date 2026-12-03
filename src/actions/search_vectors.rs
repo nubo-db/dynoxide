@@ -694,12 +694,11 @@ fn prefixed(e: String) -> DynoxideError {
 /// 60 are refused naming their count, on an index with a HASH attribute and
 /// on one without, and a 50-deep nesting of AND groups is refused before the
 /// table is looked up). The filter reference says a function counts as one
-/// too, so `size` does here: it is refused whatever the count.
+/// too, but every function is refused before the count is checked.
 const MAX_CONDITIONS: usize = 50;
 
-/// The most operators one SearchConditionExpression may hold, counted as a
-/// condition's are elsewhere: AND, OR, NOT, each comparison, BETWEEN, IN and
-/// function. Unlike a FilterExpression the refusal names the full count:
+/// The most operators one SearchConditionExpression may hold: AND, OR, NOT,
+/// and each comparison, BETWEEN, IN and existence function. Unlike a FilterExpression the refusal names the full count:
 /// 300 run, 301 `NOT`s before a comparison are `operator count: 302`
 /// (captured eu-west-2 and us-west-2, 2 December 2026).
 const MAX_OPERATORS: usize = 300;
@@ -802,10 +801,11 @@ fn size_operands(term: &ConditionExpr) -> usize {
 }
 
 /// The operator and condition limits, each reported with its full count.
-/// Which of the two a request breaking both gets, and where they sit against
-/// the faults [`read_term`] finds, was not captured: they are checked once
-/// the expression has been read and before anything in it is looked up, as
-/// the shared parser's operator limit was.
+/// They are checked once every condition has been read: a fault in any
+/// condition, before or after the HASH condition, is reported ahead of the
+/// condition limit (captured eu-west-2 and us-west-2, 3 December 2026). The
+/// operator limit is held to the same order, and which of the two a request
+/// breaking both gets is the operator limit; neither was captured.
 fn count_error(expr: &ConditionExpr) -> Option<DynoxideError> {
     let (mut operators, mut conditions) = (0usize, 0usize);
     // Without a call per level: until this check has passed, nothing bounds
@@ -822,10 +822,9 @@ fn count_error(expr: &ConditionExpr) -> Option<DynoxideError> {
                 operators += 1;
                 pending.push(inner);
             }
-            term => {
-                let functions = size_operands(term);
-                operators += 1 + functions;
-                conditions += 1 + functions;
+            _ => {
+                operators += 1;
+                conditions += 1;
             }
         }
     }
@@ -842,12 +841,10 @@ fn count_error(expr: &ConditionExpr) -> Option<DynoxideError> {
     })
 }
 
-/// The attribute a document path names, once each name in it has been
+/// The attribute a document path starts with, once each name in it has been
 /// checked in written order: a reserved word, then a `#name` with no
-/// definition. A path below the top level is then refused, wherever it
-/// stands (captured eu-west-2 and us-west-2, 2 December 2026, for `a.x` and
-/// `b[0]` beside a HASH equality, and eu-west-2, 2026-08-19, under `=`).
-fn read_path(
+/// definition.
+fn read_names(
     path: &[PathElement],
     tracker: &expressions::TrackedExpressionAttributes,
 ) -> Result<String> {
@@ -863,13 +860,46 @@ fn read_path(
             top.get_or_insert(resolved);
         }
     }
+    // A path always starts with a name, so this is defensive.
+    top.ok_or_else(invalid_comparator)
+}
+
+/// The attribute a document path names, once its names have been checked
+/// ([`read_names`]). A path below the top level is then refused, wherever it
+/// stands (captured eu-west-2 and us-west-2, 2 December 2026, for `a.x` and
+/// `b[0]` beside a HASH equality, and eu-west-2, 2026-08-19, under `=`).
+fn read_path(
+    path: &[PathElement],
+    tracker: &expressions::TrackedExpressionAttributes,
+) -> Result<String> {
+    let top = read_names(path, tracker)?;
     if path.len() > 1 {
         return Err(prefixed(
             "SearchConditionExpression cannot have conditions on nested attributes".to_string(),
         ));
     }
-    // A path always starts with a name, so this is defensive.
-    top.ok_or_else(invalid_comparator)
+    Ok(top)
+}
+
+/// The `size()` operands of a condition, in the order they are written.
+fn size_paths(term: &ConditionExpr) -> Vec<&[PathElement]> {
+    let operands: Vec<&Operand> = match term {
+        ConditionExpr::Comparison { left, right, .. } => vec![left, right],
+        ConditionExpr::Between { operand, lo, hi } => vec![operand, lo, hi],
+        ConditionExpr::In { operand, values } => {
+            std::iter::once(operand).chain(values.iter()).collect()
+        }
+        ConditionExpr::AttributeType(_, operand) => vec![operand],
+        ConditionExpr::BeginsWith(a, b) | ConditionExpr::Contains(a, b) => vec![a, b],
+        _ => Vec::new(),
+    };
+    operands
+        .into_iter()
+        .filter_map(|operand| match operand {
+            Operand::Size(path) => Some(path.as_slice()),
+            _ => None,
+        })
+        .collect()
 }
 
 /// The value a placeholder stands for.
@@ -910,8 +940,16 @@ fn operand_name_error(
 /// A function other than the two existence checks is refused by name before
 /// anything inside it, `size` included wherever it stands (captured eu-west-2
 /// and us-west-2, 2 December 2026, for `begins_with`, `contains`,
-/// `attribute_type` and `size(category) > :n`). So is a comparison between
-/// two values or two attributes, as it was on 30 November. An IN's length is
+/// `attribute_type` and `size(category) > :n`). The one exception is a
+/// reserved word inside `size()`, which comes first (captured eu-west-2 and
+/// us-west-2, 3 December 2026, for `size(name) > :p`); an undefined `#name`
+/// there is held to the same order, which was not captured. A comparison
+/// between two values or two attributes is refused, as it was on 30
+/// November, once its first operand has been checked for a fault of its own:
+/// a reserved word or undefined `#name`, or an undefined value. A nested path
+/// is no fault there (captured eu-west-2 and us-west-2, 3 December 2026, for
+/// `name = category`, `#nope = category`, `:nope = :p` and `category.x =
+/// price`). An IN's length is
 /// checked when the IN is reached, as the shared parser checks it, and
 /// BETWEEN's bounds once they have been read, with the shared check that a
 /// FilterExpression gets: bounds the wrong way round, compared exactly, and
@@ -932,6 +970,11 @@ fn read_term(
         _ => None,
     };
     if let Some(function) = function {
+        if function == "size" {
+            for path in size_paths(term) {
+                read_names(path, tracker)?;
+            }
+        }
         return Err(prefixed(format!(
             "The function is not allowed in a search condition; function: {function}"
         )));
@@ -947,10 +990,12 @@ fn read_term(
                     let value = read_value(value, tracker)?;
                     (read_path(path, tracker)?, value, turned_round(op))
                 }
-                (Operand::ValueRef(_), Operand::ValueRef(_)) => {
+                (Operand::ValueRef(first), Operand::ValueRef(_)) => {
+                    read_value(first, tracker)?;
                     return Err(invalid_condition("No attribute names used in a condition"));
                 }
-                (Operand::Path(_), Operand::Path(_)) => {
+                (Operand::Path(first), Operand::Path(_)) => {
+                    read_names(first, tracker)?;
                     return Err(invalid_condition(
                         "Multiple attribute names used in one condition",
                     ));
@@ -1055,9 +1100,9 @@ fn read_term(
 }
 
 /// Read a SearchConditionExpression before the table is looked up, making
-/// every check the filter reference puts in its expression group: the
-/// operator and condition limits ([`count_error`]), then each condition in
-/// written order ([`read_term`]). The first fault in written order is the
+/// every check the filter reference puts in its expression group: each
+/// condition in written order ([`read_term`]), then the operator and
+/// condition limits ([`count_error`]). The first fault in written order is the
 /// one reported, whatever kind of fault comes later (captured eu-west-2 and
 /// us-west-2, 2 December 2026: a reserved word before an undefined value and the
 /// reverse, a nested path before a function and the reverse, and a reversed
@@ -1068,9 +1113,6 @@ fn read_condition(
     tracker: &expressions::TrackedExpressionAttributes,
     values: &Option<HashMap<String, AttributeValue>>,
 ) -> Result<SearchCondition> {
-    if let Some(e) = count_error(expr) {
-        return Err(e);
-    }
     // The expression is walked in postfix order through a list rather than
     // by a call per level, so the conditions are reached in written order and
     // each operator follows what it joins.
@@ -1105,7 +1147,10 @@ fn read_condition(
             }
         }
     }
-    Ok(condition)
+    match count_error(expr) {
+        Some(e) => Err(e),
+        None => Ok(condition),
+    }
 }
 
 /// What DynamoDB refuses in a SearchConditionExpression (`None` for no

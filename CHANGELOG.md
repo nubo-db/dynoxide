@@ -886,8 +886,7 @@ you upgrade. See the second entry under Behaviour changes. The crate moves to
     however many values it lists, and AND groups nested inside each other
     count every condition in them. The 51st answers `Invalid
     SearchConditionExpression: The expression contains too many conditions;
-    number of conditions: 51, maximum: 50`. `size` counts as one too, by
-    DynamoDB's documentation, though it is refused anyway.
+    number of conditions: 51, maximum: 50`.
   - At most 300 operators, reported with the real total, so 301 NOTs answer
     `The expression contains too many operators; operator count: 302`.
   - At most 100 values in an IN and 4,096 bytes in all, and no parentheses
@@ -901,9 +900,19 @@ you upgrade. See the second entry under Behaviour changes. The crate moves to
   The first fault in the expression as it is written is the one reported,
   whatever kind each fault is, so an undefined value written before a
   reserved word is the one named, and a BETWEEN with its bounds the wrong way
-  round is named before an IN of 101 values written after it. A syntax error
-  comes ahead of everything else. Unused names and values are reported after
-  a syntax error or a function.
+  round is named before an IN of 101 values written after it. A fault in any
+  condition comes before the condition limit, wherever it stands against the
+  HASH condition, and the operator limit is held to the same order, which
+  wasn't captured. A syntax error comes ahead of everything else, even a
+  reserved word or an undefined value written before it, though an unknown
+  function isn't a syntax error and comes after them. A comparison between
+  two attributes or two values is refused only once its first operand has
+  been checked, so `name = category` names the reserved word and `:nope =
+  :p` the undefined value, while `category.x = price` is still refused for
+  its two attribute names. `size(name) > :p` names the reserved word before
+  the function. Unused names and values are reported after a syntax error or
+  a function. The order of these was captured in eu-west-2 and us-west-2 on
+  3 December 2026.
 - **`VectorSearchRequestBytes` follows DynamoDB's formula.** It used to be
   the size of every entry the search scanned, so it grew with the number of
   items in the index and took no account of `TopK`: a `TopK` of 1 over 25

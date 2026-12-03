@@ -112,8 +112,12 @@ pub fn parse(expr: &str) -> Result<ConditionExpr, String> {
 /// operands. SearchVectors reports those faults itself, the first in the
 /// order the expression is written, and counts the operators in full: 301
 /// `NOT`s before a comparison are `operator count: 302` there (captured in
-/// eu-west-2 and us-west-2, 2 December 2026). An expression that can't be
-/// read at all gets the answer [`parse`] gives it.
+/// eu-west-2 and us-west-2, 2 December 2026). A syntax error is reported
+/// whatever is written before it, a reserved word or an undefined value
+/// included (captured in eu-west-2 and us-west-2, 3 December 2026). Any
+/// other expression that can't be read gets the answer [`parse`] gives it:
+/// an unknown function is not a syntax error, so a reserved word written
+/// before one is still the fault reported (captured on the same day).
 ///
 /// Nothing bounds the depth of what comes back, so a caller that refuses it
 /// takes it apart with [`dismantle`].
@@ -122,12 +126,17 @@ pub(crate) fn parse_search_condition(expr: &str) -> Result<ConditionExpr, String
     let tokens = tokenize(expr).map_err(|e| tokenizer_syntax_error(expr, &e))?;
     check_redundant_parens(&tokens)?;
     let mut stream = TokenStream::new(tokens).with_reserved_words_as_names();
-    parse_stream(expr, &mut stream).map_err(|lenient| match parse(expr) {
-        Ok(parsed) => {
-            dismantle(parsed);
-            lenient
+    parse_stream(expr, &mut stream).map_err(|lenient| {
+        if lenient.starts_with("Syntax error; ") {
+            return lenient;
         }
-        Err(e) => e,
+        match parse(expr) {
+            Ok(parsed) => {
+                dismantle(parsed);
+                lenient
+            }
+            Err(e) => e,
+        }
     })
 }
 

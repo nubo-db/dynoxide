@@ -177,6 +177,8 @@ aws dynamodb get-item \
 
 Works with any language or SDK that supports custom endpoints: Python (boto3), Node.js (AWS SDK v3), Go, Java, etc.
 
+From 0.9.14, a request from a browser page is served only when the page is on `localhost`, `127.0.0.1` or `[::1]`, over `http` or `https` on any port. A page on any other origin gets a `403` before any operation runs, because Dynoxide doesn't verify request signatures. SDKs and the AWS CLI send no `Origin` header and are unaffected. To call Dynoxide from a page on another origin, start it with `--cors-allow-origin http://dev.example:3000`, which can be repeated. `--cors-allow-origin '*'` (`"*"` in Windows `cmd.exe`) answers every origin, as earlier releases did, and any page open in a browser on the machine can then reach the database. The 0.9 line receives this security fix only; current releases are 1.x.
+
 ## MCP Server
 
 Dynoxide includes an [MCP](https://modelcontextprotocol.io) server that exposes DynamoDB operations as tools for coding agents (Claude Code, Cursor, etc.).

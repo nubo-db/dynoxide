@@ -2282,9 +2282,14 @@ impl Storage {
     // -----------------------------------------------------------------------
 
     /// Begin an immediate SQLite transaction.
+    ///
+    /// The journal's time is fixed for the transaction only once it has
+    /// begun, so a begin that fails leaves it as it was: free when no
+    /// transaction is open, as when another connection held the write lock,
+    /// and the open transaction's when one is.
     pub fn begin_transaction(&self) -> Result<()> {
-        self.journal_time.begin();
         self.conn.execute_batch(sql_builders::BEGIN)?;
+        self.journal_time.begin();
         Ok(())
     }
 

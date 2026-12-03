@@ -862,3 +862,42 @@ fn a_page_of_the_journal_is_read_from_the_sequence_index_without_a_sort() {
         "{plan:?}"
     );
 }
+
+/// A transaction that couldn't begin, because another connection held the
+/// write lock, leaves no time fixed: the writes after it, each committed on
+/// its own, read the clock each time. A begin refused because a transaction
+/// is already open leaves that transaction's one time as it was.
+#[test]
+fn a_transaction_that_failed_to_begin_fixes_no_time() {
+    let (_dir, path) = temp_path();
+    create(&Database::new(&path).unwrap(), "Bbb");
+    let clock = ManualClock::new(1_700_000_000);
+    let side = Storage::new(&path).unwrap().with_clock(clock.arc());
+    turn_on(&side, "Bbb", 35);
+    let data = data_name(&side, "Bbb");
+    let table = DataTable::named_for_tests(&data);
+    let item = |pk: &str| format!("{{\"pk\":{{\"S\":\"{pk}\"}}}}");
+
+    side.conn().busy_timeout(std::time::Duration::ZERO).unwrap();
+    let other = Connection::open(&path).unwrap();
+    other.execute_batch("BEGIN IMMEDIATE").unwrap();
+    assert!(side.begin_transaction().is_err());
+    other.execute_batch("COMMIT").unwrap();
+
+    side.put_item(table, "S:1", "", &item("S:1"), 10).unwrap();
+    clock.tick(std::time::Duration::from_secs(5));
+    side.put_item(table, "S:2", "", &item("S:2"), 10).unwrap();
+    let rows = journal(side.conn());
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert_eq!(rows[1].at_ms - rows[0].at_ms, 5_000, "{rows:?}");
+
+    side.begin_transaction().unwrap();
+    side.put_item(table, "S:3", "", &item("S:3"), 10).unwrap();
+    clock.tick(std::time::Duration::from_secs(5));
+    assert!(side.begin_transaction().is_err());
+    side.put_item(table, "S:4", "", &item("S:4"), 10).unwrap();
+    side.commit().unwrap();
+    let rows = journal(side.conn());
+    assert_eq!(rows.len(), 4, "{rows:?}");
+    assert_eq!(rows[3].at_ms, rows[2].at_ms, "{rows:?}");
+}

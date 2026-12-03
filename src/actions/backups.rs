@@ -909,18 +909,6 @@ pub struct RestoreOverrides {
     pub sse_specification: Option<SseSpecification>,
 }
 
-impl RestoreOverrides {
-    /// Whether the request overrides nothing that changes the table.
-    pub(crate) fn is_empty(&self) -> bool {
-        self.billing_mode.is_none()
-            && self.provisioned_throughput.is_none()
-            && self.on_demand_throughput.is_none()
-            && self.global_secondary_indexes.is_none()
-            && self.local_secondary_indexes.is_none()
-            && self.vector_indexes.is_none()
-    }
-}
-
 /// The override members of a restore request, as sent.
 #[derive(Deserialize, Default)]
 pub(crate) struct OverridesRaw {

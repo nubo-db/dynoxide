@@ -162,8 +162,7 @@ fn kept<T: Clone>(
 
 /// The CreateTable request for the table a restore of `source` to `target`
 /// makes, with `overrides` applied and checked as CreateTable checks a
-/// request. With no override the source's schema is taken as it is: it was
-/// checked when its table was made.
+/// request.
 ///
 /// Following DynamoDB's documentation, not a capture: each override replaces
 /// the source's setting; an index override lists the indexes kept, each one
@@ -174,6 +173,11 @@ fn kept<T: Clone>(
 /// drops its throughputs, and one switched to provisioned takes its
 /// throughputs from the overrides; `SSESpecificationOverride` is accepted
 /// and ignored, as encryption settings are everywhere.
+///
+/// The table is checked as CreateTable checks a request whether or not an
+/// override is given, so a source CreateTable would refuse, such as a
+/// provisioned table with units on its indexes but none of its own, is
+/// refused in CreateTable's words until an override makes it whole.
 pub(crate) fn restored_request(
     target: &str,
     source: &SourceSchema<'_>,
@@ -214,10 +218,6 @@ pub(crate) fn restored_request(
         billing_mode: Some(billing_mode),
         ..Default::default()
     };
-    if overrides.is_empty() {
-        return Ok(request);
-    }
-
     if let Some(ref kept_gsis) = overrides.global_secondary_indexes {
         request.global_secondary_indexes = kept(
             "GlobalSecondaryIndexOverride",
@@ -587,6 +587,54 @@ mod tests {
                 .unwrap(),
             "PAY_PER_REQUEST"
         );
+    }
+
+    /// A provisioned source with units on an index but none of its own,
+    /// which CreateTable refuses, is refused in CreateTable's words when no
+    /// override is given, and restored once an override gives the table a
+    /// throughput or makes it on demand.
+    #[test]
+    fn a_source_createtable_would_refuse_is_refused_until_an_override_mends_it() {
+        let gsi_with_units = r#"[{"IndexName":"byKey","KeySchema":[{"AttributeName":"pk","KeyType":"HASH"}],"Projection":{"ProjectionType":"ALL"},"ProvisionedThroughput":{"ReadCapacityUnits":1,"WriteCapacityUnits":1}}]"#;
+        let source = schema(Some("PROVISIONED"), None, Some(gsi_with_units));
+        let db = Database::memory().unwrap();
+        let expected = db
+            .create_table(
+                serde_json::from_value(json!({
+                    "TableName": "copy",
+                    "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
+                    "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}],
+                    "BillingMode": "PROVISIONED",
+                    "GlobalSecondaryIndexes": serde_json::from_str::<serde_json::Value>(
+                        gsi_with_units
+                    )
+                    .unwrap()
+                }))
+                .unwrap(),
+            )
+            .unwrap_err();
+        let refused = restored_request("copy", &source, &RestoreOverrides::default()).unwrap_err();
+        assert!(
+            matches!(refused, DynoxideError::ValidationException(_)),
+            "{refused:?}"
+        );
+        assert_eq!(refused.to_string(), expected.to_string());
+
+        let with_units = RestoreOverrides {
+            provisioned_throughput: Some(ProvisionedThroughput {
+                read_capacity_units: Some(2),
+                write_capacity_units: Some(3),
+            }),
+            ..Default::default()
+        };
+        let request = restored_request("copy", &source, &with_units).unwrap();
+        assert_eq!(request.billing_mode.as_deref(), Some("PROVISIONED"));
+        let on_demand = RestoreOverrides {
+            billing_mode: Some("PAY_PER_REQUEST".to_string()),
+            ..Default::default()
+        };
+        let request = restored_request("copy", &source, &on_demand).unwrap();
+        assert_eq!(request.billing_mode.as_deref(), Some("PAY_PER_REQUEST"));
     }
 
     #[test]

@@ -619,7 +619,8 @@ pub(crate) mod seam {
     static ACTS: Mutex<Vec<(PathBuf, Act)>> = Mutex::new(Vec::new());
 
     /// Run `act` the first time the folder code reaches `path`, which must
-    /// be canonical, as the root is.
+    /// be canonical, as the root is. Only the Unix tests swap folders.
+    #[cfg(unix)]
     pub(crate) fn at(path: PathBuf, act: impl FnOnce() + Send + 'static) {
         ACTS.lock()
             .unwrap_or_else(|e| e.into_inner())

@@ -73,8 +73,10 @@ new crate against an unchanged product; a CLI-only change publishes a new
 product against an unchanged crate.
 
 A security fix may change behaviour in a patch release, including an HTTP
-response or how the engine answers, so that nobody has to cross a major to
-get it. The release notes name each thing that changed. 1.8.2 is one: the
+response or how the engine answers. Any other change like that waits for a
+major, but a fix that needs a major upgrade to install doesn't reach many
+people. As a patch, an ordinary update picks it up. The release notes name
+each thing that changed. 1.8.2 is one: the
 HTTP server began refusing browser requests from origins that aren't loopback
 ones. The other rows still apply to whatever the fix adds. That release added
 a public function to the Rust API, so the crate took a minor, 4.2.0.

@@ -2208,7 +2208,7 @@ The next crate release is `dynoxide-rs` 5.0.0.
   stream records from a table with no index on it, so it went through every
   record of every table, and nothing trims those records. On one laptop,
   100,000 PutItem calls of 200-byte items to a file-backed table with a
-  `NEW_AND_OLD_IMAGES` stream took 584 seconds, the last 10,000 of them 105
+  `NEW_AND_OLD_IMAGES` stream took 508 seconds, the last 10,000 of them 98
   seconds. With the index the step to schema version 18 adds they take 9.9
   seconds, the last 10,000 of them 1.1 seconds. The same calls to a table
   without a stream took 6.2 to 6.5 seconds before and 6.5 to 6.7 seconds

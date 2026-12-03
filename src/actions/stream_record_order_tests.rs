@@ -39,6 +39,12 @@ fn put(db: &Database, value: &str) {
 /// [`WRITTEN`], and `_stream_records` with neither the index nor the
 /// `created_at_ms` column.
 pub(crate) fn file_before_the_step(path: &str) {
+    file_before_the_step_with(path, false);
+}
+
+/// As [`file_before_the_step`], with point-in-time recovery on for `Events`
+/// when `recovery` is true.
+fn file_before_the_step_with(path: &str, recovery: bool) {
     {
         let db = Database::new(path).unwrap();
         db.create_table(from(json!({
@@ -49,6 +55,13 @@ pub(crate) fn file_before_the_step(path: &str) {
             "StreamSpecification": {"StreamEnabled": true, "StreamViewType": "NEW_IMAGE"}
         })))
         .unwrap();
+        if recovery {
+            db.update_continuous_backups(from(json!({
+                "TableName": "Events",
+                "PointInTimeRecoverySpecification": {"PointInTimeRecoveryEnabled": true}
+            })))
+            .unwrap();
+        }
         for i in 0..WRITTEN.len() {
             put(&db, &format!("r{i}"));
         }
@@ -248,6 +261,34 @@ fn a_file_before_the_step_opens_with_the_index_and_the_write_time_column() {
         assert_eq!(read_at(&db, WRITTEN[1] as f64 + 0.999), ["r1", "r2", "r3"]);
     }
     assert_eq!(everything(&path), before);
+}
+
+/// The step puts the journal's triggers back, as every step from schema
+/// version 18 on does, so a table with point-in-time recovery on journals
+/// each write once after it, as before.
+#[test]
+fn a_file_before_the_step_with_point_in_time_recovery_journals_each_write_once() {
+    let (_dir, path) = temp_path();
+    file_before_the_step_with(&path, true);
+    let count = |sql: &str| -> i64 {
+        Connection::open(&path)
+            .unwrap()
+            .query_row(sql, [], |row| row.get(0))
+            .unwrap()
+    };
+    let triggers = "SELECT COUNT(*) FROM sqlite_master WHERE type = 'trigger'";
+    let journal = "SELECT COUNT(*) FROM \"_dynoxide::restore_journal\"";
+    let triggers_before = count(triggers);
+    assert!(triggers_before > 0);
+    let journalled = count(journal);
+
+    {
+        let db = Database::new(&path).unwrap();
+        put(&db, "r3");
+    }
+    assert_eq!(recorded(&path), SCHEMA_VERSION.to_string());
+    assert_eq!(count(triggers), triggers_before);
+    assert_eq!(count(journal), journalled + 1);
 }
 
 #[test]

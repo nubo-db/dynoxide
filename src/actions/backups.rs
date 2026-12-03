@@ -595,25 +595,21 @@ pub async fn create<S: StorageBackend>(
     faults_to_error(&backup_name_faults(&request.backup_name))?;
     let table_name = request.table_name.as_str();
 
-    // With strict timing on, a table still being created is one DynamoDB
-    // doesn't find yet.
-    let found = storage.get_table_metadata(table_name).await?;
-    let pending = pending_changes::request_about(table_name, found.as_ref());
-    if found.is_none() || pending.creating() {
-        return Err(table_not_found(table_name));
-    }
-
-    let now = storage.clock().now_unix_secs_f64();
-    let millis = (now * 1000.0) as u64;
-    let suffix = uuid::Uuid::new_v4().simple().to_string();
-    let id = format!("{millis:014}-{}", &suffix[..8]);
     let backup = with_write_transaction(storage, async {
-        // Read again under the write lock: the items copied and the schema
-        // kept have to be the same table's.
-        let meta = storage
-            .fresh_table_metadata(table_name)
-            .await?
-            .ok_or_else(|| table_not_found(table_name))?;
+        // Everything is read under the write lock: the items copied and the
+        // schema kept have to be the same table's, and the backup's time is
+        // after every write it holds.
+        let found = storage.fresh_table_metadata(table_name).await?;
+        // With strict timing on, a table still being created is one DynamoDB
+        // doesn't find yet.
+        let pending = pending_changes::request_about(table_name, found.as_ref());
+        let Some(meta) = found.filter(|_| !pending.creating()) else {
+            return Err(table_not_found(table_name));
+        };
+        let now = storage.clock().now_unix_secs_f64();
+        let millis = (now * 1000.0) as u64;
+        let suffix = uuid::Uuid::new_v4().simple().to_string();
+        let id = format!("{millis:014}-{}", &suffix[..8]);
         let (item_count, size_bytes) = storage
             .copy_into_backup(&BackupTable::for_backup(&id), meta.data_table())
             .await?;
@@ -1170,4 +1166,62 @@ async fn write_restored_table<S: StorageBackend>(
     )
     .await?;
     Ok(meta)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use serde_json::json;
+
+    use crate::Database;
+    use crate::storage::Storage;
+    use crate::storage_backend::ManualClock;
+
+    const START: u64 = 1_700_000_000;
+
+    /// A backup waiting for another connection's write lock takes its time
+    /// and id once it holds the lock, not from before it waited, so it is
+    /// dated after every write the backup holds.
+    #[test]
+    fn a_backup_takes_its_time_once_it_holds_the_write_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("backups.db").to_str().unwrap().to_string();
+        let clock = ManualClock::new(START);
+        let db = Database::from_storage(Storage::new(&path).unwrap().with_clock(clock.arc()));
+        db.create_table(
+            serde_json::from_value(json!({
+                "TableName": "source",
+                "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
+                "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}],
+                "BillingMode": "PAY_PER_REQUEST"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let other = rusqlite::Connection::open(&path).unwrap();
+        other.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let backing_up = std::thread::spawn(move || {
+            db.create_backup(
+                serde_json::from_value(json!({"TableName": "source", "BackupName": "waited"}))
+                    .unwrap(),
+            )
+            .unwrap()
+        });
+        // Long enough for the backup to be waiting for the lock.
+        std::thread::sleep(Duration::from_millis(300));
+        clock.tick(Duration::from_secs(10));
+        other.execute_batch("COMMIT").unwrap();
+
+        let details = backing_up.join().unwrap().backup_details;
+        assert_eq!(details.backup_creation_date_time, (START + 10) as f64);
+        assert!(
+            details
+                .backup_arn
+                .contains(&format!("/backup/{:014}-", (START + 10) * 1000)),
+            "{}",
+            details.backup_arn
+        );
+    }
 }

@@ -166,8 +166,8 @@ across the database file.
 On an Apple M4 laptop, 100,000 records of 200-byte items in one DynamoDB
 JSON object (241 bytes a line), into a file-backed table with a
 `NEW_AND_OLD_IMAGES` stream, took 11.0 and 11.1 seconds from start to
-`COMPLETED` over the HTTP server, about 9,000 items a second. The same object into a table without a stream
-took 7.7 and 8.4 seconds.
+`COMPLETED` over the HTTP server, about 9,000 items a second. The same
+object into a table without a stream took 7.7 and 8.4 seconds.
 
 ## Reports
 
@@ -259,15 +259,17 @@ or are Dynoxide's own choices where DynamoDB's answer hasn't been captured.
 - **An unreachable bucket or object, or a report that can't be written,**
   ends the operation `FAILED` with `S3AccessDenied` and a message naming the
   bucket and key, starting `Manifest is not available.` when the manifest is
-  the file that couldn't be written. An object that changes size or modification time while
-  the operation runs ends it with `ObjectModifiedInS3DuringImport`; records
-  written from it stay, and nothing past its size at the listing is read.
+  the file that couldn't be written. An object that changes size or
+  modification time while the operation runs ends it with
+  `ObjectModifiedInS3DuringImport`; records written from it stay, and nothing
+  past its size at the listing is read.
 - **An index added during a run ends the run,** however late, with
   `ResourceInUseException`. DynamoDB was captured doing so for a GSI added
   before any item was written; Dynoxide applies it at any point. An index
   dropped and made again under its name with a different key schema or
-  projection counts as added, which DynamoDB hasn't been captured doing. One made again with the same definition
-  doesn't, because nothing in the table's record tells the two apart.
+  projection counts as added, which DynamoDB hasn't been captured doing. One
+  made again with the same definition doesn't, because nothing in the
+  table's record tells the two apart.
 - **A storage fault** (another process holding the file locked) is retried
   for up to 35 seconds, then ends the operation `FAILED` with
   `InternalServerError`. An internal error in the worker ends it the same

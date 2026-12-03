@@ -15,8 +15,8 @@ lives in `Cargo.toml`.
 They were one number until 1.1.0. The split happened because a change to a
 public Rust type forced a major on every artefact whose users never touch the
 Rust API. Stranding everyone on `^1.x` and `dynoxide:1` to report a change
-they cannot observe is a poor trade. The current mapping is product **1.8.1**,
-crate **4.1.1**.
+they cannot observe is a poor trade. The current mapping is product **1.8.2**,
+crate **4.2.0**.
 
 This page says what each number promises. It is not a claim that conformance is
 finished.
@@ -61,6 +61,7 @@ additive and ships as a minor; changing or removing one is not.
 | Ready line field added | Product | minor |
 | Engine behaviour change | Both | major, unless it is a capture-backed conformance fix |
 | Conformance fix, capture-backed | Both | patch |
+| Security fix that changes behaviour | Both | may be a patch; the release notes name what changed |
 | New DynamoDB operation | Both | minor |
 | New feature flag | Crate | minor |
 | Feature flag turns on less, with no public item lost | Crate | minor |
@@ -70,6 +71,15 @@ additive and ships as a minor; changing or removing one is not.
 A release may move one stream and not the other. A Rust-only break publishes a
 new crate against an unchanged product; a CLI-only change publishes a new
 product against an unchanged crate.
+
+A security fix may change behaviour in a patch release, including an HTTP
+response or how the engine answers. Any other change like that waits for a
+major, but a fix that needs a major upgrade to install doesn't reach many
+people. As a patch, an ordinary update picks it up. The release notes name
+each thing that changed. 1.8.2 is one: the
+HTTP server began refusing browser requests from origins that aren't loopback
+ones. The other rows still apply to whatever the fix adds. That release added
+a public function to the Rust API, so the crate took a minor, 4.2.0.
 
 ## What a container waits on
 
@@ -98,7 +108,7 @@ reads one line instead of parsing the startup line. Once the listener is
 bound, the server prints a single JSON object to **stdout**:
 
 ```json
-{"event":"ready","schema":1,"version":"1.8.1","endpoint":"http://127.0.0.1:54321","host":"127.0.0.1","port":54321,"pid":4242}
+{"event":"ready","schema":1,"version":"1.8.2","endpoint":"http://127.0.0.1:54321","host":"127.0.0.1","port":54321,"pid":4242}
 ```
 
 With the flag, stdout carries this line and nothing else: tracing goes to
@@ -197,7 +207,7 @@ and why listing it as a behaviour change was not enough.
 `^1.0.0` accepts every 1.x release. It does not freeze behaviour.
 
 Behaviour moves inside 1.x, even between patches, because conformance fixes
-ship as patches. A test passing against 1.8.1 can fail against 1.8.2 if 1.8.2
+ship as patches and a security fix may. A test passing against 1.8.2 can fail against 1.8.3 if 1.8.3
 corrected a divergence that test had come to depend on. That is the deliberate
 trade of this policy:
 for an emulator, an answer closer to DynamoDB is usually the one you wanted, and
@@ -205,14 +215,14 @@ the alternative is a new major every few weeks.
 
 If you would rather behaviour held still:
 
-- **npm:** an exact version, `1.8.1`, which
-  `npm install dynoxide@1.8.1 --save-exact` writes.
-- **pip:** `dynoxide==1.8.1.*` accepts that release and its post-releases, which
+- **npm:** an exact version, `1.8.2`, which
+  `npm install dynoxide@1.8.2 --save-exact` writes.
+- **pip:** `dynoxide==1.8.2.*` accepts that release and its post-releases, which
   change only the Python package, never the engine.
-- **Containers:** `dynoxide:1.8.1` is exact. `dynoxide:1.8` floats across
+- **Containers:** `dynoxide:1.8.2` is exact. `dynoxide:1.8` floats across
   patches and `dynoxide:1` across the whole major line, and both receive
   conformance fixes.
-- **Cargo:** `=4.1.1`, or rely on your lockfile. That pins the crate, which is
+- **Cargo:** `=4.2.0`, or rely on your lockfile. That pins the crate, which is
   a different number from the product version the binary reports.
 
 `npm install dynoxide` writes a caret range for you. If you want an exact

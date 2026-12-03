@@ -7,6 +7,96 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.8.2] - 2026-12-03
+
+The crate moves to `dynoxide-rs` 4.2.0. `ServerOptions::with_allowed_origins`
+is new and `server::serve_with_options` joins the documented API, so it's a
+minor rather than a patch. Everything else a user installs carries 1.8.2. It
+changes behaviour in a patch because it is a security fix:
+[versioning.md](docs/versioning.md) has the rule.
+
+### Security
+
+- **A web page open in the developer's browser could read and change the
+  database through the HTTP server**
+  ([GHSA-9hqg-j4p2-jj98](https://github.com/nubo-db/dynoxide/security/advisories/GHSA-9hqg-j4p2-jj98),
+  High). From 0.9.5 to 1.8.1, which is every earlier release (crate
+  `dynoxide-rs` 0.9.5 to 4.1.1), the DynamoDB listener answered a CORS
+  preflight from any origin with `Access-Control-Allow-Origin: *`, and
+  Dynoxide doesn't verify request signatures. While the server was running,
+  any page open in the same browser could list, read, write and delete tables
+  with `fetch()`. The listener didn't check the `Host` header either, so a
+  DNS-rebinding page could do the same without CORS. The MCP listener never
+  sent that header and is not affected by this; its own origin check dates
+  from 0.9.13. The engine embedded as a library with no server started is not
+  affected either. The server now answers a request that carries an `Origin` header
+  only when the origin is a loopback one, and refuses any other with `403`
+  before any operation runs: see Behaviour changes. SDKs and the AWS CLI send
+  no `Origin` and are unaffected, so most people only need to upgrade. If
+  you call Dynoxide from a page that isn't on `localhost`, `127.0.0.1` or
+  `[::1]`, start it with `--cors-allow-origin <origin>` as well. `Host` is
+  still not checked: a loopback-only rule would break Docker port mappings
+  reached by service name, CI service containers and `host.docker.internal`,
+  and every Dynoxide operation is a POST, on which browsers always send
+  `Origin`, so a rebound page is refused by its origin.
+  [SECURITY.md](SECURITY.md#the-dynamodb-http-listener) lists what the check
+  doesn't cover. The 0.9, 0.12 and 0.13 lines get the same fix in 0.9.14,
+  0.12.1 and 0.13.1. No other older line does, so from anything else move to
+  1.8.2, or to crate 4.2.0. Reported by @hgrgr.
+
+### Behaviour changes
+
+- **The HTTP server refuses a request from a browser origin that isn't a
+  loopback one.** A request that carries an `Origin` header is served only
+  when the origin is `http` or `https` with the host `localhost`, `127.0.0.1`
+  or `[::1]`, on any port. Any other origin gets `403` with a plain-text body
+  before any operation runs, on every method and path, CORS preflights
+  included. That covers `Origin: null`, which a page opened from a `file://`
+  URL or running in a sandboxed iframe sends, so serve such a page from a
+  loopback port. All of these used to be served. A request with no `Origin`
+  header is served as before. The first refusal of each origin, for up to 16
+  origins in one run, writes an error line to the server's log, and it and
+  the `403` body name `--cors-allow-origin`. After the sixteenth, one more
+  line says that later refusals are logged at debug level only. DynamoDB
+  answers every origin, and so does DynamoDB Local by default. Dynoxide no
+  longer does, because it doesn't verify signatures. The check is in the
+  library, so `server::start`,
+  `server::serve_on` and `server::serve_with_shutdown` in the `dynoxide-rs`
+  crate refuse in the same way.
+- **`Access-Control-Allow-Origin` carries the request's origin in place of
+  `*`.** A response to an allowed origin, preflights included, names that
+  origin and adds `Vary: Origin`. With `--cors-allow-origin '*'` it carries
+  `*` as before.
+
+### Added
+
+- **`--cors-allow-origin <ORIGIN>`** on `dynoxide`, `dynoxide serve` and
+  `dynoxide import --serve` allows a browser origin besides the loopback
+  ones, and can be repeated. A value is a scheme, a host and an optional
+  port with no path, such as `http://dev.example:3000`; with no port, only
+  the scheme's default port matches. Anything else stops the server from
+  starting, with a message naming the value. `--cors-allow-origin '*'`
+  answers every origin, `null` included, as earlier releases did, and any
+  page open in a browser on the machine can then reach the database. `null`
+  can't be allowed by name. The npm, PyPI and PHP launchers pass no origin
+  flag in 1.8.2, so to call Dynoxide from a page on a non-loopback origin,
+  run the `dynoxide` binary directly with the flag.
+  [http-server.md](docs/http-server.md#calling-dynoxide-from-a-browser-page)
+  has examples.
+- **`ServerOptions::with_allowed_origins`** in the `dynoxide-rs` crate, from
+  4.2.0, does the same for a Rust program that serves with
+  `dynoxide::server`. It takes the same values as the flag and returns an
+  error naming the first that isn't one.
+- **`server::serve_with_options` is part of the crate's documented API**,
+  from 4.2.0. It serves a listener from `server::bind` the way the binary
+  does, with whatever the `ServerOptions` ask for: it prints the listening
+  line unless the options are quiet, installs handlers for Ctrl+C and, on
+  Unix, SIGTERM, and returns only on one of those signals or the
+  `ServerOptions::with_shutdown_trigger` channel. A program that needs its
+  own shutdown future keeps `server::serve_with_shutdown`, which answers the
+  loopback origins only. [library.md](docs/library.md#browser-origins) has
+  an example.
+
 ### Fixed
 
 - **`export_env()` in the Python package also sets
@@ -2955,7 +3045,9 @@ The wire API and the CLI, server and MCP surfaces are unaffected by all of these
 - HTTP server (axum-based, DynamoDB JSON wire protocol)
 - 300+ tests
 
-[Unreleased]: https://github.com/nubo-db/dynoxide/compare/v1.8.0...HEAD
+[Unreleased]: https://github.com/nubo-db/dynoxide/compare/v1.8.2...HEAD
+[1.8.2]: https://github.com/nubo-db/dynoxide/compare/v1.8.1...v1.8.2
+[1.8.1]: https://github.com/nubo-db/dynoxide/compare/v1.8.0...v1.8.1
 [1.8.0]: https://github.com/nubo-db/dynoxide/compare/v1.7.0...v1.8.0
 [1.7.0]: https://github.com/nubo-db/dynoxide/compare/v1.6.0...v1.7.0
 [1.6.0]: https://github.com/nubo-db/dynoxide/compare/v1.5.0...v1.6.0

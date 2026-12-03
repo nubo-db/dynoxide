@@ -80,10 +80,55 @@ async fn main() -> Result<(), String> {
 }
 ```
 
-It installs no signal handler; `server::start` is the one that stops on Ctrl-C
-or SIGTERM. The rustdoc on `serve_with_shutdown` covers what to expect when a
-request never finishes and when a file-backed database's files are deleted
-straight after.
+It installs no signal handler; `server::start` and `server::serve_with_options`
+are the ones that stop on Ctrl-C or SIGTERM. The rustdoc on
+`serve_with_shutdown` covers what to expect when a request never finishes and
+when a file-backed database's files are deleted straight after.
+
+### Browser origins
+
+A browser names the page a request came from in the `Origin` header. Every
+function in `server` that serves answers such a request only when the origin
+is a loopback one: `http` or `https`, with the host `localhost`, `127.0.0.1`
+or `[::1]`, on any port. Any other origin gets a `403` before an operation
+runs. A request with no `Origin`, which is every SDK and CLI, is served as
+before.
+[The HTTP server page](http-server.md#calling-dynoxide-from-a-browser-page)
+has the detail.
+
+From crate 4.2.0, `ServerOptions::with_allowed_origins` adds origins to that
+set, and `server::serve_with_options` serves a listener from `server::bind`
+with them:
+
+```rust
+use dynoxide::{Database, ServerOptions};
+
+#[tokio::main]
+async fn main() -> Result<(), String> {
+    let db = Database::new("data.db").map_err(|e| e.to_string())?;
+    let listener = dynoxide::server::bind("127.0.0.1", 8000).await?;
+    let options = ServerOptions::default()
+        .with_allowed_origins(["http://dev.example:3000"])?;
+
+    dynoxide::server::serve_with_options(listener, db, options).await
+}
+```
+
+Each value is one origin with no path, and a value that isn't one gives an
+`Err` naming it. `"*"` answers every origin, as crates before 4.2.0 did, and
+any page open in a browser on the machine can then reach the database.
+
+`serve_with_options` serves the way the `dynoxide` binary does:
+
+- it prints `Dynoxide listening on http://<address>` to stderr, unless the
+  options came from `ServerOptions::quiet()`;
+- it installs handlers for Ctrl-C and, on Unix, SIGTERM;
+- it returns only when one of those signals arrives, or when the watch
+  channel given to `ServerOptions::with_shutdown_trigger` holds `true`.
+
+`server::start_with_options` binds and then does the same. If you need your
+own shutdown future, or can't have signal handlers installed, keep
+`serve_with_shutdown`. It answers the loopback origins only.
 
 ## Testing with Embedded Mode
 
@@ -128,7 +173,7 @@ There's no Docker, no port to fight over and no need for table name prefixes, so
 `native-sqlite`, `encryption` and `wasm-sqlite` are **mutually exclusive** - they select different SQLite backends. `wasm-sqlite` additionally excludes the CLI, server and MCP features, which are native-only. Cargo adds the default features to whatever you list, so naming one of these on its own is not enough: `features = ["wasm-sqlite"]` still enables `native-sqlite` and the CLI from the defaults, and the build stops on a `compile_error!` saying so. Always pair a non-default backend with `default-features = false`. To use encryption:
 
 ```toml
-dynoxide-rs = { version = "4.1", default-features = false, features = ["encryption"] }
+dynoxide-rs = { version = "4.2", default-features = false, features = ["encryption"] }
 ```
 
 **Workspace note:** Cargo unifies features across a workspace. If any crate depends on `dynoxide-rs` with default features (getting `native-sqlite`) and another uses `encryption`, both activate and the build fails. Use `default-features = false` on all `dynoxide-rs` dependencies in the workspace.

@@ -7,6 +7,7 @@
 #![deny(clippy::print_stderr)]
 
 mod auth;
+mod origin;
 
 use crate::serde_errors::{deserialize, serialize};
 use crate::serialization_checks::pre_check_and_read_layer;
@@ -14,6 +15,7 @@ use auth::validate_auth;
 
 use crate::Database;
 use crate::net::bind_exclusive;
+use crate::origin_policy::OriginPolicy;
 use axum::{
     Router,
     body::Body,
@@ -166,13 +168,36 @@ pub async fn bind(host: &str, port: u16) -> Result<tokio::net::TcpListener, Stri
         .map_err(|e| format!("failed to create async listener: {e}"))
 }
 
-/// Serve on a listener from [`bind`]: print the listening line and, if asked,
-/// the ready line, then serve until the shutdown signal.
+/// Serve on a listener from [`bind`] the way the `dynoxide` binary does, with
+/// everything `options` asks for. [`start_with_options`] is [`bind`] and then
+/// this.
 ///
-/// The binary's half of [`start_with_options`] once both listeners are bound.
-/// It isn't part of the crate's promised API: an embedder serves a listener
-/// from [`bind`] with [`serve_with_shutdown`] instead.
-#[doc(hidden)]
+/// Serving the way the binary does means that it:
+///
+/// - prints `Dynoxide listening on http://<address>` to stderr, unless the
+///   options are [`ServerOptions::quiet`], and the ready line to stdout if
+///   [`ServerOptions::with_ready_line`] asked for one;
+/// - installs handlers for Ctrl+C and, on Unix, SIGTERM, which stay installed
+///   for as long as it serves;
+/// - returns only once one of those signals arrives, or the trigger given to
+///   [`ServerOptions::with_shutdown_trigger`] fires, and then shuts down as
+///   [`serve_with_shutdown`] describes.
+///
+/// It is also the way to answer browser pages on origins other than the
+/// loopback ones: see [`ServerOptions::with_allowed_origins`]. An application
+/// that needs its own shutdown future, or must not have signal handlers
+/// installed, uses [`serve_with_shutdown`] instead. It has to run inside a
+/// Tokio runtime.
+///
+/// ```no_run
+/// # async fn run() -> Result<(), String> {
+/// let db = dynoxide::Database::memory().map_err(|e| e.to_string())?;
+/// let listener = dynoxide::server::bind("127.0.0.1", 8000).await?;
+/// let options = dynoxide::ServerOptions::quiet()
+///     .with_allowed_origins(["http://dev.example:3000"])?;
+/// dynoxide::server::serve_with_options(listener, db, options).await
+/// # }
+/// ```
 pub async fn serve_with_options(
     listener: tokio::net::TcpListener,
     db: Database,
@@ -191,13 +216,14 @@ pub async fn serve_with_options(
         print_ready_line(local_addr)?;
     }
 
-    serve_with_shutdown(
+    serve(
         listener,
         db,
         shutdown_signal(
             options.suppresses_informational_messages(),
             options.shutdown_trigger(),
         ),
+        options.origin_policy().clone(),
     )
     .await
 }
@@ -256,7 +282,7 @@ fn print_ready_line(local_addr: SocketAddr) -> Result<(), String> {
 
 /// Start on a specific listener (for tests).
 pub async fn serve_on(listener: tokio::net::TcpListener, db: Database) {
-    let app = build_router(db);
+    let app = build_router(db, OriginPolicy::default());
     axum::serve(listener, app).await.unwrap();
 }
 
@@ -288,12 +314,28 @@ pub async fn serve_on(listener: tokio::net::TcpListener, db: Database) {
 /// the server like any other and the call still returns `Ok(())`, so check your
 /// own signal before you go on to delete anything. It has to run inside a Tokio
 /// runtime.
+///
+/// A browser page is answered only when it is served from the machine itself
+/// (`localhost`, `127.0.0.1` or `[::1]`). To answer pages on other origins,
+/// serve with [`serve_with_options`] and
+/// [`ServerOptions::with_allowed_origins`].
 pub async fn serve_with_shutdown(
     listener: tokio::net::TcpListener,
     db: Database,
     shutdown: impl std::future::Future<Output = ()> + Send + 'static,
 ) -> Result<(), String> {
-    let app = build_router(db);
+    serve(listener, db, shutdown, OriginPolicy::default()).await
+}
+
+/// Serve until `shutdown` resolves, answering the browser origins `origins`
+/// allows.
+async fn serve(
+    listener: tokio::net::TcpListener,
+    db: Database,
+    shutdown: impl std::future::Future<Output = ()> + Send + 'static,
+    origins: OriginPolicy,
+) -> Result<(), String> {
+    let app = build_router(db, origins);
     axum::serve(listener, app)
         .with_graceful_shutdown(shutdown)
         .await
@@ -304,11 +346,18 @@ pub async fn serve_with_shutdown(
 const MAX_BODY_SIZE: usize = 16 * 1024 * 1024;
 
 /// Build the shared axum router used by both `start` and `serve_on`.
-fn build_router(db: Database) -> Router {
+fn build_router(db: Database, origins: OriginPolicy) -> Router {
     Router::new()
         .route("/", any(handle_root))
         .fallback(handle_fallback)
         .layer(DefaultBodyLimit::max(MAX_BODY_SIZE))
+        // Outside every handler, the fallback included, so a page that isn't
+        // allowed is refused whatever it asks for. Inside the two layers
+        // below, so the refusal still says which server sent it.
+        .layer(axum::middleware::from_fn_with_state(
+            origin::OriginGate::new(origins),
+            origin::enforce,
+        ))
         .layer(SetResponseHeaderLayer::overriding(
             SERVER,
             HeaderValue::from_static(concat!("Dynoxide/", env!("DYNOXIDE_PRODUCT_VERSION"))),
@@ -330,6 +379,9 @@ const NOT_FOUND_BODY: &str = "<UnknownOperationException/>\n";
 /// - OPTIONS with Origin: CORS preflight response (200)
 /// - OPTIONS without Origin: 404
 /// - All other methods (DELETE, PUT, etc.): 404
+///
+/// `Access-Control-Allow-Origin` is not set here. The origin layer adds it
+/// to every response it lets through, since it knows which origin to name.
 async fn handle_root(
     method: Method,
     uri: Uri,
@@ -339,7 +391,7 @@ async fn handle_root(
 ) -> Response {
     let has_origin = headers.get("origin").is_some();
 
-    let mut resp = match method {
+    match method {
         Method::GET => {
             let body_str = format!("healthy: dynamodb.{AWS_REGION}.amazonaws.com ");
             dynamo_response_raw(StatusCode::OK, &body_str)
@@ -355,10 +407,6 @@ async fn handle_root(
             r.headers_mut().insert(
                 HeaderName::from_static("content-length"),
                 HeaderValue::from_static("0"),
-            );
-            r.headers_mut().insert(
-                HeaderName::from_static("access-control-allow-origin"),
-                HeaderValue::from_static("*"),
             );
             r.headers_mut().insert(
                 HeaderName::from_static("access-control-max-age"),
@@ -377,24 +425,14 @@ async fn handle_root(
                     req_method.clone(),
                 );
             }
-            return r;
+            r
         }
         Method::POST => handle_request(uri, State(db), headers.clone(), body).await,
         _ => {
             // OPTIONS without Origin, DELETE, PUT, PATCH, etc.: all return 404.
             dynamo_response_raw(StatusCode::NOT_FOUND, NOT_FOUND_BODY)
         }
-    };
-
-    // Add CORS header to all responses if Origin is present
-    if has_origin {
-        resp.headers_mut().insert(
-            HeaderName::from_static("access-control-allow-origin"),
-            HeaderValue::from_static("*"),
-        );
     }
-
-    resp
 }
 
 /// Fallback for all unmatched routes: returns 404.

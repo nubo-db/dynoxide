@@ -54,6 +54,106 @@ aws dynamodb get-item \
 
 Works with any language or SDK that supports custom endpoints: Python (boto3), Node.js (AWS SDK v3), Go, Java, etc.
 
+## Calling Dynoxide from a browser page
+
+A page served from your own machine can use the browser build of an AWS SDK
+against Dynoxide with no extra setup:
+
+```js
+import { DynamoDBClient, ListTablesCommand } from "@aws-sdk/client-dynamodb";
+
+const client = new DynamoDBClient({
+  endpoint: "http://localhost:8000",
+  region: "us-east-1",
+  credentials: { accessKeyId: "local", secretAccessKey: "local" },
+});
+
+const { TableNames } = await client.send(new ListTablesCommand({}));
+```
+
+A browser names the page a request came from in the `Origin` header. From
+1.8.2, Dynoxide answers a request that carries one only when it is a loopback
+origin: `http` or `https`, with the host `localhost`, `127.0.0.1` or `[::1]`,
+on any port. A dev server on `http://localhost:5173` is one. Any other origin
+gets a `403` before any operation runs, on every method and path, the CORS
+preflight included. A request with no `Origin` header, which is what SDKs
+outside a browser and the AWS CLI send, is served as before.
+
+Dynoxide doesn't verify request signatures, so the origin is all it has to
+tell your own page from any other page open in the browser. Releases before
+1.8.2 answered every origin
+([GHSA-9hqg-j4p2-jj98](https://github.com/nubo-db/dynoxide/security/advisories/GHSA-9hqg-j4p2-jj98)).
+
+### Allowing another origin
+
+Some pages you own are not on a loopback origin: a dev server reached by a
+LAN address or at `http://0.0.0.0:3000`, a name such as
+`http://app.localhost:3000`, or a hosted tool pointed at your local
+database. Name each one with `--cors-allow-origin`, which can be repeated:
+
+```sh
+dynoxide --cors-allow-origin http://dev.example:3000 \
+         --cors-allow-origin https://tools.example
+```
+
+Each value is an origin as the browser sends it: a scheme, a host and an
+optional port, with no path. The scheme and host must match exactly. With a
+port, that port must match; without one, only the scheme's default port does,
+so `https://tools.example` also matches `https://tools.example:443` and not
+`https://tools.example:8443`. The loopback origins stay allowed. A value that
+isn't an origin stops the server from starting, with a message that names it.
+
+The flag is accepted by `dynoxide`, `dynoxide serve` and
+`dynoxide import --serve`. In a container, pass it after the image name with
+the rest of the command:
+
+```sh
+docker run --rm -p 8000:8000 ghcr.io/nubo-db/dynoxide \
+  serve --host 0.0.0.0 --port 8000 --cors-allow-origin http://dev.example:3000
+```
+
+The npm, PyPI and PHP launchers pass no origin flag in 1.8.2. To call
+Dynoxide from a page on a non-loopback origin, run the `dynoxide` binary
+yourself with `--cors-allow-origin` and point the page at it.
+
+A response to an allowed origin names that origin in
+`Access-Control-Allow-Origin` and carries `Vary: Origin`. When a request is
+refused, the `403` body says why and names the flag. A browser may not show
+the body of a refused preflight, so look at the server's log: the first
+refusal of each origin writes an error line to the server's log, for up to 16 origins in one run. After the
+sixteenth, one more line says that later refusals are logged at debug level
+only, so set `RUST_LOG=debug` to see them.
+
+### Pages opened from a file
+
+A page opened from a `file://` URL, or running in a sandboxed iframe, sends
+`Origin: null`. `null` can't be allowed by name, and
+`--cors-allow-origin null` is refused at startup. Serve the page from a
+loopback port instead, for example with
+`python3 -m http.server 8080 --bind 127.0.0.1`, and open it as
+`http://localhost:8080`. That origin is one Dynoxide allows.
+
+### Answering every origin
+
+```sh
+dynoxide --cors-allow-origin '*'
+```
+
+The quotes stop a POSIX shell or PowerShell expanding the `*`. In Windows
+`cmd.exe`, write `"*"`: it passes single quotes through as part of the value,
+and Dynoxide then refuses it.
+
+`*` restores the behaviour of releases before 1.8.2: every origin is
+answered, `null` included, with `Access-Control-Allow-Origin: *`. It wins
+over any other value given with it. It also removes the protection, so while
+the server runs, any page open in a browser on the machine can read and
+change the database. [SECURITY.md](../SECURITY.md#the-dynamodb-http-listener)
+sets out what the default does and doesn't defend against.
+
+Rust programs that serve with `dynoxide::server` set the same thing through
+`ServerOptions::with_allowed_origins`: see
+[Using Dynoxide as a Rust library](library.md#browser-origins).
+
 ## Logging
 
 Without `--log`, Dynoxide prints its informational startup and shutdown

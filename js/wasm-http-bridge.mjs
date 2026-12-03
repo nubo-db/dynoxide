@@ -37,6 +37,8 @@ import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
 import { access } from "node:fs/promises";
 
+import { originIsAllowed } from "./loopback-origin.js";
+
 const repoRoot = join(dirname(fileURLToPath(import.meta.url)), "..");
 
 /** Port the DynamoDB endpoint listens on. 8003 is the free one: 8000 is taken
@@ -225,6 +227,13 @@ async function serve(args, cleanups) {
   );
 
   const server = createServer(async (req, res) => {
+    // A page that isn't served from this machine is refused before anything
+    // is dispatched, as the native server refuses it.
+    if (!originIsAllowed(req.headers["origin"])) {
+      res.writeHead(403, { "content-type": "text/plain; charset=utf-8", vary: "Origin" });
+      res.end("The wasm bridge refused this request: its Origin is not a loopback one.\n");
+      return;
+    }
     try {
       const chunks = [];
       for await (const chunk of req) chunks.push(chunk);

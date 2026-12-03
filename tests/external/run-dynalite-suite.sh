@@ -33,9 +33,11 @@ if [ ! -d "$DYNALITE_DIR/node_modules" ]; then
   exit 1
 fi
 
-# Start Dynoxide
+# Start Dynoxide. Dynalite's connection tests send `Origin: whatever` and
+# expect `Access-Control-Allow-Origin: *`, as DynamoDB answers, so the suite
+# runs with every origin allowed.
 echo "Starting Dynoxide on port $DYNOXIDE_PORT..."
-"$PROJECT_DIR/target/release/dynoxide" --port "$DYNOXIDE_PORT" &
+"$PROJECT_DIR/target/release/dynoxide" --port "$DYNOXIDE_PORT" --cors-allow-origin '*' &
 DYNOXIDE_PID=$!
 trap "kill $DYNOXIDE_PID 2>/dev/null" EXIT
 

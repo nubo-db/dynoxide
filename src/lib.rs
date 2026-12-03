@@ -124,6 +124,10 @@ pub(crate) mod handoff_mutex;
 // transport, outside both because either builds without the other.
 #[cfg(any(feature = "http-server", feature = "mcp-server"))]
 mod server_options;
+// Which browser origins the DynamoDB HTTP server answers. Beside the options
+// type that holds it, and under the same gate.
+#[cfg(any(feature = "http-server", feature = "mcp-server"))]
+mod origin_policy;
 #[cfg(feature = "mcp-server")]
 pub(crate) mod snapshots;
 mod stderr;

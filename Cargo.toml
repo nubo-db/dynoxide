@@ -19,7 +19,7 @@ name = "dynoxide"
 crate-type = ["cdylib", "rlib"]
 
 [features]
-default = ["native-sqlite", "http-server", "mcp-server", "import", "cli"]
+default = ["native-sqlite", "http-server", "mcp-server", "import", "cli", "bulk-put-ion"]
 
 # Marker feature for the CLI binary (`src/main.rs`). The binary always needs
 # clap, a log subscriber and one of `http-server`, `mcp-server` or `import`;
@@ -39,9 +39,18 @@ encryption = ["_has-encryption", "rusqlite/bundled-sqlcipher-vendored-openssl"]
 encryption-cc = ["_has-encryption", "rusqlite/bundled-sqlcipher"]
 encrypted-server = ["encryption", "http-server", "cli"]
 encrypted-server-cc = ["encryption-cc", "http-server", "cli"]
-encrypted-full = ["encryption", "http-server", "mcp-server", "import", "cli"]
+encrypted-full = ["encryption", "http-server", "mcp-server", "import", "cli", "bulk-put-ion"]
 mcp-server = ["dep:rmcp", "dep:schemars", "dep:tokio", "dep:tokio-util", "dep:axum", "dep:tracing", "dep:libc", "dep:directories", "dep:subtle", "dep:socket2", "dep:windows-sys"]
 import = ["cli", "dep:toml", "dep:fake", "dep:sha2", "dep:hmac", "dep:zeroize", "dep:flate2", "dep:indicatif", "dep:zstd", "dep:tempfile"]
+
+# StartBulkPutItems: the background worker that loads DynamoDB JSON Lines
+# objects, plain, GZIP or ZSTD, from the folder given by `--s3-root`, and
+# writes its reports there. Native builds only. Both crates are already in the
+# tree for `import`. Without it the four bulk operations still answer, and
+# StartBulkPutItems is refused naming this feature.
+bulk-put = ["dep:flate2", "dep:zstd"]
+# Amazon Ion input for StartBulkPutItems, through `ion-rs`.
+bulk-put-ion = ["bulk-put", "dep:ion-rs"]
 
 # Real wasm SQLite backend. dynoxide compiles to wasm32-unknown-unknown and
 # runs against the official @sqlite.org/sqlite-wasm engine over a wasm-bindgen
@@ -55,7 +64,7 @@ wasm-sqlite = ["dep:wasm-bindgen", "dep:js-sys", "dep:wasm-bindgen-futures", "de
 wasm-harness = ["wasm-sqlite"]
 
 # Backward-compatible alias - identical to default features
-full = ["native-sqlite", "http-server", "mcp-server", "import", "cli"]
+full = ["native-sqlite", "http-server", "mcp-server", "import", "cli", "bulk-put-ion"]
 
 [dependencies]
 rusqlite = { version = "0.43", features = ["backup", "functions"], optional = true }
@@ -111,6 +120,9 @@ flate2 = { version = "1", optional = true }
 indicatif = { version = "0.18", optional = true }
 zstd = { version = "0.13", optional = true }
 tempfile = { version = "3", optional = true }
+
+# Optional bulk put dependency: Amazon Ion text input, behind `bulk-put-ion`.
+ion-rs = { version = "1", optional = true }
 
 # wasm SQLite backend dependencies, enabled by the `wasm-sqlite` feature.
 # All four are already in the lock (pulled by uuid/web-time on wasm), so this

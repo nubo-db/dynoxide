@@ -170,16 +170,18 @@ Each state ends when the table is described with `describe_table`, or after a fe
 | `http-server` | Yes | Adds axum-based HTTP server exposing the DynamoDB JSON API. |
 | `mcp-server` | Yes | Adds MCP server for coding agents (stdio and Streamable HTTP transports). |
 | `import` | Yes | Adds `dynoxide import` CLI for importing DynamoDB Export data with anonymisation. |
+| `bulk-put` | Yes, through `bulk-put-ion` | Reads bulk put input in DynamoDB JSON from a local folder that stands in for S3, plain or compressed with GZIP or ZSTD. Native only. |
+| `bulk-put-ion` | Yes | `bulk-put` plus input in Amazon Ion text, which adds the `ion-rs` dependency. |
 | `cli` | Yes | Gates the `dynoxide` binary, with its argument parser (clap) and log subscriber (`tracing-subscriber`). The binary also needs `http-server`, `mcp-server` or `import`. `import` turns `cli` on; `http-server` and `mcp-server` don't, so a library that embeds a server compiles neither dependency and keeps its own logging setup. |
 | `wasm-sqlite` | No | wasm32 browser backend (@sqlite.org/sqlite-wasm over OPFS). Mutually exclusive with the native backends and the CLI, so it needs `default-features = false`. See [the wasm build](wasm.md). |
 | `encryption` | No | Bundles SQLCipher + vendored OpenSSL. Adds `Database::new_encrypted()` for encryption at rest. |
 | `encryption-cc` | No | Like `encryption` but uses Apple CommonCrypto instead of bundled OpenSSL. For macOS and iOS builds. |
 | `encrypted-server` | No | Convenience: enables `encryption` + `http-server` + `cli`. |
 | `encrypted-server-cc` | No | Convenience: enables `encryption-cc` + `http-server` + `cli`. |
-| `encrypted-full` | No | Convenience: enables `encryption` + `http-server` + `mcp-server` + `import` + `cli`. |
+| `encrypted-full` | No | Convenience: enables `encryption` + `http-server` + `mcp-server` + `import` + `cli` + `bulk-put-ion`. |
 | `full` | - | Alias for default features (backward compatibility). |
 
-`native-sqlite`, `encryption` and `wasm-sqlite` are **mutually exclusive** - they select different SQLite backends. `wasm-sqlite` additionally excludes the CLI, server and MCP features, which are native-only. Cargo adds the default features to whatever you list, so naming one of these on its own is not enough: `features = ["wasm-sqlite"]` still enables `native-sqlite` and the CLI from the defaults, and the build stops on a `compile_error!` saying so. Always pair a non-default backend with `default-features = false`. To use encryption:
+`native-sqlite`, `encryption` and `wasm-sqlite` are **mutually exclusive** - they select different SQLite backends. `wasm-sqlite` additionally excludes the CLI, server, MCP and bulk put features, which are native-only. Cargo adds the default features to whatever you list, so naming one of these on its own is not enough: `features = ["wasm-sqlite"]` still enables `native-sqlite` and the CLI from the defaults, and the build stops on a `compile_error!` saying so. Always pair a non-default backend with `default-features = false`. To use encryption:
 
 ```toml
 dynoxide-rs = { version = "4.2", default-features = false, features = ["encryption"] }

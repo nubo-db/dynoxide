@@ -661,11 +661,13 @@ pub(crate) fn tag_for_envelope(err: DynoxideError) -> DynoxideError {
 /// family bare, and the tag must never reach the wire.
 ///
 /// Compiled only for the surfaces that resolve the tag: the HTTP server, the
-/// MCP tools, the wasm engine API, and the unit tests.
+/// MCP tools, the wasm engine API, bulk put's record decoder, and the unit
+/// tests.
 #[cfg(any(
     feature = "http-server",
     feature = "mcp-server",
     feature = "wasm-sqlite",
+    feature = "bulk-put",
     test
 ))]
 pub(crate) fn strip_request_validation_tag(err: DynoxideError) -> DynoxideError {
@@ -692,11 +694,12 @@ pub(crate) fn strip_request_validation_tag(err: DynoxideError) -> DynoxideError 
 /// operation must update all three.
 ///
 /// Compiled only for the seams that consume it: the HTTP server, the MCP
-/// tools, the wasm engine API, and the unit tests.
+/// tools, the wasm engine API, bulk put's record decoder, and the unit tests.
 #[cfg(any(
     feature = "http-server",
     feature = "mcp-server",
     feature = "wasm-sqlite",
+    feature = "bulk-put",
     test
 ))]
 pub(crate) fn resolve_request_validation_tag(operation: &str, err: DynoxideError) -> DynoxideError {
@@ -714,6 +717,7 @@ pub(crate) fn resolve_request_validation_tag(operation: &str, err: DynoxideError
     feature = "http-server",
     feature = "mcp-server",
     feature = "wasm-sqlite",
+    feature = "bulk-put",
     test
 ))]
 pub(crate) fn resolve_request_validation_on(
@@ -1677,6 +1681,7 @@ impl ValueLayer {
         feature = "http-server",
         feature = "mcp-server",
         feature = "wasm-sqlite",
+        feature = "bulk-put",
         test
     ))]
     pub(crate) fn for_operation(operation: &str) -> Self {

@@ -1305,6 +1305,7 @@ pub(crate) fn malformed_condition_value(conditions: Option<&serde_json::Value>) 
     feature = "http-server",
     feature = "wasm-sqlite",
     feature = "mcp-server",
+    feature = "bulk-put",
     test
 ))]
 pub(crate) fn reads_as_flag(text: &str) -> bool {
@@ -1442,6 +1443,7 @@ const TYPE_MEMBERS: [&str; 10] = ["S", "N", "B", "BOOL", "NULL", "SS", "NS", "BS
     feature = "http-server",
     feature = "wasm-sqlite",
     feature = "mcp-server",
+    feature = "bulk-put",
     test
 ))]
 pub(crate) fn reads_on_older_layer(value: &serde_json::Value) -> bool {

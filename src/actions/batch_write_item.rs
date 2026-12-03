@@ -64,6 +64,7 @@ struct DeleteRequestWire {
     feature = "http-server",
     feature = "wasm-sqlite",
     feature = "mcp-server",
+    feature = "bulk-put",
     test
 ))]
 pub(crate) fn entry_serialization_fault(entry: &str) -> Option<DynoxideError> {
@@ -477,6 +478,7 @@ pub(crate) fn check_request(
     feature = "http-server",
     feature = "wasm-sqlite",
     feature = "mcp-server",
+    feature = "bulk-put",
     test
 ))]
 pub(crate) fn empty_request_items_by_position() -> DynoxideError {

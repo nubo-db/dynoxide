@@ -37,12 +37,13 @@ compile_error!(
         feature = "cli",
         feature = "http-server",
         feature = "mcp-server",
-        feature = "import"
+        feature = "import",
+        feature = "bulk-put"
     )
 ))]
 compile_error!(
     "The `wasm-sqlite` backend is mutually exclusive with the native backends and \
-     with the CLI, server and MCP features, which are native-only.\n\
+     with the CLI, server, MCP and bulk put features, which are native-only.\n\
      If your manifest names none of those, they came from the defaults: Cargo adds \
      the default features to whatever you list, so `features = [\"wasm-sqlite\"]` \
      enables the native backend as well. Turn them off:\n  \
@@ -63,12 +64,19 @@ compile_error!(
 pub mod actions;
 pub mod auth_material;
 pub mod bench_counters;
+// StartBulkPutItems' input and reports, read from and written to a local
+// folder that stands in for S3.
+#[cfg(any(feature = "native-sqlite", feature = "_has-encryption"))]
+pub(crate) mod bulk_put;
 // Where DynamoDB refuses an empty attribute name, and how it words it.
 pub(crate) mod empty_names;
 pub mod errors;
 pub(crate) mod expressions;
 #[cfg(feature = "import")]
 pub mod import;
+// The bounded line reader the import and bulk put share.
+#[cfg(any(feature = "import", feature = "bulk-put"))]
+pub(crate) mod line_reader;
 #[doc(hidden)]
 pub mod macros;
 #[cfg(feature = "mcp-server")]
@@ -94,11 +102,12 @@ pub(crate) mod number_tokens;
 // Shared by the HTTP server, the wasm dispatch and the MCP tools that decode
 // a wire request: all must reject a mistyped field with the same
 // SerializationException, or the surfaces disagree on requests none has
-// deserialised yet.
+// deserialised yet. Bulk put reads each record through it too.
 #[cfg(any(
     feature = "http-server",
     feature = "wasm-sqlite",
     feature = "mcp-server",
+    feature = "bulk-put",
     test
 ))]
 pub(crate) mod serialization_checks;
@@ -108,6 +117,7 @@ pub(crate) mod serialization_checks;
     feature = "http-server",
     feature = "wasm-sqlite",
     feature = "mcp-server",
+    feature = "bulk-put",
     test
 ))]
 pub(crate) mod json_text;
@@ -717,6 +727,7 @@ pub struct Database<S = RusqliteBackend> {
     tokens: Arc<TokenCaches>,
     vector_lifecycle: Arc<VectorIndexLifecycle>,
     pending_changes: Arc<PendingChanges>,
+    bulk_put: Arc<bulk_put::EngineState>,
 }
 
 /// Serialises backend access on the backend-neutral build. On wasm this is an
@@ -760,6 +771,8 @@ impl<S> Clone for Database<S> {
             tokens: Arc::clone(&self.tokens),
             vector_lifecycle: Arc::clone(&self.vector_lifecycle),
             pending_changes: Arc::clone(&self.pending_changes),
+            #[cfg(any(feature = "native-sqlite", feature = "_has-encryption"))]
+            bulk_put: Arc::clone(&self.bulk_put),
         }
     }
 }
@@ -826,6 +839,7 @@ impl Database<RusqliteBackend> {
             tokens: Arc::new(TokenCaches::new()),
             vector_lifecycle: Arc::new(VectorIndexLifecycle::new()),
             pending_changes: Arc::new(PendingChanges::new()),
+            bulk_put: Arc::default(),
         })
     }
 
@@ -863,6 +877,7 @@ impl Database<RusqliteBackend> {
             tokens: Arc::new(TokenCaches::new()),
             vector_lifecycle: Arc::new(VectorIndexLifecycle::new()),
             pending_changes: Arc::new(PendingChanges::new()),
+            bulk_put: Arc::default(),
         })
     }
 
@@ -874,6 +889,7 @@ impl Database<RusqliteBackend> {
             tokens: Arc::new(TokenCaches::new()),
             vector_lifecycle: Arc::new(VectorIndexLifecycle::new()),
             pending_changes: Arc::new(PendingChanges::new()),
+            bulk_put: Arc::default(),
         })
     }
 
@@ -885,6 +901,7 @@ impl Database<RusqliteBackend> {
             tokens: Arc::new(TokenCaches::new()),
             vector_lifecycle: Arc::new(VectorIndexLifecycle::new()),
             pending_changes: Arc::new(PendingChanges::new()),
+            bulk_put: Arc::default(),
         }
     }
 
@@ -901,7 +918,38 @@ impl Database<RusqliteBackend> {
             tokens: Arc::new(TokenCaches::new()),
             vector_lifecycle: Arc::new(VectorIndexLifecycle::new()),
             pending_changes: Arc::new(PendingChanges::new()),
+            bulk_put: Arc::default(),
         })
+    }
+
+    /// Set the folder that stands in for S3 for StartBulkPutItems, and hand the
+    /// database back.
+    ///
+    /// Bucket `b` is the folder `b` inside `path`, and an object's key is its
+    /// path below that folder with `/` between the parts. A bulk put reads its
+    /// input from there and writes its reports there, and never reads or
+    /// writes anything outside it, whatever the request holds. Point it at a
+    /// folder that holds only data meant for loading: anyone who can send
+    /// this database requests can load what is under it.
+    ///
+    /// The path must be an existing folder. It is resolved once, here, and
+    /// the error names it as given. The setting belongs to the engine, so
+    /// every clone shares it. Only this builder and the `--s3-root` flag set
+    /// it; no request can.
+    ///
+    /// ```
+    /// # fn main() -> dynoxide::errors::Result<()> {
+    /// let folder = std::env::temp_dir();
+    /// let db = dynoxide::Database::memory()?.with_s3_root(&folder)?;
+    /// # let _ = db;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn with_s3_root(self, path: impl AsRef<std::path::Path>) -> Result<Self> {
+        let root = bulk_put::folder::S3Root::open(path.as_ref())
+            .map_err(DynoxideError::ValidationException)?;
+        self.bulk_put.set_s3_root(root);
+        Ok(self)
     }
 
     /// Execute a closure with exclusive access to the storage layer.

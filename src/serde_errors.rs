@@ -106,6 +106,7 @@ pub(crate) fn is_number_out_of_range(err: &serde_json::Error) -> bool {
     feature = "http-server",
     feature = "wasm-sqlite",
     feature = "mcp-server",
+    feature = "bulk-put",
     test
 ))]
 pub(crate) fn body_value(body: &str) -> Result<serde_json::Value, serde_json::Error> {
@@ -121,6 +122,7 @@ pub(crate) fn body_value(body: &str) -> Result<serde_json::Value, serde_json::Er
     feature = "http-server",
     feature = "wasm-sqlite",
     feature = "mcp-server",
+    feature = "bulk-put",
     test
 ))]
 fn holds_float(value: &serde_json::Value) -> bool {
@@ -140,6 +142,7 @@ fn holds_float(value: &serde_json::Value) -> bool {
     feature = "http-server",
     feature = "wasm-sqlite",
     feature = "mcp-server",
+    feature = "bulk-put",
     test
 ))]
 fn numbers_as_written(body: &str) -> String {

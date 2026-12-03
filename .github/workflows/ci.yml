@@ -39,6 +39,14 @@ jobs:
           # there too.
           - name: library-expected
             flags: "--no-default-features --features native-sqlite --test expected_library_build"
+          # Bulk put without the servers, the way a library user turns it on.
+          # The plain build is the check that matters: unit tests compile
+          # every test-only path into the library, which hides a helper the
+          # feature needs but whose gate leaves it out.
+          - name: bulk-put-library
+            flags: "--no-default-features --features native-sqlite,bulk-put --lib"
+          - name: bulk-put-ion-library
+            flags: "--no-default-features --features native-sqlite,bulk-put-ion --lib"
 
     steps:
       - uses: actions/checkout@v5
@@ -490,6 +498,8 @@ jobs:
             --no-default-features --features wasm-sqlite,import
           must_fail_on_guard "the _has-encryption arm" \
             --no-default-features --features wasm-sqlite,_has-encryption
+          must_fail_on_guard "the bulk-put arm" \
+            --no-default-features --features wasm-sqlite,bulk-put
 
       - name: wasm-sqlite on its own must build
         run: cargo check --no-default-features --features wasm-sqlite

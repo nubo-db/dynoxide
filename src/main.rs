@@ -92,6 +92,17 @@ struct Cli {
     #[arg(long, env = "DYNOXIDE_STRICT_TIMING", value_parser = clap::builder::FalseyValueParser::new())]
     strict_timing: bool,
 
+    /// Folder that stands in for S3 for StartBulkPutItems: bucket `b` is the
+    /// folder `b` inside it. Bulk put reads its input and writes its reports
+    /// there, and nothing outside it. Must be an existing folder
+    #[arg(
+        long,
+        value_name = "DIR",
+        env = "DYNOXIDE_S3_ROOT",
+        hide_env_values = true
+    )]
+    s3_root: Option<PathBuf>,
+
     /// Schema file (JSON with DescribeTable responses): scaffolds empty tables on startup
     #[cfg(feature = "import")]
     #[arg(long, value_name = "PATH")]
@@ -180,6 +191,17 @@ struct ServeArgs {
     /// does. Off by default: a new table or index is ready at once
     #[arg(long, env = "DYNOXIDE_STRICT_TIMING", value_parser = clap::builder::FalseyValueParser::new())]
     strict_timing: bool,
+
+    /// Folder that stands in for S3 for StartBulkPutItems: bucket `b` is the
+    /// folder `b` inside it. Bulk put reads its input and writes its reports
+    /// there, and nothing outside it. Must be an existing folder
+    #[arg(
+        long,
+        value_name = "DIR",
+        env = "DYNOXIDE_S3_ROOT",
+        hide_env_values = true
+    )]
+    s3_root: Option<PathBuf>,
 
     /// Also start MCP server over Streamable HTTP (for Claude Code integration)
     #[cfg(feature = "mcp-server")]
@@ -309,6 +331,17 @@ struct McpArgs {
     #[arg(long, env = "DYNOXIDE_STRICT_TIMING", value_parser = clap::builder::FalseyValueParser::new())]
     strict_timing: bool,
 
+    /// Folder that stands in for S3 for StartBulkPutItems: bucket `b` is the
+    /// folder `b` inside it. Bulk put reads its input and writes its reports
+    /// there, and nothing outside it. Must be an existing folder
+    #[arg(
+        long,
+        value_name = "DIR",
+        env = "DYNOXIDE_S3_ROOT",
+        hide_env_values = true
+    )]
+    s3_root: Option<PathBuf>,
+
     /// Maximum items returned by query/scan (caps the limit parameter; at least 1)
     #[arg(
         long,
@@ -407,6 +440,17 @@ struct ImportArgs {
     #[cfg(any(feature = "http-server", feature = "mcp-server"))]
     #[arg(long, env = "DYNOXIDE_STRICT_TIMING", value_parser = clap::builder::FalseyValueParser::new())]
     strict_timing: bool,
+
+    /// For the servers started by --serve or --mcp: the folder that stands in
+    /// for S3 for StartBulkPutItems. Must be an existing folder
+    #[cfg(any(feature = "http-server", feature = "mcp-server"))]
+    #[arg(
+        long,
+        value_name = "DIR",
+        env = "DYNOXIDE_S3_ROOT",
+        hide_env_values = true
+    )]
+    s3_root: Option<PathBuf>,
 
     /// After import, start an HTTP server with the imported data (in-memory)
     #[cfg(feature = "http-server")]
@@ -571,6 +615,19 @@ fn main() {
     }
 }
 
+/// Give `db` the folder that stands in for S3, when one was named. A folder
+/// that doesn't exist stops the server from starting, naming the path.
+#[cfg(any(feature = "http-server", feature = "mcp-server"))]
+fn with_s3_root(
+    db: Database,
+    s3_root: Option<&std::path::Path>,
+) -> Result<Database, Box<dyn std::error::Error>> {
+    match s3_root {
+        Some(path) => Ok(db.with_s3_root(path)?),
+        None => Ok(db),
+    }
+}
+
 /// Whether this run serves MCP over stdin and stdout. Its stdout then carries
 /// only JSON-RPC messages, so log lines have to go to stderr instead.
 #[cfg(any(feature = "http-server", feature = "mcp-server"))]
@@ -619,6 +676,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 ready_json: cli.ready_json,
                 exit_with_parent: cli.exit_with_parent,
                 strict_timing: cli.strict_timing,
+                s3_root: cli.s3_root,
                 #[cfg(feature = "mcp-server")]
                 mcp: false,
                 #[cfg(feature = "mcp-server")]
@@ -742,6 +800,7 @@ async fn run_serve(args: ServeArgs) -> Result<(), Box<dyn std::error::Error>> {
     // After the scaffolding, so the tables a schema file makes at startup are
     // ready when the server is.
     let db = db.with_strict_timing(args.strict_timing);
+    let db = with_s3_root(db, args.s3_root.as_deref())?;
 
     let mut server_options = dynamodb_server_options(args.log, &args.cors_allow_origin)?;
     if args.ready_json {
@@ -1292,6 +1351,7 @@ async fn run_mcp(args: McpArgs) -> Result<(), Box<dyn std::error::Error>> {
     })?;
 
     let db = db.with_strict_timing(args.strict_timing);
+    let db = with_s3_root(db, args.s3_root.as_deref())?;
 
     let data_model = load_data_model(args.data_model.as_ref(), is_quiet(args.log))?;
 
@@ -1484,7 +1544,7 @@ async fn run_import(args: ImportArgs) -> Result<(), Box<dyn std::error::Error>> 
         };
 
         // In-memory mode: import then serve
-        let db = Database::memory()?;
+        let db = with_s3_root(Database::memory()?, args.s3_root.as_deref())?;
         let cmd = build_import_command(&args);
         let summary = dynoxide::import::run_into(&db, cmd)?;
         // The gate runs before any server is built. Serving is the one
@@ -1967,6 +2027,53 @@ mod tests {
 
             // The health check serves nothing, so it has no such flag.
             assert!(Cli::try_parse_from(["dynoxide", "healthcheck", "--strict-timing"]).is_err());
+        }
+
+        #[test]
+        fn s3_root_parses_on_every_command_that_serves() {
+            let folder = std::path::Path::new("/data/s3");
+            let cli = Cli::try_parse_from(["dynoxide", "--s3-root", "/data/s3"]).unwrap();
+            assert_eq!(cli.s3_root.as_deref(), Some(folder));
+
+            let cli = Cli::try_parse_from(["dynoxide", "serve", "--s3-root", "/data/s3"]).unwrap();
+            match cli.command {
+                Some(Commands::Serve(args)) => assert_eq!(args.s3_root.as_deref(), Some(folder)),
+                _ => panic!("expected serve subcommand"),
+            }
+
+            #[cfg(feature = "mcp-server")]
+            {
+                let cli =
+                    Cli::try_parse_from(["dynoxide", "mcp", "--s3-root", "/data/s3"]).unwrap();
+                match cli.command {
+                    Some(Commands::Mcp(args)) => assert_eq!(args.s3_root.as_deref(), Some(folder)),
+                    _ => panic!("expected mcp subcommand"),
+                }
+            }
+
+            #[cfg(feature = "import")]
+            {
+                let argv = [
+                    "dynoxide",
+                    "import",
+                    "--source",
+                    "s",
+                    "--schema",
+                    "f.json",
+                    "--serve",
+                    "--s3-root",
+                    "/data/s3",
+                ];
+                match Cli::try_parse_from(argv).unwrap().command {
+                    Some(Commands::Import(args)) => {
+                        assert_eq!(args.s3_root.as_deref(), Some(folder))
+                    }
+                    _ => panic!("expected import subcommand"),
+                }
+            }
+
+            // The health check serves nothing, so it has no such flag.
+            assert!(Cli::try_parse_from(["dynoxide", "healthcheck", "--s3-root", "/x"]).is_err());
         }
 
         /// `--log` only changes what a started server prints, so on a file

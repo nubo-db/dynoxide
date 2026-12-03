@@ -59,6 +59,7 @@ struct KeysAndAttributesWire {
     feature = "http-server",
     feature = "wasm-sqlite",
     feature = "mcp-server",
+    feature = "bulk-put",
     test
 ))]
 pub(crate) fn entry_serialization_fault(entry: &str) -> Option<DynoxideError> {

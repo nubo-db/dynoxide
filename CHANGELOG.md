@@ -1475,6 +1475,21 @@ you upgrade. See the second entry under Behaviour changes. The crate moves to
 
 ### Added
 
+- **The `bulk-put` and `bulk-put-ion` features, and the S3 root folder.** Bulk
+  put reads its input from a local folder that stands in for S3: bucket `b`
+  is the folder `b` inside it, and an object's key is its path below that.
+  Start Dynoxide with `--s3-root <folder>` or `DYNOXIDE_S3_ROOT` (on the
+  top-level command, `serve`, `mcp`, and `import` with `--serve` or `--mcp`),
+  or call `Database::with_s3_root` on a library database. A path that isn't
+  an existing folder stops Dynoxide from starting, naming the path. The
+  setting exists on every native build, with or without the features.
+  `bulk-put` reads DynamoDB JSON input, plain or compressed with GZIP or ZSTD,
+  using the `flate2` and `zstd` crates the import already uses.
+  `bulk-put-ion` adds Amazon Ion text input and the `ion-rs` dependency
+  (Apache-2.0). Both are on by default and in `full` and `encrypted-full`, and
+  neither builds with `wasm-sqlite`. Build with `--no-default-features` and
+  the features you need to leave either out.
+
 - **GetShardIterator takes `AT_TIMESTAMP`.** With a `Timestamp` in seconds
   since the epoch, the iterator starts at the first record written at or
   after that time, compared with each record's write time to the millisecond

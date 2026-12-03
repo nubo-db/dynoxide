@@ -47,6 +47,8 @@ pub mod search_vectors;
 pub(crate) mod setting_changes;
 #[cfg(all(test, any(feature = "native-sqlite", feature = "_has-encryption")))]
 mod stored_names_tests;
+#[cfg(all(test, any(feature = "native-sqlite", feature = "_has-encryption")))]
+pub(crate) mod stream_record_order_tests;
 pub(crate) mod table_records;
 pub mod tag_resource;
 pub mod transact_get_items;

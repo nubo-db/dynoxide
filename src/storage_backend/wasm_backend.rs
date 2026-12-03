@@ -1984,6 +1984,21 @@ impl StorageBackend for WasmBridgeBackend {
         Err(unsupported("streams"))
     }
 
+    async fn insert_stream_record_at_ms(
+        &self,
+        _table_name: &str,
+        _event_name: &str,
+        _keys_json: &str,
+        _new_image: Option<&str>,
+        _old_image: Option<&str>,
+        _sequence_number: &str,
+        _shard_id: &str,
+        _created_at_ms: i64,
+        _user_identity: Option<&str>,
+    ) -> Result<(), BackendError> {
+        Err(unsupported("streams"))
+    }
+
     async fn next_stream_sequence_number(&self, _table_name: &str) -> Result<i64, BackendError> {
         Err(unsupported("streams"))
     }
@@ -2083,6 +2098,24 @@ impl StorageBackend for WasmBridgeBackend {
             .await
     }
 
+    // The step to schema version 18 runs on a browser file as on a native
+    // one, by the same SQL, so a file either build opens is laid out alike.
+    async fn index_stream_records(&self) -> Result<(), BackendError> {
+        let rows = self
+            .query(sql_builders::STREAM_RECORDS_HAVE_CREATED_AT_MS, Vec::new())
+            .await?;
+        let has_column = rows.length() > 0 && {
+            let row: js_sys::Array = rows.get(0).unchecked_into();
+            col_i64(&row, 0) != 0
+        };
+        if !has_column {
+            self.exec(sql_builders::ADD_STREAM_RECORD_CREATED_AT_MS, Vec::new())
+                .await?;
+        }
+        self.exec(sql_builders::CREATE_STREAM_RECORDS_INDEX, Vec::new())
+            .await
+    }
+
     async fn record_stream_history(&self) -> Result<usize, BackendError> {
         self.exec(sql_builders::RECREATE_STREAM_HISTORY, Vec::new())
             .await?;
@@ -2097,6 +2130,18 @@ impl StorageBackend for WasmBridgeBackend {
         _table_name: &str,
         _shard_id: &str,
     ) -> Result<(Option<String>, Option<String>), BackendError> {
+        Err(unsupported("streams"))
+    }
+
+    async fn stream_position_at(
+        &self,
+        _table_name: &str,
+        _shard_id: &str,
+        _after: i64,
+        _up_to: Option<i64>,
+        _at_ms: i64,
+        _with_ms_column: bool,
+    ) -> Result<(Option<i64>, Option<i64>), BackendError> {
         Err(unsupported("streams"))
     }
 

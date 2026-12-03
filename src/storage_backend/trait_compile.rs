@@ -706,6 +706,21 @@ impl StorageBackend for TestBackend {
         unimplemented!()
     }
 
+    async fn insert_stream_record_at_ms(
+        &self,
+        _table_name: &str,
+        _event_name: &str,
+        _keys_json: &str,
+        _new_image: Option<&str>,
+        _old_image: Option<&str>,
+        _sequence_number: &str,
+        _shard_id: &str,
+        _created_at_ms: i64,
+        _user_identity: Option<&str>,
+    ) -> Result<(), BackendError> {
+        unimplemented!()
+    }
+
     async fn next_stream_sequence_number(&self, _table_name: &str) -> Result<i64, BackendError> {
         unimplemented!()
     }
@@ -790,6 +805,10 @@ impl StorageBackend for TestBackend {
         unimplemented!()
     }
 
+    async fn index_stream_records(&self) -> Result<(), BackendError> {
+        unimplemented!()
+    }
+
     async fn update_ttl_config(
         &self,
         _table_name: &str,
@@ -808,6 +827,18 @@ impl StorageBackend for TestBackend {
         _table_name: &str,
         _shard_id: &str,
     ) -> Result<(Option<String>, Option<String>), BackendError> {
+        unimplemented!()
+    }
+
+    async fn stream_position_at(
+        &self,
+        _table_name: &str,
+        _shard_id: &str,
+        _after: i64,
+        _up_to: Option<i64>,
+        _at_ms: i64,
+        _with_ms_column: bool,
+    ) -> Result<(Option<i64>, Option<i64>), BackendError> {
         unimplemented!()
     }
 

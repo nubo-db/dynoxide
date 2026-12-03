@@ -307,10 +307,10 @@ async fn record_ttl_stream_event<S: StorageBackend>(
     let (_, old_image_json) = streams::stream_images(&view_type, Some(old_item), None);
 
     let sid = streams::shard_id(&meta.table_name);
-    let now = storage.clock().now_unix_secs() as i64;
+    let now_ms = crate::storage_backend::clock::now_unix_millis(storage.clock());
 
     storage
-        .insert_stream_record_with_identity(
+        .insert_stream_record_at_ms(
             &meta.table_name,
             "REMOVE",
             &keys_json,
@@ -318,7 +318,7 @@ async fn record_ttl_stream_event<S: StorageBackend>(
             old_image_json.as_deref(),
             &seq_num.to_string(),
             &sid,
-            now,
+            now_ms,
             Some(TTL_USER_IDENTITY),
         )
         .await?;

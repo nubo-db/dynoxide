@@ -204,6 +204,19 @@ pub(crate) async fn run_open_migrations<S: StorageBackend>(
         // this step wrote to it.
         let _ = storage.truncate_log().await;
     }
+    // The stream records' millisecond column and their index. Adding the
+    // column rewrites no row; building the index reads every record once. A
+    // read-only file below this version returned above, and opens without
+    // either: the index changes only how fast a read is, and a record without
+    // the column is read as one written at the last millisecond of its second.
+    if plan.index_stream_records {
+        migrate_step(storage, schema::STREAM_RECORD_ORDER, || async {
+            storage.index_stream_records().await?;
+            Ok(())
+        })
+        .await?;
+        let _ = storage.truncate_log().await;
+    }
     if let Some(started) = upgrading {
         let (tables, rows) = match &copied {
             Some(copy) => (copy.tables, copy.rows),
@@ -3515,7 +3528,11 @@ mod physical_name_tests {
         assert_eq!(recorded(&path), current());
         let conn = Connection::open(&path).unwrap();
         let shapes_after: Vec<_> = ghosts.iter().map(|t| table_info(&conn, t)).collect();
-        assert_eq!(shapes_after, shapes_before, "version {version}");
+        // The step to schema version 18 adds one column to the stream
+        // records, and changes nothing else in these tables.
+        let mut shapes_expected = shapes_before.clone();
+        shapes_expected[1].push(("created_at_ms".to_string(), "INTEGER".to_string()));
+        assert_eq!(shapes_after, shapes_expected, "version {version}");
         let config_after: Vec<_> = table_rows(&conn, "_config");
         assert_eq!(config_after.len(), config_before.len(), "version {version}");
         assert_eq!(

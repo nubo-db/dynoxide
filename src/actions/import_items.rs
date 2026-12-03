@@ -471,12 +471,10 @@ async fn execute_inner<S: StorageBackend>(
                 } else {
                     "INSERT"
                 };
-                let now_epoch = SystemTime::now()
-                    .duration_since(SystemTime::UNIX_EPOCH)
-                    .unwrap()
-                    .as_secs() as i64;
+                // From the storage clock, as a live write's record is.
+                let now_ms = crate::storage_backend::clock::now_unix_millis(storage.clock());
                 storage
-                    .insert_stream_record(
+                    .insert_stream_record_at_ms(
                         table_name,
                         event_name,
                         &keys_json,
@@ -484,7 +482,8 @@ async fn execute_inner<S: StorageBackend>(
                         old_image.as_deref(),
                         &seq.to_string(),
                         &shard_id,
-                        now_epoch,
+                        now_ms,
+                        None,
                     )
                     .await?;
                 imported.insert((pk.clone(), sk.clone()), item.clone());

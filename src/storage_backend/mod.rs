@@ -1164,6 +1164,10 @@ pub trait StorageBackend: private::Sealed {
     /// so the table's streams outlive it.
     async fn close_stream(&self, table_name: &str) -> Result<(), BackendError>;
 
+    /// Insert a stream record written at `created_at`, in whole seconds. The
+    /// record holds no write time in milliseconds, so a lookup by time counts
+    /// it as written at the last millisecond of its second. Dynoxide's own
+    /// writes go through `insert_stream_record_at_ms`.
     #[allow(clippy::too_many_arguments)]
     async fn insert_stream_record(
         &self,
@@ -1177,6 +1181,7 @@ pub trait StorageBackend: private::Sealed {
         created_at: i64,
     ) -> Result<(), BackendError>;
 
+    /// As `insert_stream_record`, with a user identity (for TTL deletions).
     #[allow(clippy::too_many_arguments)]
     async fn insert_stream_record_with_identity(
         &self,
@@ -1188,6 +1193,24 @@ pub trait StorageBackend: private::Sealed {
         sequence_number: &str,
         shard_id: &str,
         created_at: i64,
+        user_identity: Option<&str>,
+    ) -> Result<(), BackendError>;
+
+    /// Insert a stream record written at `created_at_ms`, in milliseconds
+    /// since the epoch. It holds that time and the whole seconds it falls in,
+    /// which GetRecords reports as the record's ApproximateCreationDateTime.
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    async fn insert_stream_record_at_ms(
+        &self,
+        table_name: &str,
+        event_name: &str,
+        keys_json: &str,
+        new_image: Option<&str>,
+        old_image: Option<&str>,
+        sequence_number: &str,
+        shard_id: &str,
+        created_at_ms: i64,
         user_identity: Option<&str>,
     ) -> Result<(), BackendError>;
 
@@ -1281,6 +1304,12 @@ pub trait StorageBackend: private::Sealed {
     #[doc(hidden)]
     async fn recreate_restore_journal(&self) -> Result<(), BackendError>;
 
+    /// Give the stream records their `created_at_ms` column, where it is
+    /// missing, and their index, where it is missing. Only the step to schema
+    /// version 18 calls this, inside its write transaction.
+    #[doc(hidden)]
+    async fn index_stream_records(&self) -> Result<(), BackendError>;
+
     // -----------------------------------------------------------------------
     // TTL operations
     // -----------------------------------------------------------------------
@@ -1299,6 +1328,23 @@ pub trait StorageBackend: private::Sealed {
         table_name: &str,
         shard_id: &str,
     ) -> Result<(Option<String>, Option<String>), BackendError>;
+
+    /// Where an AT_TIMESTAMP iterator starts, read in one statement: the
+    /// lowest sequence number of the shard after `after` and, when given, up
+    /// to and including `up_to`, whose record was written at or after
+    /// `at_ms`, and the highest sequence number the shard holds (see
+    /// `sql_builders::stream_position_at`). `with_ms_column` is false only for
+    /// a file below schema version 18, whose records hold whole seconds only.
+    #[doc(hidden)]
+    async fn stream_position_at(
+        &self,
+        table_name: &str,
+        shard_id: &str,
+        after: i64,
+        up_to: Option<i64>,
+        at_ms: i64,
+        with_ms_column: bool,
+    ) -> Result<(Option<i64>, Option<i64>), BackendError>;
 
     // -----------------------------------------------------------------------
     // Cache tracking

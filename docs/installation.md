@@ -85,7 +85,7 @@ dynoxide-rs = { version = "4.2", default-features = false, features = ["native-s
 
 ## Upgrading to 1.9.0
 
-**Database files move to schema version 17 when 1.9.0 first opens them
+**Database files move to schema version 18 when 1.9.0 first opens them
 writable, and the open copies their secondary index tables into a new
 layout and writes every item again.** After that, 1.3.0 to 1.8.x refuse
 them and leave them as they are. 1.2.x and earlier don't check a file's
@@ -107,8 +107,10 @@ Before upgrading:
 On a healthy file the upgrade adds two columns to `_tables` and two tables:
 `_dynoxide::streams`, which records each table's stream, and
 `_dynoxide::restore_journal`, which stays empty until point-in-time recovery
-is turned on for a table. Stream records are
-left as they are. Each GSI and LSI table an earlier release made is copied
+is turned on for a table. Stream records keep their rows, and
+`_stream_records` gains an index and a `created_at_ms` column, which a record
+already there is left without: on a file of 1,000,000 stream records that took
+about half a second and added 24 MB. Each GSI and LSI table an earlier release made is copied
 into a table keyed on the digest that orders rows sharing an index key, which
 also holds the digest of each row's partition key. Every item is then written
 again with the whole digest of its partition key, which a Scan orders it by,

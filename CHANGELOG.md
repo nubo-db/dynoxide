@@ -8,7 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 The first writable open by this release moves a database to schema version
-17, which 1.3.0 to 1.8.x refuse, copies its secondary index tables and writes
+18, which 1.3.0 to 1.8.x refuse, copies its secondary index tables and writes
 every item again, which takes a while on a large file. Stop every other process using the file before
 you upgrade. See the second entry under Behaviour changes. The crate moves to
 `dynoxide-rs` 5.0.0: see Breaking (Rust API).
@@ -49,14 +49,18 @@ you upgrade. See the second entry under Behaviour changes. The crate moves to
   otherwise gets `ResourceInUseException`, which the SDKs retry. Both get
   `ResourceNotFoundException` only when the table has gone.
 
-- **Database files move to schema version 17 on their first writable open,
+- **Database files move to schema version 18 on their first writable open,
   which copies their secondary index tables and writes every item again.**
   1.3.0 to 1.8.x refuse a file once this release has opened it, and leave it
   as it is. A healthy file gains two columns in `_tables` and two tables:
   `_dynoxide::streams`, which records each table's stream (see the entry on
   disabled streams below), and `_dynoxide::restore_journal`, which holds what
   a point-in-time restore undoes and is empty until point-in-time recovery is
-  turned on for a table. Each index row now stores the digest it is
+  turned on for a table. `_stream_records` gains an index on the table name
+  and sequence number, and a `created_at_ms` column holding each new
+  record's write time in milliseconds; a record already there is left
+  without one. That step took about half a second on a file of 1,000,000
+  stream records and grew it by 24 MB, from 373 MB to 397 MB. Each index row now stores the digest it is
   ordered by among rows sharing its index key, and the digest of its
   partition key (see the entries on rows sharing an index key and on Scan
   order below), so the open also copies every GSI and LSI table an earlier
@@ -2016,13 +2020,15 @@ The next crate release is `dynoxide-rs` 5.0.0.
 - `sql_builders::escape_table_name` and `sql_builders::TABLE_NAME_TAKEN` are
   removed, `sql_builders::get_table_metadata` takes a second argument,
   `physical_names: bool`, saying whether to select the two new columns, and
-  `sql_builders::SCHEMA_VERSION` is 17.
+  `sql_builders::SCHEMA_VERSION` is 18.
 - `sql_builders::INIT_SCHEMA` creates `_dynoxide::streams` as well, and is
   what an open runs on a new database. An open of an existing one runs the
   new `sql_builders::METADATA_SCHEMA`, which leaves that table to the step to
   schema version 14. `sql_builders::INIT_SCHEMA` creates
   `_dynoxide::restore_journal` too, as the step to schema version 17 does
-  for an existing file. `sql_builders::OWN_TABLES` has five entries.
+  for an existing file, and the index `_dynoxide::stream_records::by_table`
+  and the `created_at_ms` column of `_stream_records`, as the step to schema
+  version 18 does. `sql_builders::OWN_TABLES` has five entries.
 - `IndexWriteOp::InsertGsi`, `IndexWriteOp::InsertLsi` and `GsiItemRow` gain
   a `tie_hash` field, and `Storage::insert_gsi_item`,
   `Storage::insert_lsi_item` and the `StorageBackend` methods of the same
@@ -2160,8 +2166,30 @@ The next crate release is `dynoxide-rs` 5.0.0.
   recovery on is journalled too; a connection opened some other way can't
   write such a table. `storage_backend::clock` gains `unix_millis` and
   `now_unix_millis`.
+- Not breaking, but new: `StorageBackend` gains `insert_stream_record_at_ms`,
+  `index_stream_records` and `stream_position_at`, and `sql_builders` gains
+  `STREAM_RECORDS_INDEX`, `CREATE_STREAM_RECORDS_INDEX`,
+  `STREAM_RECORDS_HAVE_CREATED_AT_MS`, `ADD_STREAM_RECORD_CREATED_AT_MS`,
+  `insert_stream_record` and `stream_position_at`.
+  `Storage::insert_stream_record` and
+  `Storage::insert_stream_record_with_identity` keep their arguments and
+  store no time in milliseconds, so a lookup by time counts their records as
+  written at the last millisecond of their second. SQL run through
+  `Storage::conn()` that inserts into `_stream_records` without naming its
+  columns needs a value for the new last column, `created_at_ms`.
 
 ### Fixed
+
+- **Writes to a table with a stream no longer slow down as its stream records
+  build up.** Each write read the highest sequence number of its table's
+  stream records from a table with no index on it, so it went through every
+  record of every table, and nothing trims those records. On one laptop,
+  100,000 PutItem calls of 200-byte items to a file-backed table with a
+  `NEW_AND_OLD_IMAGES` stream took 584 seconds, the last 10,000 of them 105
+  seconds. With the index the step to schema version 18 adds they take 9.9
+  seconds, the last 10,000 of them 1.1 seconds. The same calls to a table
+  without a stream took 6.2 to 6.5 seconds before and 6.5 to 6.7 seconds
+  after. GetRecords reads the records through the index too.
 
 - **A deeply nested PartiQL statement is read on a small stack.** Brackets,
   NOT, AND and OR in a WHERE clause, list, map and bag literals, a SET

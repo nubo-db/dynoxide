@@ -913,6 +913,33 @@ impl StorageBackend for Storage {
         .map_err(|e| self.backend_error(e))
     }
 
+    async fn insert_stream_record_at_ms(
+        &self,
+        table_name: &str,
+        event_name: &str,
+        keys_json: &str,
+        new_image: Option<&str>,
+        old_image: Option<&str>,
+        sequence_number: &str,
+        shard_id: &str,
+        created_at_ms: i64,
+        user_identity: Option<&str>,
+    ) -> Result<(), BackendError> {
+        Storage::insert_stream_record_at_ms(
+            self,
+            table_name,
+            event_name,
+            keys_json,
+            new_image,
+            old_image,
+            sequence_number,
+            shard_id,
+            created_at_ms,
+            user_identity,
+        )
+        .map_err(|e| self.backend_error(e))
+    }
+
     async fn next_stream_sequence_number(&self, table_name: &str) -> Result<i64, BackendError> {
         Storage::next_stream_sequence_number(self, table_name).map_err(|e| self.backend_error(e))
     }
@@ -1000,6 +1027,10 @@ impl StorageBackend for Storage {
         Storage::recreate_restore_journal(self).map_err(|e| self.backend_error(e))
     }
 
+    async fn index_stream_records(&self) -> Result<(), BackendError> {
+        Storage::index_stream_records(self).map_err(|e| self.backend_error(e))
+    }
+
     async fn update_ttl_config(
         &self,
         table_name: &str,
@@ -1021,6 +1052,27 @@ impl StorageBackend for Storage {
     ) -> Result<(Option<String>, Option<String>), BackendError> {
         Storage::get_shard_sequence_range(self, table_name, shard_id)
             .map_err(|e| self.backend_error(e))
+    }
+
+    async fn stream_position_at(
+        &self,
+        table_name: &str,
+        shard_id: &str,
+        after: i64,
+        up_to: Option<i64>,
+        at_ms: i64,
+        with_ms_column: bool,
+    ) -> Result<(Option<i64>, Option<i64>), BackendError> {
+        Storage::stream_position_at(
+            self,
+            table_name,
+            shard_id,
+            after,
+            up_to,
+            at_ms,
+            with_ms_column,
+        )
+        .map_err(|e| self.backend_error(e))
     }
 
     async fn touch_cached_at(

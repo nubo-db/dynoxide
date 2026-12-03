@@ -490,14 +490,17 @@ pub(crate) fn assert_physical_names_hold(path: &str) -> usize {
 
 /// The names of the SQLite tables in the file at `path`, with the SQL that
 /// made each of their SQLite indexes and, for each table, its columns but an
-/// index table's tie digest, `_tables`, the stream history and the restore
-/// journal left out: what adding the columns of `_tables` must not change.
-/// The open that brings a file to schema version 14 adds the stream history,
-/// which `stream_history_tests` covers, the open to version 17 adds the
-/// restore journal, which the journal tests cover, the open to schema version 15 remakes each
-/// GSI and LSI table with the digest, which the tie order tests cover, and
-/// the opens to versions 15 and 16 add the index a Scan reads each table by,
-/// left out here, which those tests and the key digest tests cover.
+/// index table's tie digest, `_tables`, the stream history, the restore
+/// journal, the stream records' index and their `created_at_ms` column left
+/// out: what adding the columns of `_tables` must not change. The open that
+/// brings a file to schema version 14 adds the stream history, which
+/// `stream_history_tests` covers, the open to version 17 adds the restore
+/// journal, which the journal tests cover, the open to version 18 adds the
+/// stream records' index and column, which the stream record order tests
+/// cover, the open to schema version 15 remakes each GSI and LSI table with
+/// the digest, which the tie order tests cover, and the opens to versions 15
+/// and 16 add the index a Scan reads each table by, left out here, which
+/// those tests and the key digest tests cover.
 pub(crate) fn schema_without_tables(path: &str) -> Vec<(String, String, Option<String>)> {
     let conn = Connection::open(path).unwrap();
     let mut stmt = conn
@@ -505,6 +508,7 @@ pub(crate) fn schema_without_tables(path: &str) -> Vec<(String, String, Option<S
             "SELECT type, name, sql FROM sqlite_master WHERE name <> '_tables' \
              AND name NOT LIKE 'sqlite_autoindex__tables_%' \
              AND NOT (type = 'index' AND name LIKE '%::scan_order') \
+             AND name <> '_dynoxide::stream_records::by_table' \
              AND COALESCE(tbl_name, '') NOT IN ('_dynoxide::streams', \
              '_dynoxide::restore_journal') ORDER BY type, name",
         )
@@ -533,8 +537,9 @@ pub(crate) fn schema_without_tables(path: &str) -> Vec<(String, String, Option<S
 
 /// The columns of the SQLite table `name`, as `(name, declared type, not
 /// null, default, place in the primary key)`, an index table's tie digest
-/// and partition key digest left out and each primary key place counted
-/// without the tie digest, the one of them in the key.
+/// and partition key digest and the stream records' `created_at_ms` left out,
+/// and each primary key place counted without the tie digest, the one of
+/// them in the key.
 fn table_columns(
     conn: &Connection,
     name: &str,
@@ -556,6 +561,7 @@ fn table_columns(
         .filter(|column| {
             column.0 != sql_builders::INDEX_TIE_HASH_COLUMN
                 && column.0 != sql_builders::INDEX_PARTITION_HASH_COLUMN
+                && !(name == "_stream_records" && column.0 == "created_at_ms")
         })
         .map(|(column, declared, not_null, default, key)| {
             let key = match digest_place {

@@ -1466,10 +1466,10 @@ fn a_database_an_earlier_release_wrote_is_upgraded_and_says_so_on_stderr() {
             &stored_index_table(&conn, "gsi:g-all"),
             ["gsi_pk", "gsi_sk", "table_pk", "table_sk"],
         );
-        // The version before this one, the last without the digest.
+        // Schema version 14, the last without the digest.
         let changed = conn
             .execute(
-                "UPDATE _config SET value = CAST(value AS INTEGER) - 1 WHERE key = 'schema_version'",
+                "UPDATE _config SET value = '14' WHERE key = 'schema_version'",
                 [],
             )
             .unwrap();
@@ -1556,7 +1556,7 @@ fn a_database_an_earlier_release_wrote_is_upgraded_and_says_so_on_stderr() {
 }
 
 /// Age `Ties`'s local index to the layout an earlier release made, and
-/// record the version before this one, the last without the digest.
+/// record schema version 14, the last without the digest.
 fn local_index_as_an_earlier_release_left_it(conn: &rusqlite::Connection) {
     index_table_as_an_earlier_release_made_it(
         conn,
@@ -1565,7 +1565,7 @@ fn local_index_as_an_earlier_release_left_it(conn: &rusqlite::Connection) {
     );
     let changed = conn
         .execute(
-            "UPDATE _config SET value = CAST(value AS INTEGER) - 1 WHERE key = 'schema_version'",
+            "UPDATE _config SET value = '14' WHERE key = 'schema_version'",
             [],
         )
         .unwrap();
@@ -1666,7 +1666,7 @@ fn the_steps_before_the_index_copy_are_said_on_stderr_too() {
     let changed = rusqlite::Connection::open(path)
         .unwrap()
         .execute(
-            "UPDATE _config SET value = CAST(value AS INTEGER) - 2 WHERE key = 'schema_version'",
+            "UPDATE _config SET value = '13' WHERE key = 'schema_version'",
             [],
         )
         .unwrap();

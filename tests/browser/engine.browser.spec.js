@@ -1370,4 +1370,7 @@ test("index tables an earlier version wrote gain the tie digest when the databas
     expect(result.check.names).toContain(`${table}::base_key`);
   }
   expect(result.check.names.filter((name) => name.includes("before_tie_order"))).toEqual([]);
+  // The open went on through every later step, the stream records index's
+  // included.
+  expect(result.check.names).toContain("_dynoxide::stream_records::by_table");
 });

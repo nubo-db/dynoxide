@@ -28,7 +28,7 @@ Conformance fixes ship as patch releases (minor releases up to 1.8.0), so behavi
   Dynoxide's own tables (`_tables`, `_config`, `_stream_records`) in any case,
   or starting `sqlite_`, is a valid DynamoDB table name, and CreateTable now
   makes the table like any other.
-- **Database files move to schema version 17**, which 1.3.0 to 1.8.x refuse.
+- **Database files move to schema version 18**, which 1.3.0 to 1.8.x refuse.
   [installation.md](installation.md#upgrading-to-190) has the steps.
 - **A Scan returns rows in DynamoDB's order** (captured in eu-west-2 and
   us-east-1 on 6 November 2026). A Scan of a table, a GSI or an LSI, and a

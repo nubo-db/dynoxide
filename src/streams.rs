@@ -272,10 +272,12 @@ pub async fn record_stream_event<S: StorageBackend>(
     let (new_image_json, old_image_json) = stream_images(&view_type, old_item, new_item);
 
     let sid = shard_id(&meta.table_name);
-    let now = storage.clock().now_unix_secs() as i64;
+    // The write instant in milliseconds, which AT_TIMESTAMP compares with;
+    // the record's ApproximateCreationDateTime is the second it falls in.
+    let now_ms = crate::storage_backend::clock::now_unix_millis(storage.clock());
 
     storage
-        .insert_stream_record(
+        .insert_stream_record_at_ms(
             &meta.table_name,
             event_name,
             &keys_json,
@@ -283,7 +285,8 @@ pub async fn record_stream_event<S: StorageBackend>(
             old_image_json.as_deref(),
             &seq_num.to_string(),
             &sid,
-            now,
+            now_ms,
+            None,
         )
         .await?;
 

@@ -189,7 +189,7 @@ pub fn index_tables_key(kind: IndexKind, index: &str) -> String {
 /// open and runs the migrations it calls for (see
 /// `storage_backend::schema::open_migrations`), then records this one. Every
 /// place that stamps or compares the current version uses this constant.
-pub const SCHEMA_VERSION: u32 = super::schema::RESTORE_JOURNAL;
+pub const SCHEMA_VERSION: u32 = super::schema::STREAM_RECORD_ORDER;
 
 /// Add the `vector_index_definitions` column to `_tables`.
 ///
@@ -688,8 +688,19 @@ macro_rules! metadata_schema {
                 shard_id TEXT NOT NULL,
                 created_at INTEGER NOT NULL,
                 user_identity TEXT,
-                event_id TEXT
+                event_id TEXT,
+                created_at_ms INTEGER
             );"
+    };
+}
+
+/// The index on the stream records, as [`INIT_SCHEMA`] creates it and as the
+/// open that brings a file to schema version 18 creates it (see
+/// [`STREAM_RECORDS_INDEX`]).
+macro_rules! stream_records_index {
+    () => {
+        "CREATE INDEX IF NOT EXISTS \"_dynoxide::stream_records::by_table\"
+                ON _stream_records (table_name, CAST(sequence_number AS INTEGER));"
     };
 }
 
@@ -717,8 +728,9 @@ macro_rules! stream_history_schema {
 }
 
 /// Idempotent schema bootstrap for a new database, shared by both backends:
-/// the metadata, config and stream-record tables, the stream history table
-/// and the restore journal, at the current schema version. Native `Storage::initialize` runs
+/// the metadata, config and stream-record tables, the stream history table,
+/// the restore journal and the stream records' index, at the current schema
+/// version. Native `Storage::initialize` runs
 /// this on a database it is creating (then layers WAL, custom functions, and
 /// migrations on top); the wasm backend runs it on a database it is
 /// creating. Keeping it here means the `_tables` column set cannot drift
@@ -728,15 +740,20 @@ pub const INIT_SCHEMA: &str = concat!(
     "\n\n",
     stream_history_schema!(),
     "\n\n",
-    restore_journal_schema!()
+    restore_journal_schema!(),
+    "\n\n",
+    stream_records_index!()
 );
 
 /// What an open of an existing database runs in place of [`INIT_SCHEMA`]:
 /// everything it creates but the stream history table, which the step to
-/// schema version 14 creates and fills, and the restore journal, which the
-/// step to schema version 17 creates. A database below either version
-/// therefore has no such table until the step runs, and a read-only one
-/// never gains it.
+/// schema version 14 creates and fills, the restore journal, which the step
+/// to schema version 17 creates, and the stream records' index, which the
+/// step to schema version 18 creates. A database below any of those versions
+/// therefore has no such table or index until the step runs, and a read-only
+/// one never gains it. The stream record table of an existing database is
+/// left as it is, so one below schema version 18 has no `created_at_ms`
+/// column until that step adds it.
 pub const METADATA_SCHEMA: &str = metadata_schema!();
 
 /// Whether `_stream_records` has an `event_id` column, as `0` or `1`.
@@ -750,6 +767,144 @@ pub const ADD_STREAM_EVENT_ID_COLUMN: &str = "ALTER TABLE _stream_records ADD CO
 /// reported: its stored sequence number.
 pub const BACKFILL_STREAM_EVENT_IDS: &str =
     "UPDATE _stream_records SET event_id = sequence_number WHERE event_id IS NULL";
+
+// --- Stream record order ---------------------------------------------------
+//
+// From schema version 18 the stream records are indexed by table name and
+// sequence number, the order every read of them goes in: the highest number a
+// table name holds, which every write to a table with a stream reads, its
+// records after a sequence number, which GetRecords reads, and the first
+// record written at or after a time, which GetShardIterator's AT_TIMESTAMP
+// reads. Each of those statements names the sequence number as
+// `CAST(sequence_number AS INTEGER)`, the expression the index holds, since
+// SQLite uses an index on an expression only for that same expression.
+//
+// From the same version each record holds its write time in milliseconds,
+// from the storage clock, in `created_at_ms`, beside the whole seconds in
+// `created_at` that GetRecords reports as its ApproximateCreationDateTime. A
+// record written before the column existed, or through the older public
+// insert functions on `Storage`, has none, and counts as written at the last
+// millisecond of its second (see [`STREAM_RECORD_WRITTEN_MS`]).
+
+/// The name of the index on the stream records. It has `::` in it, which no
+/// table name a caller gives can have.
+pub const STREAM_RECORDS_INDEX: &str = "_dynoxide::stream_records::by_table";
+
+/// Create the stream records' index where it is missing. The step to schema
+/// version 18 runs this; a new database gets it from [`INIT_SCHEMA`].
+pub const CREATE_STREAM_RECORDS_INDEX: &str = stream_records_index!();
+
+/// Whether `_stream_records` has a `created_at_ms` column, as `0` or `1`.
+pub const STREAM_RECORDS_HAVE_CREATED_AT_MS: &str = "SELECT EXISTS (SELECT 1 FROM \
+     pragma_table_info('_stream_records') WHERE name = 'created_at_ms')";
+
+/// Add the `created_at_ms` column to a stream record table made before it
+/// existed. It is nullable, so SQLite adds it without rewriting a row, and
+/// every record already there is left without one.
+pub const ADD_STREAM_RECORD_CREATED_AT_MS: &str =
+    "ALTER TABLE _stream_records ADD COLUMN created_at_ms INTEGER";
+
+/// A stream record's write time in milliseconds: the one it holds, or, for a
+/// record without one, the last millisecond of the second it holds. Taking
+/// the last millisecond means a lookup by time never misses a record written
+/// at or after the time asked for, at the cost of sometimes returning one
+/// written earlier in the same second.
+const STREAM_RECORD_WRITTEN_MS: &str = "COALESCE(created_at_ms, created_at * 1000 + 999)";
+
+/// As [`STREAM_RECORD_WRITTEN_MS`], for a file below schema version 18 open
+/// read-only, which has no `created_at_ms` column to name.
+const STREAM_RECORD_WRITTEN_MS_BEFORE_COLUMN: &str = "created_at * 1000 + 999";
+
+/// Insert a stream record. `created_at_ms`, the write time in milliseconds,
+/// is `None` from the older public insert functions, which take the time in
+/// whole seconds only.
+#[allow(clippy::too_many_arguments)]
+pub fn insert_stream_record<'a>(
+    table_name: &'a str,
+    event_name: &'a str,
+    keys_json: &'a str,
+    new_image: Option<&'a str>,
+    old_image: Option<&'a str>,
+    sequence_number: &'a str,
+    shard_id: &'a str,
+    created_at: i64,
+    created_at_ms: Option<i64>,
+    user_identity: Option<&'a str>,
+    event_id: &'a str,
+) -> (&'static str, Vec<SqlParam<'a>>) {
+    (
+        "INSERT INTO _stream_records (table_name, event_name, keys_json, new_image, \
+         old_image, sequence_number, shard_id, created_at, user_identity, event_id, \
+         created_at_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+        vec![
+            SqlParam::text(table_name),
+            SqlParam::text(event_name),
+            SqlParam::text(keys_json),
+            SqlParam::opt_text(new_image),
+            SqlParam::opt_text(old_image),
+            SqlParam::text(sequence_number),
+            SqlParam::text(shard_id),
+            SqlParam::Integer(created_at),
+            SqlParam::opt_text(user_identity),
+            SqlParam::text(event_id),
+            match created_at_ms {
+                Some(ms) => SqlParam::Integer(ms),
+                None => SqlParam::Null,
+            },
+        ],
+    )
+}
+
+/// Where an AT_TIMESTAMP iterator over one shard of a stream starts, in one
+/// statement so both answers come from one snapshot: the lowest sequence
+/// number in the stream's range (after `after` and, for a stream that has
+/// ended, up to and including `up_to`) whose record was written at or after
+/// `at_ms`, and the highest sequence number the shard holds. Either is `NULL`
+/// when there is none.
+///
+/// The lowest number is found by sequence, not by time: a clock set back can
+/// leave a later record with an earlier time, and the iterator starts at the
+/// first record in the shard's order that qualifies. `with_ms_column` is false
+/// only for a file below schema version 18, which has no `created_at_ms`.
+pub fn stream_position_at<'a>(
+    table_name: &'a str,
+    shard_id: &'a str,
+    after: i64,
+    up_to: Option<i64>,
+    at_ms: i64,
+    with_ms_column: bool,
+) -> (String, Vec<SqlParam<'a>>) {
+    let written = if with_ms_column {
+        STREAM_RECORD_WRITTEN_MS
+    } else {
+        STREAM_RECORD_WRITTEN_MS_BEFORE_COLUMN
+    };
+    let mut params = vec![
+        SqlParam::text(table_name),
+        SqlParam::text(shard_id),
+        SqlParam::Integer(after),
+        SqlParam::Integer(at_ms),
+    ];
+    let bound = match up_to {
+        Some(up_to) => {
+            params.push(SqlParam::Integer(up_to));
+            " AND CAST(sequence_number AS INTEGER) <= ?5"
+        }
+        None => "",
+    };
+    (
+        format!(
+            "SELECT (SELECT CAST(sequence_number AS INTEGER) FROM _stream_records \
+             WHERE table_name = ?1 AND shard_id = ?2 \
+             AND CAST(sequence_number AS INTEGER) > ?3{bound} AND {written} >= ?4 \
+             ORDER BY CAST(sequence_number AS INTEGER) ASC LIMIT 1), \
+             (SELECT CAST(sequence_number AS INTEGER) FROM _stream_records \
+             WHERE table_name = ?1 AND shard_id = ?2 \
+             ORDER BY CAST(sequence_number AS INTEGER) DESC LIMIT 1)"
+        ),
+        params,
+    )
+}
 
 // --- Stream history ------------------------------------------------------
 
@@ -803,9 +958,9 @@ pub const TABLES_WITH_A_STREAM: &str = "SELECT COUNT(*) FROM _tables \
 /// creation time, which is what DescribeStream reported for it until now.
 /// Running it again adds nothing.
 ///
-/// `_stream_records` has no index on the table name, so the highest number of
-/// every table name is found in one pass over it, rather than a pass for each
-/// disabled stream.
+/// A file at this step has no index on `_stream_records` (the step to schema
+/// version 18 adds it), so the highest number of every table name is found in
+/// one pass over it, rather than a pass for each disabled stream.
 pub const BACKFILL_STREAM_HISTORY: &str = "INSERT INTO \"_dynoxide::streams\" \
      (table_name, label, view_type, key_schema, starts_after, ends_at, created_at) \
      SELECT t.table_name, COALESCE(t.stream_label, ''), \
@@ -3913,6 +4068,107 @@ mod tests {
         assert_eq!(version(&here), inside);
     }
 
+    /// The statements that read `_stream_records` by table name: the
+    /// highest sequence number a write reads (two ways), the records
+    /// GetRecords reads and where an AT_TIMESTAMP iterator starts.
+    fn stream_record_reads() -> Vec<String> {
+        vec![
+            STREAM_FOR_WRITE.to_string(),
+            next_stream_sequence_number("Evt").0,
+            stream_records("Evt", "Evt", 0, None, 100).0,
+            stream_records("Evt", "Evt", 0, Some(9), 100).0,
+            stream_position_at("Evt", "Evt", 0, None, 0, true).0,
+            stream_position_at("Evt", "Evt", 0, Some(9), 0, true).0,
+            stream_position_at("Evt", "Evt", 0, None, 0, false).0,
+        ]
+    }
+
+    /// Where an AT_TIMESTAMP iterator starts, over records whose sequence
+    /// numbers pass 9 and 99, so text order and number order differ.
+    #[test]
+    fn a_position_by_time_goes_by_the_number_of_each_sequence_number() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(INIT_SCHEMA).unwrap();
+        // Records 8 to 101, the one numbered n written at n seconds; 50 is
+        // in another shard and 60 in another table.
+        for n in 8..=101_i64 {
+            let shard = if n == 50 { "other" } else { "s" };
+            let table = if n == 60 { "Else" } else { "Evt" };
+            let number = n.to_string();
+            let event_id = format!("e{n}");
+            let (sql, params) = insert_stream_record(
+                table,
+                "INSERT",
+                "{}",
+                None,
+                None,
+                &number,
+                shard,
+                n,
+                Some(n * 1000),
+                None,
+                &event_id,
+            );
+            conn.execute(sql, rusqlite::params_from_iter(params.iter()))
+                .unwrap();
+        }
+        let position = |after: i64, up_to: Option<i64>, at_ms: i64| -> (Option<i64>, Option<i64>) {
+            let (sql, params) = stream_position_at("Evt", "s", after, up_to, at_ms, true);
+            conn.query_row(&sql, rusqlite::params_from_iter(params.iter()), |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+            .unwrap()
+        };
+        assert_eq!(position(0, None, 0), (Some(8), Some(101)));
+        assert_eq!(position(0, None, 9_001), (Some(10), Some(101)));
+        assert_eq!(position(0, None, 10_000), (Some(10), Some(101)));
+        assert_eq!(position(0, None, 99_500), (Some(100), Some(101)));
+        assert_eq!(position(9, None, 0), (Some(10), Some(101)));
+        assert_eq!(position(99, None, 0), (Some(100), Some(101)));
+        assert_eq!(position(0, None, 49_500), (Some(51), Some(101)));
+        assert_eq!(position(0, None, 59_500), (Some(61), Some(101)));
+        assert_eq!(position(0, None, 101_001), (None, Some(101)));
+        assert_eq!(position(0, Some(99), 98_500), (Some(99), Some(101)));
+        assert_eq!(position(0, Some(99), 99_001), (None, Some(101)));
+    }
+
+    #[test]
+    fn every_read_of_the_stream_records_by_table_searches_their_index() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(INIT_SCHEMA).unwrap();
+        for sql in stream_record_reads() {
+            let plan = query_plan_details(&conn, &sql);
+            assert!(
+                plan.iter()
+                    .any(|d| d.starts_with("SEARCH _stream_records USING")
+                        && d.contains(STREAM_RECORDS_INDEX)),
+                "{sql}: {plan:?}"
+            );
+            assert!(
+                !plan
+                    .iter()
+                    .any(|d| d.starts_with("SCAN _stream_records") || d.contains("TEMP B-TREE")),
+                "{sql}: {plan:?}"
+            );
+        }
+
+        // Without the index, as before schema version 18, none of them has
+        // it to search, so the check above can tell.
+        conn.execute_batch(&format!("DROP INDEX \"{STREAM_RECORDS_INDEX}\""))
+            .unwrap();
+        for sql in stream_record_reads() {
+            let plan = query_plan_details(&conn, &sql);
+            assert!(
+                !plan.iter().any(|d| d.contains(STREAM_RECORDS_INDEX)),
+                "{sql}: {plan:?}"
+            );
+            assert!(
+                plan.iter().any(|d| d.contains("_stream_records")),
+                "{sql}: {plan:?}"
+            );
+        }
+    }
+
     #[test]
     fn a_write_finds_its_tables_enabled_stream_through_the_index_on_enabled_streams() {
         // Every write to every table makes this lookup, stream or not, so it
@@ -3935,8 +4191,9 @@ mod tests {
 
     #[test]
     fn the_stream_history_backfill_reads_the_stream_records_once() {
-        // `_stream_records` has no index on the table name, so a lookup made
-        // for each table would read every record once per table.
+        // A file at the step that runs this has no index on `_stream_records`,
+        // so a lookup made for each table would read every record once per
+        // table.
         let conn = rusqlite::Connection::open_in_memory().unwrap();
         conn.execute_batch(INIT_SCHEMA).unwrap();
         let plan = query_plan_steps(&conn, BACKFILL_STREAM_HISTORY);

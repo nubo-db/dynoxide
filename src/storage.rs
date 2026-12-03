@@ -3028,6 +3028,20 @@ impl Storage {
             .execute_batch(sql_builders::RECREATE_RESTORE_JOURNAL)?)
     }
 
+    /// Give the stream records their millisecond column and their index,
+    /// each where it is missing (see `StorageBackend::index_stream_records`).
+    pub(crate) fn index_stream_records(&self) -> Result<()> {
+        let has_column: bool =
+            self.conn
+                .query_row(sql_builders::STREAM_RECORDS_HAVE_CREATED_AT_MS, [], |row| {
+                    row.get(0)
+                })?;
+        if !has_column {
+            self.change_schema(sql_builders::ADD_STREAM_RECORD_CREATED_AT_MS)?;
+        }
+        self.change_schema(sql_builders::CREATE_STREAM_RECORDS_INDEX)
+    }
+
     pub(crate) fn record_stream_history(&self) -> Result<usize> {
         self.conn
             .execute_batch(sql_builders::RECREATE_STREAM_HISTORY)?;
@@ -3174,7 +3188,11 @@ impl Storage {
         }
     }
 
-    /// Insert a stream record.
+    /// Insert a stream record written at `created_at`, in whole seconds. It
+    /// holds no write time in milliseconds, so GetShardIterator's
+    /// AT_TIMESTAMP counts it as written at the last millisecond of its
+    /// second. Dynoxide's own writes go through
+    /// `StorageBackend::insert_stream_record_at_ms`.
     #[allow(clippy::too_many_arguments)]
     pub fn insert_stream_record(
         &self,
@@ -3214,13 +3232,81 @@ impl Storage {
         created_at: i64,
         user_identity: Option<&str>,
     ) -> Result<()> {
+        self.insert_stream_record_row(
+            table_name,
+            event_name,
+            keys_json,
+            new_image,
+            old_image,
+            sequence_number,
+            shard_id,
+            created_at,
+            None,
+            user_identity,
+        )
+    }
+
+    /// Insert a stream record written at `created_at_ms`, in milliseconds
+    /// since the epoch (see `StorageBackend::insert_stream_record_at_ms`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn insert_stream_record_at_ms(
+        &self,
+        table_name: &str,
+        event_name: &str,
+        keys_json: &str,
+        new_image: Option<&str>,
+        old_image: Option<&str>,
+        sequence_number: &str,
+        shard_id: &str,
+        created_at_ms: i64,
+        user_identity: Option<&str>,
+    ) -> Result<()> {
+        self.insert_stream_record_row(
+            table_name,
+            event_name,
+            keys_json,
+            new_image,
+            old_image,
+            sequence_number,
+            shard_id,
+            created_at_ms.div_euclid(1000),
+            Some(created_at_ms),
+            user_identity,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn insert_stream_record_row(
+        &self,
+        table_name: &str,
+        event_name: &str,
+        keys_json: &str,
+        new_image: Option<&str>,
+        old_image: Option<&str>,
+        sequence_number: &str,
+        shard_id: &str,
+        created_at: i64,
+        created_at_ms: Option<i64>,
+        user_identity: Option<&str>,
+    ) -> Result<()> {
         // Globally unique, as DynamoDB's eventID is: 32 lowercase hex digits.
         let event_id = uuid::Uuid::new_v4().simple().to_string();
-        self.conn.execute(
-            "INSERT INTO _stream_records (table_name, event_name, keys_json, new_image, old_image, sequence_number, shard_id, created_at, user_identity, event_id)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-            params![table_name, event_name, keys_json, new_image, old_image, sequence_number, shard_id, created_at, user_identity, event_id],
-        )?;
+        let (sql, params) = sql_builders::insert_stream_record(
+            table_name,
+            event_name,
+            keys_json,
+            new_image,
+            old_image,
+            sequence_number,
+            shard_id,
+            created_at,
+            created_at_ms,
+            user_identity,
+            &event_id,
+        );
+        self.conn
+            .prepare_cached(sql)?
+            .execute(rusqlite::params_from_iter(params.iter()))?;
         Ok(())
     }
 
@@ -3421,6 +3507,32 @@ impl Storage {
             Ok(range) => Ok(range),
             Err(_) => Ok((None, None)),
         }
+    }
+
+    /// Where an AT_TIMESTAMP iterator starts (see
+    /// `StorageBackend::stream_position_at`).
+    pub(crate) fn stream_position_at(
+        &self,
+        table_name: &str,
+        shard_id: &str,
+        after: i64,
+        up_to: Option<i64>,
+        at_ms: i64,
+        with_ms_column: bool,
+    ) -> Result<(Option<i64>, Option<i64>)> {
+        let (sql, params) = sql_builders::stream_position_at(
+            table_name,
+            shard_id,
+            after,
+            up_to,
+            at_ms,
+            with_ms_column,
+        );
+        Ok(self
+            .conn
+            .query_row(&sql, rusqlite::params_from_iter(params.iter()), |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })?)
     }
 
     // -----------------------------------------------------------------------
@@ -4136,6 +4248,64 @@ mod tests {
                 assert!(!has_column(&path, "_tables", "table_class"));
             }
         }
+    }
+
+    /// The step to schema version 18 adds a column and then an index in one
+    /// transaction with the version it records, so an open stopped at either
+    /// change leaves the file as it was, and the next open takes the step.
+    #[test]
+    fn a_stopped_stream_record_order_step_leaves_the_file_as_it_was() {
+        use crate::actions::stream_record_order_tests::{
+            BEFORE, file_before_the_step, index_and_column, recorded,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db").to_str().unwrap().to_string();
+        file_before_the_step(&path);
+        let pristine = dir.path().join("pristine.db");
+        std::fs::copy(&path, &pristine).unwrap();
+
+        // Stop the open at each schema change in turn, until there is none
+        // left to stop it at.
+        let mut stopped = 0;
+        loop {
+            for suffix in ["", "-wal", "-shm"] {
+                let _ = std::fs::remove_file(format!("{path}{suffix}"));
+            }
+            std::fs::copy(&pristine, &path).unwrap();
+            match open_with_hook(&path, Some(stopped), None) {
+                Ok(storage) => {
+                    drop(storage);
+                    break;
+                }
+                Err(err) => {
+                    assert!(
+                        err.to_string()
+                            .contains("no such function: injected_schema_change_failure"),
+                        "{err}"
+                    );
+                    assert_eq!(recorded(&path), BEFORE.to_string(), "stopped at {stopped}");
+                    assert_eq!(
+                        index_and_column(&path),
+                        (false, false),
+                        "stopped at {stopped}"
+                    );
+                }
+            }
+            stopped += 1;
+            assert!(stopped < 20, "the open never finished");
+        }
+        assert_eq!(recorded(&path), SCHEMA_VERSION.to_string());
+        assert_eq!(index_and_column(&path), (true, true));
+
+        // An open of the file the step has taken makes two schema changes
+        // fewer, so the stops above included the column and the index.
+        let mut up_to_date = 0;
+        while open_with_hook(&path, Some(up_to_date), None).is_err() {
+            up_to_date += 1;
+            assert!(up_to_date < 20, "the open never finished");
+        }
+        assert_eq!(stopped, up_to_date + 2);
     }
 
     #[test]
@@ -5717,7 +5887,8 @@ mod tests {
             assert_eq!(names, expected, "{what}: something was left behind");
             // The copy records its version with the first table, and the
             // next version once every item is done, after the last table,
-            // then the restore journal's step its own.
+            // then the restore journal's step and the stream records' step
+            // each their own.
             let version = recorded_version(&conn);
             if copied == 0 {
                 assert_eq!(version, BEFORE_INDEX_TIE_ORDER.to_string(), "{what}");
@@ -5728,6 +5899,7 @@ mod tests {
                     [
                         INDEX_TIE_ORDER,
                         crate::storage_backend::schema::FULL_KEY_DIGESTS,
+                        crate::storage_backend::schema::RESTORE_JOURNAL,
                         SCHEMA_VERSION
                     ]
                     .map(|v| v.to_string())
@@ -5775,12 +5947,14 @@ mod tests {
         check_finished("no failure");
         // Five for each index table: the rename, the dropped indexes, the new
         // table, its indexes and the drop. Any before them are the open's
-        // own, made before the copy starts, and the two after them make the
-        // index a Scan reads each of the two data tables by.
-        let own = schema_changes as usize - 5 * indexes.len() - 2;
+        // own, made before the copy starts. The two after them make the index
+        // a Scan reads each of the two data tables by, and the last is the
+        // stream records' index (the file was written with their
+        // `created_at_ms` column, so the step has no column to add).
+        let own = schema_changes as usize - 5 * indexes.len() - 2 - 1;
         assert_eq!(
             copied_at_failure[own..],
-            [0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 3, 3]
+            [0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 3, 3, 3]
         );
 
         // Every other write of the copy in turn: for each table two pages of

@@ -942,9 +942,11 @@ impl Database<RusqliteBackend> {
     ///
     /// ```
     /// # fn main() -> dynoxide::errors::Result<()> {
+    /// # #[cfg(feature = "bulk-put")] {
     /// let folder = std::env::temp_dir();
     /// let db = dynoxide::Database::memory()?.with_s3_root(&folder)?;
     /// # let _ = db;
+    /// # }
     /// # Ok(())
     /// # }
     /// ```

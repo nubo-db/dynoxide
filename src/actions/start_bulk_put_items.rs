@@ -661,6 +661,9 @@ mod tests {
         );
     }
 
+    // A build without `bulk-put` refuses every start in `check`, which
+    // `feature_tests` covers.
+    #[cfg(feature = "bulk-put")]
     #[test]
     fn report_types_compare_as_a_set_and_missing_defaults_are_filled_for_the_comparison() {
         let key = |body: serde_json::Value| {

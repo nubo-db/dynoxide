@@ -34,6 +34,8 @@ test("every other origin is refused", () => {
     "http://localhost\nhttp://evil.example",
     "ftp://localhost",
     "file://",
+    // Node joins a repeated header into one string.
+    "http://localhost, http://evil.example",
     ["http://localhost", "http://evil.example"],
   ]) {
     assert.equal(originIsAllowed(origin), false, String(origin));

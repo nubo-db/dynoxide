@@ -44,12 +44,14 @@ impl OriginGate {
     }
 
     /// Whether this is the first refusal of `origin` that this server should
-    /// report where an operator sees it.
+    /// report where an operator sees it, and whether it is also the last one
+    /// the server will report. Both are decided under one lock, so two
+    /// refusals arriving together can't each be told they were the last.
     ///
     /// Bounded both ways: a page that retries is reported once, and a page
     /// that invents a new origin for every request stops being reported
     /// after [`REPORTED_ORIGINS`] of them.
-    fn first_refusal(&self, origin: &[u8]) -> bool {
+    fn first_refusal(&self, origin: &[u8]) -> (bool, bool) {
         // The list is only ever pushed to, so a panic elsewhere can't have
         // left it half-written.
         let mut reported = self
@@ -57,19 +59,10 @@ impl OriginGate {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if reported.len() >= REPORTED_ORIGINS || reported.iter().any(|seen| **seen == *origin) {
-            return false;
+            return (false, false);
         }
         reported.push(origin.into());
-        true
-    }
-
-    /// Whether the last origin this server will report has been reported.
-    fn reports_are_used_up(&self) -> bool {
-        self.reported
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .len()
-            >= REPORTED_ORIGINS
+        (true, reported.len() == REPORTED_ORIGINS)
     }
 }
 
@@ -128,8 +121,8 @@ fn refuse(gate: &OriginGate, headers: &HeaderMap) -> Response {
     // The binary shows only errors unless `RUST_LOG` says otherwise, and
     // someone whose page has just stopped working needs to see why.
     let shown = shown(&origin);
-    let is_null = origin == b"null";
-    let first = gate.first_refusal(&origin);
+    let is_null = origin.eq_ignore_ascii_case(b"null");
+    let (first, last) = gate.first_refusal(&origin);
     if !first {
         tracing::debug!(
             origin = %format_args!("\"{shown}\""),
@@ -153,7 +146,7 @@ fn refuse(gate: &OriginGate, headers: &HeaderMap) -> Response {
 
     // Say so once the budget is spent, so the quiet that follows reads as
     // deliberate and not as "nothing was refused".
-    if first && gate.reports_are_used_up() {
+    if last {
         tracing::error!(
             "{REPORTED_ORIGINS} refused origins have been reported; later ones are logged \
              at debug level only, so set RUST_LOG=debug to see them"
@@ -208,10 +201,10 @@ mod tests {
     #[test]
     fn each_origin_is_reported_once() {
         let gate = OriginGate::new(OriginPolicy::default());
-        assert!(gate.first_refusal(b"http://a.example"));
-        assert!(!gate.first_refusal(b"http://a.example"));
-        assert!(gate.first_refusal(b"http://b.example"));
-        assert!(!gate.first_refusal(b"http://a.example"));
+        assert_eq!(gate.first_refusal(b"http://a.example"), (true, false));
+        assert_eq!(gate.first_refusal(b"http://a.example"), (false, false));
+        assert_eq!(gate.first_refusal(b"http://b.example"), (true, false));
+        assert_eq!(gate.first_refusal(b"http://a.example"), (false, false));
     }
 
     #[test]
@@ -219,21 +212,27 @@ mod tests {
         let gate = OriginGate::new(OriginPolicy::default());
         for n in 0..REPORTED_ORIGINS {
             let origin = format!("http://{n}.example");
-            assert!(gate.first_refusal(origin.as_bytes()), "{origin}");
+            assert!(gate.first_refusal(origin.as_bytes()).0, "{origin}");
         }
-        assert!(!gate.first_refusal(b"http://one-too-many.example"));
-        assert!(!gate.first_refusal(b"http://0.example"));
+        assert_eq!(
+            gate.first_refusal(b"http://one-too-many.example"),
+            (false, false)
+        );
+        assert_eq!(gate.first_refusal(b"http://0.example"), (false, false));
         assert_eq!(gate.reported.lock().unwrap().len(), REPORTED_ORIGINS);
     }
 
     #[test]
-    fn the_reports_are_used_up_only_once_the_cap_is_reached() {
+    fn only_the_refusal_that_fills_the_list_is_the_last() {
         let gate = OriginGate::new(OriginPolicy::default());
-        for n in 0..REPORTED_ORIGINS {
-            assert!(!gate.reports_are_used_up(), "after {n} origins");
-            gate.first_refusal(format!("http://{n}.example").as_bytes());
+        for n in 1..=REPORTED_ORIGINS {
+            let origin = format!("http://{n}.example");
+            assert_eq!(
+                gate.first_refusal(origin.as_bytes()),
+                (true, n == REPORTED_ORIGINS),
+                "{origin}"
+            );
         }
-        assert!(gate.reports_are_used_up());
     }
 
     #[test]

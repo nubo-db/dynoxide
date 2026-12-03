@@ -356,6 +356,30 @@ test("the engine starts empty, so shared-table setup cannot collide", async () =
   );
 });
 
+test("a page that isn't on this machine is refused before anything is dispatched", async () => {
+  const post = (origin) =>
+    fetch(BASE, {
+      method: "POST",
+      headers: {
+        "content-type": "application/x-amz-json-1.0",
+        "x-amz-target": "DynamoDB_20120810.ListTables",
+        authorization: SIGNED,
+        "x-amz-date": "20260724T000000Z",
+        origin,
+      },
+      body: "{}",
+    });
+
+  const refused = await post("http://evil.example");
+  assert.equal(refused.status, 403);
+  assert.equal(refused.headers.get("vary"), "Origin");
+  assert.match(await refused.text(), /not a loopback one/);
+
+  const served = await post("http://localhost:5173");
+  assert.equal(served.status, 200);
+  assert.ok(Array.isArray((await served.json()).TableNames));
+});
+
 test("an unsigned request is rejected, as it is on the native server", async () => {
   // Both HTTP surfaces validate auth material through the same code and verify
   // signatures on neither, so the wasm endpoint must not be more permissive

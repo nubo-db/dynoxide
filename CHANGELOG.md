@@ -1490,6 +1490,34 @@ you upgrade. See the second entry under Behaviour changes. The crate moves to
   neither builds with `wasm-sqlite`. Build with `--no-default-features` and
   the features you need to leave either out.
 
+- **StartBulkPutItems, DescribeBulkOperation, ListBulkOperations and
+  CancelBulkOperation.** A start reads DynamoDB JSON or Ion objects under a
+  bucket and key prefix in the S3 root folder and writes each record on a
+  background thread through PutItem, so it writes stream records with their
+  millisecond times, index entries and, with point-in-time recovery on, the
+  restore journal. It answers at once with the operation `IN_PROGRESS`, and
+  Describe follows it to `COMPLETED`, `COMPLETED_WITH_ERRORS`, `CANCELLED` or
+  `FAILED`. Refused records and condition failures go to gzip reports in the
+  output bucket, with a manifest per operation, in DynamoDB's layout. The
+  start's refusals, the token replays, the cancel and list answers, the Ion
+  type rules, the stopped-object and report formats and the metering follow
+  DynamoDB as captured in eu-west-2 and us-west-2 on 2 December 2026; what
+  wasn't captured, and what differs because the input is a local folder, is
+  listed in [bulk put](docs/bulk-put.md). On one laptop 100,000 records into
+  a file-backed table with a `NEW_AND_OLD_IMAGES` stream took 11 seconds.
+  Without the `bulk-put` feature the four operations still answer, and a
+  start is refused naming the feature. The library has the same four as
+  `Database` methods, and `Database::stop_bulk_operations`, which an
+  application calls before dropping its last handle; the `dynoxide` binary
+  calls it when its server stops.
+
+- **MCP tools `start_bulk_put_items`, `describe_bulk_operation`,
+  `list_bulk_operations` and `cancel_bulk_operation`,** reading from the
+  folder given by `--s3-root`. `--read-only` refuses the start and the cancel.
+  The existing `bulk_put_items` tool, which writes items given in the call,
+  now names `start_bulk_put_items` in its description, and the other way
+  round. The server has 55 tools.
+
 - **GetShardIterator takes `AT_TIMESTAMP`.** With a `Timestamp` in seconds
   since the epoch, the iterator starts at the first record written at or
   after that time, compared with each record's write time to the millisecond

@@ -36,6 +36,16 @@ aws dynamodb describe-table --table-name Users > schema.json
 dynoxide --schema schema.json --port 8000
 ```
 
+With a folder that stands in for S3, for StartBulkPutItems (see
+[bulk put](bulk-put.md)):
+
+```sh
+dynoxide --db-path data.db --s3-root ./s3
+
+# Or via environment variable
+DYNOXIDE_S3_ROOT=./s3 dynoxide --db-path data.db
+```
+
 Then use the AWS CLI or any DynamoDB SDK pointed at localhost:
 
 ```sh

@@ -101,13 +101,14 @@ With a OneTable data model for single-table designs:
 }
 ```
 
-## Available tools (51)
+## Available tools (55)
 
 | Category | Tools |
 |----------|-------|
 | Tables | `list_tables`, `describe_table`, `create_table`, `delete_table`, `update_table` |
 | Items | `get_item`, `put_item`, `update_item`, `delete_item` |
 | Batch | `batch_get_item`, `batch_write_item`, `bulk_put_items` |
+| Bulk put | `start_bulk_put_items`, `describe_bulk_operation`, `list_bulk_operations`, `cancel_bulk_operation` |
 | Query | `query`, `scan` |
 | Vector search | `search_vectors` |
 | Transactions | `transact_get_items`, `transact_write_items` |
@@ -136,6 +137,32 @@ Dynoxide's own API, refuse a CreateTable with neither.
 first record written at or after that time. It gives the same answers as
 GetShardIterator over HTTP: see [Reading from a
 time](streams.md#reading-from-a-time).
+
+## Bulk put
+
+`start_bulk_put_items` loads DynamoDB JSON or Ion files from the folder given
+by `--s3-root` (or `DYNOXIDE_S3_ROOT`) into a table in the background, as
+DynamoDB's StartBulkPutItems loads them from S3. It returns the operation
+`IN_PROGRESS` at once; `describe_bulk_operation` shows its counts and final
+status, `list_bulk_operations` lists the recent ones and
+`cancel_bulk_operation` stops one. The two S3 configurations are JSON objects
+in DynamoDB's member names:
+
+```json
+{
+  "table_name": "Things",
+  "input_s3_configuration": {"S3Bucket": "landing", "S3KeyPrefix": "exports/", "InputFormat": "DYNAMODB_JSON"},
+  "output_s3_configuration": {"S3Bucket": "reports", "OutputType": ["ERROR"]}
+}
+```
+
+`client_token` is optional here, and a new one is made when it's left out.
+`--read-only` refuses `start_bulk_put_items` and `cancel_bulk_operation`.
+
+`bulk_put_items` is a different tool: it writes up to 10,000 items given in
+the call straight away, overwriting, with no stream records. Use it for items
+an agent already has, and `start_bulk_put_items` for files.
+[Bulk put](bulk-put.md) covers the folder, the formats and the reports.
 
 ## Strict timing
 

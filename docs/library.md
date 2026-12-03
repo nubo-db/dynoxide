@@ -162,6 +162,69 @@ let db = Database::memory().unwrap().with_strict_timing(true);
 
 Each state ends when the table is described with `describe_table`, or after a few other requests about the table, never after a delay. `db.strict_timing()` reads the setting back, and clones of a database share it. [Strict timing](compatibility-summary.md#strict-timing) lists what each state answers.
 
+## Bulk put
+
+With the `bulk-put` feature (on by default), `Database::with_s3_root` sets
+the folder that stands in for S3, and `start_bulk_put_items` loads files from
+it into a table on a thread of its own:
+
+```rust
+use dynoxide::Database;
+use dynoxide::actions::describe_bulk_operation::DescribeBulkOperationRequest;
+use dynoxide::actions::start_bulk_put_items::{
+    InputS3Configuration, OutputS3Configuration, StartBulkPutItemsRequest,
+};
+
+fn load(db: &Database) -> dynoxide::errors::Result<()> {
+    let started = db.start_bulk_put_items(StartBulkPutItemsRequest {
+        client_token: Some("load-1".into()),
+        table_name: Some("Things".into()),
+        input_s3_configuration: Some(InputS3Configuration {
+            s3_bucket: Some("landing".into()),
+            s3_key_prefix: Some("exports/".into()),
+            input_format: Some("DYNAMODB_JSON".into()),
+            ..Default::default()
+        }),
+        output_s3_configuration: Some(OutputS3Configuration {
+            s3_bucket: Some("reports".into()),
+            output_type: Some(vec!["ERROR".into()]),
+            ..Default::default()
+        }),
+        ..Default::default()
+    })?;
+    let arn = started.bulk_operation_description.bulk_operation_arn;
+    loop {
+        let described = db.describe_bulk_operation(DescribeBulkOperationRequest {
+            bulk_operation_arn: Some(arn.clone()),
+        })?;
+        let status = described.bulk_operation_description.bulk_operation_status;
+        if status != "IN_PROGRESS" && status != "CANCELLING" {
+            println!("{status}");
+            return Ok(());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+fn main() -> dynoxide::errors::Result<()> {
+    let db = Database::new("data.db")?.with_s3_root("./s3")?;
+    load(&db)?;
+    db.stop_bulk_operations()
+}
+```
+
+The call returns once the operation is recorded, with it `IN_PROGRESS`. The
+thread needs no async runtime, and it holds a clone of the database, so the
+file stays open while an operation runs even after you've dropped every
+handle. Call `stop_bulk_operations` before dropping the last one: it asks
+each of this database's operations to stop, waits up to five seconds for
+them, and leaves each one `FAILED` with a message saying Dynoxide shut down.
+That includes stopping a server you serve with `serve_with_shutdown`, which
+doesn't call it for you, since the database may still be in use after the
+server has stopped. An operation that isn't stopped is left to its
+60-second lease when the process ends. [Bulk put](bulk-put.md) covers the
+folder, the formats, the reports and what differs from DynamoDB.
+
 ## Feature flags
 
 | Flag | Default | Description |

@@ -296,6 +296,7 @@ the ones worth knowing.
 | **Resource policies** | PutResourcePolicy, GetResourcePolicy, DeleteResourcePolicy | Kept with their revisions on tables and their streams, and enforced nowhere; an index takes none | Not compared |
 | **On-demand backups** | CreateBackup, DescribeBackup, ListBackups, DeleteBackup, RestoreTableFromBackup | Backups are kept in the database file and outlive their table. A restore copies the schema, indexes and items, holds the write lock until it has written them, and applies the restore overrides, a global index's new key schema included | Not compared |
 | **Point-in-time recovery** | DescribeContinuousBackups, UpdateContinuousBackups, RestoreTableToPointInTime | Every write to a table with it on is journalled in the database file, and a restore makes a table holding the items as they were at any time in the window. Rows older than the period are removed when the setting is updated | Not compared |
+| **Bulk put** | StartBulkPutItems, DescribeBulkOperation, ListBulkOperations, CancelBulkOperation | Reads its input from a local folder that stands in for S3, writes each record through PutItem in the background, and writes DynamoDB's reports and manifest to the folder. See [bulk put](bulk-put.md) for what differs | Not supported |
 | **Account** | DescribeLimits, DescribeEndpoints | DynamoDB's default quotas, which nothing is held to; the address the request was sent to | Not compared |
 
 ### Not Implemented
@@ -307,7 +308,7 @@ the ones worth knowing.
 | **Import/Export** | ImportTable, ExportTableToPointInTime, etc. (6 ops) | Not applicable |
 | **Other** | TableReplicas (2 ops) | Not applicable |
 
-**44 DynamoDB operations are implemented**, including `SearchVectors` and the vector index surface on `CreateTable`, `UpdateTable` and `DescribeTable`. The 44 include the four DynamoDB Streams operations. The remaining 18 DynamoDB operations are cloud-infrastructure features with no meaningful local equivalent.
+**48 DynamoDB operations are implemented**, including `SearchVectors` and the vector index surface on `CreateTable`, `UpdateTable` and `DescribeTable`, and the four bulk put operations. The 48 include the four DynamoDB Streams operations. The remaining 18 DynamoDB operations are cloud-infrastructure features with no meaningful local equivalent.
 
 ---
 
@@ -891,7 +892,7 @@ DynamoDB Local fails a share of the suite that real DynamoDB passes, clustered i
 
 | Capability | Notes |
 |---|---|
-| MCP server (48 tools, stdio + HTTP) | Exposes all DynamoDB operations as tools for coding agents |
+| MCP server (55 tools, stdio + HTTP) | Exposes all DynamoDB operations as tools for coding agents |
 | Embedded mode (direct Rust API) | `Database::memory()` - no HTTP, no serialisation overhead |
 | Snapshots + auto-snapshot before destructive ops | Point-in-time save/restore for safe experimentation |
 | OneTable data model integration | `--data-model` loads entity schemas for agent context |

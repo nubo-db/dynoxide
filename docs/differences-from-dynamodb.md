@@ -171,6 +171,27 @@ has each of these in full.
 [Four things about vector search that will never match AWS](compatibility-summary.md#four-things-about-vector-search-that-will-never-match-aws)
 has the detail.
 
+## Bulk put
+
+- **The input comes from a local folder, not S3.** Start Dynoxide with
+  `--s3-root <folder>`, and bucket `b` is the folder `b` inside it. Symbolic
+  links, paths with a part starting with `.` and names that aren't valid
+  UTF-8 are skipped, and on a case-insensitive file system two buckets whose
+  names differ only in case share a folder.
+- **Nothing is throttled.** `MaxWriteRequestUnits` and `PerformanceTier` are
+  checked and echoed, and an operation runs as fast as the machine writes,
+  with no time limit.
+- **Reports are written unencrypted,** whatever `S3SseAlgorithm` says, and
+  `S3BucketOwner` isn't compared with anything.
+- **An index added during a run ends it, however late.** DynamoDB was
+  captured failing an operation for a GSI added before any item was written.
+- **A process that stops leaves its operations `FAILED`** with
+  `InternalServerError`, once a 60-second lease runs out. DynamoDB has no
+  equivalent.
+
+[Bulk put](bulk-put.md#differences-from-dynamodb) lists the rest, including
+the failures and messages that are Dynoxide's own.
+
 ## Where AWS itself isn't consistent
 
 Some answers vary between AWS regions, or between two hosts in the same

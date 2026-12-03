@@ -1480,7 +1480,10 @@ enum Shape {
             feature = "bulk-put",
             test
         )),
-        expect(dead_code, reason = "only a wire seam reads a whole request")
+        expect(
+            dead_code,
+            reason = "only a wire seam or a bulk put reads a whole request"
+        )
     )]
     Request,
     /// Anything below the root (an item, a key, a value, a transaction

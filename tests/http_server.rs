@@ -3064,3 +3064,331 @@ async fn test_search_vectors_filter_grammar_refusals() {
     )
     .await;
 }
+
+// ---------------------------------------------------------------------------
+// Bulk put over HTTP, with a raw JSON client: the locked AWS SDK predates the
+// four operations. Answers were captured on DynamoDB in eu-west-2 and
+// us-west-2 on 2 December 2026 unless a test says otherwise.
+// ---------------------------------------------------------------------------
+
+#[cfg(feature = "bulk-put")]
+mod bulk_put {
+    use std::time::{Duration, Instant};
+
+    use dynoxide::Database;
+    use serde_json::{Value, json};
+
+    /// A server on an in-memory database whose S3 root holds the buckets
+    /// `in` and `out`.
+    async fn server() -> (String, tempfile::TempDir) {
+        let root = tempfile::tempdir().unwrap();
+        for bucket in ["in", "out"] {
+            std::fs::create_dir_all(root.path().join(bucket)).unwrap();
+        }
+        let db = Database::memory()
+            .unwrap()
+            .with_s3_root(root.path())
+            .unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(dynoxide::server::serve_on(listener, db));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        (url, root)
+    }
+
+    /// Send `operation`, signed for `region`.
+    async fn call(url: &str, region: &str, operation: &str, body: Value) -> (u16, Value) {
+        let response = reqwest::Client::new()
+            .post(url)
+            .header("x-amz-target", format!("DynamoDB_20120810.{operation}"))
+            .header("content-type", "application/x-amz-json-1.0")
+            .header(
+                "authorization",
+                format!(
+                    "AWS4-HMAC-SHA256 Credential=fakekey/20260101/{region}/dynamodb/aws4_request, \
+                     SignedHeaders=host;x-amz-date;x-amz-target, Signature=fakesig"
+                ),
+            )
+            .header("x-amz-date", "20260101T000000Z")
+            .body(body.to_string())
+            .send()
+            .await
+            .unwrap();
+        let status = response.status().as_u16();
+        (status, response.json().await.unwrap())
+    }
+
+    async fn ok(url: &str, operation: &str, body: Value) -> Value {
+        let (status, answer) = call(url, "eu-west-2", operation, body).await;
+        assert_eq!(status, 200, "{operation}: {answer}");
+        answer
+    }
+
+    async fn refused(url: &str, body: Value, error: &str, message: &str) {
+        let (status, answer) = call(url, "eu-west-2", "StartBulkPutItems", body.clone()).await;
+        assert_eq!(status, 400, "{body}: {answer}");
+        assert!(
+            answer["__type"].as_str().unwrap().ends_with(error),
+            "{body}: {answer}"
+        );
+        assert_eq!(answer["message"], message, "{body}");
+    }
+
+    async fn table(url: &str, name: &str) {
+        ok(
+            url,
+            "CreateTable",
+            json!({
+                "TableName": name,
+                "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
+                "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}],
+                "BillingMode": "PAY_PER_REQUEST"
+            }),
+        )
+        .await;
+    }
+
+    fn request(table: &str) -> Value {
+        json!({
+            "ClientToken": uuid::Uuid::new_v4().to_string(),
+            "TableName": table,
+            "InputS3Configuration": {"S3Bucket": "in", "InputFormat": "DYNAMODB_JSON"},
+            "OutputS3Configuration": {"S3Bucket": "out", "OutputType": ["ERROR"]}
+        })
+    }
+
+    async fn wait(url: &str, arn: &str) -> Value {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            let answer = ok(
+                url,
+                "DescribeBulkOperation",
+                json!({"BulkOperationArn": arn}),
+            )
+            .await;
+            let description = answer["BulkOperationDescription"].clone();
+            let status = description["BulkOperationStatus"].as_str().unwrap();
+            if status != "IN_PROGRESS" && status != "CANCELLING" {
+                return description;
+            }
+            assert!(Instant::now() < deadline, "{description}");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn the_four_operations_answer_over_http_and_name_the_signed_region() {
+        let (url, root) = server().await;
+        table(&url, "Things").await;
+        std::fs::write(
+            root.path().join("in/a.json"),
+            "{\"Item\": {\"pk\": {\"S\": \"a\"}}}\n{\"Item\": {}}\n",
+        )
+        .unwrap();
+        let started = ok(&url, "StartBulkPutItems", request("Things")).await;
+        let arn = started["BulkOperationDescription"]["BulkOperationArn"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(
+            arn.starts_with("arn:aws:dynamodb:eu-west-2:000000000000:bulk-operation/"),
+            "{arn}"
+        );
+        assert_eq!(
+            started["BulkOperationDescription"]["BulkOperationStatus"],
+            "IN_PROGRESS"
+        );
+        let ended = wait(&url, &arn).await;
+        assert_eq!(
+            ended["BulkOperationStatus"], "COMPLETED_WITH_ERRORS",
+            "{ended}"
+        );
+        assert_eq!(ended["ProcessedItemCount"], 2);
+
+        let listed = ok(&url, "ListBulkOperations", json!({})).await;
+        assert_eq!(
+            listed["BulkOperationsSummaryList"][0]["BulkOperationArn"],
+            arn
+        );
+
+        let (status, answer) = call(
+            &url,
+            "eu-west-2",
+            "CancelBulkOperation",
+            json!({"BulkOperationArn": arn}),
+        )
+        .await;
+        assert_eq!(status, 400);
+        assert_eq!(
+            answer["message"],
+            "Invalid Request: Operation already in terminal state: COMPLETED_WITH_ERRORS"
+        );
+        let unknown = arn.replace("eu-west-2", "us-west-2");
+        let (status, answer) = call(
+            &url,
+            "eu-west-2",
+            "DescribeBulkOperation",
+            json!({"BulkOperationArn": unknown}),
+        )
+        .await;
+        assert_eq!(status, 400);
+        assert!(
+            answer["__type"]
+                .as_str()
+                .unwrap()
+                .ends_with("ResourceNotFoundException")
+        );
+        assert_eq!(
+            answer["message"],
+            format!("Bulk operation with arn: {unknown} does not exist")
+        );
+    }
+
+    #[tokio::test]
+    async fn each_captured_start_refusal_has_its_exact_message() {
+        let (url, _root) = server().await;
+        table(&url, "Things").await;
+        let with = |change: &dyn Fn(&mut Value)| {
+            let mut body = request("Things");
+            change(&mut body);
+            body
+        };
+        let validation = "ValidationException";
+        for units in [1023, 0] {
+            refused(
+                &url,
+                with(&|b| b["MaxWriteRequestUnits"] = units.into()),
+                validation,
+                &format!(
+                    "1 validation error detected: Value '{units}' at 'maxWriteRequestUnits' \
+                     failed to satisfy constraint: Member must have value greater than or equal \
+                     to 1024"
+                ),
+            )
+            .await;
+        }
+        let cases: Vec<(Value, &str)> = vec![
+            (
+                with(&|b| {
+                    b["OutputS3Configuration"]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("S3Bucket");
+                }),
+                "Invalid Request: OutputS3Configuration.S3Bucket is invalid",
+            ),
+            (
+                with(&|b| {
+                    b.as_object_mut().unwrap().remove("OutputS3Configuration");
+                }),
+                "1 validation error detected: Value null at 'outputS3Configuration' failed to \
+                 satisfy constraint: Member must not be null",
+            ),
+            (
+                with(&|b| b["OutputS3Configuration"]["OutputType"] = json!([])),
+                "Invalid Request: OutputS3Configuration.OutputType cannot be empty",
+            ),
+            (
+                with(&|b| b["OutputS3Configuration"]["S3SseAlgorithm"] = "KMS".into()),
+                "Invalid Request: OutputS3Configuration.S3SseKmsKeyId cannot be empty for when \
+                 OutputS3Configuration.S3SseAlgorithm is 'KMS'",
+            ),
+            (
+                with(&|b| {
+                    b["OutputS3Configuration"]["S3SseAlgorithm"] = "AES256".into();
+                    b["OutputS3Configuration"]["S3SseKmsKeyId"] = "key".into();
+                }),
+                "Invalid Request: Cannot provide OutputS3Configuration.S3SseKmsKeyId when \
+                 OutputS3Configuration.S3SseAlgorithm is 'AES256'",
+            ),
+            (
+                with(&|b| b["OutputS3Configuration"]["S3SseKmsKeyId"] = "key".into()),
+                "Invalid Request: OutputS3Configuration.S3SseAlgorithm is required when \
+                 OutputS3Configuration.S3SseKmsKeyId is provided",
+            ),
+            (
+                with(&|b| b["InputS3Configuration"]["InputFormat"] = "CSV".into()),
+                "1 validation error detected: Value 'CSV' at 'inputS3Configuration.inputFormat' \
+                 failed to satisfy constraint: Member must satisfy enum value set: [ION, \
+                 DYNAMODB_JSON]",
+            ),
+            (
+                with(&|b| b["PerformanceTier"] = "FAST".into()),
+                "1 validation error detected: Value 'FAST' at 'performanceTier' failed to \
+                 satisfy constraint: Member must satisfy enum value set: [ACCELERATED, STANDARD]",
+            ),
+            (
+                with(&|b| b["InputS3Configuration"]["S3BucketOwner"] = "12345".into()),
+                "1 validation error detected: Value '12345' at \
+                 'inputS3Configuration.s3BucketOwner' failed to satisfy constraint: Member must \
+                 satisfy regular expression pattern: [0-9]{12}",
+            ),
+            (
+                with(&|b| b["ClientToken"] = "".into()),
+                "1 validation error detected: Value '' at 'clientToken' failed to satisfy \
+                 constraint: Member must satisfy regular expression pattern: ^[^\\$]+$",
+            ),
+            (
+                with(&|b| b["ClientToken"] = "a$b".into()),
+                "1 validation error detected: Value 'a$b' at 'clientToken' failed to satisfy \
+                 constraint: Member must satisfy regular expression pattern: ^[^\\$]+$",
+            ),
+            (
+                with(&|b| {
+                    b.as_object_mut().unwrap().remove("ClientToken");
+                }),
+                "Invalid Request: 1 validation error detected: Value null at 'clientToken' \
+                 failed to satisfy constraint: Member must not be null",
+            ),
+        ];
+        for (body, message) in cases {
+            refused(&url, body, validation, message).await;
+        }
+        refused(
+            &url,
+            request("absent"),
+            "ResourceNotFoundException",
+            "Requested resource not found: Table: absent not found",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn an_index_requested_straight_after_a_start_is_accepted_and_fails_the_operation() {
+        let (url, root) = server().await;
+        table(&url, "Indexed").await;
+        // Enough records that the run is still going when the index arrives.
+        let text: String = (0..20_000)
+            .map(|i| format!("{{\"Item\": {{\"pk\": {{\"S\": \"p{i}\"}}}}}}\n"))
+            .collect();
+        std::fs::write(root.path().join("in/a.json"), text).unwrap();
+        let started = ok(&url, "StartBulkPutItems", request("Indexed")).await;
+        let arn = started["BulkOperationDescription"]["BulkOperationArn"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        ok(
+            &url,
+            "UpdateTable",
+            json!({
+                "TableName": "Indexed",
+                "AttributeDefinitions": [{"AttributeName": "g", "AttributeType": "S"}],
+                "GlobalSecondaryIndexUpdates": [{"Create": {
+                    "IndexName": "by_g",
+                    "KeySchema": [{"AttributeName": "g", "KeyType": "HASH"}],
+                    "Projection": {"ProjectionType": "ALL"}
+                }}]
+            }),
+        )
+        .await;
+        let ended = wait(&url, &arn).await;
+        assert_eq!(ended["BulkOperationStatus"], "FAILED", "{ended}");
+        assert_eq!(ended["FailureCode"], "ResourceInUseException");
+        assert_eq!(
+            ended["FailureMessage"],
+            "Attempt to change a resource which is still in use: Cannot start bulk put \
+             operation on a table while indexes are being created"
+        );
+        assert!(ended["ProcessedItemCount"].as_u64().unwrap() < 20_000);
+    }
+}

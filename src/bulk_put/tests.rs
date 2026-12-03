@@ -1114,10 +1114,15 @@ fn a_run_with_strict_timing_on_does_not_move_a_hold_on_its_table() {
 /// Store an `IN_PROGRESS` operation on `table` owned by an engine that has
 /// gone, its lease starting now, and return its ARN.
 fn row_of_another_engine(db: &Database, table: &str) -> String {
+    row_of_another_engine_for(db, table, start_request(table))
+}
+
+/// [`row_of_another_engine`] for a given start request.
+fn row_of_another_engine_for(db: &Database, table: &str, request: Value) -> String {
     db.with_storage(|s| {
         pollster::block_on(async {
             use crate::storage_backend::StorageBackend;
-            let checked = crate::actions::start_bulk_put_items::check(from(start_request(table)))?;
+            let checked = crate::actions::start_bulk_put_items::check(from(request))?;
             let meta = StorageBackend::get_table_metadata(s, table).await?.unwrap();
             let now = s.clock().now_unix_secs_f64();
             let row = super::record::OperationRow::start(
@@ -1196,4 +1201,209 @@ fn cancelling_an_abandoned_operation_stores_its_settle_and_is_refused() {
         "InternalServerError",
         super::record::STOPPED_PROCESS,
     );
+}
+
+#[test]
+fn a_second_start_on_a_table_and_a_sixth_in_a_tier_are_refused_while_the_others_run() {
+    // Neither message was captured: both are Dynoxide's own words.
+    let clock = crate::storage_backend::ManualClock::new(1_800_000_000);
+    let folder = Folder::new();
+    let db = Database::memory_with_clock(clock.arc())
+        .unwrap()
+        .with_s3_root(folder.root())
+        .unwrap();
+    for i in 0..6 {
+        table(&db, &format!("Table{i}"));
+    }
+    for i in 0..5 {
+        row_of_another_engine(&db, &format!("Table{i}"));
+    }
+    let second = db
+        .start_bulk_put_items(from(start_request("Table0")))
+        .unwrap_err();
+    assert!(
+        matches!(second, crate::DynoxideError::ResourceInUseException(_)),
+        "{second:?}"
+    );
+    let sixth = db
+        .start_bulk_put_items(from(start_request("Table5")))
+        .unwrap_err();
+    assert!(
+        matches!(sixth, crate::DynoxideError::LimitExceededException(_)),
+        "{sixth:?}"
+    );
+    assert_eq!(
+        sixth.to_string(),
+        "Too many bulk operations in progress for performance tier STANDARD. The limit is 5"
+    );
+    // The other tier has room.
+    let mut accelerated = start_request("Table5");
+    accelerated["PerformanceTier"] = "ACCELERATED".into();
+    let arn = db
+        .start_bulk_put_items(from(accelerated))
+        .unwrap()
+        .bulk_operation_description
+        .bulk_operation_arn;
+    wait(&db, &arn);
+}
+
+#[test]
+fn a_start_repeated_with_its_token_gets_its_own_operation_back() {
+    // As DynamoDB answered a repeated start (eu-west-2 and us-west-2,
+    // 2 December 2026), except the 8-hour window, which is from its
+    // documentation.
+    let clock = crate::storage_backend::ManualClock::new(1_800_000_000);
+    let folder = Folder::new();
+    let db = Database::memory_with_clock(clock.arc())
+        .unwrap()
+        .with_s3_root(folder.root())
+        .unwrap();
+    table(&db, "Things");
+    folder.items("a.json", 0, 2);
+    let mut request = start_request("Things");
+    request["ClientToken"] = "the-same-token".into();
+    let replay = |request: &Value| {
+        serde_json::to_value(
+            db.start_bulk_put_items(from(request.clone()))
+                .unwrap()
+                .bulk_operation_description,
+        )
+        .unwrap()
+    };
+
+    // While it runs: the same operation, IN_PROGRESS, not ResourceInUse.
+    let arn = row_of_another_engine_for(&db, "Things", request.clone());
+    let running = replay(&request);
+    assert_eq!(running["BulkOperationArn"], arn);
+    assert_eq!(running["BulkOperationStatus"], "IN_PROGRESS");
+    let mut changed = request.clone();
+    changed["MaxWriteRequestUnits"] = 2048.into();
+    let mismatch = db.start_bulk_put_items(from(changed)).unwrap_err();
+    assert!(
+        matches!(
+            mismatch,
+            crate::DynoxideError::IdempotentParameterMismatchException(_)
+        ),
+        "{mismatch:?}"
+    );
+    assert_eq!(
+        mismatch.to_string(),
+        "Specified idempotent token was already used with different request parameters \
+         within the idempotency window"
+    );
+    // PerformanceTier left out and sent as STANDARD are the same request.
+    let mut standard = request.clone();
+    standard["PerformanceTier"] = "STANDARD".into();
+    assert_eq!(replay(&standard)["BulkOperationArn"], arn);
+
+    // Ended: the ended operation, with its end time and byte counts and
+    // without its usage. This one ended when its lease ran out, before its
+    // input was listed, so it has no byte counts.
+    clock.tick(Duration::from_secs(61));
+    let ended = replay(&request);
+    assert_eq!(ended["BulkOperationArn"], arn);
+    assert_eq!(ended["BulkOperationStatus"], "FAILED");
+    assert!(ended["EndTime"].is_number());
+    assert!(ended.get("BulkOperationUsage").is_none());
+
+    // After 8 hours the token starts a new operation.
+    clock.tick(Duration::from_secs(8 * 3600));
+    let fresh = replay(&request);
+    assert_ne!(fresh["BulkOperationArn"], arn);
+    let fresh_arn = fresh["BulkOperationArn"].as_str().unwrap().to_string();
+    let completed = wait(&db, &fresh_arn);
+    assert_eq!(completed["BulkOperationStatus"], "COMPLETED");
+    // A replay of a completed operation shows both byte counts.
+    let again = replay(&request);
+    assert_eq!(again["BulkOperationArn"], fresh_arn);
+    assert_eq!(again["BulkOperationStatus"], "COMPLETED");
+    let total = again["TotalInputBytes"].as_i64().expect("TotalInputBytes");
+    assert_eq!(again["ProcessedInputBytes"].as_i64(), Some(total));
+    assert!(again.get("BulkOperationUsage").is_none());
+    assert!(
+        describe(&db, &fresh_arn)
+            .get("BulkOperationUsage")
+            .is_some()
+    );
+}
+
+#[test]
+fn the_accelerated_tier_has_its_own_size_limit() {
+    let folder = Folder::new();
+    let db = folder.file_db();
+    table(&db, "Things");
+    folder.items("a.json", 0, 2);
+    set_limits(&db, |l| l.max_accelerated_bytes = 10);
+    let mut request = start_request("Things");
+    request["PerformanceTier"] = "ACCELERATED".into();
+    let arn = db
+        .start_bulk_put_items(from(request))
+        .unwrap()
+        .bulk_operation_description
+        .bulk_operation_arn;
+    let ended = wait(&db, &arn);
+    assert_eq!(ended["FailureCode"], "SizeLimitExceeded", "{ended}");
+    // The standard tier's limit is not the one applied.
+    let folder = Folder::new();
+    let db = folder.file_db();
+    table(&db, "Things");
+    folder.items("a.json", 0, 2);
+    set_limits(&db, |l| l.max_accelerated_bytes = 10);
+    let arn = start(&db, "Things");
+    assert_eq!(wait(&db, &arn)["BulkOperationStatus"], "COMPLETED");
+}
+
+#[cfg(feature = "bulk-put-ion")]
+#[test]
+fn a_panic_reading_an_ion_object_fails_the_operation_with_its_own_message() {
+    let folder = Folder::new();
+    let db = folder.file_db();
+    table(&db, "Things");
+    std::fs::write(
+        folder.root().join("in/a.ion"),
+        "$ion_1_0 {Item:{pk:\"a\"}}\n{Item:{pk:\"b\"}}\n",
+    )
+    .unwrap();
+    set_hook(&db, |point| {
+        if point == Point::LineRead {
+            Act::Panic
+        } else {
+            Act::Go
+        }
+    });
+    let mut request = start_request("Things");
+    request["InputS3Configuration"]["InputFormat"] = "ION".into();
+    let arn = db
+        .start_bulk_put_items(from(request))
+        .unwrap()
+        .bulk_operation_description
+        .bulk_operation_arn;
+    assert_failed(
+        &wait(&db, &arn),
+        "InternalServerError",
+        super::worker::PANICKED,
+    );
+}
+
+#[test]
+fn an_object_that_changes_mid_run_fails_the_operation() {
+    let folder = Folder::new();
+    let db = folder.file_db();
+    table(&db, "Things");
+    folder.items("a.json", 0, 3);
+    set_limits(&db, |l| l.page_records = 1);
+    let barrier = gate(&db, |p| p == Point::BetweenPages { page: 1 });
+    let arn = start(&db, "Things");
+    held(&barrier, || {
+        use std::io::Write;
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(folder.root().join("in/a.json"))
+            .unwrap();
+        writeln!(file, "{}", json!({"Item": {"pk": {"S": "added"}}})).unwrap();
+    });
+    let ended = wait(&db, &arn);
+    assert_eq!(ended["BulkOperationStatus"], "FAILED", "{ended}");
+    assert_eq!(ended["FailureCode"], "ObjectModifiedInS3DuringImport");
+    assert_eq!(count(&db, "Things"), 1);
 }

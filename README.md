@@ -81,6 +81,8 @@ docker run --rm -p 8000:8000 ghcr.io/nubo-db/dynoxide
 
 Point any AWS SDK or DynamoDB client at `http://localhost:8000`. For Homebrew, Cargo, pre-built binaries, and embedding as a Rust library, see the [installation guide](https://github.com/nubo-db/dynoxide/blob/main/docs/installation.md).
 
+From 0.12.1, a request from a browser page is served only when the page is on `localhost`, `127.0.0.1` or `[::1]`, over `http` or `https` on any port. A page on any other origin gets a `403` before any operation runs, because Dynoxide doesn't verify request signatures. SDKs and the AWS CLI send no `Origin` header and are unaffected. To call Dynoxide from a page on another origin, start it with `--cors-allow-origin http://dev.example:3000`, which can be repeated. `--cors-allow-origin '*'` (`"*"` in Windows `cmd.exe`) answers every origin, as earlier releases did, and any page open in a browser on the machine can then reach the database. The 0.12 line receives this security fix only; current releases are 1.x.
+
 ## Documentation
 
 - [Installation](https://github.com/nubo-db/dynoxide/blob/main/docs/installation.md) - npm, Homebrew, Cargo, binaries, GitHub Actions, and Docker

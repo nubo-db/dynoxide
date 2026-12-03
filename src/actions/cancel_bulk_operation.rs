@@ -41,8 +41,12 @@ pub(crate) async fn execute<S: StorageBackend>(
     let id = requested_id(arn)?.to_string();
     let arn = arn.unwrap_or_default();
     with_write_transaction(storage, async {
+        // The ARN names one operation only in full: the same id under
+        // another region or account is another operation, which doesn't
+        // exist.
         let mut row = record::load(storage, &id)
             .await?
+            .filter(|row| row.arn() == arn)
             .ok_or_else(|| not_found(arn))?;
         let now = storage.clock().now_unix_secs_f64();
         match record::liveness(&row, engine, now) {

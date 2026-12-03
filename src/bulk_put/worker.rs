@@ -23,6 +23,7 @@
 //! hold the file while it opens.
 
 use std::collections::VecDeque;
+use std::io::Read;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -803,7 +804,9 @@ impl Worker {
             .try_clone()
             .map_err(|e| Ending::folder(&bucket.unreadable(&object.key, e)))?;
         let source_arn = report::object_arn(bucket.name(), &object.key);
-        let mut reader = ObjectReader::new(file, format, compression);
+        // Only the bytes the listing saw are read, so a record added to the
+        // object after it was listed is never written.
+        let mut reader = ObjectReader::new(file.take(object.size), format, compression);
         self.object_records = 0;
         let mut pending: VecDeque<Line> = VecDeque::new();
         let mut ended = false;
@@ -835,6 +838,11 @@ impl Worker {
             if pending.is_empty() {
                 break;
             }
+            // An object changed since it was listed stops the operation
+            // before the next page of it is written.
+            bucket
+                .check_unchanged(&object, &check)
+                .map_err(|f| Ending::folder(&f))?;
             let written = self.write_page(&mut pending, &source_arn, index);
             if let Err(halt) = written {
                 // What the manifest says of an object the operation ended in:

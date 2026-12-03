@@ -179,8 +179,11 @@ pub(crate) async fn execute<S: StorageBackend>(
 ) -> Result<DescribeBulkOperationResponse> {
     let arn = request.bulk_operation_arn.as_deref();
     let id = requested_id(arn)?;
+    // The ARN names one operation only in full: the same id under another
+    // region or account is another operation, which doesn't exist.
     let row = record::load(storage, id)
         .await?
+        .filter(|row| Some(row.arn().as_str()) == arn)
         .ok_or_else(|| not_found(arn.unwrap_or_default()))?;
     let now = storage.clock().now_unix_secs_f64();
     let (row, _) = record::as_it_stands(row, engine, now);

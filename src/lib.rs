@@ -58,6 +58,10 @@ pub mod schema;
 // server consumes the request wrappers and the shared message cleaning is
 // used wherever raw serde messages are decoded by hand.
 pub(crate) mod serde_errors;
+// Which browser origins the DynamoDB HTTP server answers. Only the server
+// uses it.
+#[cfg(feature = "http-server")]
+mod origin_policy;
 #[cfg(feature = "http-server")]
 pub mod server;
 #[cfg(feature = "mcp-server")]

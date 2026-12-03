@@ -3,6 +3,7 @@
 //! Only compiled with the `http-server` feature flag.
 
 mod auth;
+mod origin;
 mod serialization_checks;
 
 use crate::serde_errors::{deserialize, serialize};
@@ -11,6 +12,7 @@ use serialization_checks::pre_check_serialization_types;
 
 use crate::Database;
 use crate::net::bind_exclusive;
+use crate::origin_policy::OriginPolicy;
 use axum::{
     Router,
     body::Body,
@@ -61,7 +63,47 @@ fn check_port_available(addr: SocketAddr) -> Result<(), String> {
 }
 
 /// Start the HTTP server.
+///
+/// A browser page is answered only when it is served from the machine itself
+/// (`localhost`, `127.0.0.1` or `[::1]`). A request with no `Origin` header,
+/// which is every SDK and CLI, is served as before.
 pub async fn start(host: &str, port: u16, db: Database) -> Result<(), String> {
+    start_with_policy(host, port, db, OriginPolicy::default()).await
+}
+
+/// [`start`], answering browser pages on `origins` as well as the loopback
+/// ones. Each value is `*` or an origin, as [`validate_allowed_origin`]
+/// reads them, and one that is neither stops the server before it binds.
+///
+/// This is how the `dynoxide` binary passes `--cors-allow-origin` to the
+/// listener. It isn't part of the crate's promised API.
+#[doc(hidden)]
+pub async fn start_allowing_origins(
+    host: &str,
+    port: u16,
+    db: Database,
+    origins: &[String],
+) -> Result<(), String> {
+    let policy = OriginPolicy::default().allowing(origins)?;
+    start_with_policy(host, port, db, policy).await
+}
+
+/// Check one `--cors-allow-origin` value: `*`, or a scheme, a host and an
+/// optional port with no path. The error names the value.
+///
+/// The `dynoxide` binary calls this as its arguments are parsed. It isn't
+/// part of the crate's promised API.
+#[doc(hidden)]
+pub fn validate_allowed_origin(value: &str) -> Result<(), String> {
+    OriginPolicy::default().allowing([value]).map(|_| ())
+}
+
+async fn start_with_policy(
+    host: &str,
+    port: u16,
+    db: Database,
+    origins: OriginPolicy,
+) -> Result<(), String> {
     let addr: SocketAddr = format!("{host}:{port}")
         .parse()
         .map_err(|e| format!("invalid address {host}:{port}: {e}"))?;
@@ -73,7 +115,7 @@ pub async fn start(host: &str, port: u16, db: Database) -> Result<(), String> {
     let listener = tokio::net::TcpListener::from_std(std_listener)
         .map_err(|e| format!("failed to create async listener: {e}"))?;
 
-    let app = build_router(db);
+    let app = build_router(db, origins);
 
     eprintln!("Dynoxide listening on http://{addr}");
 
@@ -85,7 +127,7 @@ pub async fn start(host: &str, port: u16, db: Database) -> Result<(), String> {
 
 /// Start on a specific listener (for tests).
 pub async fn serve_on(listener: tokio::net::TcpListener, db: Database) {
-    let app = build_router(db);
+    let app = build_router(db, OriginPolicy::default());
     axum::serve(listener, app).await.unwrap();
 }
 
@@ -93,11 +135,18 @@ pub async fn serve_on(listener: tokio::net::TcpListener, db: Database) {
 const MAX_BODY_SIZE: usize = 16 * 1024 * 1024;
 
 /// Build the shared axum router used by both `start` and `serve_on`.
-fn build_router(db: Database) -> Router {
+fn build_router(db: Database, origins: OriginPolicy) -> Router {
     Router::new()
         .route("/", any(handle_root))
         .fallback(handle_fallback)
         .layer(DefaultBodyLimit::max(MAX_BODY_SIZE))
+        // Outside every handler, the fallback included, so a page that isn't
+        // allowed is refused whatever it asks for. Inside the two layers
+        // below, so the refusal still says which server sent it.
+        .layer(axum::middleware::from_fn_with_state(
+            origin::OriginGate::new(origins),
+            origin::enforce,
+        ))
         .layer(SetResponseHeaderLayer::overriding(
             SERVER,
             HeaderValue::from_static(concat!("Dynoxide/", env!("CARGO_PKG_VERSION"))),
@@ -119,6 +168,9 @@ const NOT_FOUND_BODY: &str = "<UnknownOperationException/>\n";
 /// - OPTIONS with Origin: CORS preflight response (200)
 /// - OPTIONS without Origin: 404
 /// - All other methods (DELETE, PUT, etc.): 404
+///
+/// `Access-Control-Allow-Origin` is not set here. The origin layer adds it
+/// to every response it lets through, since it knows which origin to name.
 async fn handle_root(
     method: Method,
     uri: Uri,
@@ -128,7 +180,7 @@ async fn handle_root(
 ) -> Response {
     let has_origin = headers.get("origin").is_some();
 
-    let mut resp = match method {
+    match method {
         Method::GET => {
             let body_str = format!("healthy: dynamodb.{AWS_REGION}.amazonaws.com ");
             dynamo_response_raw(StatusCode::OK, &body_str)
@@ -144,10 +196,6 @@ async fn handle_root(
             r.headers_mut().insert(
                 HeaderName::from_static("content-length"),
                 HeaderValue::from_static("0"),
-            );
-            r.headers_mut().insert(
-                HeaderName::from_static("access-control-allow-origin"),
-                HeaderValue::from_static("*"),
             );
             r.headers_mut().insert(
                 HeaderName::from_static("access-control-max-age"),
@@ -166,24 +214,14 @@ async fn handle_root(
                     req_method.clone(),
                 );
             }
-            return r;
+            r
         }
         Method::POST => handle_request(uri, State(db), headers.clone(), body).await,
         _ => {
             // OPTIONS without Origin, DELETE, PUT, PATCH, etc. — all return 404.
             dynamo_response_raw(StatusCode::NOT_FOUND, NOT_FOUND_BODY)
         }
-    };
-
-    // Add CORS header to all responses if Origin is present
-    if has_origin {
-        resp.headers_mut().insert(
-            HeaderName::from_static("access-control-allow-origin"),
-            HeaderValue::from_static("*"),
-        );
     }
-
-    resp
 }
 
 /// Fallback for all unmatched routes — returns 404.

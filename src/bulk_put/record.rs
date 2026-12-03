@@ -26,6 +26,8 @@ use crate::actions::describe_bulk_operation::{
     BulkOperationBytes, BulkOperationDescription, BulkOperationTableDetail, BulkOperationUsage,
     BulkOperationVectorBytes,
 };
+use crate::actions::gsi::parse_gsi_defs;
+use crate::actions::lsi::parse_lsi_defs;
 use crate::actions::start_bulk_put_items::{Checked, InputS3Configuration, OutputS3Configuration};
 use crate::errors::{DynoxideError, Result};
 use crate::storage::TableMetadata;
@@ -219,8 +221,8 @@ pub(crate) fn indexes(meta: &TableMetadata) -> Result<Indexes> {
             })
             .collect::<Vec<_>>()
     };
-    let gsi = names("gsi", crate::actions::gsi::parse_gsi_defs(meta)?);
-    let lsi = names("lsi", crate::actions::lsi::parse_lsi_defs(meta)?);
+    let gsi = names("gsi", parse_gsi_defs(meta)?);
+    let lsi = names("lsi", parse_lsi_defs(meta)?);
     let mut vector = Vec::new();
     for def in crate::actions::vector_index::parse_vector_defs(meta)? {
         let definition = serde_json::to_value(&def)

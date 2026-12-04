@@ -610,13 +610,21 @@ fn a_reserved_port_range_is_not_reported_as_taken() {
 /// client's connection still open at the time of the stop. Unix rebinds past
 /// the old sockets. Windows may refuse while they close, and if it does, the
 /// message says so rather than leaving someone to hunt for a listener.
+///
+/// The first server takes its port from the OS and the restart asks for that
+/// one. A port found free and let go before the first server bound it could
+/// be taken by anything else on the machine in between, and the first server
+/// then refused it.
 #[test]
 fn a_restart_on_the_same_fixed_port_starts_or_explains_why_not() {
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
+    let mut first = Launched::spawn(
+        serve(&["--port", "0", "--ready-json", "--exit-with-parent"]),
+        Stdio::piped(),
+    );
+    let ready = first.ready_line();
+    let endpoint = ready["endpoint"].as_str().unwrap().to_owned();
+    let port = u16::try_from(ready["port"].as_u64().unwrap()).unwrap();
+    assert_eq!(list_tables(&endpoint).0, 200);
     let port_arg = port.to_string();
     let args = [
         "--port",
@@ -624,10 +632,6 @@ fn a_restart_on_the_same_fixed_port_starts_or_explains_why_not() {
         "--ready-json",
         "--exit-with-parent",
     ];
-
-    let mut first = Launched::spawn(serve(&args), Stdio::piped());
-    let endpoint = first.ready_line()["endpoint"].as_str().unwrap().to_owned();
-    assert_eq!(list_tables(&endpoint).0, 200);
     let client = TcpStream::connect(("127.0.0.1", port)).unwrap();
     drop(first.child.stdin.take());
     let status = first

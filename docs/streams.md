@@ -56,8 +56,9 @@ from a stream ARN, and not its region or account. One carrying a different
 region still works, including the `arn:aws:dynamodb:dynoxide:...` ARNs that
 releases before 1.9.0 returned to every caller. DescribeStream echoes the ARN as
 it was sent. ListStreams matches `ExclusiveStartStreamArn` on its table and
-stream label. The Rust API, the MCP tools and the wasm build sign nothing, and
-still use the region `dynoxide`.
+stream label. The Rust API, the MCP tools and the wasm engine's `execute` sign
+nothing, and still use the region `dynoxide`. The wasm engine's `dispatchHttp`
+uses the region a request was signed for, as the server does.
 
 Each stream has one shard. Its ID has DynamoDB's shape, such as
 `shardId-00000001795697354493-ebb9c0b7`, and stays the same for the life of the

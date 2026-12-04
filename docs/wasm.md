@@ -4,7 +4,7 @@ Dynoxide compiles to `wasm32-unknown-unknown` and runs in the browser. The same 
 
 Both backends issue the same SQL. The native and wasm code share one set of query builders, so a query fixed on one is fixed on both.
 
-The wasm build is a scored target in the same conformance suite that backs the native build, and its current results are published alongside every other target. The bulk put operations are the only DynamoDB operations it doesn't serve, and the suite skips them rather than failing them. `docs/versioning.md` names what the suite does and doesn't exercise.
+The wasm build is a scored target in the same conformance suite that backs the native build, and its current results are published alongside every other target. The bulk put operations are the only operations the native engine serves that it doesn't, and the suite skips them rather than failing them. `docs/versioning.md` names what the suite does and doesn't exercise.
 
 A build made with `--no-default-features --features wasm-sqlite` exposes `dynoxide::WASM_BACKEND` (`true`) so you can tell which path you're on.
 

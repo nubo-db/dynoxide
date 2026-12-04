@@ -15,6 +15,12 @@ every item again, which takes a while on a large file. Stop every other process 
 you upgrade. See the second entry under Behaviour changes. The crate moves to
 `dynoxide-rs` 5.0.0: see Breaking (Rust API).
 
+The product takes a minor for its new operations. Each behaviour change is a
+conformance fix that cites the DynamoDB answer it matches, directly or by
+inference from a captured case of the same rule, or a fix to Dynoxide's own
+tools, and the schema upgrade follows 1.3.0's and 1.7.0's, which also took
+minors. [versioning.md](docs/versioning.md) has the rules.
+
 ### Behaviour changes
 
 - **Table and index names that differ only in case are accepted and kept

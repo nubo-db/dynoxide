@@ -63,6 +63,7 @@ additive and ships as a minor; changing or removing one is not.
 | Conformance fix, capture-backed | Both | patch |
 | Security fix that changes behaviour | Both | may be a patch; the release notes name what changed |
 | New DynamoDB operation | Both | minor |
+| Database file upgrade that earlier releases then refuse | Both | minor; the release notes say so first |
 | New feature flag | Crate | minor |
 | Feature flag turns on less, with no public item lost | Crate | minor |
 | MSRV raise | Crate | minor |
@@ -196,6 +197,12 @@ from then say a minor pin held behaviour still; from 1.8.1 it doesn't.
 The condition matters. Without it, "this matches AWS more closely" is just a
 claim Dynoxide makes about its own change, and any behaviour change at all could
 be filed under it.
+
+A capture usually covers one request, and the fix changes every request that
+goes through the same rule. When a release note says which case was captured
+and which follow from it by inference, such as a refusal captured on `Scan` and
+inferred for `Query`, the inferred cases ride on that capture. A change with no
+capture behind it at all, however likely it is to match, takes a major.
 
 Occasionally a conformance fix is disruptive enough that shipping it as a patch
 is indefensible, and it takes a minor or a major instead. When that happens the

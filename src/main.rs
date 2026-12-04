@@ -2012,6 +2012,17 @@ mod tests {
             }
         }
 
+        /// The flag that makes an import serve its tables in this build:
+        /// `--serve` when it has the HTTP server, `--mcp` when it has only MCP.
+        #[cfg(all(feature = "import", feature = "http-server"))]
+        const IMPORT_SERVER_FLAG: &str = "--serve";
+        #[cfg(all(
+            feature = "import",
+            feature = "mcp-server",
+            not(feature = "http-server")
+        ))]
+        const IMPORT_SERVER_FLAG: &str = "--mcp";
+
         #[test]
         fn strict_timing_parses_on_every_command_that_serves() {
             let cli = Cli::try_parse_from(["dynoxide", "--strict-timing"]).unwrap();
@@ -2033,7 +2044,10 @@ mod tests {
                 }
             }
 
-            #[cfg(feature = "import")]
+            #[cfg(all(
+                feature = "import",
+                any(feature = "http-server", feature = "mcp-server")
+            ))]
             {
                 let argv = [
                     "dynoxide",
@@ -2042,7 +2056,7 @@ mod tests {
                     "s",
                     "--schema",
                     "f.json",
-                    "--serve",
+                    IMPORT_SERVER_FLAG,
                     "--strict-timing",
                 ];
                 match Cli::try_parse_from(argv).unwrap().command {
@@ -2077,7 +2091,10 @@ mod tests {
                 }
             }
 
-            #[cfg(feature = "import")]
+            #[cfg(all(
+                feature = "import",
+                any(feature = "http-server", feature = "mcp-server")
+            ))]
             {
                 let argv = [
                     "dynoxide",
@@ -2086,7 +2103,7 @@ mod tests {
                     "s",
                     "--schema",
                     "f.json",
-                    "--serve",
+                    IMPORT_SERVER_FLAG,
                     "--s3-root",
                     "/data/s3",
                 ];

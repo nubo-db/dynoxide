@@ -1099,6 +1099,7 @@ dependencies = [
  "fake",
  "flate2",
  "hmac 0.12.1",
+ "hyper",
  "indicatif",
  "ion-rs",
  "js-sys",

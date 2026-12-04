@@ -1480,6 +1480,16 @@ you upgrade. See the second entry under Behaviour changes. The crate moves to
   that capture: local secondary indexes count against the same budget, and
   UpdateTable applies the rule, with CreateTable's message, to an index added
   later.
+- **A request body over 16 MiB gets DynamoDB's 413.** The DynamoDB listener
+  answered it with `413 Payload Too Large`, a `text/plain` body (`Failed to
+  buffer the request body: length limit exceeded`) and the connection kept
+  open. It now answers `413 Request Entity Too Large` with no body, no
+  `Content-Type`, `Content-Length: 0` and `Connection: close`, which is
+  DynamoDB's answer to a body one byte over 16 MiB, ahead of authentication.
+  The MCP HTTP server's 413 keeps its body and takes the same reason phrase.
+  The `http-server` and `mcp-server` features name `hyper` directly to set
+  the phrase. It was already in the tree through `axum`, so no crate is
+  added.
 
 ### Added
 

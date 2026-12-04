@@ -355,6 +355,9 @@ fn build_router(db: Database, origins: OriginPolicy) -> Router {
         .route("/", any(handle_root))
         .fallback(handle_fallback)
         .layer(DefaultBodyLimit::max(MAX_BODY_SIZE))
+        .layer(axum::middleware::map_response(
+            refuse_too_large_as_dynamodb_does,
+        ))
         // Outside every handler, the fallback included, so a page that isn't
         // allowed is refused whatever it asks for. Inside the two layers
         // below, so the refusal still says which server sent it.
@@ -371,6 +374,23 @@ fn build_router(db: Database, origins: OriginPolicy) -> Router {
             HeaderValue::from_static(crate::PRODUCT_VERSION),
         ))
         .with_state(db)
+}
+
+/// A body over [`MAX_BODY_SIZE`] gets the answer DynamoDB gives one: `413
+/// Request Entity Too Large` with no body and no content type, and the
+/// connection closed, since the rest of the body is never read. Any other
+/// response passes through unchanged.
+async fn refuse_too_large_as_dynamodb_does(response: Response) -> Response {
+    if response.status() != StatusCode::PAYLOAD_TOO_LARGE {
+        return response;
+    }
+    let refused = Response::builder()
+        .status(StatusCode::PAYLOAD_TOO_LARGE)
+        .header(axum::http::header::CONTENT_LENGTH, "0")
+        .header(axum::http::header::CONNECTION, "close")
+        .body(Body::empty())
+        .unwrap();
+    crate::net::name_413_as_dynamodb_does(refused).await
 }
 
 /// The 404 body DynamoDB returns for non-POST methods.

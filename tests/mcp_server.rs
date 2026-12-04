@@ -5949,8 +5949,9 @@ fn http_request_bodies_up_to_16_mib_are_accepted_and_larger_ones_refused() {
 
     let over_limit = mcp_post(port, "", &body_of(LIMIT + 1));
     assert!(
-        over_limit.starts_with("HTTP/1.1 413"),
-        "a body one byte over 16 MiB should be refused with 413, got: {}",
+        over_limit.starts_with("HTTP/1.1 413 Request Entity Too Large\r\n"),
+        "a body one byte over 16 MiB should be refused with 413, in DynamoDB's \
+         reason phrase, got: {}",
         &over_limit[..over_limit.len().min(300)]
     );
 }

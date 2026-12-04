@@ -3065,6 +3065,82 @@ async fn test_search_vectors_filter_grammar_refusals() {
     .await;
 }
 
+/// Send a BatchWriteItem body of exactly `size` bytes over a raw socket and
+/// return everything the server sends before it closes the connection. With
+/// `ask_to_close` the request asks for that; without it, only the server can
+/// decide to.
+async fn raw_batch_write_of_size(addr: &str, size: usize, ask_to_close: bool) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut pad = size;
+    let body = loop {
+        let body = json!({"RequestItems": {}, "pad": "a".repeat(pad)}).to_string();
+        if body.len() == size {
+            break body;
+        }
+        pad = pad + size - body.len();
+    };
+    let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let head = format!(
+        "POST / HTTP/1.1\r\nHost: localhost\r\nX-Amz-Target: DynamoDB_20120810.BatchWriteItem\r\n\
+         Content-Type: application/x-amz-json-1.0\r\nContent-Length: {size}\r\n{}\r\n",
+        if ask_to_close {
+            "Connection: close\r\n"
+        } else {
+            ""
+        }
+    );
+    stream.write_all(head.as_bytes()).await.unwrap();
+    // The server may answer and close before the last of an oversized body
+    // is sent, so a failed write is not the test's concern; the answer is.
+    let _ = stream.write_all(body.as_bytes()).await;
+    let mut answer = Vec::new();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        stream.read_to_end(&mut answer),
+    )
+    .await
+    .expect("the server keeps the connection open after a 413")
+    .unwrap();
+    String::from_utf8(answer).unwrap()
+}
+
+/// A body one byte over 16 MiB is refused as DynamoDB refuses it: `413
+/// Request Entity Too Large`, no body, no content type, and the connection
+/// closed. Both requests are unsigned: a body of exactly 16 MiB is read and
+/// refused for its missing authentication token, so the size is checked before
+/// authentication, as DynamoDB checks it.
+#[tokio::test]
+async fn test_a_body_over_16_mib_is_refused_with_an_empty_413() {
+    const LIMIT: usize = 16 * 1024 * 1024;
+    let (url, _handle) = start_test_server().await;
+    let addr = url.trim_start_matches("http://");
+
+    let at_limit = raw_batch_write_of_size(addr, LIMIT, true).await;
+    assert!(
+        at_limit.starts_with("HTTP/1.1 400 Bad Request\r\n")
+            && at_limit.contains("Request is missing Authentication Token"),
+        "a body of exactly 16 MiB is read: {}",
+        &at_limit[..at_limit.len().min(400)]
+    );
+
+    let over = raw_batch_write_of_size(addr, LIMIT + 1, false).await;
+    let (head, body) = over.split_once("\r\n\r\n").expect("a whole response");
+    let mut lines = head.split("\r\n");
+    assert_eq!(
+        lines.next(),
+        Some("HTTP/1.1 413 Request Entity Too Large"),
+        "{over}"
+    );
+    let headers: Vec<String> = lines.map(str::to_ascii_lowercase).collect();
+    assert!(headers.contains(&"content-length: 0".to_string()), "{over}");
+    assert!(headers.contains(&"connection: close".to_string()), "{over}");
+    assert!(
+        !headers.iter().any(|h| h.starts_with("content-type:")),
+        "{over}"
+    );
+    assert_eq!(body, "", "{over}");
+}
+
 // ---------------------------------------------------------------------------
 // Bulk put over HTTP, with a raw JSON client: the locked AWS SDK predates the
 // four operations. Answers were captured on DynamoDB in eu-west-2 and

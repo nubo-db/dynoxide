@@ -32,7 +32,7 @@ cli = ["dep:clap", "dep:tracing-subscriber"]
 # something happens rather than how long it takes. Off by default; compiles to
 # nothing when absent. See `src/bench_counters.rs`.
 bench-counters = []
-http-server = ["dep:axum", "dep:tokio", "dep:tower-http", "dep:tracing", "dep:socket2", "dep:crc32fast", "dep:windows-sys"]
+http-server = ["dep:axum", "dep:hyper","dep:tokio", "dep:tower-http", "dep:tracing", "dep:socket2", "dep:crc32fast", "dep:windows-sys"]
 native-sqlite = ["dep:rusqlite", "rusqlite/bundled"]
 _has-encryption = ["dep:zeroize"]
 encryption = ["_has-encryption", "rusqlite/bundled-sqlcipher-vendored-openssl"]
@@ -40,7 +40,7 @@ encryption-cc = ["_has-encryption", "rusqlite/bundled-sqlcipher"]
 encrypted-server = ["encryption", "http-server", "cli"]
 encrypted-server-cc = ["encryption-cc", "http-server", "cli"]
 encrypted-full = ["encryption", "http-server", "mcp-server", "import", "cli", "bulk-put-ion"]
-mcp-server = ["dep:rmcp", "dep:schemars", "dep:tokio", "dep:tokio-util", "dep:axum", "dep:tracing", "dep:libc", "dep:directories", "dep:subtle", "dep:socket2", "dep:windows-sys"]
+mcp-server = ["dep:rmcp", "dep:schemars", "dep:tokio", "dep:tokio-util", "dep:axum", "dep:hyper","dep:tracing", "dep:libc", "dep:directories", "dep:subtle", "dep:socket2", "dep:windows-sys"]
 import = ["cli", "dep:toml", "dep:fake", "dep:sha2", "dep:hmac", "dep:zeroize", "dep:flate2", "dep:indicatif", "dep:zstd", "dep:tempfile"]
 
 # StartBulkPutItems: the background worker that loads DynamoDB JSON Lines
@@ -92,6 +92,9 @@ zeroize = { version = "1", optional = true }
 
 # Optional HTTP server dependencies
 axum = { version = "0.8", optional = true }
+# Named directly only to set an HTTP/1.1 reason phrase (`hyper::ext::ReasonPhrase`)
+# on a 413. axum already builds on it, so this adds no crate to the tree.
+hyper = { version = "1.1", default-features = false, features = ["http1"], optional = true }
 tokio = { version = "1.46", features = ["full"], optional = true }
 tower-http = { version = "0.6", features = ["cors", "set-header", "trace"], optional = true }
 clap = { version = "4", features = ["derive", "env"], optional = true }

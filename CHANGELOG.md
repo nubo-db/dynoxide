@@ -2435,6 +2435,11 @@ The crate moves to `dynoxide-rs` 5.0.0.
   underflow message, before any action is run, as the same request over HTTP
   is answered.
 
+- **UntagResource reads and writes a table's tags in one write
+  transaction.** It read them, then wrote back what was left, without one,
+  so a TagResource from another process between the two could be lost.
+  TagResource already used one.
+
 - **GetShardIterator refuses an unknown `ShardIteratorType` in DynamoDB's
   words.** `AT_TIME`, for one, answered `Invalid ShardIteratorType: AT_TIME`.
   It now gets `1 validation error detected: Value at 'shardIteratorType'

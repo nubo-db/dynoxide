@@ -49,19 +49,26 @@ pub async fn execute<S: StorageBackend>(
     // streams has was not captured for this operation. It is refused in the
     // words this operation already has for a table that doesn't exist, since
     // TagResource and ListTagsOfResource refuse such an ARN too.
-    if let Some((_, label)) = crate::streams::parse_stream_arn(arn) {
-        if !storage
-            .remove_stream_tags(table_name, label, &request.tag_keys)
-            .await?
-        {
-            return Err(DynoxideError::ResourceNotFoundException(
-                "Requested resource not found".to_string(),
-            ));
+    //
+    // The tags are read and written back inside one write transaction, as
+    // TagResource's are, so a tag another connection adds between the read
+    // and the write isn't lost.
+    helpers::with_write_transaction(storage, async {
+        if let Some((_, label)) = crate::streams::parse_stream_arn(arn) {
+            if !storage
+                .remove_stream_tags(table_name, label, &request.tag_keys)
+                .await?
+            {
+                return Err(DynoxideError::ResourceNotFoundException(
+                    "Requested resource not found".to_string(),
+                ));
+            }
+            return Ok(());
         }
-        return Ok(UntagResourceResponse {});
-    }
-
-    storage.remove_tags(table_name, &request.tag_keys).await?;
+        storage.remove_tags(table_name, &request.tag_keys).await?;
+        Ok(())
+    })
+    .await?;
 
     Ok(UntagResourceResponse {})
 }

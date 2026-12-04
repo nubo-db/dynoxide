@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.9.0] - 2026-12-04
+
 The first writable open by this release moves a database to schema version
 18, which 1.3.0 to 1.8.x refuse, copies its secondary index tables and writes
 every item again, which takes a while on a large file. Stop every other process using the file before
@@ -2128,7 +2130,7 @@ you upgrade. See the second entry under Behaviour changes. The crate moves to
 
 #### Breaking (Rust API)
 
-The next crate release is `dynoxide-rs` 5.0.0.
+The crate moves to `dynoxide-rs` 5.0.0.
 
 - `actions::get_shard_iterator::GetShardIteratorRequest` gains a public
   `timestamp: Option<f64>` field, the `Timestamp` an `AT_TIMESTAMP` request

@@ -1210,7 +1210,7 @@ dependencies = [
 
 [[package]]
 name = "dynoxide-rs"
-version = "4.2.0"
+version = "5.0.0"
 dependencies = [
  "axum",
  "base64 0.22.1",

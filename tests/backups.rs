@@ -1634,3 +1634,200 @@ async fn a_restored_vector_index_searches_as_the_source_does() {
     assert_eq!(from["SearchResults"].as_array().unwrap().len(), 3, "{from}");
     assert_eq!(from["SearchResults"], copy["SearchResults"]);
 }
+
+/// The table keys of every entry an index holds, in order.
+async fn index_keys(url: &str, table: &str, index: &str) -> Vec<Value> {
+    let scanned = ok(url, "Scan", json!({"TableName": table, "IndexName": index})).await;
+    let mut keys: Vec<Value> = scanned["Items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| json!([item["pk"], item["sk"]]))
+        .collect();
+    keys.sort_by_key(Value::to_string);
+    keys
+}
+
+/// The item count a table's description gives one of its indexes.
+async fn described_count(url: &str, table: &str, index: &str) -> Value {
+    let table = describe_table(url, table).await;
+    ["GlobalSecondaryIndexes", "LocalSecondaryIndexes"]
+        .into_iter()
+        .flat_map(|kind| table[kind].as_array().cloned().unwrap_or_default())
+        .find(|described| described["IndexName"] == index)
+        .map(|described| described["ItemCount"].clone())
+        .unwrap_or_else(|| panic!("{index} not described: {table}"))
+}
+
+/// An item whose key attribute for an index added by UpdateTable has the
+/// wrong type is left out of that index, and out of the same index on a
+/// table restored from a backup or to a point in time. That a restore builds
+/// its indexes as an added index's backfill builds them is inference.
+#[tokio::test]
+async fn a_restore_leaves_out_of_an_index_an_item_whose_key_has_the_wrong_type() {
+    let url = start_server().await;
+    hash_table(&url, "typed").await;
+    put(&url, "typed", json!({"pk": {"S": "a"}, "gk": {"N": "1"}})).await;
+    put(&url, "typed", json!({"pk": {"S": "b"}, "gk": {"S": "x"}})).await;
+    ok(
+        &url,
+        "UpdateTable",
+        json!({
+            "TableName": "typed",
+            "AttributeDefinitions": [{"AttributeName": "gk", "AttributeType": "S"}],
+            "GlobalSecondaryIndexUpdates": [{"Create": {
+                "IndexName": "by_gk",
+                "KeySchema": [{"AttributeName": "gk", "KeyType": "HASH"}],
+                "Projection": {"ProjectionType": "ALL"}
+            }}]
+        }),
+    )
+    .await;
+    let only_b = vec![json!([{"S": "b"}, null])];
+    assert_eq!(index_keys(&url, "typed", "by_gk").await, only_b);
+
+    let arn = backup(&url, "typed", "typed").await;
+    ok(
+        &url,
+        "RestoreTableFromBackup",
+        json!({"TargetTableName": "typed_backup", "BackupArn": arn}),
+    )
+    .await;
+    ok(
+        &url,
+        "UpdateContinuousBackups",
+        json!({
+            "TableName": "typed",
+            "PointInTimeRecoverySpecification": {"PointInTimeRecoveryEnabled": true}
+        }),
+    )
+    .await;
+    ok(
+        &url,
+        "RestoreTableToPointInTime",
+        json!({
+            "SourceTableName": "typed",
+            "TargetTableName": "typed_pitr",
+            "UseLatestRestorableTime": true
+        }),
+    )
+    .await;
+    for restored in ["typed_backup", "typed_pitr"] {
+        assert_eq!(
+            index_keys(&url, restored, "by_gk").await,
+            only_b,
+            "{restored}"
+        );
+        assert_eq!(
+            described_count(&url, restored, "by_gk").await,
+            1,
+            "{restored}"
+        );
+    }
+}
+
+/// An index override keyed on an attribute some items hold with another type
+/// leaves those items out of the restored index, global and local alike.
+/// Inferred, as above.
+#[tokio::test]
+async fn an_index_override_leaves_out_items_whose_new_key_has_the_wrong_type() {
+    let url = start_server().await;
+    ok(
+        &url,
+        "CreateTable",
+        json!({
+            "TableName": "rekey",
+            "KeySchema": [
+                {"AttributeName": "pk", "KeyType": "HASH"},
+                {"AttributeName": "sk", "KeyType": "RANGE"}
+            ],
+            "AttributeDefinitions": [
+                {"AttributeName": "pk", "AttributeType": "S"},
+                {"AttributeName": "sk", "AttributeType": "S"},
+                {"AttributeName": "a", "AttributeType": "S"},
+                {"AttributeName": "c", "AttributeType": "S"}
+            ],
+            "GlobalSecondaryIndexes": [{
+                "IndexName": "by_a",
+                "KeySchema": [{"AttributeName": "a", "KeyType": "HASH"}],
+                "Projection": {"ProjectionType": "ALL"}
+            }],
+            "LocalSecondaryIndexes": [{
+                "IndexName": "by_c",
+                "KeySchema": [
+                    {"AttributeName": "pk", "KeyType": "HASH"},
+                    {"AttributeName": "c", "KeyType": "RANGE"}
+                ],
+                "Projection": {"ProjectionType": "ALL"}
+            }],
+            "BillingMode": "PAY_PER_REQUEST"
+        }),
+    )
+    .await;
+    for (sk, b) in [("1", json!({"S": "text"})), ("2", json!({"N": "5"}))] {
+        put(
+            &url,
+            "rekey",
+            json!({"pk": {"S": "p"}, "sk": {"S": sk}, "a": {"S": "x"}, "c": {"S": "y"}, "b": b}),
+        )
+        .await;
+    }
+    // An index on `b` added now defines it as a number, and leaves out the
+    // item that holds it as a string.
+    ok(
+        &url,
+        "UpdateTable",
+        json!({
+            "TableName": "rekey",
+            "AttributeDefinitions": [{"AttributeName": "b", "AttributeType": "N"}],
+            "GlobalSecondaryIndexUpdates": [{"Create": {
+                "IndexName": "by_b",
+                "KeySchema": [{"AttributeName": "b", "KeyType": "HASH"}],
+                "Projection": {"ProjectionType": "ALL"}
+            }}]
+        }),
+    )
+    .await;
+    let only_2 = vec![json!([{"S": "p"}, {"S": "2"}])];
+    assert_eq!(index_keys(&url, "rekey", "by_b").await, only_2);
+
+    let arn = backup(&url, "rekey", "rekey").await;
+    ok(
+        &url,
+        "RestoreTableFromBackup",
+        json!({
+            "TargetTableName": "rekeyed",
+            "BackupArn": arn,
+            "GlobalSecondaryIndexOverride": [{
+                "IndexName": "by_a",
+                "KeySchema": [{"AttributeName": "b", "KeyType": "HASH"}],
+                "Projection": {"ProjectionType": "ALL"}
+            }],
+            "LocalSecondaryIndexOverride": [{
+                "IndexName": "by_c",
+                "KeySchema": [
+                    {"AttributeName": "pk", "KeyType": "HASH"},
+                    {"AttributeName": "b", "KeyType": "RANGE"}
+                ],
+                "Projection": {"ProjectionType": "ALL"}
+            }]
+        }),
+    )
+    .await;
+    for index in ["by_a", "by_c"] {
+        assert_eq!(index_keys(&url, "rekeyed", index).await, only_2, "{index}");
+        assert_eq!(described_count(&url, "rekeyed", index).await, 1, "{index}");
+    }
+    let queried = ok(
+        &url,
+        "Query",
+        json!({
+            "TableName": "rekeyed",
+            "IndexName": "by_c",
+            "KeyConditionExpression": "pk = :p AND b > :z",
+            "ExpressionAttributeValues": {":p": {"S": "p"}, ":z": {"N": "0"}}
+        }),
+    )
+    .await;
+    assert_eq!(queried["Count"], 1, "{queried}");
+}

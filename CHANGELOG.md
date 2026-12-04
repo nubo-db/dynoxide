@@ -1425,7 +1425,11 @@ minors. [versioning.md](docs/versioning.md) has the rules.
 - **A new index's backfill leaves out items whose key is of the wrong type.**
   An item holding a number where the new index declares a string used to be
   indexed under the number. It is now left out of the index and kept in the
-  table, as eu-west-2 did on 29 November 2026.
+  table, as eu-west-2 did on 29 November 2026. A table restored from a
+  backup or to a point in time builds its indexes the same way, so such an
+  item stays out of the restored copy of the index, and out of an index an
+  override keys on an attribute the item holds with another type. That a
+  restore does this is inference.
 - **UpdateItem refuses an update that keeps an index key of the wrong type.**
   An item can hold one if it was written before the index existed or, with
   strict timing on, while it was being created. Once the index is active,

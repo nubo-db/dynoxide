@@ -399,17 +399,24 @@ pub(crate) async fn settle_items<S: StorageBackend>(
     )
     .await?;
     let key_schema = super::helpers::parse_key_schema(meta)?;
+    // An item whose key attribute for an index has another type than the one
+    // the table defines is left out of that index, as an index added to a
+    // table with items leaves it out. The source can hold such items under an
+    // index added after them, and an override can key an index on an
+    // attribute some items hold with another type.
+    let attr_defs = super::vector_index::parse_attr_defs(meta)?;
     for def in super::gsi::parse_gsi_defs(meta)? {
+        let def = def.checking_key_types(&attr_defs);
         let into = meta.index_table(IndexKind::Gsi, &def.index_name)?;
         super::gsi::backfill_gsi_into(storage, data, &key_schema, &def, &into).await?;
     }
     for def in super::lsi::parse_lsi_defs(meta)? {
+        let def = def.checking_key_types(&attr_defs);
         let into = meta.index_table(IndexKind::Lsi, &def.index_name)?;
         super::lsi::backfill_lsi_into(storage, data, &key_schema, &def, &into).await?;
     }
     let vectors = super::vector_index::parse_vector_defs(meta)?;
     if !vectors.is_empty() {
-        let attr_defs = super::vector_index::parse_attr_defs(meta)?;
         for def in &vectors {
             let into = meta.index_table(IndexKind::Vector, &def.index_name)?;
             super::update_table::backfill_vector_index(

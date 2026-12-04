@@ -1453,6 +1453,7 @@ fn import_report(
         tables: summary.tables.len(),
         items: summary.total_items,
         skipped: summary.total_skipped,
+        refused: summary.total_refused,
         notices: summary
             .notices
             .iter()

@@ -1381,7 +1381,8 @@ you upgrade. See the second entry under Behaviour changes. The crate moves to
 
   An item holding no key is `an item with no key`. The summary adds a
   `Refused:` line with the count, and `ImportSummary` and `TableImportResult`
-  carry it (see Breaking (Rust API)). What the rules saw of an item left out
+  carry it (see Breaking (Rust API)). With `--mcp`, the `import` object
+  `get_database_info` returns has it as `refused`, beside `skipped`. What the rules saw of an item left out
   counts for nothing, as for a batch that rolled back: a value it kept, a
   rule that only matched it, or its key. A batch with nothing refused is sent
   once, and each batch is still written in one transaction. A batch that
@@ -2265,6 +2266,9 @@ The crate moves to `dynoxide-rs` 5.0.0.
   gains `items_refused`, the items an import refused and left out under
   `--continue-on-error`. Code that builds either struct literally must set
   the new field.
+- `mcp::ImportReport` gains a public `refused` field, the same count, which
+  `get_database_info` reports. Code that builds one with a struct literal
+  must set it.
 - `actions::update_table::CreateGsiAction` gains a public
   `provisioned_throughput` field, so code that builds one with a struct
   literal needs to set it or add `..Default::default()`.

@@ -89,6 +89,9 @@ pub struct ImportReport {
     pub items: usize,
     /// Lines skipped because they did not parse.
     pub skipped: usize,
+    /// Items the import refused and, under `--continue-on-error`, left out.
+    /// Each is also named in a [`ImportConcern::Caution`] notice.
+    pub refused: usize,
     /// Every notice the import raised, in the order it raised them.
     pub notices: Vec<ImportNotice>,
     /// Whether `--accept-exposure` let the run serve despite its exposures.
@@ -149,6 +152,7 @@ impl ImportReport {
             "tables": self.tables,
             "items": self.items,
             "skipped": self.skipped,
+            "refused": self.refused,
             "notice_count": self.notices.len(),
             "exposure_count": self.exposure_count(),
             "exposures_accepted": self.exposures_accepted,
@@ -4140,6 +4144,7 @@ mod tests {
             tables: 1,
             items: 1,
             skipped: 0,
+            refused: 0,
             notices,
             exposures_accepted: accepted,
         }
@@ -4168,6 +4173,7 @@ mod tests {
     #[test]
     fn the_json_counts_agree_with_the_notices() {
         let json = report(1, 2, true).to_json();
+        assert_eq!(json["refused"], 0);
         assert_eq!(json["notice_count"], 3);
         assert_eq!(json["exposure_count"], 1);
         assert_eq!(json["exposures_accepted"], true);

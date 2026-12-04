@@ -5329,6 +5329,7 @@ fn test_import_report_with_no_notices_in_instructions() {
         tables: 2,
         items: 40,
         skipped: 0,
+        refused: 0,
         notices: Vec::new(),
         exposures_accepted: false,
     };
@@ -5363,6 +5364,7 @@ fn test_import_report_with_cautions_only_in_instructions() {
         tables: 1,
         items: 3,
         skipped: 1,
+        refused: 0,
         notices: vec![ImportNotice {
             concern: ImportConcern::Caution,
             message: "1 lines skipped".into(),
@@ -5449,6 +5451,7 @@ fn assert_accepted_exposure_report(content: &Value) {
     assert_eq!(import["tables"], 1);
     assert_eq!(import["items"], 1);
     assert_eq!(import["skipped"], 0);
+    assert_eq!(import["refused"], 0);
     assert_eq!(import["notice_count"], 2);
     assert_eq!(import["exposure_count"], 1);
     assert_eq!(import["exposures_accepted"], true);
@@ -5507,6 +5510,76 @@ fn test_import_mcp_reports_accepted_exposure() {
 
     let resp = call_tool(&mut child, 1, "get_database_info", json!({}));
     assert_accepted_exposure_report(&tool_content(&resp));
+
+    drop(child.stdin.take());
+    let _ = child.wait();
+}
+
+/// An item `import --continue-on-error` refuses and leaves out is counted in
+/// the `import` object `get_database_info` returns, beside the items that
+/// landed, as well as being named in a caution notice.
+#[cfg(feature = "import")]
+#[test]
+fn test_import_mcp_counts_the_items_it_refused() {
+    let tmp = tempfile::tempdir().unwrap();
+    let source = tmp.path().join("export");
+    let schema_file = tmp.path().join("schema.json");
+    write_export_dir(
+        &source,
+        "Users",
+        &[
+            r#"{"Item": {"pk": {"S": "USER#1"}, "sk": {"S": "PROFILE"}}}"#,
+            // No key attributes at all: the insert refuses it.
+            r#"{"Item": {"name": {"S": "no keys"}}}"#,
+        ],
+    );
+    std::fs::write(
+        &schema_file,
+        json!([{
+            "Table": {
+                "TableName": "Users",
+                "BillingModeSummary": {"BillingMode": "PAY_PER_REQUEST"},
+                "KeySchema": [
+                    {"AttributeName": "pk", "KeyType": "HASH"},
+                    {"AttributeName": "sk", "KeyType": "RANGE"}
+                ],
+                "AttributeDefinitions": [
+                    {"AttributeName": "pk", "AttributeType": "S"},
+                    {"AttributeName": "sk", "AttributeType": "S"}
+                ]
+            }
+        }])
+        .to_string(),
+    )
+    .unwrap();
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_dynoxide"))
+        .args(["import", "--mcp", "--continue-on-error", "--source"])
+        .arg(&source)
+        .arg("--schema")
+        .arg(&schema_file)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("failed to spawn dynoxide import --mcp");
+
+    init_mcp(&mut child);
+    let resp = call_tool(&mut child, 1, "get_database_info", json!({}));
+    let content = tool_content(&resp);
+    let import = &content["import"];
+    assert_eq!(import["items"], 1, "{content}");
+    assert_eq!(import["refused"], 1, "{content}");
+    assert_eq!(import["exposure_count"], 0, "{content}");
+    let notices = import["notices"].as_array().unwrap();
+    assert!(
+        notices.iter().any(|n| n["concern"] == "caution"
+            && n["message"]
+                .as_str()
+                .unwrap()
+                .contains("skipped an item with no key")),
+        "the refused item is still named: {notices:?}"
+    );
 
     drop(child.stdin.take());
     let _ = child.wait();

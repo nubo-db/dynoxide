@@ -14,6 +14,15 @@ let db = Database::new("data.db").unwrap();
 let db = Database::new_encrypted("data.db", "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f").unwrap();
 ```
 
+The first time Dynoxide 1.9.0 (`dynoxide-rs` 5.0.0) opens a file an earlier
+release wrote, and can write to it, it moves the file to schema version 18:
+it copies the file's secondary index tables into a new layout and writes
+every item again, so `Database::new` takes longer on a large file. After that,
+1.3.0 to 1.8.x refuse the file with `this database was written by a newer
+version of Dynoxide`, and earlier releases must not open it. Copy the file
+first if you might go back. [Upgrading to 1.9.0](installation.md#upgrading-to-190)
+has the details.
+
 Operations use DynamoDB-compatible request/response types:
 
 ```rust

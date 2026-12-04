@@ -356,7 +356,9 @@ takes. Match the start of the line and nothing after it: the rest can change.
 The server prints it before the upgrade steps from schema version 10 on. Two
 waits can come before it: the open first takes the file's write lock, which
 it waits up to 30 seconds for when another process holds it, and a file
-recorded below schema version 10 runs its older steps first. A second line, starting `Dynoxide finished upgrading this
+recorded below schema version 10 runs its older steps first. The ready
+timeout still runs through both, so let your users raise it where another
+process may hold the file. A second line, starting `Dynoxide finished upgrading this
 database`, follows when the upgrade is done, with the ready line after it.
 An upgrade that fails exits `1` with the reason on stderr, which is the
 exit-before-the-ready-line error above.

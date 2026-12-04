@@ -292,6 +292,25 @@ for a loaded host; a healthy container doesn't use it. Needs Docker Engine 25.0
 or newer. See [Testcontainers](testcontainers.md) for
 how to wait on it from a test suite.
 
+The first start against a `--db-path` file an earlier release wrote upgrades
+the file before the server answers (see [Upgrading to 1.9.0](#upgrading-to-190)).
+On a large file that can outlast the start period and the three failed
+30-second probes after it, about 100 seconds in all. The container then
+reports unhealthy, and a `depends_on` with `condition: service_healthy` or
+`docker compose up --wait` gives up on it, though the upgrade carries on.
+For that first start, give the container a longer start period, with
+`docker run --health-start-period=10m` or in Compose:
+
+```yaml
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/dynoxide", "healthcheck"]
+      start_period: 10m
+      start_interval: 250ms
+```
+
+A container still reports healthy at its first passing probe, so a long
+start period doesn't slow a quick start.
+
 ### Docker Compose
 
 The image's own healthcheck is enough for `depends_on` to wait until Dynoxide

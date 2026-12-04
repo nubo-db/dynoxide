@@ -2,7 +2,7 @@
 
 The [dynoxide](https://github.com/nubo-db/dynoxide) DynamoDB-compatible engine, compiled to WebAssembly and packaged to run in the browser. It carries the engine `.wasm`, the official [@sqlite.org/sqlite-wasm](https://github.com/sqlite/sqlite-wasm) SQLite build, the bundled Web Worker, and an `EngineClient` that drives them, so you can run real DynamoDB operations client-side against a SQLite-backed store persisted to OPFS.
 
-The wasm build is scored by the same conformance suite that backs dynoxide's native build, and its current results are published alongside every other target. It leaves several operations unimplemented - `TransactWriteItems`, streams, tags and TTL - so it is not a like-for-like replacement for the native engine.
+The wasm build is scored by the same conformance suite that backs dynoxide's native build, and its current results are published alongside every other target. It serves every DynamoDB operation the native engine does except bulk put, which reads from a local folder. Expired time to live items stay until something deletes them, as they do on the native server, and a stream is read by polling `GetRecords`.
 
 ## Install
 
@@ -51,7 +51,7 @@ const { Items } = await client.execute("Query", {
 
 ## API
 
-- `new EngineClient(opts?)` - boots the engine eagerly. Calls queue behind boot, so you can issue work before `ready()` resolves.
+- `new EngineClient(opts?)` - boots the engine eagerly. Calls queue behind boot, so you can issue work before `ready()` resolves. `strictTiming: true` makes tables and indexes pass through DynamoDB's `CREATING`, `UPDATING` and `DELETING` states and refuse what DynamoDB refuses meanwhile, as the native engine's [strict timing](https://github.com/nubo-db/dynoxide/blob/main/docs/compatibility-summary.md#strict-timing) does.
 - `await client.ready()` - resolves with the boot descriptor (`{ contractVersion, capabilities, persistenceMode }`).
 - `client.execute(op, request)` - run one operation.
 - `client.supports(op)` - whether the engine implements an operation, for capability-gating your UI.

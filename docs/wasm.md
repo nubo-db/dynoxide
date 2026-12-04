@@ -4,7 +4,7 @@ Dynoxide compiles to `wasm32-unknown-unknown` and runs in the browser. The same 
 
 Both backends issue the same SQL. The native and wasm code share one set of query builders, so a query fixed on one is fixed on both.
 
-The wasm build is a scored target in the same conformance suite that backs the native build, and its current results are published alongside every other target. Its skip count is far higher than any other target's because several operations are still missing, so read its row as "correct on what it implements" rather than as a like-for-like comparison. `docs/versioning.md` names what the suite does and doesn't exercise.
+The wasm build is a scored target in the same conformance suite that backs the native build, and its current results are published alongside every other target. The bulk put operations are the only DynamoDB operations it doesn't serve, and the suite skips them rather than failing them. `docs/versioning.md` names what the suite does and doesn't exercise.
 
 A build made with `--no-default-features --features wasm-sqlite` exposes `dynoxide::WASM_BACKEND` (`true`) so you can tell which path you're on.
 
@@ -14,25 +14,28 @@ A build made with `--no-default-features --features wasm-sqlite` exposes `dynoxi
 - updating tables: adding or deleting a GSI (existing rows are backfilled into the new index), and changing provisioned throughput, billing mode, table class, on-demand throughput and deletion protection
 - putting, getting, deleting and updating items
 - query and scan
-- batch reads and writes (`BatchGetItem`, `BatchWriteItem`) and transactional reads (`TransactGetItems`)
+- batch reads and writes (`BatchGetItem`, `BatchWriteItem`) and transactions (`TransactGetItems`, `TransactWriteItems`)
 - PartiQL (`ExecuteStatement`, `BatchExecuteStatement`, `ExecuteTransaction`), including `RETURNING` and `ClientRequestToken` idempotency
 - vector indexes, with `SearchVectors` over all three distance functions
+- streams (`ListStreams`, `DescribeStream`, `GetShardIterator`, `GetRecords`), turned on by `CreateTable` or `UpdateTable`
+- time to live (`UpdateTimeToLive`, `DescribeTimeToLive`)
+- tags, on `CreateTable` and through `TagResource`, `UntagResource` and `ListTagsOfResource`
+- on-demand backups and point-in-time recovery, restores included
+- resource policies, Contributor Insights, `DescribeLimits` and `DescribeEndpoints`
 
 These work over base tables and both secondary index types (GSI and LSI). Index maintenance is atomic with the base write, as on native, and that includes vector shadow tables.
 
-One caveat on PartiQL writes: they record a stream event when the table has a stream enabled, but the wasm build can't enable one, so that path is unreachable rather than supported.
+**What doesn't:**
 
-**What doesn't, yet:**
-
-- TTL returns a typed `Unsupported` error, because it needs a background sweep the browser doesn't drive.
-- Streams are planned but not wired up, as the delivery mechanism is still to be decided. An `UpdateTable` that changes a stream specification is refused, and `CreateTable` applies the same rule up front: a request carrying an enabled stream specification or tags is refused before anything is created, so a refusal never leaves a half-made table.
-- `TransactWriteItems`, tags (on `CreateTable` as well as the `TagResource` family), table stats and bulk import return a typed "not yet implemented" error.
-
-These gaps account for the whole of the conformance skip count.
+- The bulk put operations (`StartBulkPutItems`, `DescribeBulkOperation`, `ListBulkOperations`, `CancelBulkOperation`) read from a local folder, which the browser doesn't have. They answer with an `UnsupportedOperation` envelope.
+- Nothing deletes expired items. Time to live is recorded and described, but the Worker has no sweep, so an expired item stays until something deletes it. The native HTTP server doesn't sweep either; a native caller runs `Database::sweep_ttl` or the MCP `sweep_ttl` tool.
+- A stream is read by polling `GetRecords`. The Worker doesn't push records to the page.
+- `DescribeEndpoints` through `dispatchHttp` gives `localhost`, as the Rust API does, where the native server gives the address the request was sent to.
+- The Rust API's database stats and `vacuum` aren't available on the wasm backend. They aren't DynamoDB operations, so the Worker doesn't expose them.
 
 Vector search is the same engine as native: exact brute-force KNN, the same `f32` storage, the same scoring and the same tie break, so a query answers identically either side. The candidate load for a search is a single bridge crossing rather than one per entry. A database persisted before the vector column existed is migrated on open, so an OPFS database created by an older build keeps working and gains vector search.
 
-One fidelity note on what *is* supported: adding a GSI is synchronous. The new index is immediately `ACTIVE` and immediately usable, where AWS reports it `CREATING` and backfills in the background. The backfilled data matches; only the lifecycle is compressed. This is the same behaviour as the native build at its defaults. The native build can be asked to report DynamoDB's transient states for tables and indexes ([strict timing](compatibility-summary.md#strict-timing)). The Worker has no option for that yet, so in the browser a table or index is always ready at once. Rust code that embeds `WasmDatabase` directly can call `with_strict_timing(true)` on it.
+One fidelity note on what *is* supported: adding a GSI is synchronous. The new index is immediately `ACTIVE` and immediately usable, where AWS reports it `CREATING` and backfills in the background. The backfilled data matches; only the lifecycle is compressed. This is the same behaviour as the native build at its defaults. Either build can be asked to report DynamoDB's transient states for tables and indexes ([strict timing](compatibility-summary.md#strict-timing)): pass `strictTiming: true` to `new EngineClient()`, or `strictTiming: true` in the `open` payload. Rust code that embeds `WasmDatabase` directly can call `with_strict_timing(true)` on it.
 
 A vector index added through `UpdateTable` is different. It:
 
@@ -59,7 +62,7 @@ Each database name gets its own OPFS directory and its own pool of file handles,
 
 The wasm path runs in rollback-journal mode, not WAL. The SAHPool VFS doesn't implement WAL's shared-memory interface, so `PRAGMA journal_mode = WAL` is a no-op there and SQLite keeps a rollback journal. That costs no atomicity: the backend funnels every write through a single connection it serialises, so it never needs the concurrent readers WAL buys, and each commit flushes through the synchronous handle. (The native build enables WAL because it has the concurrency to gain from it.)
 
-`ClientRequestToken` idempotency runs the same ten-minute window as the native build: a same-token `ExecuteTransaction` replays inside it and re-executes after. What differs is where the cache lives. It belongs to the database handle, so each `open()` starts with an empty one, even when re-opening the same name in the same Worker. The native server keeps one for as long as the process runs.
+`ClientRequestToken` idempotency runs the same ten-minute window as the native build: a same-token `TransactWriteItems` or `ExecuteTransaction` replays inside it and re-executes after. What differs is where the cache lives. It belongs to the database handle, so each `open()` starts with an empty one, even when re-opening the same name in the same Worker. The native server keeps one for as long as the process runs.
 
 Integers round-trip at full 64-bit width: a value past 2^53 crosses the bridge as a BigInt rather than losing precision as a JavaScript double. DynamoDB number attributes travel as text inside the item JSON regardless, so this only touches the engine's own integer columns.
 
@@ -97,7 +100,7 @@ out:  { id, ok: true,  result }      // result is a JSON string
 
 Four ops carry the engine:
 
-- `open` - `payload: { name, ephemeral? }` opens (or reopens) the OPFS-backed database and resolves with the contract descriptor, `{ contractVersion, capabilities, persistenceMode }`. `ephemeral: true` forces an in-memory session. Call it once before any operation.
+- `open` - `payload: { name, ephemeral?, strictTiming? }` opens (or reopens) the OPFS-backed database and resolves with the contract descriptor, `{ contractVersion, capabilities, persistenceMode }`. `ephemeral: true` forces an in-memory session, and `strictTiming: true` switches strict timing on for the session. Call it once before any operation.
 - `execute` - `payload: { op, request }` runs one DynamoDB operation, where `op` is the operation name (`PutItem`, `Query`, `Scan`, ...) and `request` is a plain DynamoDB-JSON object. It resolves with the response JSON and rejects with an error envelope (the same `__type`/`message` shape the native HTTP server speaks). Ask `capabilities` for the supported set rather than guessing; anything outside it comes back as an `UnsupportedOperation` envelope.
 - `dispatchHttp` - `payload: { target, body }` resolves one whole DynamoDB HTTP request, where `target` is the raw `X-Amz-Target` header (or `null`) and `body` is the raw request body. It resolves with `{ status, body }` for a transport to write verbatim. Where `execute` takes an already-resolved operation, this hands the engine the request as it arrived, so target resolution, body parsing, and the unimplemented-operation response all happen in the engine. A protocol rejection comes back as a status rather than a rejected promise; only calling it before `open` rejects.
 - `capabilities` and `contractVersion` - the supported op list and the engine's contract version, for a client that wants them without opening a database.
@@ -157,12 +160,10 @@ Two things about it are deliberate:
 
 An operation the wasm build does not implement returns HTTP 501 with an
 `UnsupportedOperation` envelope, so a conformance runner can tell "out of scope"
-from "implemented and wrong" without guessing. An implemented operation can
-return the same envelope for a specific unsupported field (`CreateTable` or
-`UpdateTable` carrying streams or tags). So `capabilities()` tells you whether
-an operation is routed at all, not whether every request to it will succeed.
-`tests/bridge` drives the whole path over a socket; run it with
-`npm run test:bridge`.
+from "implemented and wrong" without guessing. A request is answered for the
+region it was signed for, which every ARN and each stream record's `awsRegion`
+names, as on the native server. `tests/bridge` drives the whole path over a
+socket; run it with `npm run test:bridge`.
 
 ## The engine package
 

@@ -284,9 +284,9 @@ published alongside every other target and aren't quoted here, because a figure
 written into this page is stale by the next release. Two exclusions are
 structural, and worth knowing before you rely on it:
 
-- **Unimplemented operations.** `TransactWriteItems`, streams, tags and TTL are
-  not implemented. The suite skips them rather than failing them, so they do not
-  appear in the pass figure.
+- **Unimplemented operations.** The bulk put operations aren't served, because
+  they read from a local folder. The suite skips them rather than failing them,
+  so they do not appear in the pass figure.
 - **Persistence.** The suite's browser shim opens the engine ephemerally, so the
   OPFS-backed storage path the package actually ships with is not exercised by
   conformance runs.

@@ -659,9 +659,9 @@ with `--strict-timing` on any command that serves (`dynoxide`, `dynoxide
 serve`, `dynoxide mcp`, `dynoxide import` with `--serve` or `--mcp`), with
 `DYNOXIDE_STRICT_TIMING=1` in the server's environment, with
 `Database::with_strict_timing(true)` in Rust, or with `strictTiming: true` and
-`strict_timing=True` in the npm and Python packages' `start()`. The wasm
-Worker has no option for it and runs with it off. Everything in the rest of
-this section needs the setting on.
+`strict_timing=True` in the npm and Python packages' `start()`, or with
+`strictTiming: true` in the wasm engine's `EngineClient`. Everything in the
+rest of this section needs the setting on.
 
 **A state ends after a set number of requests about its table, never after a
 delay.** Whichever of these comes first ends it:

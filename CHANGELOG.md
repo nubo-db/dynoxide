@@ -977,7 +977,9 @@ minors. [versioning.md](docs/versioning.md) has the rules.
     written and read in one region, which doesn't show which of the two
     DynamoDB reports.
   - **Requests with no usable region keep `dynoxide`.** That is the Rust API,
-    the MCP tools, the wasm build, a request signed in its query string, a
+    the MCP tools, the wasm engine's `execute` (its `dispatchHttp` takes the
+    region a request was signed for, as the server does), a request signed
+    in its query string, a
     header whose credential scope isn't
     `<key>/<date>/<region>/<service>/aws4_request`, and a scope whose region
     is longer than 64 characters or has a character outside `a-z`, `0-9` and
@@ -1508,6 +1510,20 @@ minors. [versioning.md](docs/versioning.md) has the rules.
 
 ### Added
 
+- **The browser engine serves every operation except bulk put.**
+  `@dynoxide/wasm-engine` now answers TransactWriteItems, the tag
+  operations and tags on CreateTable, the streams operations, time to live,
+  on-demand backups, point-in-time recovery, resource policies, Contributor
+  Insights, DescribeLimits and DescribeEndpoints, through the same handlers
+  as the native engine and with the same messages. Where it used to refuse
+  a CreateTable or UpdateTable carrying a stream specification or tags, it
+  now applies them. Nothing in the Worker sweeps expired items, as nothing
+  does on the native server, and a stream is read by polling GetRecords. The
+  bulk put operations still answer with an `UnsupportedOperation` envelope.
+  `dispatchHttp` now answers for the region a request was signed for, as the
+  native server does, so the ARNs it returns and each stream record's
+  `awsRegion` name that region where they named `dynoxide`. See
+  [WebAssembly](docs/wasm.md).
 - **The `bulk-put` and `bulk-put-ion` features, and the S3 root folder.** Bulk
   put reads its input from a local folder that stands in for S3: bucket `b`
   is the folder `b` inside it, and an object's key is its path below that.
@@ -1651,7 +1667,7 @@ minors. [versioning.md](docs/versioning.md) has the rules.
   `TableAlreadyExistsException`, `BackupInUseException`,
   `BackupNotFoundException` and `TableNotFoundException` are new
   `DynoxideError` variants. Each operation has a `Database` method and an MCP
-  tool. The wasm engine answers them as operations it doesn't serve.
+  tool, and the wasm engine serves them.
 - **DescribeContinuousBackups, UpdateContinuousBackups and
   RestoreTableToPointInTime.** These used to get `UnknownOperationException`.
   With point-in-time recovery on, every write to a table is journalled in
@@ -1717,10 +1733,9 @@ minors. [versioning.md](docs/versioning.md) has the rules.
   been set back, a restore holds every write made up to the last one stamped
   at or before the time asked for. `PointInTimeRecoveryUnavailableException`
   and `InvalidRestoreTimeException` are new `DynoxideError` variants. Each
-  operation has a `Database` method and an MCP tool. The wasm engine answers
-  them as operations it doesn't serve, and a file whose tables have recovery
-  on can't be written by it: such a write fails with SQLite's `no such
-  function: dynoxide_journal_ms`.
+  operation has a `Database` method and an MCP tool, and the wasm engine
+  serves them and writes to a table with recovery on, whichever build turned
+  it on.
 - **PutResourcePolicy, GetResourcePolicy and DeleteResourcePolicy.** These
   used to get `UnknownOperationException`. A table's policy is kept with its
   revision and enforced nowhere, and goes when the table is deleted. As the
@@ -1756,7 +1771,7 @@ minors. [versioning.md](docs/versioning.md) has the rules.
   has never had gets `ResourceNotFoundException` `Requested resource not
   found: Stream: <arn> not found`, the words DescribeStream uses. `PolicyNotFoundException` is a new
   `DynoxideError` variant. Each operation has a `Database` method and an MCP
-  tool. The wasm engine answers them as operations it doesn't serve.
+  tool, and the wasm engine serves them.
 - **DescribeContributorInsights, UpdateContributorInsights and
   ListContributorInsights.** These used to get `UnknownOperationException`.
   Dynoxide has no CloudWatch, so it keeps the switch and publishes nothing.
@@ -1787,8 +1802,7 @@ minors. [versioning.md](docs/versioning.md) has the rules.
 
   The status is stored with the database, goes when the table is deleted,
   and a table created again under the name starts `DISABLED`. Each operation
-  has a `Database` method and an MCP tool. The wasm engine answers them as
-  operations it doesn't serve.
+  has a `Database` method and an MCP tool, and the wasm engine serves them.
 - **DescribeLimits and DescribeEndpoints.** Both used to get
   `UnknownOperationException`. DescribeLimits answers with DynamoDB's
   initial default quotas, from the quotas page of its developer guide:
@@ -1799,9 +1813,9 @@ minors. [versioning.md](docs/versioning.md) has the rules.
   with a `CachePeriodInMinutes` of 1,440. DynamoDB gives its regional
   endpoint there, which would send a client that follows the answer to AWS.
   Through the Rust API and the MCP tools, which have no request address, the
-  address is `localhost`. Both have a `Database` method and an MCP tool,
-  `describe_limits` and `describe_endpoints`. The wasm engine answers both
-  as operations it doesn't serve.
+  address is `localhost`, as it is in the wasm engine. Both have a
+  `Database` method and an MCP tool, `describe_limits` and
+  `describe_endpoints`.
 - **Strict timing: a setting that makes tables and indexes take time to be
   ready. It is off by default.** DynamoDB answers CreateTable, DeleteTable and
   some UpdateTable requests before the work is done, and reports a transient
@@ -1826,8 +1840,8 @@ minors. [versioning.md](docs/versioning.md) has the rules.
     reads it back, and clones of a database share it.
   - `strictTiming: true` in the npm package's `start()` and
     `strict_timing=True` in the Python package's.
-
-  The wasm Worker has no option for it and runs with it off.
+  - `strictTiming: true` in the wasm engine's `EngineClient`, or in the
+    Worker's `open` payload.
 
   **A state ends after a set number of requests about its table, never after
   a delay.** A new table, a deleted table and a new index each end at their

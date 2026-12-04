@@ -11,13 +11,16 @@
  *
  * | op             | payload                  | result                              |
  * |----------------|--------------------------|-------------------------------------|
- * | `open`         | `{ name, ephemeral? }`   | contract descriptor JSON string     |
+ * | `open`         | `{ name, ephemeral?,     | contract descriptor JSON string     |
+ * |                |   strictTiming? }`       |                                     |
  * | `execute`      | `{ op, request }`        | response JSON string (rejects with  |
  * |                |                          | an error-envelope string on failure)|
  * | `capabilities` | (none)                   | JSON array of supported op names    |
  * | `contractVersion` | (none)                | the engine contract version (number)|
  *
- * `ephemeral: true` on `open` forces an in-memory session. Every failure - the
+ * `ephemeral: true` on `open` forces an in-memory session, and
+ * `strictTiming: true` holds tables and indexes in DynamoDB's transient
+ * states. Every failure - the
  * engine's own errors and the Worker's (contract mismatch, unknown op) - is an
  * error-envelope string `{ __type, message }`, so the client always parses it
  * the same way. `request` is a plain object; the Worker serialises it for the
@@ -74,9 +77,13 @@ self.onmessage = async (event) => {
         // so the client can validate, learn the op set, and warn when a session
         // will not persist - all in one round trip. `ephemeral` forces an
         // in-memory session.
+        // `strictTiming` holds tables and indexes in DynamoDB's transient
+        // states (CREATING, DELETING, UPDATING), as the native build's
+        // --strict-timing does.
         result = await engine.open(
           payload?.name ?? "dynoxide.db",
           payload?.ephemeral === true,
+          payload?.strictTiming === true,
         );
         break;
       case "execute":

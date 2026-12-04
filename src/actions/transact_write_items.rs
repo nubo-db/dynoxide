@@ -167,9 +167,7 @@ pub struct TransactWriteItemsResponse {
 #[derive(Debug, Clone, Default)]
 pub(crate) struct CachedWrite {
     pub(crate) response: TransactWriteItemsResponse,
-    /// Per-action `(table, image size)`. Only the native `Database` replays a
-    /// transaction: the wasm engine refuses `TransactWriteItems`.
-    #[cfg(any(feature = "native-sqlite", feature = "_has-encryption"))]
+    /// Per-action `(table, image size)`.
     pub(crate) replay_sizes: Vec<(String, usize)>,
 }
 
@@ -589,7 +587,6 @@ async fn execute_cached_by_name<S: StorageBackend>(
             consumed_capacity: build_write_capacity(&capacity, &request.return_consumed_capacity),
             item_collection_metrics,
         },
-        #[cfg(any(feature = "native-sqlite", feature = "_has-encryption"))]
         replay_sizes: replay_sizes(&capacity),
     })
 }
@@ -620,7 +617,6 @@ fn delete_operand_refusal(item: &TransactWriteItem) -> Option<DynoxideError> {
 /// The write is sized on the larger of the two images, and a capture shows the
 /// replay charging against that same image, so the choice is made once here
 /// rather than twice with a chance of drifting apart.
-#[cfg(any(feature = "native-sqlite", feature = "_has-encryption"))]
 fn replay_sizes(capacity: &[WriteCapacity]) -> Vec<(String, usize)> {
     capacity
         .iter()
@@ -687,7 +683,6 @@ fn build_write_capacity(
 /// outside a set, in an item, a key, a list or a map, or among the values of
 /// another action, is matched as it is spelt, as it was before, so `{"N":"1"}`
 /// then `{"N":"1.0"}` there is a mismatch. That is not captured.
-#[cfg(any(feature = "native-sqlite", feature = "_has-encryption"))]
 pub(crate) fn token_material(request: &TransactWriteItemsRequest) -> impl Serialize {
     fn number_by_value(value: &mut AttributeValue) {
         if let AttributeValue::N(n) = value {
@@ -771,7 +766,6 @@ pub(crate) fn token_material(request: &TransactWriteItemsRequest) -> impl Serial
 /// not the way the first request did (captured eu-west-2 and us-west-2,
 /// 2026-11-30). Its `ItemCollectionMetrics` is keyed the same way, so one
 /// answer spells its table one way; that is not captured.
-#[cfg(any(feature = "native-sqlite", feature = "_has-encryption"))]
 pub(crate) fn replay_response(
     cached: &CachedWrite,
     request: &TransactWriteItemsRequest,

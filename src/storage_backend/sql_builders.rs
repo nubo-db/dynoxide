@@ -405,11 +405,11 @@ macro_rules! restore_journal_schema {
 // every write route, so none can miss them, and every connection sees them
 // inside its write transaction, since they are part of the schema.
 //
-// The time comes from the SQL function `dynoxide_journal_ms()`, which the
-// native backend registers on every connection that can write (see
-// `JournalTime` in `storage.rs`). The wasm backend registers none, so a write
-// it makes to a table with recovery on fails, and writes nothing, rather than
-// going unjournalled.
+// The time comes from the SQL function `dynoxide_journal_ms()`, which both
+// backends register on every connection that can write (see
+// `storage_backend::journal_time`). A connection without it fails a write to
+// a table with recovery on, and writes nothing, rather than going
+// unjournalled.
 //
 // A data table is only ever written by `INSERT OR REPLACE` and `DELETE`, and
 // by `UPDATE`s of its stored size and digests, which the journal doesn't
@@ -1087,6 +1087,25 @@ pub fn set_stream_tags<'a>(
     )
 }
 
+/// A table's tags, as JSON, or `NULL` when it has none.
+pub fn table_tags(table_name: &str) -> (String, Vec<SqlParam<'_>>) {
+    (
+        "SELECT tags FROM _tables WHERE table_name = ?1".to_string(),
+        vec![SqlParam::text(table_name)],
+    )
+}
+
+/// Set a table's tags, as JSON, or clear them with `None`.
+pub fn set_table_tags<'a>(
+    table_name: &'a str,
+    tags: Option<&'a str>,
+) -> (String, Vec<SqlParam<'a>>) {
+    (
+        "UPDATE _tables SET tags = ?1 WHERE table_name = ?2".to_string(),
+        vec![SqlParam::opt_text(tags), SqlParam::text(table_name)],
+    )
+}
+
 /// Switch a table's stream on in `_tables`, under a view type and label.
 pub fn enable_table_stream<'a>(
     table_name: &'a str,
@@ -1498,6 +1517,28 @@ pub fn put_item<'a>(
         SqlParam::text(crate::storage::base_row_digest(pk)),
     ];
     (sql, params)
+}
+
+/// Write one base row as given, its `cached_at` included, for a bulk copy
+/// such as a restore. Bind each row with [`put_base_item_params`].
+pub fn put_base_item(table: DataTable<'_>) -> String {
+    format!(
+        "INSERT OR REPLACE INTO \"{}\" (pk, sk, item_json, item_size, cached_at, hash_prefix) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        table.escaped()
+    )
+}
+
+/// The parameters [`put_base_item`] binds for one row.
+pub fn put_base_item_params(row: &super::BaseItemRow) -> Vec<SqlParam<'_>> {
+    vec![
+        SqlParam::text(row.pk.as_str()),
+        SqlParam::text(row.sk.as_str()),
+        SqlParam::text(row.item_json.as_str()),
+        SqlParam::Integer(row.item_size as i64),
+        SqlParam::opt_real(row.cached_at),
+        SqlParam::text(crate::storage::base_row_digest(&row.pk)),
+    ]
 }
 
 /// Select one item's JSON by primary key.

@@ -38,6 +38,7 @@ use crate::storage::{
     TableStats, TableStream,
 };
 use crate::storage_backend::ScannedRow;
+use crate::storage_backend::journal_time::JournalTime;
 use crate::storage_backend::sql_builders::{self, ScanOrder, SqlParam};
 use crate::storage_backend::{
     BackendError, BackupItemRow, BackupTable, BaseItemRow, Clock, DataTable, GsiItemRow, IndexKind,
@@ -49,7 +50,11 @@ use crate::types::Tag;
 #[wasm_bindgen(module = "/js/sqlite-wasm-bridge.js")]
 extern "C" {
     #[wasm_bindgen(catch, js_name = "open")]
-    async fn bridge_open(name: &str, ephemeral: bool) -> Result<JsValue, JsValue>;
+    async fn bridge_open(
+        name: &str,
+        ephemeral: bool,
+        journal_ms: &js_sys::Function,
+    ) -> Result<JsValue, JsValue>;
 
     #[wasm_bindgen(catch, js_name = "exec")]
     async fn bridge_exec(
@@ -96,6 +101,9 @@ pub struct WasmBridgeBackend {
     /// which a database recorded before schema version 13 lacks until the
     /// open's step adds them. Decides the column list metadata reads select.
     physical_name_columns: Cell<bool>,
+    /// The time the restore journal's triggers stamp a row with, read from
+    /// `clock` and fixed for each write transaction, as on native.
+    journal_time: Arc<JournalTime>,
 }
 
 impl WasmBridgeBackend {
@@ -111,8 +119,23 @@ impl WasmBridgeBackend {
     /// when `ephemeral` is true regardless of OPFS availability. The persistent
     /// path still degrades to memory on its own when OPFS is unusable.
     pub async fn open_with(name: &str, ephemeral: bool) -> Result<Self, BackendError> {
-        let handle = bridge_open(name, ephemeral).await.map_err(open_err)?;
-        match Self::finish_open(handle.clone()).await {
+        // The bridge registers `dynoxide_journal_ms()` on the connection it
+        // opens, every open a re-open included, and fails the open when it
+        // can't, so no connection this backend holds lacks the function.
+        let clock = SystemClock::arc();
+        let journal_time = JournalTime::new();
+        journal_time.set_clock(Arc::clone(&clock));
+        // Handed over to JS, so the function SQLite holds keeps it alive for
+        // as long as the connection, however this backend is dropped.
+        let time = Arc::clone(&journal_time);
+        let journal_ms: js_sys::Function =
+            Closure::<dyn Fn() -> f64>::new(move || time.now_ms() as f64)
+                .into_js_value()
+                .unchecked_into();
+        let handle = bridge_open(name, ephemeral, &journal_ms)
+            .await
+            .map_err(open_err)?;
+        match Self::finish_open(handle.clone(), clock, journal_time).await {
             Ok(backend) => Ok(backend),
             Err(e) => {
                 // An open that fails after the bridge opened still holds the
@@ -129,7 +152,11 @@ impl WasmBridgeBackend {
     /// bootstrap the schema, bring an earlier build's database up to date and
     /// record the version. [`open_with`](Self::open_with) closes the handle
     /// when this fails.
-    async fn finish_open(handle: JsValue) -> Result<Self, BackendError> {
+    async fn finish_open(
+        handle: JsValue,
+        clock: Arc<dyn Clock>,
+        journal_time: Arc<JournalTime>,
+    ) -> Result<Self, BackendError> {
         // The bridge reports which VFS it actually opened against; read it off
         // the handle before treating the handle as opaque.
         let persistence_mode = js_sys::Reflect::get(&handle, &JsValue::from_str("persistenceMode"))
@@ -202,8 +229,9 @@ impl WasmBridgeBackend {
         let backend = Self {
             handle,
             persistence_mode,
-            clock: SystemClock::arc(),
+            clock,
             physical_name_columns: Cell::new(false),
+            journal_time,
         };
         // A database recorded before schema version 13 has no physical name
         // columns until its step adds them, so reads select NULL for them.
@@ -410,6 +438,37 @@ impl WasmBridgeBackend {
             bytes += super::projected_entry_size(&json)?;
         }
         Ok((rows.length() as i64, bytes))
+    }
+
+    /// Run a stream history read, as the native backend's `read_streams`
+    /// does.
+    async fn read_streams(
+        &self,
+        sql: &str,
+        params: Vec<SqlParam<'_>>,
+    ) -> Result<Vec<TableStream>, BackendError> {
+        let rows = self.query(sql, params).await?;
+        let mut streams = Vec::with_capacity(rows.length() as usize);
+        for i in 0..rows.length() {
+            let row: js_sys::Array = rows.get(i).unchecked_into();
+            let ends_at = row.get(5);
+            let tags = match col_text(&row, 7) {
+                Some(json) => serde_json::from_str(&json)
+                    .map_err(|e| BackendError::Other(format!("Bad tags JSON: {e}")))?,
+                None => Vec::new(),
+            };
+            streams.push(TableStream {
+                table_name: col_text(&row, 0).unwrap_or_default(),
+                label: col_text(&row, 1).unwrap_or_default(),
+                view_type: col_text(&row, 2).unwrap_or_default(),
+                key_schema: col_text(&row, 3).unwrap_or_default(),
+                starts_after: col_i64(&row, 4),
+                ends_at: (!ends_at.is_null() && !ends_at.is_undefined()).then(|| col_i64(&row, 5)),
+                created_at: col_i64(&row, 6),
+                tags,
+            });
+        }
+        Ok(streams)
     }
 
     /// Shared put path: capture the prior value, then insert-or-replace.
@@ -735,15 +794,10 @@ impl StorageBackend for WasmBridgeBackend {
         self.clock.as_ref()
     }
 
-    // Streams await a delivery design and tags are not stored, so the actions
-    // refuse requests needing either before they mutate anything. The
-    // `unsupported(..)` returns on the methods below then only guard paths no
-    // action should reach.
+    // Streams are not recorded here, so the actions refuse a request that
+    // needs one before they mutate anything. The `unsupported(..)` returns on
+    // the stream methods below then only guard paths no action should reach.
     fn supports_streams(&self) -> bool {
-        false
-    }
-
-    fn supports_tags(&self) -> bool {
         false
     }
 
@@ -883,12 +937,33 @@ impl StorageBackend for WasmBridgeBackend {
         self.exec(&sql, params).await
     }
 
-    async fn get_tags(&self, _table_name: &str) -> Result<Vec<Tag>, BackendError> {
-        Err(unsupported("get_tags"))
+    async fn get_tags(&self, table_name: &str) -> Result<Vec<Tag>, BackendError> {
+        let (sql, params) = sql_builders::table_tags(table_name);
+        let rows = self.query(&sql, params).await?;
+        let json = if rows.length() == 0 {
+            None
+        } else {
+            col_text(&rows.get(0).unchecked_into(), 0)
+        };
+        match json {
+            Some(json) => serde_json::from_str(&json)
+                .map_err(|e| BackendError::Other(format!("Bad tags JSON: {e}"))),
+            None => Ok(Vec::new()),
+        }
     }
 
-    async fn set_tags(&self, _table_name: &str, _new_tags: &[Tag]) -> Result<(), BackendError> {
-        Err(unsupported("set_tags"))
+    async fn set_tags(&self, table_name: &str, new_tags: &[Tag]) -> Result<(), BackendError> {
+        let merged = crate::storage::merge_tags(self.get_tags(table_name).await?, new_tags)
+            .map_err(|e| match e {
+                crate::errors::DynoxideError::ValidationException(msg) => {
+                    BackendError::Validation(msg)
+                }
+                other => BackendError::Other(other.to_string()),
+            })?;
+        let json =
+            serde_json::to_string(&merged).map_err(|e| BackendError::Other(e.to_string()))?;
+        let (sql, params) = sql_builders::set_table_tags(table_name, Some(&json));
+        self.exec(&sql, params).await
     }
 
     async fn update_deletion_protection(
@@ -900,8 +975,16 @@ impl StorageBackend for WasmBridgeBackend {
         self.exec(&sql, params).await
     }
 
-    async fn remove_tags(&self, _table_name: &str, _keys: &[String]) -> Result<(), BackendError> {
-        Err(unsupported("remove_tags"))
+    async fn remove_tags(&self, table_name: &str, keys: &[String]) -> Result<(), BackendError> {
+        let mut tags = self.get_tags(table_name).await?;
+        tags.retain(|t| !keys.contains(&t.key));
+        let json = if tags.is_empty() {
+            None
+        } else {
+            Some(serde_json::to_string(&tags).map_err(|e| BackendError::Other(e.to_string()))?)
+        };
+        let (sql, params) = sql_builders::set_table_tags(table_name, json.as_deref());
+        self.exec(&sql, params).await
     }
 
     async fn list_table_names(&self) -> Result<Vec<String>, BackendError> {
@@ -1089,10 +1172,9 @@ impl StorageBackend for WasmBridgeBackend {
         Ok(page)
     }
 
-    // The wasm engine serves none of the operations that turn the journal on,
-    // and registers no `dynoxide_journal_ms()`, so a write it makes to a
-    // table another engine turned the journal on for fails. These run the
-    // same statements as the native backend, so a file it opens reads alike.
+    // The same statements as the native backend, so a file either opens
+    // reads alike. The triggers call `dynoxide_journal_ms()`, which the
+    // bridge registers on every connection it opens.
 
     async fn create_journal_triggers(
         &self,
@@ -1504,15 +1586,21 @@ impl StorageBackend for WasmBridgeBackend {
 
     // --- Transactions ----------------------------------------------------
 
+    // The journal's time is fixed for a transaction only once it has begun,
+    // and freed before it ends, in the order the native backend keeps.
     async fn begin_transaction(&self) -> Result<(), BackendError> {
-        self.exec(sql_builders::BEGIN, Vec::new()).await
+        self.exec(sql_builders::BEGIN, Vec::new()).await?;
+        self.journal_time.begin();
+        Ok(())
     }
 
     async fn commit(&self) -> Result<(), BackendError> {
+        self.journal_time.end();
         self.exec(sql_builders::COMMIT, Vec::new()).await
     }
 
     async fn rollback(&self) -> Result<(), BackendError> {
+        self.journal_time.end();
         self.exec(sql_builders::ROLLBACK, Vec::new()).await
     }
 
@@ -1561,12 +1649,19 @@ impl StorageBackend for WasmBridgeBackend {
         self.put(table, pk, sk, item_json, item_size).await
     }
 
+    // One bridge crossing for the page of rows, inside the caller's
+    // transaction, as a restore writes them.
     async fn put_base_items(
         &self,
-        _table: DataTable<'_>,
-        _rows: &[BaseItemRow],
+        table: DataTable<'_>,
+        rows: &[BaseItemRow],
     ) -> Result<(), BackendError> {
-        Err(unsupported("put_base_items"))
+        let params = rows
+            .iter()
+            .map(sql_builders::put_base_item_params)
+            .collect();
+        self.exec_batch(&sql_builders::put_base_item(table), params)
+            .await
     }
 
     async fn get_item(
@@ -2041,12 +2136,16 @@ impl StorageBackend for WasmBridgeBackend {
         Err(unsupported("streams"))
     }
 
-    async fn table_streams(&self, _table_name: &str) -> Result<Vec<TableStream>, BackendError> {
-        Err(unsupported("streams"))
+    // Read from the stream history every open creates, so a stream ARN is
+    // answered as on native: a file a native build wrote may hold streams.
+    async fn table_streams(&self, table_name: &str) -> Result<Vec<TableStream>, BackendError> {
+        let (sql, params) = sql_builders::table_streams(table_name);
+        self.read_streams(&sql, params).await
     }
 
     async fn all_streams(&self) -> Result<Vec<TableStream>, BackendError> {
-        Err(unsupported("streams"))
+        self.read_streams(&sql_builders::all_streams(), Vec::new())
+            .await
     }
 
     async fn get_stream_records_between(

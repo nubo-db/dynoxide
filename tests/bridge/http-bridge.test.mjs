@@ -197,7 +197,7 @@ test("a search against a table with no vector index is a validation error, not a
 test("an unimplemented operation is a 501 the suite scores as a skip", async () => {
   // The load-bearing case: without this the preview's whole unimplemented
   // surface lands in the failed column instead of being reported as scope.
-  const out = await call("DynamoDB_20120810.UpdateTimeToLive");
+  const out = await call("DynamoDB_20120810.StartBulkPutItems");
   assert.equal(out.status, 501);
   assert.match(
     out.body.message,
@@ -248,21 +248,24 @@ test("a stream-enabled CreateTable is refused before the table exists", async ()
   await call("DynamoDB_20120810.DeleteTable", JSON.stringify({ TableName: spec.TableName }));
 });
 
-test("a tagged CreateTable is refused whole, not created untagged", async () => {
+test("a tagged CreateTable keeps its tags", async () => {
   const spec = {
     TableName: "Tagged",
     KeySchema: [{ AttributeName: "pk", KeyType: "HASH" }],
     AttributeDefinitions: [{ AttributeName: "pk", AttributeType: "S" }],
     BillingMode: "PAY_PER_REQUEST",
   };
-  const refused = await call(
+  const created = await call(
     "DynamoDB_20120810.CreateTable",
     JSON.stringify({ ...spec, Tags: [{ Key: "team", Value: "data" }] }),
   );
-  assert.equal(refused.status, 501);
-  assert.equal(refused.body.__type, "com.dynoxide.wasm#UnsupportedOperation");
-  const plain = await call("DynamoDB_20120810.CreateTable", JSON.stringify(spec));
-  assert.equal(plain.status, 200);
+  assert.equal(created.status, 200);
+  const listed = await call(
+    "DynamoDB_20120810.ListTagsOfResource",
+    JSON.stringify({ ResourceArn: created.body.TableDescription.TableArn }),
+  );
+  assert.equal(listed.status, 200);
+  assert.deepEqual(listed.body.Tags, [{ Key: "team", Value: "data" }]);
   await call("DynamoDB_20120810.DeleteTable", JSON.stringify({ TableName: spec.TableName }));
 });
 

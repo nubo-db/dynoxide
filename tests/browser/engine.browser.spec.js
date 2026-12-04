@@ -1387,3 +1387,264 @@ test("index tables an earlier version wrote gain the tie digest when the databas
   // included.
   expect(result.check.names).toContain("_dynoxide::stream_records::by_table");
 });
+
+// Backups, point-in-time recovery, tags, TransactWriteItems and strict
+// timing, through the shipped Worker against OPFS.
+
+const ITEMS = {
+  TableName: "Items",
+  KeySchema: [{ AttributeName: "pk", KeyType: "HASH" }],
+  AttributeDefinitions: [{ AttributeName: "pk", AttributeType: "S" }],
+  BillingMode: "PAY_PER_REQUEST",
+};
+
+test("a backup restores to a new table holding the items it was made with (OPFS)", async ({ page }) => {
+  const result = await page.evaluate(async (table) => {
+    const client = globalThis.dynoxide.makeClient({ name: `backup-${crypto.randomUUID()}` });
+    await client.ready();
+    await client.execute("CreateTable", table);
+    for (const pk of ["a", "b"]) {
+      await client.execute("PutItem", { TableName: "Items", Item: { pk: { S: pk }, v: { N: "1" } } });
+    }
+    const created = await client.execute("CreateBackup", { TableName: "Items", BackupName: "first" });
+    const arn = created.BackupDetails.BackupArn;
+    // Written after the backup, so the restore must not hold it.
+    await client.execute("PutItem", { TableName: "Items", Item: { pk: { S: "c" }, v: { N: "1" } } });
+    const described = await client.execute("DescribeBackup", { BackupArn: arn });
+    const listed = await client.execute("ListBackups", { TableName: "Items" });
+    await client.execute("RestoreTableFromBackup", { TargetTableName: "Restored", BackupArn: arn });
+    const scan = await client.execute("Scan", { TableName: "Restored" });
+    const deleted = await client.execute("DeleteBackup", { BackupArn: arn });
+    const out = {
+      mode: client.persistenceMode,
+      createdStatus: created.BackupDetails.BackupStatus,
+      describedStatus: described.BackupDescription.BackupDetails.BackupStatus,
+      listed: listed.BackupSummaries.map((s) => s.BackupName),
+      restored: scan.Items.map((i) => i.pk.S).sort(),
+      deletedStatus: deleted.BackupDescription.BackupDetails.BackupStatus,
+    };
+    client.terminate();
+    return out;
+  }, ITEMS);
+
+  expect(result.mode).toBe("opfs");
+  expect(result.createdStatus).toBe("CREATING");
+  expect(result.describedStatus).toBe("AVAILABLE");
+  expect(result.listed).toEqual(["first"]);
+  expect(result.restored).toEqual(["a", "b"]);
+  expect(result.deletedStatus).toBe("DELETED");
+});
+
+// Turn recovery on, write v1, note a time, write v2, and return that time.
+// Recovery's earliest restorable time is the second it was turned on, so the
+// first write waits past it.
+async function writeAroundATime(client) {
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  await client.execute("UpdateContinuousBackups", {
+    TableName: "Items",
+    PointInTimeRecoverySpecification: { PointInTimeRecoveryEnabled: true },
+  });
+  await sleep(1100);
+  await client.execute("PutItem", { TableName: "Items", Item: { pk: { S: "k" }, v: { N: "1" } } });
+  await sleep(600);
+  const between = Date.now() / 1000;
+  await sleep(600);
+  return between;
+}
+
+test("a point-in-time restore to a time between two writes holds the first (OPFS)", async ({ page }) => {
+  const result = await page.evaluate(
+    async ({ table, writeAroundATime }) => {
+      const client = globalThis.dynoxide.makeClient({ name: `pitr-${crypto.randomUUID()}` });
+      await client.ready();
+      await client.execute("CreateTable", table);
+      // eslint-disable-next-line no-new-func
+      const around = new Function(`return (${writeAroundATime})`)();
+      const between = await around(client);
+      await client.execute("PutItem", { TableName: "Items", Item: { pk: { S: "k" }, v: { N: "2" } } });
+      const status = await client.execute("DescribeContinuousBackups", { TableName: "Items" });
+      await client.execute("RestoreTableToPointInTime", {
+        SourceTableName: "Items",
+        TargetTableName: "Then",
+        RestoreDateTime: between,
+      });
+      const then = await client.execute("GetItem", { TableName: "Then", Key: { pk: { S: "k" } } });
+      const now = await client.execute("GetItem", { TableName: "Items", Key: { pk: { S: "k" } } });
+      client.terminate();
+      return {
+        pitr: status.ContinuousBackupsDescription.PointInTimeRecoveryDescription
+          .PointInTimeRecoveryStatus,
+        then: then.Item.v.N,
+        now: now.Item.v.N,
+      };
+    },
+    { table: ITEMS, writeAroundATime: writeAroundATime.toString() },
+  );
+
+  expect(result.pitr).toBe("ENABLED");
+  expect(result.then).toBe("1");
+  expect(result.now).toBe("2");
+});
+
+test("a table with recovery on stays writable and journalled after the database is re-opened (OPFS)", async ({ page }) => {
+  // Every connection the bridge opens registers dynoxide_journal_ms(), which
+  // the journal's triggers call. A connection without it would refuse the
+  // write after each re-open below.
+  const name = `pitr-reopen-${crypto.randomUUID()}`;
+  const result = await page.evaluate(
+    async ({ name, table, writeAroundATime }) => {
+      const worker = globalThis.dynoxide.makeRawWorker();
+      await worker.open(name);
+      await worker.execute("CreateTable", table);
+      // eslint-disable-next-line no-new-func
+      const around = new Function(`return (${writeAroundATime})`)();
+      const between = await around(worker);
+
+      // A re-open in the same Worker.
+      await worker.open(name);
+      await worker.execute("PutItem", { TableName: "Items", Item: { pk: { S: "k" }, v: { N: "2" } } });
+      worker.terminate();
+
+      // A new Worker on the same file, as a reload makes.
+      let client = null;
+      for (let attempt = 0; attempt < 10 && !client; attempt += 1) {
+        const c = globalThis.dynoxide.makeClient({ name });
+        try {
+          await c.ready();
+          client = c;
+        } catch {
+          c.terminate();
+          await new Promise((r) => setTimeout(r, 50));
+        }
+      }
+      await client.execute("PutItem", { TableName: "Items", Item: { pk: { S: "k" }, v: { N: "3" } } });
+      await client.execute("RestoreTableToPointInTime", {
+        SourceTableName: "Items",
+        TargetTableName: "Then",
+        RestoreDateTime: between,
+      });
+      const then = await client.execute("GetItem", { TableName: "Then", Key: { pk: { S: "k" } } });
+      const now = await client.execute("GetItem", { TableName: "Items", Key: { pk: { S: "k" } } });
+      const mode = client.persistenceMode;
+      client.terminate();
+      return { mode, then: then.Item.v.N, now: now.Item.v.N };
+    },
+    { name, table: ITEMS, writeAroundATime: writeAroundATime.toString() },
+  );
+
+  expect(result.mode).toBe("opfs");
+  expect(result.then).toBe("1");
+  expect(result.now).toBe("3");
+});
+
+test("tags set on CreateTable and by TagResource are listed, and UntagResource removes them", async ({ page }) => {
+  const result = await page.evaluate(async (table) => {
+    const client = globalThis.dynoxide.makeClient({ name: `tags-${crypto.randomUUID()}` });
+    await client.ready();
+    const created = await client.execute("CreateTable", {
+      ...table,
+      Tags: [{ Key: "team", Value: "a" }],
+    });
+    const arn = created.TableDescription.TableArn;
+    const first = await client.execute("ListTagsOfResource", { ResourceArn: arn });
+    await client.execute("TagResource", { ResourceArn: arn, Tags: [{ Key: "env", Value: "dev" }] });
+    await client.execute("UntagResource", { ResourceArn: arn, TagKeys: ["team"] });
+    const last = await client.execute("ListTagsOfResource", { ResourceArn: arn });
+    client.terminate();
+    return { first: first.Tags, last: last.Tags };
+  }, ITEMS);
+
+  expect(result.first).toEqual([{ Key: "team", Value: "a" }]);
+  expect(result.last).toEqual([{ Key: "env", Value: "dev" }]);
+});
+
+test("TransactWriteItems cancels whole on a failed condition and replays a ClientRequestToken", async ({ page }) => {
+  const result = await page.evaluate(async (table) => {
+    const client = globalThis.dynoxide.makeClient({ name: `twi-${crypto.randomUUID()}` });
+    await client.ready();
+    await client.execute("CreateTable", table);
+    const put = (pk, condition) => ({
+      Put: {
+        TableName: "Items",
+        Item: { pk: { S: pk } },
+        ...(condition ? { ConditionExpression: condition } : {}),
+      },
+    });
+
+    let cancelled = null;
+    try {
+      await client.execute("TransactWriteItems", {
+        TransactItems: [put("a"), put("b", "attribute_exists(pk)")],
+      });
+    } catch (e) {
+      const reasons = JSON.parse(e.envelope).CancellationReasons;
+      cancelled = { type: e.type, reasons: reasons?.map((r) => r.Code) };
+    }
+    const afterCancel = (await client.execute("Scan", { TableName: "Items" })).Count;
+
+    const tokened = { TransactItems: [put("c")], ClientRequestToken: "once" };
+    const first = await client.execute("TransactWriteItems", tokened);
+    await client.execute("DeleteItem", { TableName: "Items", Key: { pk: { S: "c" } } });
+    const replay = await client.execute("TransactWriteItems", tokened);
+    const afterReplay = (await client.execute("Scan", { TableName: "Items" })).Count;
+
+    let mismatch = null;
+    try {
+      await client.execute("TransactWriteItems", { TransactItems: [put("d")], ClientRequestToken: "once" });
+    } catch (e) {
+      mismatch = e.type;
+    }
+    client.terminate();
+    return { cancelled, afterCancel, first, replay, afterReplay, mismatch };
+  }, ITEMS);
+
+  expect(result.cancelled.type).toMatch(/TransactionCanceledException$/);
+  expect(result.cancelled.reasons).toEqual(["None", "ConditionalCheckFailed"]);
+  expect(result.afterCancel).toBe(0);
+  expect(result.replay).toEqual(result.first);
+  // The replay applied nothing, so the item deleted between the calls stays gone.
+  expect(result.afterReplay).toBe(0);
+  expect(result.mismatch).toMatch(/IdempotentParameterMismatchException$/);
+});
+
+test("strictTiming holds a new table in CREATING until it has been described twice", async ({ page }) => {
+  const result = await page.evaluate(async (table) => {
+    const client = globalThis.dynoxide.makeClient({
+      name: `strict-${crypto.randomUUID()}`,
+      strictTiming: true,
+    });
+    await client.ready();
+    const created = await client.execute("CreateTable", table);
+    let putWhileCreating = null;
+    try {
+      await client.execute("PutItem", { TableName: "Items", Item: { pk: { S: "a" } } });
+    } catch (e) {
+      putWhileCreating = e.type;
+    }
+    const statuses = [];
+    for (let i = 0; i < 3; i += 1) {
+      statuses.push((await client.execute("DescribeTable", { TableName: "Items" })).Table.TableStatus);
+    }
+    await client.execute("PutItem", { TableName: "Items", Item: { pk: { S: "a" } } });
+    client.terminate();
+
+    const relaxed = globalThis.dynoxide.makeClient({ name: `relaxed-${crypto.randomUUID()}` });
+    await relaxed.ready();
+    await relaxed.execute("CreateTable", table);
+    const relaxedStatus = (await relaxed.execute("DescribeTable", { TableName: "Items" })).Table.TableStatus;
+    relaxed.terminate();
+    return {
+      createdStatus: created.TableDescription.TableStatus,
+      putWhileCreating,
+      statuses,
+      relaxedStatus,
+    };
+  }, ITEMS);
+
+  // CreateTable answers CREATING with strict timing off too; what differs is
+  // what the table does next.
+  expect(result.createdStatus).toBe("CREATING");
+  expect(result.putWhileCreating).toMatch(/ResourceNotFoundException$/);
+  expect(result.statuses).toEqual(["CREATING", "ACTIVE", "ACTIVE"]);
+  expect(result.relaxedStatus).toBe("ACTIVE");
+});

@@ -24,6 +24,7 @@
 
 pub mod clock;
 pub mod error;
+pub(crate) mod journal_time;
 pub mod names;
 // Internal: the shared SQL contract between the rusqlite and wasm backends.
 // `pub` only because both backend modules consume it across the cfg split; it

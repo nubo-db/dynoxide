@@ -248,13 +248,6 @@ type ExecuteTransactionTokenCache = TokenCache<actions::execute_transaction::Cac
 /// with [`TokenCaches::new`] and lend it to a dispatch that needs it.
 #[derive(Default)]
 pub struct TokenCaches {
-    // Read by the native transactional path; a backend-neutral build has no
-    // such caller yet, so scope the exemption to exactly that configuration
-    // rather than blanket-allowing it.
-    #[cfg_attr(
-        not(any(feature = "native-sqlite", feature = "_has-encryption")),
-        allow(dead_code)
-    )]
     transact_write: Mutex<TransactWriteTokenCache>,
     execute_transaction: Mutex<ExecuteTransactionTokenCache>,
 }
@@ -268,6 +261,11 @@ impl TokenCaches {
     #[cfg(any(feature = "wasm-sqlite", test))]
     pub(crate) fn execute_transaction(&self) -> &Mutex<ExecuteTransactionTokenCache> {
         &self.execute_transaction
+    }
+
+    #[cfg(any(feature = "wasm-sqlite", test))]
+    pub(crate) fn transact_write(&self) -> &Mutex<TransactWriteTokenCache> {
+        &self.transact_write
     }
 
     /// Lock both caches, for a restore that replaces the data their results

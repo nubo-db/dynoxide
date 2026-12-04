@@ -3,6 +3,8 @@ use crate::errors::{DynoxideError, Result};
 #[cfg(any(feature = "native-sqlite", feature = "_has-encryption"))]
 use crate::storage_backend::clock::{Clock, SystemClock};
 #[cfg(any(feature = "native-sqlite", feature = "_has-encryption"))]
+use crate::storage_backend::journal_time::JournalTime;
+#[cfg(any(feature = "native-sqlite", feature = "_has-encryption"))]
 use crate::storage_backend::names::{DataTable, IndexKind, IndexTable};
 #[cfg(any(feature = "native-sqlite", feature = "_has-encryption"))]
 use crate::storage_backend::sql_builders;
@@ -500,78 +502,24 @@ pub struct Storage {
     open_hook: RefCell<Option<OpenHook>>,
 }
 
-/// The time the restore journal's triggers stamp a row with, which they read
-/// from the SQL function `dynoxide_journal_ms()` (see
-/// `sql_builders::create_journal_triggers`).
+/// Registers `dynoxide_journal_ms()`, the time the restore journal's triggers
+/// stamp a row with (see [`JournalTime`]), on a native connection.
 ///
-/// Every connection that can write a data table registers the function with
-/// [`JournalTime::register`]: each one [`Storage`] opens, the private copy a
-/// snapshot restore migrates, and the in-memory copy
-/// [`Storage::backup_to_memory`] returns. The one connection left out is the
-/// snapshot file [`Storage::restore_from`] reads, which is opened read-only
-/// and so can write nothing. A connection without the function fails any
-/// write to a table with recovery on, and writes nothing.
-///
-/// Inside a transaction [`Storage::begin_transaction`] began, the time is
-/// read from the clock once, at the first row, and every later row of the
-/// transaction gets the same value, so everything one request writes carries
-/// one time. Outside one, each statement commits on its own and each call
-/// reads the clock.
+/// Every connection that can write a data table registers it: each one
+/// [`Storage`] opens, the private copy a snapshot restore migrates, and the
+/// in-memory copy [`Storage::backup_to_memory`] returns. The one connection
+/// left out is the snapshot file [`Storage::restore_from`] reads, which is
+/// opened read-only and so can write nothing. The time is fixed for each
+/// transaction [`Storage::begin_transaction`] begins.
 #[cfg(any(feature = "native-sqlite", feature = "_has-encryption"))]
-pub(crate) struct JournalTime {
-    in_transaction: std::sync::atomic::AtomicBool,
-    fixed: std::sync::Mutex<Option<i64>>,
-    clock: std::sync::Mutex<Arc<dyn Clock>>,
+trait RegisterJournalTime {
+    /// Register the function on `conn`. It is marked innocuous, which a
+    /// trigger needs to call it on a connection with `trusted_schema` off.
+    fn register(self: &Arc<Self>, conn: &Connection) -> rusqlite::Result<()>;
 }
 
 #[cfg(any(feature = "native-sqlite", feature = "_has-encryption"))]
-impl JournalTime {
-    fn new() -> Arc<Self> {
-        Arc::new(Self {
-            in_transaction: std::sync::atomic::AtomicBool::new(false),
-            fixed: std::sync::Mutex::new(None),
-            clock: std::sync::Mutex::new(Arc::new(SystemClock)),
-        })
-    }
-
-    fn set_clock(&self, clock: Arc<dyn Clock>) {
-        *self.clock.lock().unwrap_or_else(|e| e.into_inner()) = clock;
-    }
-
-    fn now_ms(&self) -> i64 {
-        let read = || {
-            let clock = self.clock.lock().unwrap_or_else(|e| e.into_inner()).clone();
-            crate::storage_backend::clock::now_unix_millis(clock.as_ref())
-        };
-        if self
-            .in_transaction
-            .load(std::sync::atomic::Ordering::Relaxed)
-        {
-            *self
-                .fixed
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .get_or_insert_with(read)
-        } else {
-            read()
-        }
-    }
-
-    fn begin(&self) {
-        *self.fixed.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        self.in_transaction
-            .store(true, std::sync::atomic::Ordering::Relaxed);
-    }
-
-    fn end(&self) {
-        self.in_transaction
-            .store(false, std::sync::atomic::Ordering::Relaxed);
-        *self.fixed.lock().unwrap_or_else(|e| e.into_inner()) = None;
-    }
-
-    /// Register `dynoxide_journal_ms()` on `conn`. It is marked innocuous,
-    /// which a trigger needs to call it on a connection with
-    /// `trusted_schema` off.
+impl RegisterJournalTime for JournalTime {
     fn register(self: &Arc<Self>, conn: &Connection) -> rusqlite::Result<()> {
         let time = Arc::clone(self);
         conn.create_scalar_function(
@@ -1665,11 +1613,12 @@ impl Storage {
 
     /// Get tags for a table.
     pub fn get_tags(&self, table_name: &str) -> Result<Vec<crate::types::Tag>> {
-        let tags_json: Option<String> = self.conn.query_row(
-            "SELECT tags FROM _tables WHERE table_name = ?1",
-            params![table_name],
-            |row| row.get(0),
-        )?;
+        let (sql, params) = sql_builders::table_tags(table_name);
+        let tags_json: Option<String> =
+            self.conn
+                .query_row(&sql, rusqlite::params_from_iter(params.iter()), |row| {
+                    row.get(0)
+                })?;
 
         match tags_json {
             Some(json) => serde_json::from_str(&json)
@@ -1685,10 +1634,9 @@ impl Storage {
         let json = serde_json::to_string(&merged)
             .map_err(|e| DynoxideError::InternalServerError(e.to_string()))?;
 
-        self.conn.execute(
-            "UPDATE _tables SET tags = ?1 WHERE table_name = ?2",
-            params![json, table_name],
-        )?;
+        let (sql, params) = sql_builders::set_table_tags(table_name, Some(&json));
+        self.conn
+            .execute(&sql, rusqlite::params_from_iter(params.iter()))?;
         Ok(())
     }
 
@@ -1715,10 +1663,9 @@ impl Storage {
             )
         };
 
-        self.conn.execute(
-            "UPDATE _tables SET tags = ?1 WHERE table_name = ?2",
-            params![json, table_name],
-        )?;
+        let (sql, params) = sql_builders::set_table_tags(table_name, json.as_deref());
+        self.conn
+            .execute(&sql, rusqlite::params_from_iter(params.iter()))?;
         Ok(())
     }
 
@@ -2431,21 +2378,13 @@ impl Storage {
         table: DataTable<'_>,
         rows: &[crate::storage_backend::BaseItemRow],
     ) -> Result<()> {
-        let escaped = table.escaped();
-        let sql = format!(
-            "INSERT OR REPLACE INTO \"{escaped}\" (pk, sk, item_json, item_size, cached_at, hash_prefix) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)"
-        );
-        let mut stmt = self.conn.prepare_cached(&sql)?;
+        let mut stmt = self
+            .conn
+            .prepare_cached(&sql_builders::put_base_item(table))?;
         for row in rows {
-            stmt.execute(params![
-                row.pk,
-                row.sk,
-                row.item_json,
-                row.item_size as i64,
-                row.cached_at,
-                base_row_digest(&row.pk)
-            ])?;
+            stmt.execute(rusqlite::params_from_iter(
+                sql_builders::put_base_item_params(row).iter(),
+            ))?;
         }
         Ok(())
     }
@@ -3638,12 +3577,11 @@ impl TableStream {
 /// `new_tags` merged over `existing`, in key order. A key in both takes the
 /// new value. More than 50 tags is refused, in TagResource's words. The
 /// actions count the tags before they get here, so only a caller using
-/// `Storage` directly is refused by this check.
-#[cfg(any(feature = "native-sqlite", feature = "_has-encryption"))]
-fn merge_tags(
+/// a backend directly is refused by this check. Shared by both backends.
+pub(crate) fn merge_tags(
     existing: Vec<crate::types::Tag>,
     new_tags: &[crate::types::Tag],
-) -> Result<Vec<crate::types::Tag>> {
+) -> crate::errors::Result<Vec<crate::types::Tag>> {
     use std::collections::BTreeMap;
 
     let mut tag_map: BTreeMap<String, String> =

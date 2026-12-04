@@ -63,15 +63,34 @@ pub const SUPPORTED_OPS: &[&str] = &[
     "BatchExecuteStatement",
     "ExecuteTransaction",
     "SearchVectors",
+    "TransactWriteItems",
+    "TagResource",
+    "UntagResource",
+    "ListTagsOfResource",
+    "DescribeLimits",
+    "DescribeEndpoints",
+    "DescribeContributorInsights",
+    "UpdateContributorInsights",
+    "ListContributorInsights",
+    "PutResourcePolicy",
+    "GetResourcePolicy",
+    "DeleteResourcePolicy",
+    "CreateBackup",
+    "DescribeBackup",
+    "ListBackups",
+    "DeleteBackup",
+    "RestoreTableFromBackup",
+    "DescribeContinuousBackups",
+    "UpdateContinuousBackups",
+    "RestoreTableToPointInTime",
 ];
 
 /// The session state a dispatch reads: the idempotency caches that honour
 /// `ClientRequestToken`, and the vector index creation lifecycle.
 ///
 /// Borrowed rather than owned, so one engine's state outlives any single
-/// dispatch. Carries the whole set of caches rather than the one in use today,
-/// so adding the remaining transactional operation is a routing change instead
-/// of a signature change.
+/// dispatch. Carries the whole set of caches: `TransactWriteItems` and
+/// `ExecuteTransaction` each read their own.
 pub struct DispatchContext<'a> {
     tokens: &'a crate::TokenCaches,
     vector_lifecycle: &'a crate::actions::vector_lifecycle::VectorIndexLifecycle,
@@ -438,11 +457,14 @@ async fn route<S: StorageBackend>(
         crate::types::with_value_layer(layer, || crate::serde_errors::deserialize(json))
     }
     macro_rules! run {
-        ($module:ident, $body:expr) => {{
+        ($module:ident, $body:expr) => {
+            run!($module::execute, $body)
+        };
+        ($module:ident :: $handler:ident, $body:expr) => {{
             match read(layer, $body) {
                 Ok(request) => match crate::types::with_value_layer_async(
                     layer,
-                    actions::$module::execute(backend, request),
+                    actions::$module::$handler(backend, request),
                 )
                 .await
                 {
@@ -452,6 +474,20 @@ async fn route<S: StorageBackend>(
                 },
                 Err(e) => Err(e),
             }
+        }};
+    }
+
+    // An operation that reads no storage: its handler takes the request
+    // alone.
+    macro_rules! run_stateless {
+        ($module:ident, $body:expr) => {{
+            read(layer, $body).and_then(|request| {
+                crate::types::with_value_layer(layer, || actions::$module::execute(request))
+                    .and_then(|response| {
+                        serde_json::to_string(&response)
+                            .map_err(|e| DynoxideError::InternalServerError(e.to_string()))
+                    })
+            })
         }};
     }
 
@@ -501,6 +537,28 @@ async fn route<S: StorageBackend>(
                 "BatchExecuteStatement" => run!(batch_execute_statement, body),
                 "ExecuteTransaction" => execute_transaction(backend, ctx, body).await,
                 "SearchVectors" => run_lifecycle!(search_vectors, body),
+                "TransactWriteItems" => transact_write_items(backend, ctx, layer, body).await,
+                "TagResource" => run!(tag_resource, body),
+                "UntagResource" => run!(untag_resource, body),
+                "ListTagsOfResource" => run!(list_tags_of_resource, body),
+                "DescribeLimits" => run_stateless!(describe_limits, body),
+                "DescribeEndpoints" => run_stateless!(describe_endpoints, body),
+                "DescribeContributorInsights" => run!(contributor_insights::describe, body),
+                "UpdateContributorInsights" => run!(contributor_insights::update, body),
+                "ListContributorInsights" => run!(contributor_insights::list, body),
+                "PutResourcePolicy" => run!(resource_policy::put, body),
+                "GetResourcePolicy" => run!(resource_policy::get, body),
+                "DeleteResourcePolicy" => run!(resource_policy::delete, body),
+                "CreateBackup" => run!(backups::create, body),
+                "DescribeBackup" => run!(backups::describe, body),
+                "ListBackups" => run!(backups::list, body),
+                "DeleteBackup" => run!(backups::delete, body),
+                "RestoreTableFromBackup" => run!(backups::restore, body),
+                "DescribeContinuousBackups" => run!(continuous_backups::describe, body),
+                "UpdateContinuousBackups" => run!(continuous_backups::update, body),
+                "RestoreTableToPointInTime" => {
+                    run!(continuous_backups::restore_to_point_in_time, body)
+                }
                 other => Err(DynoxideError::InternalServerError(format!(
                     "route reached with operation '{other}', which is absent from SUPPORTED_OPS"
                 ))),
@@ -555,6 +613,43 @@ async fn execute_transaction<S: StorageBackend>(
     serde_json::to_string(&response).map_err(|e| DynoxideError::InternalServerError(e.to_string()))
 }
 
+/// `TransactWriteItems`, which cannot use the `run!` macro for the reason
+/// `ExecuteTransaction` cannot: the request is key material as well as the
+/// work. Its members are checked ahead of the cache, as on the native
+/// build, so a request the cache would answer is still checked. A replay
+/// bills the image sizes the first call recorded and takes its return
+/// options from the first call (see `transact_write_items::replay_response`).
+async fn transact_write_items<S: StorageBackend>(
+    backend: &S,
+    ctx: &DispatchContext<'_>,
+    layer: crate::validation::ValueLayer,
+    request_json: &str,
+) -> crate::Result<String> {
+    crate::types::with_value_layer_async(layer, async {
+        let request: actions::transact_write_items::TransactWriteItemsRequest =
+            crate::types::with_value_layer(layer, || {
+                crate::serde_errors::deserialize(request_json)
+            })?;
+        actions::transact_write_items::check_request(&request)?;
+        let token_material = request
+            .client_request_token
+            .as_ref()
+            .map(|_| actions::transact_write_items::token_material(&request));
+        let response = crate::run_idempotent_async(
+            ctx.tokens.transact_write(),
+            request.client_request_token.as_deref(),
+            &token_material,
+            actions::transact_write_items::execute_cached(backend, request.clone()),
+            |cached| actions::transact_write_items::replay_response(cached, &request),
+        )
+        .await?
+        .response;
+        serde_json::to_string(&response)
+            .map_err(|e| DynoxideError::InternalServerError(e.to_string()))
+    })
+    .await
+}
+
 // ---------------------------------------------------------------------------
 // wasm-bindgen engine surface
 //
@@ -599,11 +694,19 @@ mod engine {
 
     /// Open (or reopen) the engine's database under `name`, persisted to OPFS
     /// where available. When `ephemeral` is true, force an in-memory session
-    /// that does not persist. Replaces any previously opened database in this
-    /// Worker. Resolves with the boot descriptor
+    /// that does not persist. When `strict_timing` is true, tables and
+    /// indexes pass through DynamoDB's transient states, as
+    /// `Database::with_strict_timing` describes; off, every change is
+    /// finished inside the request that makes it. Replaces any previously
+    /// opened database in this Worker, and the new one has the setting this
+    /// call gives. Resolves with the boot descriptor
     /// (`{ contractVersion, capabilities, persistenceMode }`).
     #[wasm_bindgen]
-    pub async fn open(name: String, ephemeral: bool) -> Result<String, String> {
+    pub async fn open(
+        name: String,
+        ephemeral: bool,
+        strict_timing: bool,
+    ) -> Result<String, String> {
         // Open the new database before tearing down the old one, so a failed
         // open (e.g. a busy OPFS lock) leaves the previous session intact. Once
         // the new one is live, swap it in and close the old connection; the
@@ -611,7 +714,8 @@ mod engine {
         // Best-effort: a close failure must not fail the re-open.
         let db = WasmDatabase::open_with(&name, ephemeral)
             .await
-            .map_err(|e| e.to_json())?;
+            .map_err(|e| e.to_json())?
+            .with_strict_timing(strict_timing);
         let persistence_mode = db.persistence_mode().await;
         let previous = ENGINE.with(|cell| cell.borrow_mut().replace(db));
         if let Some(previous) = previous {
@@ -980,6 +1084,112 @@ mod tests {
     }
 
     #[test]
+    fn transact_write_items_cancels_on_a_failed_condition_and_replays_a_token() {
+        let backend = Storage::memory().unwrap();
+        let engine = EngineState::default();
+        run_with(&backend, &engine, "CreateTable", CREATE_MUSIC).unwrap();
+
+        let put = |song: &str, condition: Option<&str>| {
+            let mut put = serde_json::json!({
+                "TableName": "Music",
+                "Item": {"artist": {"S": "a"}, "song": {"S": song}},
+            });
+            if let Some(condition) = condition {
+                put["ConditionExpression"] = serde_json::json!(condition);
+            }
+            serde_json::json!({ "Put": put })
+        };
+
+        // The second action's condition fails, so neither write lands.
+        let refused = serde_json::json!({
+            "TransactItems": [put("s1", None), put("s2", Some("attribute_exists(song)"))],
+        });
+        let err = run_with(
+            &backend,
+            &engine,
+            "TransactWriteItems",
+            &refused.to_string(),
+        )
+        .unwrap_err();
+        let v: serde_json::Value = serde_json::from_str(&err).unwrap();
+        assert_eq!(
+            v["__type"],
+            "com.amazonaws.dynamodb.v20120810#TransactionCanceledException"
+        );
+        assert_eq!(
+            v["CancellationReasons"][1]["Code"],
+            "ConditionalCheckFailed"
+        );
+        let scan = run_with(&backend, &engine, "Scan", r#"{"TableName":"Music"}"#).unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&scan).unwrap()["Count"],
+            0
+        );
+
+        // A token replays: the item deleted between the calls stays deleted.
+        let tokened = serde_json::json!({
+            "TransactItems": [put("s1", None)],
+            "ClientRequestToken": "token-1",
+        })
+        .to_string();
+        run_with(&backend, &engine, "TransactWriteItems", &tokened).unwrap();
+        run_with(
+            &backend,
+            &engine,
+            "DeleteItem",
+            r#"{"TableName":"Music","Key":{"artist":{"S":"a"},"song":{"S":"s1"}}}"#,
+        )
+        .unwrap();
+        run_with(&backend, &engine, "TransactWriteItems", &tokened).unwrap();
+        let scan = run_with(&backend, &engine, "Scan", r#"{"TableName":"Music"}"#).unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&scan).unwrap()["Count"],
+            0
+        );
+
+        // The same token with other items is a mismatch.
+        let other = serde_json::json!({
+            "TransactItems": [put("s9", None)],
+            "ClientRequestToken": "token-1",
+        });
+        let err =
+            run_with(&backend, &engine, "TransactWriteItems", &other.to_string()).unwrap_err();
+        assert!(
+            err.contains("IdempotentParameterMismatchException"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn create_table_takes_tags_and_the_tag_operations_change_them() {
+        let backend = Storage::memory().unwrap();
+        let mut create: serde_json::Value = serde_json::from_str(CREATE_MUSIC).unwrap();
+        create["Tags"] = serde_json::json!([{"Key": "team", "Value": "a"}]);
+        let created = run(&backend, "CreateTable", &create.to_string()).unwrap();
+        let arn = serde_json::from_str::<serde_json::Value>(&created).unwrap()["TableDescription"]
+            ["TableArn"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let tag = serde_json::json!({"ResourceArn": arn, "Tags": [{"Key": "env", "Value": "dev"}]});
+        run(&backend, "TagResource", &tag.to_string()).unwrap();
+        let untag = serde_json::json!({"ResourceArn": arn, "TagKeys": ["team"]});
+        run(&backend, "UntagResource", &untag.to_string()).unwrap();
+        let listed = run(
+            &backend,
+            "ListTagsOfResource",
+            &serde_json::json!({ "ResourceArn": arn }).to_string(),
+        )
+        .unwrap();
+        let v: serde_json::Value = serde_json::from_str(&listed).unwrap();
+        assert_eq!(
+            v["Tags"],
+            serde_json::json!([{"Key": "env", "Value": "dev"}])
+        );
+    }
+
+    #[test]
     fn unknown_op_returns_envelope_not_panic() {
         let backend = Storage::memory().unwrap();
         let err = run(&backend, "FlyToTheMoon", "{}").unwrap_err();
@@ -991,7 +1201,7 @@ mod tests {
     #[test]
     fn unsupported_op_returns_envelope() {
         let backend = Storage::memory().unwrap();
-        let err = run(&backend, "UpdateTimeToLive", "{}").unwrap_err();
+        let err = run(&backend, "StartBulkPutItems", "{}").unwrap_err();
         let v: serde_json::Value = serde_json::from_str(&err).unwrap();
         assert_eq!(v["__type"], "com.dynoxide.wasm#UnsupportedOperation");
         assert!(v["message"].as_str().unwrap().contains("not supported"));
@@ -1793,12 +2003,11 @@ mod tests {
             }
         }
         println!("{rows} captured rows: {over_http} sent over HTTP, {over_rpc} over RPC");
-        // Every row in the fixture is read. 18 name an operation the engine
-        // doesn't serve (TransactWriteItems, UpdateTimeToLive, TagResource,
-        // UpdateContinuousBackups and a made-up one) and go over neither
-        // entry point. 3 more have a body that isn't JSON (empty, or cut
-        // short), which the RPC entry point can't be given.
-        assert_eq!((rows, over_http, over_rpc), (288, 270, 267));
+        // Every row in the fixture is read. 5 name an operation the engine
+        // doesn't serve (UpdateTimeToLive and a made-up one) and go over
+        // neither entry point. 3 more have a body that isn't JSON (empty, or
+        // cut short), which the RPC entry point can't be given.
+        assert_eq!((rows, over_http, over_rpc), (288, 283, 280));
         assert!(
             wrong.is_empty(),
             "{} answers differ:\n{}",
@@ -1870,26 +2079,6 @@ mod tests {
         for op in [
             "UpdateTimeToLive",
             "DescribeTimeToLive",
-            "TransactWriteItems",
-            "TagResource",
-            "UntagResource",
-            "ListTagsOfResource",
-            "DescribeLimits",
-            "DescribeEndpoints",
-            "DescribeContributorInsights",
-            "UpdateContributorInsights",
-            "ListContributorInsights",
-            "PutResourcePolicy",
-            "GetResourcePolicy",
-            "DeleteResourcePolicy",
-            "CreateBackup",
-            "DescribeBackup",
-            "ListBackups",
-            "DeleteBackup",
-            "RestoreTableFromBackup",
-            "DescribeContinuousBackups",
-            "UpdateContinuousBackups",
-            "RestoreTableToPointInTime",
             "ListStreams",
             "StartBulkPutItems",
             "DescribeBulkOperation",
@@ -2640,7 +2829,7 @@ mod tests {
     }
 
     #[test]
-    fn http_serves_partiql_and_still_refuses_transact_write_items() {
+    fn http_serves_partiql_and_transact_write_items() {
         let backend = Storage::memory().unwrap();
         http(
             &backend,
@@ -2671,11 +2860,11 @@ mod tests {
             assert!(!is_unsupported_fault(out.status, &out.body));
         }
 
-        // The rest of the transactional surface is still out of scope, and must
-        // keep reaching the suite as a skip rather than a failure.
+        // TransactWriteItems is served too, so a malformed one is refused as
+        // DynamoDB refuses it rather than reported out of scope.
         let refused = http(&backend, Some("DynamoDB_20120810.TransactWriteItems"), "{}");
-        assert_eq!(refused.status, 501);
-        assert!(is_unsupported_fault(refused.status, &refused.body));
+        assert_eq!(refused.status, 400, "{}", refused.body);
+        assert!(!is_unsupported_fault(refused.status, &refused.body));
     }
 
     #[test]
@@ -2744,7 +2933,7 @@ mod tests {
         for op in SUPPORTED_OPS {
             if let Err(err) = run(&backend, op, "{}") {
                 assert!(
-                    !err.contains(UNSUPPORTED_TYPE),
+                    !err.contains(UNSUPPORTED_TYPE) && !err.contains("absent from SUPPORTED_OPS"),
                     "{op} is in SUPPORTED_OPS but did not route: {err}"
                 );
             }

@@ -1,6 +1,6 @@
 use crate::actions::{TableDescription, build_table_description};
 use crate::errors::{DynoxideError, Result};
-use crate::storage_backend::{BackendError, IndexKind, StorageBackend, sql_builders};
+use crate::storage_backend::{IndexKind, StorageBackend, sql_builders};
 use crate::streams;
 use crate::types::{
     AttributeDefinition, GlobalSecondaryIndex, KeySchemaElement, KeyType, LocalSecondaryIndex,
@@ -314,23 +314,6 @@ async fn create_checked<S: StorageBackend>(
         .transpose()
         .map_err(|e| DynoxideError::InternalServerError(e.to_string()))?;
     let deletion_protection = request.deletion_protection_enabled.unwrap_or(false);
-
-    // Refuse capability gaps before creating anything. A refusal after
-    // `insert_table_metadata` would leave the table half-created: the client
-    // sees an error, retries, and finds ResourceInUseException where the real
-    // answer is that the backend cannot honour the request at all.
-    if let Some(ref spec) = request.stream_specification
-        && spec.stream_enabled
-        && !storage.supports_streams()
-    {
-        return Err(BackendError::Unsupported {
-            capability: "streams",
-        }
-        .into());
-    }
-    if request.tags.as_ref().is_some_and(|tags| !tags.is_empty()) && !storage.supports_tags() {
-        return Err(BackendError::Unsupported { capability: "tags" }.into());
-    }
 
     let billing_mode_str = request.billing_mode.as_deref().unwrap_or("PROVISIONED");
     // Every write in one transaction, so a step that fails leaves nothing

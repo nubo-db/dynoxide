@@ -515,17 +515,6 @@ pub async fn execute<S: StorageBackend>(
         }
     }
 
-    // Refuse a stream-specification change on a backend without streams before
-    // any mutation below (GSI creates, metadata writes) can land. Ordered after
-    // the AWS-pinned validations above so requests real DynamoDB would reject
-    // keep their pinned errors; only a request AWS would accept reaches this.
-    if request.stream_specification.is_some() && !storage.supports_streams() {
-        return Err(crate::storage_backend::BackendError::Unsupported {
-            capability: "streams",
-        }
-        .into());
-    }
-
     // Whether the table has a stream enabled, read from the store rather
     // than from the table's cached description, which doesn't see a stream
     // another process enabled or disabled.

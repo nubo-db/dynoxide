@@ -63,7 +63,6 @@ pub(crate) fn parse_stream_arn(arn: &str) -> Option<(&str, &str)> {
 /// The label after `label`: the same moment, one nanosecond on. A table name
 /// that has already had a stream with the label the clock gives takes the next
 /// one, so each of its streams keeps an ARN of its own.
-#[cfg(any(feature = "native-sqlite", feature = "_has-encryption"))]
 pub(crate) fn next_stream_label(label: &str) -> String {
     let parsed = label
         .split_once('.')
@@ -160,7 +159,6 @@ pub(crate) fn parse_sequence_number(public: &str) -> Option<i64> {
 /// The floor for a new stored sequence number: microseconds since the epoch,
 /// so a fresh in-memory database doesn't normally reissue an earlier session's
 /// numbers.
-#[cfg(any(feature = "native-sqlite", feature = "_has-encryption"))]
 pub(crate) fn sequence_number_floor(clock: &dyn Clock) -> i64 {
     (clock.now_unix_secs_f64() * 1_000_000.0) as i64
 }

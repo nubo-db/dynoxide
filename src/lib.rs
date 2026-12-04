@@ -694,11 +694,9 @@ pub type WasmDatabase = Database<WasmBridgeBackend>;
 /// Build-visible discriminator for the wasm-sqlite backend.
 ///
 /// `true` when built with `--no-default-features --features wasm-sqlite`,
-/// `false` otherwise. The wasm backend covers CRUD, query, scan, GSI/LSI and
-/// PartiQL and passes the conformance cases for all of them, but it leaves
-/// several operations unimplemented (`TransactWriteItems`, streams, tags, TTL).
-/// Read this constant to tell which build you hold; see `docs/versioning.md`
-/// for what each one covers.
+/// `false` otherwise. The wasm engine serves every DynamoDB operation the
+/// native one does except bulk put, which reads from a local folder. Read this
+/// constant to tell which build you hold; see `docs/wasm.md` for what differs.
 ///
 /// This names the build path rather than a maturity level, so it stays correct
 /// as the wasm backend matures.

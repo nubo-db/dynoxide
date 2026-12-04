@@ -3380,11 +3380,9 @@ impl Storage {
     /// List tables that have streams enabled.
     pub fn list_stream_enabled_tables(&self) -> Result<Vec<TableMetadata>> {
         self.read_metadata(|columns| {
-            let sql = format!(
-                "SELECT {} FROM _tables WHERE stream_enabled = 1 ORDER BY table_name",
-                sql_builders::table_metadata_columns(columns)
-            );
-            let mut stmt = self.conn.prepare(&sql)?;
+            let mut stmt = self
+                .conn
+                .prepare(&sql_builders::stream_enabled_tables(columns))?;
             let rows = stmt
                 .query_map([], row_to_metadata)?
                 .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -3403,10 +3401,9 @@ impl Storage {
         attribute_name: Option<&str>,
         enabled: bool,
     ) -> Result<()> {
-        self.conn.execute(
-            "UPDATE _tables SET ttl_attribute = ?1, ttl_enabled = ?2 WHERE table_name = ?3",
-            params![attribute_name, enabled as i32, table_name],
-        )?;
+        let (sql, params) = sql_builders::update_ttl_config(table_name, attribute_name, enabled);
+        self.conn
+            .execute(sql, rusqlite::params_from_iter(params.iter()))?;
         self.metadata_cache.borrow_mut().remove(table_name);
         Ok(())
     }
@@ -3414,11 +3411,9 @@ impl Storage {
     /// List tables that have TTL enabled.
     pub fn list_ttl_enabled_tables(&self) -> Result<Vec<TableMetadata>> {
         self.read_metadata(|columns| {
-            let sql = format!(
-                "SELECT {} FROM _tables WHERE ttl_enabled = 1 ORDER BY table_name",
-                sql_builders::table_metadata_columns(columns)
-            );
-            let mut stmt = self.conn.prepare(&sql)?;
+            let mut stmt = self
+                .conn
+                .prepare(&sql_builders::ttl_enabled_tables(columns))?;
             let rows = stmt
                 .query_map([], row_to_metadata)?
                 .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -3432,16 +3427,14 @@ impl Storage {
         table_name: &str,
         shard_id: &str,
     ) -> Result<(Option<String>, Option<String>)> {
-        // Compared as numbers: as text, "10" sorts before "9".
-        let result: std::result::Result<(Option<String>, Option<String>), _> = self.conn.query_row(
-            "SELECT MIN(CAST(sequence_number AS INTEGER)), MAX(CAST(sequence_number AS INTEGER)) FROM _stream_records WHERE table_name = ?1 AND shard_id = ?2",
-            params![table_name, shard_id],
-            |row| {
-                let min: Option<i64> = row.get(0)?;
-                let max: Option<i64> = row.get(1)?;
-                Ok((min.map(|n| n.to_string()), max.map(|n| n.to_string())))
-            },
-        );
+        let (sql, params) = sql_builders::shard_sequence_range(table_name, shard_id);
+        let result: std::result::Result<(Option<String>, Option<String>), _> =
+            self.conn
+                .query_row(sql, rusqlite::params_from_iter(params.iter()), |row| {
+                    let min: Option<i64> = row.get(0)?;
+                    let max: Option<i64> = row.get(1)?;
+                    Ok((min.map(|n| n.to_string()), max.map(|n| n.to_string())))
+                });
         match result {
             Ok(range) => Ok(range),
             Err(_) => Ok((None, None)),

@@ -18,14 +18,11 @@
 //!
 //! # Coverage
 //!
-//! This backend covers the CRUD, query, scan, GSI/LSI, and PartiQL surface, and
-//! is verified against the conformance suite for those. Capabilities it does
-//! not provide - streams
-//! (delivery mechanism still to be designed), TTL (which needs a background
-//! expiry sweep the browser does not drive), the cross-item `TransactWriteItems`
-//! action, tag and table-setting updates, stats, and bulk import - return the
-//! typed [`BackendError::Unsupported`], tagged with the capability so a caller
-//! can feature-detect on it. See the WASM note in the README.
+//! This backend serves every DynamoDB operation the native one does except
+//! bulk put. What it doesn't provide - the database stats, `vacuum`, and the
+//! cache-tracking calls, none of which a DynamoDB operation reaches - returns
+//! the typed [`BackendError::Unsupported`], tagged with the capability so a
+//! caller can feature-detect on it. See `docs/wasm.md`.
 
 use std::cell::Cell;
 use std::sync::Arc;
@@ -104,6 +101,10 @@ pub struct WasmBridgeBackend {
     /// The time the restore journal's triggers stamp a row with, read from
     /// `clock` and fixed for each write transaction, as on native.
     journal_time: Arc<JournalTime>,
+    /// Whether a write transaction this backend began is open. A change to a
+    /// stream then runs in a savepoint inside it, and otherwise in a
+    /// transaction of its own, as the native backend decides by asking SQLite.
+    transaction_open: Cell<bool>,
 }
 
 impl WasmBridgeBackend {
@@ -232,6 +233,7 @@ impl WasmBridgeBackend {
             clock,
             physical_name_columns: Cell::new(false),
             journal_time,
+            transaction_open: Cell::new(false),
         };
         // A database recorded before schema version 13 has no physical name
         // columns until its step adds them, so reads select NULL for them.
@@ -471,6 +473,177 @@ impl WasmBridgeBackend {
         Ok(streams)
     }
 
+    /// Begin a change to a stream: a savepoint inside the open transaction,
+    /// or a transaction of its own. True when it began its own.
+    async fn begin_stream_change(&self) -> Result<bool, BackendError> {
+        if self.transaction_open.get() {
+            self.exec(sql_builders::STREAM_CHANGE_BEGIN, Vec::new())
+                .await?;
+            Ok(false)
+        } else {
+            self.begin_transaction().await?;
+            Ok(true)
+        }
+    }
+
+    /// End a change to a stream [`begin_stream_change`](Self::begin_stream_change)
+    /// began: keep what it did when `result` is `Ok`, and undo it otherwise.
+    async fn end_stream_change<T>(
+        &self,
+        own_transaction: bool,
+        result: Result<T, BackendError>,
+    ) -> Result<T, BackendError> {
+        match (own_transaction, result) {
+            (true, Ok(value)) => match self.commit().await {
+                Ok(()) => Ok(value),
+                Err(e) => {
+                    let _ = self.rollback().await;
+                    Err(e)
+                }
+            },
+            (true, Err(e)) => {
+                let _ = self.rollback().await;
+                Err(e)
+            }
+            (false, Ok(value)) => {
+                self.exec(sql_builders::STREAM_CHANGE_KEEP, Vec::new())
+                    .await?;
+                Ok(value)
+            }
+            (false, Err(e)) => {
+                // Best effort: when the transaction around the savepoint has
+                // gone, so has everything the change did.
+                let _ = self
+                    .exec(sql_builders::STREAM_CHANGE_UNDO, Vec::new())
+                    .await;
+                Err(e)
+            }
+        }
+    }
+
+    /// The steps of [`StorageBackend::enable_stream`], as the native backend
+    /// takes them.
+    async fn enable_stream_steps(
+        &self,
+        table_name: &str,
+        view_type: &str,
+        label: &str,
+    ) -> Result<(), BackendError> {
+        // Ending the open stream comes first: it is a write, so the reads
+        // below are made under the write lock.
+        let (sql, params) = sql_builders::close_open_stream(table_name);
+        self.exec(&sql, params).await?;
+        let (sql, params) = sql_builders::table_key_schema(table_name);
+        let rows = self.query(&sql, params).await?;
+        let key_schema = if rows.length() == 0 {
+            None
+        } else {
+            col_text(&rows.get(0).unchecked_into(), 0)
+        };
+        let Some(key_schema) = key_schema else {
+            return Ok(());
+        };
+        let mut label = label.to_string();
+        while self.stream_label_taken(table_name, &label).await? {
+            label = crate::streams::next_stream_label(&label);
+        }
+        let created_at = self.clock().now_unix_secs() as i64;
+        let (sql, params) =
+            sql_builders::open_stream(table_name, &label, view_type, &key_schema, created_at);
+        self.exec(&sql, params).await?;
+        let (sql, params) = sql_builders::enable_table_stream(table_name, view_type, &label);
+        self.exec(&sql, params).await
+    }
+
+    /// Whether a table name has had a stream with `label`.
+    async fn stream_label_taken(
+        &self,
+        table_name: &str,
+        label: &str,
+    ) -> Result<bool, BackendError> {
+        let (sql, params) = sql_builders::stream_label_taken(table_name, label);
+        let rows = self.query(&sql, params).await?;
+        Ok(rows.length() > 0 && col_i64(&rows.get(0).unchecked_into(), 0) != 0)
+    }
+
+    /// Change one stream's tags with `change`, as the native backend does.
+    /// `false`, changing nothing, when the table name has had no stream with
+    /// that label.
+    async fn change_stream_tags(
+        &self,
+        table_name: &str,
+        label: &str,
+        change: impl FnOnce(Vec<Tag>) -> Result<Vec<Tag>, BackendError>,
+    ) -> Result<bool, BackendError> {
+        let own = self.begin_stream_change().await?;
+        let result = async {
+            let (sql, params) = sql_builders::stream_tags(table_name, label);
+            let rows = self.query(&sql, params).await?;
+            if rows.length() == 0 {
+                return Ok(false);
+            }
+            let existing = match col_text(&rows.get(0).unchecked_into(), 0) {
+                Some(json) => serde_json::from_str(&json)
+                    .map_err(|e| BackendError::Other(format!("Bad tags JSON: {e}")))?,
+                None => Vec::new(),
+            };
+            let tags = change(existing)?;
+            let json = if tags.is_empty() {
+                None
+            } else {
+                Some(serde_json::to_string(&tags).map_err(|e| BackendError::Other(e.to_string()))?)
+            };
+            let (sql, params) = sql_builders::set_stream_tags(table_name, label, json.as_deref());
+            self.exec(&sql, params).await?;
+            Ok(true)
+        }
+        .await;
+        self.end_stream_change(own, result).await
+    }
+
+    /// Insert one stream record, with an event id of its own.
+    #[allow(clippy::too_many_arguments)]
+    async fn insert_stream_record_row(
+        &self,
+        table_name: &str,
+        event_name: &str,
+        keys_json: &str,
+        new_image: Option<&str>,
+        old_image: Option<&str>,
+        sequence_number: &str,
+        shard_id: &str,
+        created_at: i64,
+        created_at_ms: Option<i64>,
+        user_identity: Option<&str>,
+    ) -> Result<(), BackendError> {
+        // Globally unique, as DynamoDB's eventID is: 32 lowercase hex digits.
+        let event_id = uuid::Uuid::new_v4().simple().to_string();
+        let (sql, params) = sql_builders::insert_stream_record(
+            table_name,
+            event_name,
+            keys_json,
+            new_image,
+            old_image,
+            sequence_number,
+            shard_id,
+            created_at,
+            created_at_ms,
+            user_identity,
+            &event_id,
+        );
+        self.exec(sql, params).await
+    }
+
+    /// Read `_tables` rows in the column order the metadata reads select.
+    async fn read_metadata_rows(&self, sql: &str) -> Result<Vec<TableMetadata>, BackendError> {
+        let rows = self.query(sql, Vec::new()).await?;
+        let mut tables = Vec::with_capacity(rows.length() as usize);
+        for i in 0..rows.length() {
+            tables.push(row_to_metadata(&rows.get(i).unchecked_into()));
+        }
+        Ok(tables)
+    }
+
     /// Shared put path: capture the prior value, then insert-or-replace.
     async fn put(
         &self,
@@ -682,6 +855,21 @@ fn col_i64(row: &js_sys::Array, i: u32) -> i64 {
     0
 }
 
+/// Read column `i` as an integer, treating SQL NULL/undefined as `None`.
+fn col_opt_i64(row: &js_sys::Array, i: u32) -> Option<i64> {
+    let v = row.get(i);
+    (!v.is_null() && !v.is_undefined()).then(|| col_i64(row, i))
+}
+
+/// A [`DynoxideError`](crate::errors::DynoxideError) from code both backends
+/// share, as a backend error, keeping a validation failure's words.
+fn shared_err(e: crate::errors::DynoxideError) -> BackendError {
+    match e {
+        crate::errors::DynoxideError::ValidationException(msg) => BackendError::Validation(msg),
+        other => BackendError::Other(other.to_string()),
+    }
+}
+
 /// Map query/scan result rows (each `[c0, c1, c2]`) to `(String, String, String)`.
 /// Map scan rows, `(key, sort key, item_json, digest)` each, to
 /// [`ScannedRow`]s.
@@ -779,10 +967,8 @@ fn js_err(e: JsValue) -> BackendError {
         .unwrap_or_else(|| BackendError::Other(format!("sqlite-wasm: {msg}")))
 }
 
-/// A capability this backend does not provide. Some are simply not
-/// implemented yet (streams, pending a delivery design; the metadata-mutation,
-/// stats, and bulk paths); TTL needs a background expiry sweep the browser
-/// runtime does not drive. All surface as the typed
+/// A capability this backend does not provide: the database stats, `vacuum`
+/// and the cache-tracking calls. Each surfaces as the typed
 /// `BackendError::Unsupported { capability }`, so a caller can feature-detect on
 /// the capability tag rather than parse a message.
 fn unsupported(capability: &'static str) -> BackendError {
@@ -792,13 +978,6 @@ fn unsupported(capability: &'static str) -> BackendError {
 impl StorageBackend for WasmBridgeBackend {
     fn clock(&self) -> &dyn Clock {
         self.clock.as_ref()
-    }
-
-    // Streams are not recorded here, so the actions refuse a request that
-    // needs one before they mutate anything. The `unsupported(..)` returns on
-    // the stream methods below then only guard paths no action should reach.
-    fn supports_streams(&self) -> bool {
-        false
     }
 
     // --- Table metadata --------------------------------------------------
@@ -954,12 +1133,7 @@ impl StorageBackend for WasmBridgeBackend {
 
     async fn set_tags(&self, table_name: &str, new_tags: &[Tag]) -> Result<(), BackendError> {
         let merged = crate::storage::merge_tags(self.get_tags(table_name).await?, new_tags)
-            .map_err(|e| match e {
-                crate::errors::DynoxideError::ValidationException(msg) => {
-                    BackendError::Validation(msg)
-                }
-                other => BackendError::Other(other.to_string()),
-            })?;
+            .map_err(shared_err)?;
         let json =
             serde_json::to_string(&merged).map_err(|e| BackendError::Other(e.to_string()))?;
         let (sql, params) = sql_builders::set_table_tags(table_name, Some(&json));
@@ -1590,17 +1764,20 @@ impl StorageBackend for WasmBridgeBackend {
     // and freed before it ends, in the order the native backend keeps.
     async fn begin_transaction(&self) -> Result<(), BackendError> {
         self.exec(sql_builders::BEGIN, Vec::new()).await?;
+        self.transaction_open.set(true);
         self.journal_time.begin();
         Ok(())
     }
 
     async fn commit(&self) -> Result<(), BackendError> {
         self.journal_time.end();
+        self.transaction_open.set(false);
         self.exec(sql_builders::COMMIT, Vec::new()).await
     }
 
     async fn rollback(&self) -> Result<(), BackendError> {
         self.journal_time.end();
+        self.transaction_open.set(false);
         self.exec(sql_builders::ROLLBACK, Vec::new()).await
     }
 
@@ -2031,113 +2208,189 @@ impl StorageBackend for WasmBridgeBackend {
         Err(unsupported("vacuum"))
     }
 
-    // --- Streams (planned; delivery mechanism to be designed) ------------
+    // --- Streams -----------------------------------------------------------
+    //
+    // The same SQL as the native backend, read from the file every time: this
+    // backend keeps no metadata cache, and the Worker holds the OPFS file
+    // alone while it is open.
 
     async fn enable_stream(
         &self,
-        _table_name: &str,
-        _view_type: &str,
-        _label: &str,
+        table_name: &str,
+        view_type: &str,
+        label: &str,
     ) -> Result<(), BackendError> {
-        Err(unsupported("streams"))
+        let own = self.begin_stream_change().await?;
+        let result = self.enable_stream_steps(table_name, view_type, label).await;
+        self.end_stream_change(own, result).await
     }
 
-    async fn disable_stream(&self, _table_name: &str) -> Result<(), BackendError> {
-        Err(unsupported("streams"))
+    async fn disable_stream(&self, table_name: &str) -> Result<(), BackendError> {
+        let own = self.begin_stream_change().await?;
+        let result = async {
+            let (sql, params) = sql_builders::close_open_stream(table_name);
+            self.exec(&sql, params).await?;
+            let (sql, params) = sql_builders::disable_table_stream(table_name);
+            self.exec(&sql, params).await
+        }
+        .await;
+        self.end_stream_change(own, result).await
     }
 
-    async fn close_stream(&self, _table_name: &str) -> Result<(), BackendError> {
-        Ok(())
+    async fn close_stream(&self, table_name: &str) -> Result<(), BackendError> {
+        let own = self.begin_stream_change().await?;
+        let (sql, params) = sql_builders::close_open_stream(table_name);
+        let result = self.exec(&sql, params).await;
+        self.end_stream_change(own, result).await
     }
 
     async fn insert_stream_record(
         &self,
-        _table_name: &str,
-        _event_name: &str,
-        _keys_json: &str,
-        _new_image: Option<&str>,
-        _old_image: Option<&str>,
-        _sequence_number: &str,
-        _shard_id: &str,
-        _created_at: i64,
+        table_name: &str,
+        event_name: &str,
+        keys_json: &str,
+        new_image: Option<&str>,
+        old_image: Option<&str>,
+        sequence_number: &str,
+        shard_id: &str,
+        created_at: i64,
     ) -> Result<(), BackendError> {
-        Err(unsupported("streams"))
+        self.insert_stream_record_row(
+            table_name,
+            event_name,
+            keys_json,
+            new_image,
+            old_image,
+            sequence_number,
+            shard_id,
+            created_at,
+            None,
+            None,
+        )
+        .await
     }
 
     async fn insert_stream_record_with_identity(
         &self,
-        _table_name: &str,
-        _event_name: &str,
-        _keys_json: &str,
-        _new_image: Option<&str>,
-        _old_image: Option<&str>,
-        _sequence_number: &str,
-        _shard_id: &str,
-        _created_at: i64,
-        _user_identity: Option<&str>,
+        table_name: &str,
+        event_name: &str,
+        keys_json: &str,
+        new_image: Option<&str>,
+        old_image: Option<&str>,
+        sequence_number: &str,
+        shard_id: &str,
+        created_at: i64,
+        user_identity: Option<&str>,
     ) -> Result<(), BackendError> {
-        Err(unsupported("streams"))
+        self.insert_stream_record_row(
+            table_name,
+            event_name,
+            keys_json,
+            new_image,
+            old_image,
+            sequence_number,
+            shard_id,
+            created_at,
+            None,
+            user_identity,
+        )
+        .await
     }
 
     async fn insert_stream_record_at_ms(
         &self,
-        _table_name: &str,
-        _event_name: &str,
-        _keys_json: &str,
-        _new_image: Option<&str>,
-        _old_image: Option<&str>,
-        _sequence_number: &str,
-        _shard_id: &str,
-        _created_at_ms: i64,
-        _user_identity: Option<&str>,
+        table_name: &str,
+        event_name: &str,
+        keys_json: &str,
+        new_image: Option<&str>,
+        old_image: Option<&str>,
+        sequence_number: &str,
+        shard_id: &str,
+        created_at_ms: i64,
+        user_identity: Option<&str>,
     ) -> Result<(), BackendError> {
-        Err(unsupported("streams"))
+        self.insert_stream_record_row(
+            table_name,
+            event_name,
+            keys_json,
+            new_image,
+            old_image,
+            sequence_number,
+            shard_id,
+            created_at_ms.div_euclid(1000),
+            Some(created_at_ms),
+            user_identity,
+        )
+        .await
     }
 
-    async fn next_stream_sequence_number(&self, _table_name: &str) -> Result<i64, BackendError> {
-        Err(unsupported("streams"))
+    async fn next_stream_sequence_number(&self, table_name: &str) -> Result<i64, BackendError> {
+        let (sql, params) = sql_builders::next_stream_sequence_number(table_name);
+        let rows = self.query(&sql, params).await?;
+        let next = if rows.length() == 0 {
+            1
+        } else {
+            col_i64(&rows.get(0).unchecked_into(), 0)
+        };
+        Ok(next.max(crate::streams::sequence_number_floor(self.clock())))
     }
 
-    // This backend records no stream. A table whose metadata says it has one
-    // (a file a native build wrote) has its writes refused, as they always
-    // have been here, and any other table's writes record nothing.
+    // Read from the stream history inside the write's transaction, which is
+    // what the native backend falls back to when its cache may be stale.
     async fn stream_for_write(
         &self,
         meta: &TableMetadata,
     ) -> Result<Option<(String, i64)>, BackendError> {
-        if meta.stream_enabled {
-            Err(unsupported("streams"))
-        } else {
-            Ok(None)
+        let rows = self
+            .query(
+                sql_builders::STREAM_FOR_WRITE,
+                vec![SqlParam::text(&meta.table_name)],
+            )
+            .await?;
+        if rows.length() == 0 {
+            return Ok(None);
         }
+        let row: js_sys::Array = rows.get(0).unchecked_into();
+        let floor = crate::streams::sequence_number_floor(self.clock());
+        Ok(Some((
+            col_text(&row, 0).unwrap_or_default(),
+            col_i64(&row, 1).max(floor),
+        )))
     }
 
     async fn get_stream_records(
         &self,
-        _table_name: &str,
-        _shard_id: &str,
-        _after_sequence: i64,
-        _limit: usize,
+        table_name: &str,
+        shard_id: &str,
+        after_sequence: i64,
+        limit: usize,
     ) -> Result<Vec<StreamRecord>, BackendError> {
-        Err(unsupported("streams"))
+        Ok(self
+            .get_stream_records_between(table_name, shard_id, after_sequence, None, limit)
+            .await?
+            .into_iter()
+            .map(|(record, _)| record)
+            .collect())
     }
 
     async fn get_stream_records_with_event_ids(
         &self,
-        _table_name: &str,
-        _shard_id: &str,
-        _after_sequence: i64,
-        _limit: usize,
+        table_name: &str,
+        shard_id: &str,
+        after_sequence: i64,
+        limit: usize,
     ) -> Result<Vec<(StreamRecord, Option<String>)>, BackendError> {
-        Err(unsupported("streams"))
+        self.get_stream_records_between(table_name, shard_id, after_sequence, None, limit)
+            .await
     }
 
     async fn list_stream_enabled_tables(&self) -> Result<Vec<TableMetadata>, BackendError> {
-        Err(unsupported("streams"))
+        self.read_metadata_rows(&sql_builders::stream_enabled_tables(
+            self.physical_name_columns.get(),
+        ))
+        .await
     }
 
-    // Read from the stream history every open creates, so a stream ARN is
-    // answered as on native: a file a native build wrote may hold streams.
     async fn table_streams(&self, table_name: &str) -> Result<Vec<TableStream>, BackendError> {
         let (sql, params) = sql_builders::table_streams(table_name);
         self.read_streams(&sql, params).await
@@ -2150,36 +2403,61 @@ impl StorageBackend for WasmBridgeBackend {
 
     async fn get_stream_records_between(
         &self,
-        _table_name: &str,
-        _shard_id: &str,
-        _after_sequence: i64,
-        _up_to: Option<i64>,
-        _limit: usize,
+        table_name: &str,
+        shard_id: &str,
+        after_sequence: i64,
+        up_to: Option<i64>,
+        limit: usize,
     ) -> Result<Vec<(StreamRecord, Option<String>)>, BackendError> {
-        Err(unsupported("streams"))
+        let (sql, params) =
+            sql_builders::stream_records(table_name, shard_id, after_sequence, up_to, limit);
+        let rows = self.query(&sql, params).await?;
+        let mut records = Vec::with_capacity(rows.length() as usize);
+        for i in 0..rows.length() {
+            let row: js_sys::Array = rows.get(i).unchecked_into();
+            records.push((
+                StreamRecord {
+                    event_name: col_text(&row, 0).unwrap_or_default(),
+                    keys_json: col_text(&row, 1).unwrap_or_default(),
+                    new_image: col_text(&row, 2),
+                    old_image: col_text(&row, 3),
+                    sequence_number: col_text(&row, 4).unwrap_or_default(),
+                    created_at: col_i64(&row, 5),
+                    user_identity: col_text(&row, 6),
+                },
+                col_text(&row, 7),
+            ));
+        }
+        Ok(records)
     }
 
     async fn set_stream_tags(
         &self,
-        _table_name: &str,
-        _label: &str,
-        _new_tags: &[Tag],
+        table_name: &str,
+        label: &str,
+        new_tags: &[Tag],
     ) -> Result<bool, BackendError> {
-        Err(unsupported("streams"))
+        self.change_stream_tags(table_name, label, |existing| {
+            crate::storage::merge_tags(existing, new_tags).map_err(shared_err)
+        })
+        .await
     }
 
     async fn remove_stream_tags(
         &self,
-        _table_name: &str,
-        _label: &str,
-        _keys: &[String],
+        table_name: &str,
+        label: &str,
+        keys: &[String],
     ) -> Result<bool, BackendError> {
-        Err(unsupported("streams"))
+        self.change_stream_tags(table_name, label, |mut existing| {
+            existing.retain(|tag| !keys.contains(&tag.key));
+            Ok(existing)
+        })
+        .await
     }
 
     // The step to schema version 14 runs on a browser file as on a native one,
-    // so the stream history is created and filled here too, by the same SQL,
-    // though this backend has no streams to read it.
+    // so the stream history is created and filled here too, by the same SQL.
 
     async fn streams_to_record(&self) -> Result<usize, BackendError> {
         let rows = self
@@ -2224,42 +2502,74 @@ impl StorageBackend for WasmBridgeBackend {
         Ok(before)
     }
 
+    // As on native, a failed read is answered as a shard with no records.
     async fn get_shard_sequence_range(
         &self,
-        _table_name: &str,
-        _shard_id: &str,
+        table_name: &str,
+        shard_id: &str,
     ) -> Result<(Option<String>, Option<String>), BackendError> {
-        Err(unsupported("streams"))
+        let (sql, params) = sql_builders::shard_sequence_range(table_name, shard_id);
+        let Ok(rows) = self.query(sql, params).await else {
+            return Ok((None, None));
+        };
+        if rows.length() == 0 {
+            return Ok((None, None));
+        }
+        let row: js_sys::Array = rows.get(0).unchecked_into();
+        Ok((
+            col_opt_i64(&row, 0).map(|n| n.to_string()),
+            col_opt_i64(&row, 1).map(|n| n.to_string()),
+        ))
     }
 
     async fn stream_position_at(
         &self,
-        _table_name: &str,
-        _shard_id: &str,
-        _after: i64,
-        _up_to: Option<i64>,
-        _at_ms: i64,
-        _with_ms_column: bool,
+        table_name: &str,
+        shard_id: &str,
+        after: i64,
+        up_to: Option<i64>,
+        at_ms: i64,
+        with_ms_column: bool,
     ) -> Result<(Option<i64>, Option<i64>), BackendError> {
-        Err(unsupported("streams"))
+        let (sql, params) = sql_builders::stream_position_at(
+            table_name,
+            shard_id,
+            after,
+            up_to,
+            at_ms,
+            with_ms_column,
+        );
+        let rows = self.query(&sql, params).await?;
+        if rows.length() == 0 {
+            return Ok((None, None));
+        }
+        let row: js_sys::Array = rows.get(0).unchecked_into();
+        Ok((col_opt_i64(&row, 0), col_opt_i64(&row, 1)))
     }
 
-    // --- TTL (unsupported on wasm) ---------------------------------------
+    // --- TTL ---------------------------------------------------------------
+    //
+    // The configuration only. Nothing in the Worker sweeps expired items, as
+    // nothing does on the native HTTP server: they stay until a sweep runs.
 
     async fn update_ttl_config(
         &self,
-        _table_name: &str,
-        _attribute_name: Option<&str>,
-        _enabled: bool,
+        table_name: &str,
+        attribute_name: Option<&str>,
+        enabled: bool,
     ) -> Result<(), BackendError> {
-        Err(unsupported("ttl"))
+        let (sql, params) = sql_builders::update_ttl_config(table_name, attribute_name, enabled);
+        self.exec(sql, params).await
     }
 
     async fn list_ttl_enabled_tables(&self) -> Result<Vec<TableMetadata>, BackendError> {
-        Err(unsupported("ttl"))
+        self.read_metadata_rows(&sql_builders::ttl_enabled_tables(
+            self.physical_name_columns.get(),
+        ))
+        .await
     }
 
-    // --- Cache (deferred to the follow-up commit) ------------------------
+    // --- Cache tracking (not provided) ----------------------------------
 
     async fn touch_cached_at(
         &self,

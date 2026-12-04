@@ -749,41 +749,155 @@ test("UpdateTable switches billing mode to provisioned with its throughput, refl
   expect(result.wcu).toBe(5);
 });
 
-test("UpdateTable with a StreamSpecification is refused and leaves the table intact", async ({ page }) => {
-  // Streams are a deeper preview gap on wasm, so a stream-spec change must be
-  // refused with a typed error and roll back rather than half-apply.
-  const result = await page.evaluate(async (table) => {
-    const client = globalThis.dynoxide.makeClient({ name: `stream-${crypto.randomUUID()}` });
-    await client.ready();
-    await client.execute("CreateTable", table);
-    await client.execute("PutItem", {
-      TableName: table.TableName,
-      Item: { artist: { S: "a" }, song: { S: "s1" } },
-    });
-    let err = null;
-    try {
-      await client.execute("UpdateTable", {
-        TableName: table.TableName,
+test("a stream records writes, reads from TRIM_HORIZON and AT_TIMESTAMP, and outlives a disable and a re-open (OPFS)", async ({ page }) => {
+  const name = `streams-${crypto.randomUUID()}`;
+  const result = await page.evaluate(
+    async ({ name, table }) => {
+      const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+      const key = (song) => ({ artist: { S: "a" }, song: { S: song } });
+      const shardOf = async (exec, arn) =>
+        (await exec("DescribeStream", { StreamArn: arn })).StreamDescription;
+      const read = async (exec, arn, from) => {
+        const shard = (await shardOf(exec, arn)).Shards[0].ShardId;
+        const it = await exec("GetShardIterator", { StreamArn: arn, ShardId: shard, ...from });
+        const records = await exec("GetRecords", { ShardIterator: it.ShardIterator });
+        return records.Records.map((r) => `${r.eventName} ${r.dynamodb.Keys.song.S}`);
+      };
+
+      const worker = globalThis.dynoxide.makeRawWorker();
+      const exec = worker.execute;
+      await worker.open(name);
+      await exec("CreateTable", table);
+      // Written before the stream is on, so not recorded.
+      await exec("PutItem", { TableName: "Music", Item: key("s0") });
+      await exec("UpdateTable", {
+        TableName: "Music",
         StreamSpecification: { StreamEnabled: true, StreamViewType: "NEW_AND_OLD_IMAGES" },
       });
-    } catch (e) {
-      err = { type: e.type, message: e.message };
-    }
-    const scan = await client.execute("Scan", { TableName: table.TableName });
-    const d = await client.execute("DescribeTable", { TableName: table.TableName });
-    const out = {
-      err,
-      count: scan.Count,
-      streamEnabled: (d.Table.StreamSpecification && d.Table.StreamSpecification.StreamEnabled) || false,
-    };
+      await exec("PutItem", { TableName: "Music", Item: key("s1") });
+      await exec("UpdateItem", {
+        TableName: "Music",
+        Key: key("s1"),
+        UpdateExpression: "SET plays = :n",
+        ExpressionAttributeValues: { ":n": { N: "1" } },
+      });
+      await sleep(50);
+      const between = Date.now() / 1000;
+      await sleep(50);
+      await exec("PutItem", { TableName: "Music", Item: key("s2") });
+      await exec("DeleteItem", { TableName: "Music", Key: key("s1") });
+
+      const listed = (await exec("ListStreams", { TableName: "Music" })).Streams;
+      const arn = listed[0].StreamArn;
+      const enabledStatus = (await shardOf(exec, arn)).StreamStatus;
+      const fromStart = await read(exec, arn, { ShardIteratorType: "TRIM_HORIZON" });
+      const fromBetween = await read(exec, arn, {
+        ShardIteratorType: "AT_TIMESTAMP",
+        Timestamp: between,
+      });
+
+      await exec("UpdateTable", { TableName: "Music", StreamSpecification: { StreamEnabled: false } });
+      // Written with the stream off, so not recorded.
+      await exec("PutItem", { TableName: "Music", Item: key("s3") });
+      const disabledStatus = (await shardOf(exec, arn)).StreamStatus;
+
+      // A re-open in the same Worker, then a new Worker on the same file.
+      await worker.open(name);
+      const afterReopen = await read(exec, arn, { ShardIteratorType: "TRIM_HORIZON" });
+      worker.terminate();
+      let client = null;
+      for (let attempt = 0; attempt < 10 && !client; attempt += 1) {
+        const c = globalThis.dynoxide.makeClient({ name });
+        try {
+          await c.ready();
+          client = c;
+        } catch {
+          c.terminate();
+          await sleep(50);
+        }
+      }
+      const run = (op, request) => client.execute(op, request);
+      const afterNewWorker = await read(run, arn, { ShardIteratorType: "TRIM_HORIZON" });
+      const statusAfterNewWorker = (await shardOf(run, arn)).StreamStatus;
+      // Turned on again after the re-open, the table gets a new stream that
+      // records from then on.
+      const reenabled = await run("UpdateTable", {
+        TableName: "Music",
+        StreamSpecification: { StreamEnabled: true, StreamViewType: "KEYS_ONLY" },
+      });
+      await run("PutItem", { TableName: "Music", Item: key("s4") });
+      const newArn = reenabled.TableDescription.LatestStreamArn;
+      const newStream = await read(run, newArn, { ShardIteratorType: "TRIM_HORIZON" });
+      const allStreams = (await run("ListStreams", { TableName: "Music" })).Streams.length;
+      const mode = client.persistenceMode;
+      client.terminate();
+      return {
+        mode,
+        streams: listed.length,
+        enabledStatus,
+        fromStart,
+        fromBetween,
+        disabledStatus,
+        afterReopen,
+        afterNewWorker,
+        statusAfterNewWorker,
+        newArnDiffers: newArn !== arn,
+        newStream,
+        allStreams,
+      };
+    },
+    { name, table: MUSIC },
+  );
+
+  expect(result.mode).toBe("opfs");
+  expect(result.streams).toBe(1);
+  expect(result.enabledStatus).toBe("ENABLED");
+  const recorded = ["INSERT s1", "MODIFY s1", "INSERT s2", "REMOVE s1"];
+  expect(result.fromStart).toEqual(recorded);
+  expect(result.fromBetween).toEqual(["INSERT s2", "REMOVE s1"]);
+  expect(result.disabledStatus).toBe("DISABLED");
+  expect(result.afterReopen).toEqual(recorded);
+  expect(result.afterNewWorker).toEqual(recorded);
+  expect(result.statusAfterNewWorker).toBe("DISABLED");
+  expect(result.newArnDiffers).toBe(true);
+  expect(result.newStream).toEqual(["INSERT s4"]);
+  expect(result.allStreams).toBe(2);
+});
+
+test("time to live is configured and described, and expired items stay until something sweeps", async ({ page }) => {
+  const result = await page.evaluate(async (table) => {
+    const client = globalThis.dynoxide.makeClient({ name: `ttl-${crypto.randomUUID()}` });
+    await client.ready();
+    await client.execute("CreateTable", table);
+    const before = await client.execute("DescribeTimeToLive", { TableName: "Music" });
+    const updated = await client.execute("UpdateTimeToLive", {
+      TableName: "Music",
+      TimeToLiveSpecification: { AttributeName: "expires", Enabled: true },
+    });
+    const after = await client.execute("DescribeTimeToLive", { TableName: "Music" });
+    // Expired an hour ago.
+    const expired = String(Math.floor(Date.now() / 1000) - 3600);
+    await client.execute("PutItem", {
+      TableName: "Music",
+      Item: { artist: { S: "a" }, song: { S: "old" }, expires: { N: expired } },
+    });
+    const got = await client.execute("GetItem", {
+      TableName: "Music",
+      Key: { artist: { S: "a" }, song: { S: "old" } },
+    });
     client.terminate();
-    return out;
+    return {
+      before: before.TimeToLiveDescription,
+      updated: updated.TimeToLiveSpecification,
+      after: after.TimeToLiveDescription,
+      stillThere: got.Item?.song?.S ?? null,
+    };
   }, MUSIC);
 
-  expect(result.err).not.toBeNull();
-  expect(result.err.message).toMatch(/not supported|streams/i);
-  expect(result.count).toBe(1); // the table survived the refused update
-  expect(result.streamEnabled).toBe(false); // streams were not enabled
+  expect(result.before).toEqual({ TimeToLiveStatus: "DISABLED" });
+  expect(result.updated).toEqual({ AttributeName: "expires", Enabled: true });
+  expect(result.after).toEqual({ AttributeName: "expires", TimeToLiveStatus: "ENABLED" });
+  expect(result.stillThere).toBe("old");
 });
 
 test("forms DynamoDB reads by position are read, and an array body is refused", async ({ page }) => {

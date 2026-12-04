@@ -42,6 +42,43 @@ pub(crate) fn with_region<T>(region: Option<String>, request: impl FnOnce() -> T
     request()
 }
 
+/// Run `future` with `region` as the region it is answered for, set around
+/// each of its polls and put back after, so the region holds across the
+/// future's awaits without reaching anything polled in between. The wasm
+/// engine's single thread runs other requests between those polls.
+#[cfg(any(feature = "wasm-sqlite", test))]
+pub(crate) async fn with_region_async<F: std::future::Future>(
+    region: Option<String>,
+    future: F,
+) -> F::Output {
+    struct Regioned<F> {
+        region: Option<String>,
+        future: std::pin::Pin<Box<F>>,
+    }
+    impl<F: std::future::Future> std::future::Future for Regioned<F> {
+        type Output = F::Output;
+        fn poll(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<F::Output> {
+            let region = self.region.clone();
+            struct Restore(Option<String>);
+            impl Drop for Restore {
+                fn drop(&mut self) {
+                    REQUEST_REGION.with(|cell| *cell.borrow_mut() = self.0.take());
+                }
+            }
+            let _restore = Restore(REQUEST_REGION.with(|cell| cell.replace(region)));
+            self.future.as_mut().poll(cx)
+        }
+    }
+    Regioned {
+        region,
+        future: Box::pin(future),
+    }
+    .await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -92,6 +129,42 @@ mod tests {
             pollster::block_on(async { current() })
         });
         assert_eq!(seen, "ap-south-1");
+    }
+
+    #[test]
+    fn an_async_request_keeps_its_region_across_awaits_and_lends_it_to_nothing_else() {
+        use std::future::Future;
+        use std::pin::Pin;
+        use std::task::{Context, Poll, Waker};
+
+        /// Pending once, then ready with the region it reads.
+        struct YieldThenRead(bool);
+        impl Future for YieldThenRead {
+            type Output = String;
+            fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<String> {
+                if self.0 {
+                    Poll::Ready(current())
+                } else {
+                    self.0 = true;
+                    cx.waker().wake_by_ref();
+                    Poll::Pending
+                }
+            }
+        }
+
+        let mut request = Box::pin(with_region_async(
+            Some("eu-west-2".to_string()),
+            YieldThenRead(false),
+        ));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(request.as_mut().poll(&mut cx).is_pending());
+        // Between its polls, the thread answers for the local region.
+        assert_eq!(current(), LOCAL_REGION);
+        assert_eq!(
+            request.as_mut().poll(&mut cx),
+            Poll::Ready("eu-west-2".to_string())
+        );
+        assert_eq!(current(), LOCAL_REGION);
     }
 
     #[test]

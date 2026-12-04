@@ -29,7 +29,7 @@
 //!
 //! [`CONTRACT_VERSION`] stamps the envelope shape. Adding an op is non-breaking
 //! and does not bump it; changing the request/response/error envelope shape
-//! does. The client validates the version on boot (U2/U4) and fails loudly on
+//! does. The client validates the version on boot and fails loudly on
 //! mismatch rather than mis-parsing a newer engine.
 
 use crate::actions;
@@ -83,6 +83,12 @@ pub const SUPPORTED_OPS: &[&str] = &[
     "DescribeContinuousBackups",
     "UpdateContinuousBackups",
     "RestoreTableToPointInTime",
+    "UpdateTimeToLive",
+    "DescribeTimeToLive",
+    "ListStreams",
+    "DescribeStream",
+    "GetShardIterator",
+    "GetRecords",
 ];
 
 /// The session state a dispatch reads: the idempotency caches that honour
@@ -202,20 +208,30 @@ pub async fn dispatch_http<S: StorageBackend>(
     body: &str,
     auth: crate::auth_material::AuthMaterial<'_>,
 ) -> HttpOutcome {
+    // The request is answered for the region it was signed for, which every
+    // ARN in the answer names, as on the native server.
+    let region = auth.signing_region().map(str::to_string);
     // A number token JSON doesn't allow is read as DynamoDB reads it, as on
-    // the native server (see `number_tokens`). The table is set around every
-    // poll, since this thread answers other requests between them.
+    // the native server (see `number_tokens`). The table and the region are
+    // set around every poll, since this thread answers other requests between
+    // them.
     match crate::number_tokens::stand_in_malformed_numbers(body) {
         Some((body, stand_ins)) => {
-            crate::number_tokens::with_stand_ins_async(
-                Some(stand_ins),
-                ctx.scoped(answer_http(backend, ctx, target, &body, auth)),
+            crate::region::with_region_async(
+                region,
+                crate::number_tokens::with_stand_ins_async(
+                    Some(stand_ins),
+                    ctx.scoped(answer_http(backend, ctx, target, &body, auth)),
+                ),
             )
             .await
         }
         None => {
-            ctx.scoped(answer_http(backend, ctx, target, body, auth))
-                .await
+            crate::region::with_region_async(
+                region,
+                ctx.scoped(answer_http(backend, ctx, target, body, auth)),
+            )
+            .await
         }
     }
 }
@@ -559,6 +575,12 @@ async fn route<S: StorageBackend>(
                 "RestoreTableToPointInTime" => {
                     run!(continuous_backups::restore_to_point_in_time, body)
                 }
+                "UpdateTimeToLive" => run!(update_time_to_live, body),
+                "DescribeTimeToLive" => run!(describe_time_to_live, body),
+                "ListStreams" => run!(list_streams, body),
+                "DescribeStream" => run!(describe_stream, body),
+                "GetShardIterator" => run!(get_shard_iterator, body),
+                "GetRecords" => run!(get_records, body),
                 other => Err(DynoxideError::InternalServerError(format!(
                     "route reached with operation '{other}', which is absent from SUPPORTED_OPS"
                 ))),
@@ -2003,11 +2025,10 @@ mod tests {
             }
         }
         println!("{rows} captured rows: {over_http} sent over HTTP, {over_rpc} over RPC");
-        // Every row in the fixture is read. 5 name an operation the engine
-        // doesn't serve (UpdateTimeToLive and a made-up one) and go over
-        // neither entry point. 3 more have a body that isn't JSON (empty, or
-        // cut short), which the RPC entry point can't be given.
-        assert_eq!((rows, over_http, over_rpc), (288, 283, 280));
+        // Every row in the fixture is read. 3 name an operation that doesn't
+        // exist and go over neither entry point. 3 more have a body that isn't
+        // JSON (empty, or cut short), which the RPC entry point can't be given.
+        assert_eq!((rows, over_http, over_rpc), (288, 285, 282));
         assert!(
             wrong.is_empty(),
             "{} answers differ:\n{}",
@@ -2052,12 +2073,42 @@ mod tests {
 
     #[test]
     fn http_accepts_the_streams_target_prefix() {
-        // The streams ops are not in SUPPORTED_OPS, so this resolves the target
-        // and then reports the op unsupported rather than rejecting the prefix.
         let backend = Storage::memory().unwrap();
         let out = http(&backend, Some("DynamoDBStreams_20120810.ListStreams"), "{}");
-        assert_eq!(out.status, 501);
-        assert!(is_unsupported_fault(out.status, &out.body));
+        assert_eq!(out.status, 200, "{}", out.body);
+        assert_eq!(out.body, r#"{"Streams":[]}"#);
+    }
+
+    #[test]
+    fn http_names_the_signed_region_in_every_arn() {
+        let backend = Storage::memory().unwrap();
+        let mut create: serde_json::Value = serde_json::from_str(CREATE_MUSIC).unwrap();
+        create["StreamSpecification"] =
+            serde_json::json!({"StreamEnabled": true, "StreamViewType": "KEYS_ONLY"});
+        let out = http(
+            &backend,
+            Some("DynamoDB_20120810.CreateTable"),
+            &create.to_string(),
+        );
+        assert_eq!(out.status, 200, "{}", out.body);
+        let v: serde_json::Value = serde_json::from_str(&out.body).unwrap();
+        let table_arn = v["TableDescription"]["TableArn"].as_str().unwrap();
+        let stream_arn = v["TableDescription"]["LatestStreamArn"].as_str().unwrap();
+        assert!(
+            table_arn.starts_with("arn:aws:dynamodb:eu-west-2:"),
+            "{table_arn}"
+        );
+        assert!(
+            stream_arn.starts_with("arn:aws:dynamodb:eu-west-2:"),
+            "{stream_arn}"
+        );
+
+        // The RPC entry point carries no signature, and answers for the local
+        // region, as the typed API does.
+        let described = run(&backend, "DescribeTable", r#"{"TableName":"Music"}"#).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&described).unwrap();
+        let local = format!("arn:aws:dynamodb:{}:", crate::streams::LOCAL_REGION);
+        assert!(v["Table"]["TableArn"].as_str().unwrap().starts_with(&local));
     }
 
     #[test]
@@ -2069,17 +2120,12 @@ mod tests {
     }
 
     /// Every real DynamoDB operation the wasm build does not implement must reach
-    /// the suite as a skip. This is the case the plan calls load-bearing: if
-    /// these land in the failed column the published row misrepresents the
-    /// wasm build.
+    /// the suite as a skip: if these land in the failed column the published
+    /// row misrepresents the wasm build.
     #[test]
     fn http_classifies_every_unimplemented_operation_as_a_skip() {
         let backend = Storage::memory().unwrap();
-        // The unimplemented surface listed below, plus the streams ops.
         for op in [
-            "UpdateTimeToLive",
-            "DescribeTimeToLive",
-            "ListStreams",
             "StartBulkPutItems",
             "DescribeBulkOperation",
             "ListBulkOperations",

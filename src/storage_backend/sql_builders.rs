@@ -1152,6 +1152,54 @@ pub fn next_stream_sequence_number(table_name: &str) -> (String, Vec<SqlParam<'_
     )
 }
 
+/// The lowest and highest sequence numbers one shard of a table name holds,
+/// each `NULL` when it holds none. Compared as numbers: as text, "10" sorts
+/// before "9".
+pub fn shard_sequence_range<'a>(
+    table_name: &'a str,
+    shard_id: &'a str,
+) -> (&'static str, Vec<SqlParam<'a>>) {
+    (
+        "SELECT MIN(CAST(sequence_number AS INTEGER)), MAX(CAST(sequence_number AS INTEGER)) \
+         FROM _stream_records WHERE table_name = ?1 AND shard_id = ?2",
+        vec![SqlParam::text(table_name), SqlParam::text(shard_id)],
+    )
+}
+
+/// Every table with its stream enabled, by name, in the column order
+/// [`table_metadata_columns`] gives.
+pub fn stream_enabled_tables(physical_names: bool) -> String {
+    format!(
+        "SELECT {} FROM _tables WHERE stream_enabled = 1 ORDER BY table_name",
+        table_metadata_columns(physical_names)
+    )
+}
+
+/// Set a table's time to live attribute and whether it is on.
+pub fn update_ttl_config<'a>(
+    table_name: &'a str,
+    attribute_name: Option<&'a str>,
+    enabled: bool,
+) -> (&'static str, Vec<SqlParam<'a>>) {
+    (
+        "UPDATE _tables SET ttl_attribute = ?1, ttl_enabled = ?2 WHERE table_name = ?3",
+        vec![
+            SqlParam::opt_text(attribute_name),
+            SqlParam::Integer(i64::from(enabled)),
+            SqlParam::text(table_name),
+        ],
+    )
+}
+
+/// Every table with time to live on, by name, in the column order
+/// [`table_metadata_columns`] gives.
+pub fn ttl_enabled_tables(physical_names: bool) -> String {
+    format!(
+        "SELECT {} FROM _tables WHERE ttl_enabled = 1 ORDER BY table_name",
+        table_metadata_columns(physical_names)
+    )
+}
+
 /// A number that changes when another connection commits to the database,
 /// and not when this one does.
 pub const DATA_VERSION: &str = "PRAGMA data_version";

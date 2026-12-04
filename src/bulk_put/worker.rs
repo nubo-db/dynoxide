@@ -84,8 +84,8 @@ pub(crate) struct Limits {
     pub(crate) page_records: usize,
     pub(crate) page_bytes: usize,
     pub(crate) renew_every: Duration,
-    /// Bytes of an object read, or of an unread one hashed, before the
-    /// worker looks at its lease and its flags again.
+    /// Bytes of an object read before the worker looks at its lease and its
+    /// flags again.
     pub(crate) read_budget: u64,
 }
 
@@ -120,7 +120,7 @@ pub(crate) enum Point {
     AfterListing,
     /// After a line has been read, outside the lock.
     LineRead,
-    /// When reading or hashing has paused, outside the lock.
+    /// When reading has paused, outside the lock.
     BetweenReads,
     /// Inside a page's lock, before the record at `item` (from 0) is written.
     BeforeItem { page: u64, item: usize },
@@ -1322,7 +1322,7 @@ fn add_tally(row: &mut OperationRow, tally: &Tally, object: u64) {
 
 /// Ask every worker of `db`'s engine to stop, give them up to five seconds,
 /// then end each operation of this engine still running with the shutdown
-/// message.
+/// message, trying that write for up to two seconds more.
 pub(crate) fn stop_all(db: &crate::Database) -> Result<()> {
     let engine = &db.bulk_put;
     if !engine.ask_all_to_stop() {

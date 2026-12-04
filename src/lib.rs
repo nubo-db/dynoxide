@@ -1098,7 +1098,8 @@ impl Database<RusqliteBackend> {
     /// and wait for their threads.
     ///
     /// Each worker is asked to stop at its next record. Any still running
-    /// after five seconds has its operation ended anyway. Either way the
+    /// after five seconds has its operation ended anyway, a write tried for
+    /// up to two seconds more if the file can't be written. Either way the
     /// operation reads `FAILED`, with the message "Dynoxide shut down before
     /// this bulk operation finished. Items it wrote stay in the table.", and
     /// a new operation can start on its table at once. The `dynoxide` binary

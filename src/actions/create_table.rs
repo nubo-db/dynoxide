@@ -1,6 +1,6 @@
 use crate::actions::{TableDescription, build_table_description};
 use crate::errors::{DynoxideError, Result};
-use crate::storage_backend::{BackendError, StorageBackend};
+use crate::storage_backend::{IndexKind, StorageBackend, sql_builders};
 use crate::streams;
 use crate::types::{
     AttributeDefinition, GlobalSecondaryIndex, KeySchemaElement, KeyType, LocalSecondaryIndex,
@@ -107,6 +107,41 @@ pub async fn execute<S: StorageBackend>(
     storage: &S,
     mut request: CreateTableRequest,
 ) -> Result<CreateTableResponse> {
+    // A table named by its ARN is created under its bare name, and
+    // described by that name in the answer.
+    crate::table_arn::resolve(&mut request.table_name, crate::table_arn::Plane::Control)?;
+    check_request(&mut request)?;
+
+    // With strict timing on, a name whose table is still DELETING is taken:
+    // DynamoDB refuses the create in the same words, and the old table goes
+    // on being DELETING (eu-west-2 and us-west-2, 30 November 2026). Asking
+    // doesn't count against the deleted table.
+    if storage.table_exists(&request.table_name).await?
+        || crate::actions::pending_changes::table_is_deleting(&request.table_name)
+    {
+        return Err(table_already_exists(&request.table_name));
+    }
+
+    // Checked after everything an earlier release checked, the table lookup
+    // included, so that a request with one of these faults and a fault that
+    // was already reported still reports that one: no capture orders them.
+    validate_added_checks(&request)?;
+
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64;
+
+    let schema = stored_schema(&request)?;
+    create_checked(storage, request, now, schema).await
+}
+
+/// The checks CreateTable makes of a request before it looks the table up,
+/// in DynamoDB's order: the structure, the billing mode, the table class and
+/// the on-demand throughput. An `OnDemandThroughput` with no members is taken
+/// out first, as DynamoDB takes it. Shared with a restore, which checks the
+/// table its overrides make as CreateTable would check it.
+pub(crate) fn check_request(request: &mut CreateTableRequest) -> Result<()> {
     // An OnDemandThroughput object with no members is equivalent to omitting
     // it: real DynamoDB accepts it at creation and stores nothing (eu-west-2
     // capture, 2026-07-24), so normalise before any gate looks at it.
@@ -117,7 +152,7 @@ pub async fn execute<S: StorageBackend>(
     }
 
     // Structural validation (runs for both programmatic and JSON paths)
-    validate_typed_request(&request)?;
+    validate_typed_request(request)?;
 
     if let Some(ref bm) = request.billing_mode
         && bm != "PROVISIONED"
@@ -130,15 +165,18 @@ pub async fn execute<S: StorageBackend>(
         )));
     }
 
+    // A table class DynamoDB doesn't have gets a sentence of its own rather
+    // than the enum fault, with the value left out (eu-west-2, 29 November
+    // 2026).
     if let Some(ref tc) = request.table_class
         && tc != "STANDARD"
         && tc != "STANDARD_INFREQUENT_ACCESS"
     {
-        return Err(DynoxideError::ValidationException(format!(
-            "1 validation error detected: Value '{tc}' at 'tableClass' failed to satisfy \
-                 constraint: Member must satisfy enum value set: \
-                 [STANDARD, STANDARD_INFREQUENT_ACCESS]"
-        )));
+        return Err(DynoxideError::ValidationException(
+            "Invalid table-class parameter provided. Please try again with a valid \
+             table-class value: [STANDARD, STANDARD_INFREQUENT_ACCESS]."
+                .to_string(),
+        ));
     }
 
     // OnDemandThroughput is only valid alongside PAY_PER_REQUEST billing, and
@@ -146,21 +184,14 @@ pub async fn execute<S: StorageBackend>(
     // removal marker). Both messages captured from real DynamoDB (eu-west-2,
     // 2026-07-24); the gate names the first present member, read checked
     // first, and the create wording drops "the" and carries a full stop.
+    if let Some(gate) = on_demand_gate(request) {
+        return Err(gate);
+    }
     if let Some(ref odt) = request.on_demand_throughput {
         let members = [
             ("MaxReadRequestUnits", odt.max_read_request_units),
             ("MaxWriteRequestUnits", odt.max_write_request_units),
         ];
-        if let Some((member, _)) = members.iter().find(|(_, v)| v.is_some()) {
-            let billing_mode_str = request.billing_mode.as_deref().unwrap_or("PROVISIONED");
-            if billing_mode_str == "PROVISIONED" {
-                return Err(DynoxideError::ValidationException(format!(
-                    "One or more parameter values were invalid: {member} for \
-                     OnDemandThroughput cannot be specified when table BillingMode \
-                     is PROVISIONED."
-                )));
-            }
-        }
         for (member, value) in members {
             if value.is_some_and(|v| v < 1) {
                 return Err(DynoxideError::ValidationException(format!(
@@ -170,58 +201,108 @@ pub async fn execute<S: StorageBackend>(
             }
         }
     }
+    Ok(())
+}
 
-    if storage.table_exists(&request.table_name).await? {
-        return Err(table_already_exists(&request.table_name));
+/// A checked request's schema as the table's metadata row stores it.
+pub(crate) struct StoredSchema {
+    pub(crate) key_schema: String,
+    pub(crate) attribute_definitions: String,
+    pub(crate) gsi_definitions: Option<String>,
+    pub(crate) lsi_definitions: Option<String>,
+    pub(crate) vector_index_definitions: Option<String>,
+    pub(crate) provisioned_throughput: Option<String>,
+    pub(crate) on_demand_throughput: Option<String>,
+}
+
+/// `request`'s schema as CreateTable stores it.
+pub(crate) fn stored_schema(request: &CreateTableRequest) -> Result<StoredSchema> {
+    fn json<T: Serialize>(value: &T) -> Result<String> {
+        serde_json::to_string(value).map_err(|e| DynoxideError::InternalServerError(e.to_string()))
     }
+    Ok(StoredSchema {
+        key_schema: json(&request.key_schema)?,
+        attribute_definitions: json(&request.attribute_definitions)?,
+        gsi_definitions: request
+            .global_secondary_indexes
+            .as_ref()
+            .map(json)
+            .transpose()?,
+        lsi_definitions: request
+            .local_secondary_indexes
+            .as_ref()
+            .map(json)
+            .transpose()?,
+        vector_index_definitions: request.vector_indexes.as_ref().map(json).transpose()?,
+        provisioned_throughput: request
+            .provisioned_throughput
+            .as_ref()
+            .map(json)
+            .transpose()?,
+        on_demand_throughput: request
+            .on_demand_throughput
+            .as_ref()
+            .map(json)
+            .transpose()?,
+    })
+}
 
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs() as i64;
-
-    let key_schema_json = serde_json::to_string(&request.key_schema)
-        .map_err(|e| DynoxideError::InternalServerError(e.to_string()))?;
-    let attr_defs_json = serde_json::to_string(&request.attribute_definitions)
-        .map_err(|e| DynoxideError::InternalServerError(e.to_string()))?;
-    let gsi_json = request
+/// Each index `request` names, by kind, in the order its tables are made.
+pub(crate) fn named_indexes(request: &CreateTableRequest) -> Vec<(IndexKind, &str)> {
+    request
         .global_secondary_indexes
-        .as_ref()
-        .map(serde_json::to_string)
-        .transpose()
-        .map_err(|e| DynoxideError::InternalServerError(e.to_string()))?;
-    let lsi_json = request
-        .local_secondary_indexes
-        .as_ref()
-        .map(serde_json::to_string)
-        .transpose()
-        .map_err(|e| DynoxideError::InternalServerError(e.to_string()))?;
-    let vector_json = request
-        .vector_indexes
-        .as_ref()
-        .map(serde_json::to_string)
-        .transpose()
-        .map_err(|e| DynoxideError::InternalServerError(e.to_string()))?;
-    let pt_json = request
-        .provisioned_throughput
-        .as_ref()
-        .map(serde_json::to_string)
-        .transpose()
-        .map_err(|e| DynoxideError::InternalServerError(e.to_string()))?;
+        .iter()
+        .flatten()
+        .map(|gsi| (IndexKind::Gsi, gsi.index_name.as_str()))
+        .chain(
+            request
+                .local_secondary_indexes
+                .iter()
+                .flatten()
+                .map(|lsi| (IndexKind::Lsi, lsi.index_name.as_str())),
+        )
+        .chain(
+            request
+                .vector_indexes
+                .iter()
+                .flatten()
+                .map(|vix| (IndexKind::Vector, vix.index_name.as_str())),
+        )
+        .collect()
+}
+
+/// The rest of CreateTable, after the request is checked and its schema
+/// prepared.
+async fn create_checked<S: StorageBackend>(
+    storage: &S,
+    request: CreateTableRequest,
+    now: i64,
+    schema: StoredSchema,
+) -> Result<CreateTableResponse> {
+    let StoredSchema {
+        key_schema: key_schema_json,
+        attribute_definitions: attr_defs_json,
+        gsi_definitions: gsi_json,
+        lsi_definitions: lsi_json,
+        vector_index_definitions: vector_json,
+        provisioned_throughput: pt_json,
+        on_demand_throughput: on_demand_json,
+    } = schema;
     // Normalise the SSE spec so a DescribeTable round-trip matches AWS: when
     // encryption is enabled without an explicit type/key, AWS reports SSEType=KMS
     // and a KMS key ARN (the AWS-managed `aws/dynamodb` key). Persisting the
     // synthesised key id keeps the reported ARN stable across DescribeTable calls.
+    // The id alone is kept, not an ARN: the ARN is built for each answer, in
+    // the region of the request it answers (see `streams::kms_key_arn`).
     let normalized_sse = request.sse_specification.as_ref().map(|spec| {
         if spec.enabled == Some(true) {
             crate::types::SseSpecification {
                 enabled: Some(true),
                 sse_type: spec.sse_type.clone().or_else(|| Some("KMS".to_string())),
-                kms_master_key_id: spec.kms_master_key_id.clone().or_else(|| {
-                    Some(crate::streams::kms_key_arn(
-                        &uuid::Uuid::new_v4().to_string(),
-                    ))
-                }),
+                kms_master_key_id: spec
+                    .kms_master_key_id
+                    .clone()
+                    .or_else(|| Some(uuid::Uuid::new_v4().to_string())),
             }
         } else {
             spec.clone()
@@ -232,110 +313,54 @@ pub async fn execute<S: StorageBackend>(
         .map(serde_json::to_string)
         .transpose()
         .map_err(|e| DynoxideError::InternalServerError(e.to_string()))?;
-    let on_demand_json = request
-        .on_demand_throughput
-        .as_ref()
-        .map(serde_json::to_string)
-        .transpose()
-        .map_err(|e| DynoxideError::InternalServerError(e.to_string()))?;
     let deletion_protection = request.deletion_protection_enabled.unwrap_or(false);
-
-    // Refuse capability gaps before creating anything. A refusal after
-    // `insert_table_metadata` would leave the table half-created: the client
-    // sees an error, retries, and finds ResourceInUseException where the real
-    // answer is that the backend cannot honour the request at all.
-    if let Some(ref spec) = request.stream_specification
-        && spec.stream_enabled
-        && !storage.supports_streams()
-    {
-        return Err(BackendError::Unsupported {
-            capability: "streams",
-        }
-        .into());
-    }
-    if request.tags.as_ref().is_some_and(|tags| !tags.is_empty()) && !storage.supports_tags() {
-        return Err(BackendError::Unsupported { capability: "tags" }.into());
-    }
 
     let billing_mode_str = request.billing_mode.as_deref().unwrap_or("PROVISIONED");
     // Every write in one transaction, so a step that fails leaves nothing
     // behind: no listed table without its data table, no stray index table.
     let created = super::helpers::with_write_transaction(storage, async {
         // Asked again under the write lock, so another process sharing the
-        // file can't take the name between the check and the writes. SQLite
-        // compares table names ignoring case and keeps some for itself, and
-        // each table is stored under its own name, so `users` beside `Users`,
-        // a case of one of Dynoxide's own tables, or a `sqlite_` name can't
-        // be stored either: refuse those as a table that already exists,
-        // though DynamoDB itself would accept them.
-        if storage.table_exists(&request.table_name).await?
-            || storage.table_name_taken(&request.table_name).await?
-            || crate::storage_backend::sql_builders::is_reserved_table_name(&request.table_name)
-        {
+        // file can't take the name between the check and the writes. Only a
+        // table of exactly this name is in the way: the table and each of its
+        // indexes are stored under encoded names that SQLite can't confuse
+        // with another table's.
+        if storage.table_exists(&request.table_name).await? {
             return Err(table_already_exists(&request.table_name));
         }
-        storage
-            .insert_table_metadata(&crate::storage::CreateTableMetadata {
-                table_name: &request.table_name,
-                key_schema: &key_schema_json,
-                attribute_definitions: &attr_defs_json,
-                gsi_definitions: gsi_json.as_deref(),
-                lsi_definitions: lsi_json.as_deref(),
-                provisioned_throughput: pt_json.as_deref(),
-                created_at: now,
-                sse_specification: sse_json.as_deref(),
-                table_class: request.table_class.as_deref(),
-                deletion_protection_enabled: deletion_protection,
-                billing_mode: Some(billing_mode_str),
-                on_demand_throughput: on_demand_json.as_deref(),
-                vector_index_definitions: vector_json.as_deref(),
-            })
-            .await?;
-
-        storage.create_data_table(&request.table_name).await?;
-
-        if let Some(ref gsis) = request.global_secondary_indexes {
-            for gsi in gsis {
-                storage
-                    .create_gsi_table(&request.table_name, &gsi.index_name)
-                    .await?;
-            }
-        }
-
-        if let Some(ref lsis) = request.local_secondary_indexes {
-            for lsi in lsis {
-                storage
-                    .create_lsi_table(&request.table_name, &lsi.index_name)
-                    .await?;
-            }
-        }
-
-        if let Some(ref vixs) = request.vector_indexes {
-            for vix in vixs {
-                storage
-                    .create_vector_table(&request.table_name, &vix.index_name)
-                    .await?;
-            }
-        }
-
-        if let Some(ref spec) = request.stream_specification
-            && spec.stream_enabled
-        {
-            let view_type = spec
-                .stream_view_type
-                .as_deref()
-                .unwrap_or("NEW_AND_OLD_IMAGES");
-            let label = streams::generate_stream_label(storage.clock());
-            storage
-                .enable_stream(&request.table_name, view_type, &label)
-                .await?;
-        }
-
-        if let Some(ref tags) = request.tags
-            && !tags.is_empty()
-        {
-            storage.set_tags(&request.table_name, tags).await?;
-        }
+        let indexes = named_indexes(&request);
+        let stream_view_type = request
+            .stream_specification
+            .as_ref()
+            .filter(|spec| spec.stream_enabled)
+            .map(|spec| {
+                spec.stream_view_type
+                    .as_deref()
+                    .unwrap_or("NEW_AND_OLD_IMAGES")
+            });
+        create_in_transaction(
+            storage,
+            &NewTable {
+                metadata: crate::storage::CreateTableMetadata {
+                    table_name: &request.table_name,
+                    key_schema: &key_schema_json,
+                    attribute_definitions: &attr_defs_json,
+                    gsi_definitions: gsi_json.as_deref(),
+                    lsi_definitions: lsi_json.as_deref(),
+                    provisioned_throughput: pt_json.as_deref(),
+                    created_at: now,
+                    sse_specification: sse_json.as_deref(),
+                    table_class: request.table_class.as_deref(),
+                    deletion_protection_enabled: deletion_protection,
+                    billing_mode: Some(billing_mode_str),
+                    on_demand_throughput: on_demand_json.as_deref(),
+                    vector_index_definitions: vector_json.as_deref(),
+                },
+                indexes,
+                stream_view_type,
+                tags: request.tags.as_deref(),
+            },
+        )
+        .await?;
         Ok(())
     })
     .await;
@@ -348,14 +373,25 @@ pub async fn execute<S: StorageBackend>(
             DynoxideError::InternalServerError("Table metadata not found after creation".into())
         })?;
 
+    // With strict timing on, the table stays CREATING until it has been
+    // described twice or asked about eight times. Armed here, once the create
+    // has committed, so a refused create leaves nothing claiming to be
+    // creating. A name still held as DELETING never gets this far: it is
+    // refused above.
+    crate::actions::pending_changes::arm_table_creation(&meta);
+
     // An index created with its table is never armed: measured in eu-west-2 on
     // 2026-08-21 it reaches ACTIVE in the same DescribeTable poll as the table,
     // so there is no window to report and an empty phase set says exactly that.
+    // Nothing else is pending on a new table: its indexes are created with it.
     let mut desc = build_table_description(
         &meta,
         Some(0),
         Some(0),
         &crate::actions::vector_lifecycle::VectorIndexPhases::default(),
+        &crate::actions::pending_changes::PendingOn::default(),
+        // Nor has a new table had a setting changed.
+        &crate::actions::setting_changes::SettingChanges::default(),
     );
     // CreateTable response shows CREATING status (table is usable immediately
     // but DynamoDB API contract says newly-created tables start as CREATING)
@@ -412,6 +448,99 @@ pub async fn execute<S: StorageBackend>(
     })
 }
 
+/// A table to create, with everything about it prepared: the metadata row as
+/// it will be stored, the indexes whose tables it needs, the stream to start
+/// and the tags to set.
+pub(crate) struct NewTable<'a> {
+    pub(crate) metadata: crate::storage::CreateTableMetadata<'a>,
+    /// Each index the definitions in `metadata` name, by kind.
+    pub(crate) indexes: Vec<(IndexKind, &'a str)>,
+    /// The view type of a stream to start, or `None` for no stream.
+    pub(crate) stream_view_type: Option<&'a str>,
+    pub(crate) tags: Option<&'a [crate::types::Tag]>,
+}
+
+/// Write a new table: its metadata row, its stored names, its data table and
+/// each index's table, then its stream and its tags. The storage half of
+/// CreateTable, run inside a write transaction the caller holds, after the
+/// caller has made sure the name is free under that lock. Nothing here checks
+/// the request: CreateTable has checked it, and a restore copies a table that
+/// was checked when it was made. Returns the table's metadata as stored.
+pub(crate) async fn create_in_transaction<S: StorageBackend>(
+    storage: &S,
+    table: &NewTable<'_>,
+) -> Result<crate::storage::TableMetadata> {
+    let table_name = table.metadata.table_name;
+    storage.insert_table_metadata(&table.metadata).await?;
+
+    let physical_name = sql_builders::encoded_table_name(table_name);
+    let index_tables = if table.indexes.is_empty() {
+        None
+    } else {
+        let tables: std::collections::BTreeMap<String, String> = table
+            .indexes
+            .iter()
+            .map(|&(kind, index)| {
+                (
+                    sql_builders::index_tables_key(kind, index),
+                    sql_builders::encoded_index_name(table_name, kind, index),
+                )
+            })
+            .collect();
+        Some(
+            serde_json::to_string(&tables)
+                .map_err(|e| DynoxideError::InternalServerError(e.to_string()))?,
+        )
+    };
+    storage
+        .set_physical_names(table_name, Some(&physical_name), index_tables.as_deref())
+        .await?;
+
+    // Every table is named from the row as stored.
+    let meta = super::helpers::require_table(storage, table_name).await?;
+    storage.create_data_table(meta.data_table()).await?;
+    for &(kind, index) in &table.indexes {
+        let index_table = meta.index_table(kind, index)?;
+        match kind {
+            IndexKind::Gsi => storage.create_gsi_table(&index_table).await?,
+            IndexKind::Lsi => storage.create_lsi_table(&index_table).await?,
+            IndexKind::Vector => storage.create_vector_table(&index_table).await?,
+        }
+    }
+
+    if let Some(view_type) = table.stream_view_type {
+        let label = streams::generate_stream_label(storage.clock());
+        storage.enable_stream(table_name, view_type, &label).await?;
+    }
+
+    if let Some(tags) = table.tags
+        && !tags.is_empty()
+    {
+        storage.set_tags(table_name, tags).await?;
+    }
+    Ok(meta)
+}
+
+/// The refusal of an `OnDemandThroughput` on a table whose billing mode is
+/// PROVISIONED, named or by default, naming its first member present, read
+/// first.
+fn on_demand_gate(request: &CreateTableRequest) -> Option<DynoxideError> {
+    let odt = request.on_demand_throughput.as_ref()?;
+    if request.billing_mode.as_deref().unwrap_or("PROVISIONED") != "PROVISIONED" {
+        return None;
+    }
+    let member = [
+        ("MaxReadRequestUnits", odt.max_read_request_units),
+        ("MaxWriteRequestUnits", odt.max_write_request_units),
+    ]
+    .into_iter()
+    .find_map(|(member, value)| value.map(|_| member))?;
+    Some(DynoxideError::ValidationException(format!(
+        "One or more parameter values were invalid: {member} for OnDemandThroughput cannot \
+         be specified when table BillingMode is PROVISIONED."
+    )))
+}
+
 /// Convert a String error to DynoxideError::ValidationException.
 fn ve(msg: String) -> DynoxideError {
     DynoxideError::ValidationException(msg)
@@ -425,8 +554,12 @@ fn ve(msg: String) -> DynoxideError {
 /// 1. Table name (missing, length, pattern)
 /// 2. BillingMode + ProvisionedThroughput consistency
 /// 3. ProvisionedThroughput out-of-bounds
-/// 4. Missing ProvisionedThroughput (default PROVISIONED billing)
-/// 5. Key attribute definition checks ("Invalid KeySchema" / detailed missing-attr message)
+/// 4. Missing ProvisionedThroughput when the billing mode is PROVISIONED, which
+///    it is when the request names none, unless an `SSEType` or a
+///    `StreamViewType` is outside its enum or `Tags` TagResource would refuse,
+///    which is reported instead. An `OnDemandThroughput` is refused after it
+/// 5. Key attribute definition checks ("Invalid KeySchema" / detailed missing-attr
+///    message)
 /// 6. Key schema structure (duplicate names, wrong types)
 /// 7. Empty LSI/GSI/VectorIndexes lists
 /// 8. LSI/GSI structural validation (key schema, projections, duplicates, limits)
@@ -435,12 +568,20 @@ fn ve(msg: String) -> DynoxideError {
 /// 10. Cross-index duplicate names (LSI/GSI/vector share one namespace)
 /// 11. Attribute definition count mismatch (SearchSchema attributes join the
 ///     used set)
-/// 12. StreamSpecification consistency (a disabled stream must not set a view type)
+/// 12. StreamSpecification consistency (a disabled stream must not set a view
+///     type, an enabled one must, and one outside the enum is reported as such)
+///
+/// The checks added since, which come after the table lookup, are in
+/// [`validate_added_checks`].
 fn validate_typed_request(request: &CreateTableRequest) -> Result<()> {
     if request.table_name.is_empty() {
         return Err(DynoxideError::ValidationException(
             "The parameter 'TableName' is required but was not present in the request".to_string(),
         ));
+    }
+    // An ARN still here has a fault in it, which is the answer.
+    if crate::table_arn::is_arn(&request.table_name) {
+        crate::validation::validate_control_table_name(&request.table_name)?;
     }
     if !(3..=255).contains(&crate::validation::length_in_utf16_units(
         &request.table_name,
@@ -461,6 +602,44 @@ fn validate_typed_request(request: &CreateTableRequest) -> Result<()> {
             "1 validation error detected: Value '{}' at 'tableName' failed to satisfy constraint: \
              Member must satisfy regular expression pattern: [a-zA-Z0-9_.-]+",
             request.table_name
+        )));
+    }
+
+    // A throughput's units must be given and at least 1, the table's and each
+    // GSI's, as the JSON path requires and in the order it lists them, so one
+    // built in code can't make a table or an index with 0/0.
+    let mut errors = Vec::new();
+    if let Some(ref pt) = request.provisioned_throughput {
+        errors.extend(capacity_unit_errors(
+            "provisionedThroughput",
+            pt.write_capacity_units,
+            pt.read_capacity_units,
+        ));
+    }
+    for (i, gsi) in request
+        .global_secondary_indexes
+        .iter()
+        .flatten()
+        .enumerate()
+    {
+        if let Some(ref pt) = gsi.provisioned_throughput {
+            errors.extend(capacity_unit_errors(
+                &format!(
+                    "globalSecondaryIndexes.{}.member.provisionedThroughput",
+                    i + 1
+                ),
+                pt.write_capacity_units,
+                pt.read_capacity_units,
+            ));
+        }
+    }
+    errors.truncate(10);
+    if !errors.is_empty() {
+        let plural = if errors.len() == 1 { "" } else { "s" };
+        return Err(DynoxideError::ValidationException(format!(
+            "{} validation error{plural} detected: {}",
+            errors.len(),
+            errors.join("; ")
         )));
     }
 
@@ -493,24 +672,37 @@ fn validate_typed_request(request: &CreateTableRequest) -> Result<()> {
         }
     }
 
-    // Missing ProvisionedThroughput when billing mode is explicitly PROVISIONED.
-    // For the programmatic API, when BillingMode is not specified we default to
-    // PAY_PER_REQUEST for convenience. The HTTP/JSON path (validate_raw_and_build)
-    // applies the stricter DynamoDB default of PROVISIONED.
-    if request.billing_mode.is_some()
-        && billing_mode_str == "PROVISIONED"
-        && request.provisioned_throughput.is_none()
-    {
-        return Err(DynoxideError::ValidationException(
-            "One or more parameter values were invalid: ReadCapacityUnits and \
-             WriteCapacityUnits must both be specified when BillingMode is PROVISIONED"
-                .to_string(),
-        ));
+    // A PROVISIONED table needs its throughput, and a request that names no
+    // billing mode is PROVISIONED: DynamoDB refuses one with neither, with
+    // the same message as one naming PROVISIONED (eu-west-2 and us-west-2,
+    // 30 November 2026), and ahead of a key attribute the definitions don't
+    // have (eu-west-2, 29 November 2026).
+    //
+    // Whether the request names PROVISIONED or no billing mode, an `SSEType`
+    // or `StreamViewType` outside its enum and more than 50 tags are reported
+    // ahead of the missing throughput, and the missing throughput ahead of an
+    // OnDemandThroughput, which `execute` refuses later (eu-west-2 and
+    // us-west-2, 2 December 2026). A reserved or repeated tag key is reported
+    // where more than 50 tags are, which wasn't captured.
+    if billing_mode_str == "PROVISIONED" && request.provisioned_throughput.is_none() {
+        let fault = enum_faults(request)
+            .or_else(|| (request.tags.as_deref()).and_then(super::tag_resource::tag_list_fault));
+        return Err(fault.unwrap_or_else(|| {
+            DynoxideError::ValidationException(
+                "One or more parameter values were invalid: ReadCapacityUnits and \
+                 WriteCapacityUnits must both be specified when BillingMode is PROVISIONED"
+                    .to_string(),
+            )
+        }));
     }
 
-    // Key attribute definition checks (before key schema structure)
     validate_key_attrs_in_defs(&request.key_schema, &request.attribute_definitions).map_err(ve)?;
+    validate_keys_and_indexes(request)
+}
 
+/// The checks of [`validate_typed_request`] that follow the key attribute
+/// definitions': steps 6 to 12 of its list.
+fn validate_keys_and_indexes(request: &CreateTableRequest) -> Result<()> {
     // Key schema structure
     validate_key_schema_structure(&request.key_schema).map_err(ve)?;
 
@@ -578,18 +770,161 @@ fn validate_typed_request(request: &CreateTableRequest) -> Result<()> {
     )
     .map_err(ve)?;
 
+    // The budget of projected attributes the table's secondary indexes share.
+    // DynamoDB's refusal was captured for a table whose global secondary
+    // indexes went over it (eu-west-2, 29 November 2026). Counting a local
+    // secondary index's attributes against the same budget is an extension.
+    let projected = (request.global_secondary_indexes.iter().flatten())
+        .map(|g| &g.projection)
+        .chain((request.local_secondary_indexes.iter().flatten()).map(|l| &l.projection))
+        .map(|p| p.non_key_attributes.as_ref().map_or(0, Vec::len))
+        .sum();
+    if let Some(message) = crate::validation::projected_attribute_budget_error(projected) {
+        return Err(ve(message));
+    }
+
     // StreamSpecification consistency: a disabled stream must not carry a view
     // type. Real DynamoDB rejects the combination, because a view type only has
-    // meaning when the stream is enabled.
+    // meaning when the stream is enabled. A view type outside the enum is
+    // refused for that instead, as it is on an enabled stream (eu-west-2 and
+    // us-west-2, 30 November 2026), with an `SSEType` outside its enum beside
+    // it in the same message.
     if let Some(ref spec) = request.stream_specification
         && !spec.stream_enabled
         && spec.stream_view_type.is_some()
     {
+        if let Some(fault) = enum_faults(request) {
+            return Err(fault);
+        }
         return Err(DynoxideError::ValidationException(
             "One or more parameter values were invalid: Table is being created with a stream \
                  disabled, UpdateViewType should not be specified"
                 .to_string(),
         ));
+    }
+
+    // An enabled stream needs a view type (eu-west-2 and us-west-2, 30
+    // November 2026). It used to be created with NEW_AND_OLD_IMAGES. No
+    // capture orders this against another fault, so it is checked last, after
+    // the faults an earlier release already reported.
+    if let Some(ref spec) = request.stream_specification
+        && spec.stream_enabled
+        && spec.stream_view_type.is_none()
+    {
+        if let Some(fault) = enum_faults(request) {
+            return Err(fault);
+        }
+        return Err(DynoxideError::ValidationException(
+            "One or more parameter values were invalid: Table is being created with a stream \
+                 enabled, UpdateViewType is required"
+                .to_string(),
+        ));
+    }
+
+    Ok(())
+}
+
+/// The values `StreamViewType` can take, in the order DynamoDB lists them.
+const STREAM_VIEW_TYPES: [&str; 4] = ["OLD_IMAGE", "KEYS_ONLY", "NEW_AND_OLD_IMAGES", "NEW_IMAGE"];
+
+/// The values `SSEType` can take.
+const SSE_TYPES: [&str; 2] = ["AES256", "KMS"];
+
+/// The refusal of an `SSEType` or a `StreamViewType` outside its enum, both
+/// in one message with the `SSEType` first, whether or not either is enabled
+/// (eu-west-2 and us-west-2, 30 November 2026).
+fn enum_faults(request: &CreateTableRequest) -> Option<DynoxideError> {
+    let outside = |value: &Option<String>, allowed: &[&str], member: &str| {
+        let value = value.as_deref()?;
+        (!allowed.contains(&value)).then(|| {
+            format!(
+                "Value '{value}' at '{member}' failed to satisfy constraint: Member must satisfy enum value set: [{}]",
+                allowed.join(", ")
+            )
+        })
+    };
+    let faults: Vec<String> = [
+        (request.sse_specification.as_ref())
+            .and_then(|spec| outside(&spec.sse_type, &SSE_TYPES, "sSESpecification.sSEType")),
+        (request.stream_specification.as_ref()).and_then(|spec| {
+            outside(
+                &spec.stream_view_type,
+                &STREAM_VIEW_TYPES,
+                "streamSpecification.streamViewType",
+            )
+        }),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    (!faults.is_empty()).then(|| {
+        DynoxideError::ValidationException(format!(
+            "{} validation error{} detected: {}",
+            faults.len(),
+            if faults.len() == 1 { "" } else { "s" },
+            faults.join("; ")
+        ))
+    })
+}
+
+/// The checks CreateTable has gained since the table lookup was its last,
+/// run after it in this order. Each refusal is DynamoDB's to a request with
+/// no other fault (eu-west-2 and us-west-2, 30 November 2026, unless a check
+/// says otherwise). The order between them, and between them and the checks
+/// before the lookup, is Dynoxide's: an earlier release reported the other
+/// fault, and still does.
+pub(crate) fn validate_added_checks(request: &CreateTableRequest) -> Result<()> {
+    // An `SSEType` or a `StreamViewType` outside its enum.
+    if let Some(fault) = enum_faults(request) {
+        return Err(fault);
+    }
+
+    // An `SSEType` DynamoDB has but doesn't take, and one sent with
+    // encryption turned off.
+    if let Some(ref spec) = request.sse_specification
+        && let Some(ref sse_type) = spec.sse_type
+    {
+        if spec.enabled == Some(false) {
+            return Err(ve(
+                "One or more parameter values were invalid: SSEType can not be specified if Enabled is false"
+                    .to_string(),
+            ));
+        }
+        if sse_type == "AES256" {
+            return Err(ve(
+                "One or more parameter values were invalid: SSEType AES256 is not supported"
+                    .to_string(),
+            ));
+        }
+    }
+
+    // `Tags` are refused as TagResource refuses them, for a reserved or
+    // repeated key and for more than 50 keys, and no table is made.
+    if let Some(fault) = (request.tags.as_deref()).and_then(super::tag_resource::tag_list_fault) {
+        return Err(fault);
+    }
+
+    // Key attribute names over the length limit: the key schema's, then the
+    // definitions'. A 256-character key attribute is listed once for the key
+    // schema and once for its definition (eu-west-2, 29 November 2026).
+    let key_names = (request.key_schema.iter().enumerate()).filter_map(|(i, key)| {
+        attribute_name_length_error(&key.attribute_name, &format!("keySchema.{}", i + 1))
+    });
+    let defined_names =
+        (request.attribute_definitions.iter().enumerate()).filter_map(|(i, definition)| {
+            attribute_name_length_error(
+                &definition.attribute_name,
+                &format!("attributeDefinitions.{}", i + 1),
+            )
+        });
+    let name_errors: Vec<String> = key_names.chain(defined_names).take(10).collect();
+    if !name_errors.is_empty() {
+        return Err(ve(format!(
+            "{} validation error{} detected: {}",
+            name_errors.len(),
+            if name_errors.len() == 1 { "" } else { "s" },
+            name_errors.join("; ")
+        )));
     }
 
     Ok(())
@@ -625,15 +960,21 @@ fn validate_vector_index_list(
             defs,
             &format!("vectorIndexes.{}.member", i + 1),
         )?;
+        // An INCLUDE projection must list its attributes, as a GSI's and an
+        // LSI's must (captured eu-west-2, 2026-11-29, for a vector index on
+        // CreateTable). The same structure check those two get, made after
+        // the index's other checks: its order against them is uncaptured. A
+        // vector index created through UpdateTable is uncaptured too and is
+        // not checked for this.
+        validate_proj_structure(&vix.projection).map_err(ve)?;
     }
 
-    // Duplicate index names within the vector list,
-    // ignoring case: each index is stored in an SQLite table named after it,
-    // and SQLite compares table names ignoring case, so `byG` and `BYG` would
-    // share one. DynamoDB itself treats them as different indexes.
+    // Duplicate index names within the vector list. Names that differ only in
+    // case are different indexes, as they are for GSIs (see
+    // `validate_gsi_list`).
     let mut seen = std::collections::HashSet::new();
     for vix in vixs {
-        if !seen.insert(vix.index_name.to_ascii_lowercase()) {
+        if !seen.insert(vix.index_name.as_str()) {
             return Err(ve(format!(
                 "One or more parameter values were invalid: Duplicate index name: {}",
                 vix.index_name
@@ -826,14 +1167,8 @@ fn validate_raw_and_build(raw: RawRequest) -> std::result::Result<CreateTableReq
         }
     }
 
-    // Missing ProvisionedThroughput when BillingMode is explicitly PROVISIONED.
-    if raw.billing_mode.as_deref() == Some("PROVISIONED") && raw.provisioned_throughput.is_none() {
-        return Err(
-            "One or more parameter values were invalid: ReadCapacityUnits and \
-             WriteCapacityUnits must both be specified when BillingMode is PROVISIONED"
-                .to_string(),
-        );
-    }
+    // A missing throughput is reported by `validate_typed_request`, after the
+    // enum and tag faults DynamoDB reports ahead of it.
 
     // Parse typed structures
     let key_schema: Vec<KeySchemaElement> = raw
@@ -895,26 +1230,115 @@ fn validate_raw_and_build(raw: RawRequest) -> std::result::Result<CreateTableReq
 
 // ---- Multi-field constraint error collectors ----
 
+/// The longest name an attribute of the table's key schema, or one of its
+/// attribute definitions, can have.
+const MAX_ATTRIBUTE_NAME_LENGTH: usize = 255;
+
+/// The fault for the attribute name of the list member at `member`, such as
+/// `keySchema.1`, when it is over the limit. The length is counted in UTF-16
+/// units, as the table name's is, which no capture settles: the name sent was
+/// 256 ASCII characters, in a request with no other fault. It is checked after
+/// every other check, so a request with another fault reports that one, as it
+/// did before the length was checked.
+fn attribute_name_length_error(name: &str, member: &str) -> Option<String> {
+    (crate::validation::length_in_utf16_units(name) > MAX_ATTRIBUTE_NAME_LENGTH).then(|| {
+        format!(
+            "Value '{name}' at '{member}.member.attributeName' failed to satisfy constraint: \
+             Member must have length less than or equal to {MAX_ATTRIBUTE_NAME_LENGTH}"
+        )
+    })
+}
+
 fn collect_pt_errors(pt_val: &Option<serde_json::Value>, errors: &mut Vec<String>) {
     if let Some(v) = pt_val
         && let Some(obj) = v.as_object()
     {
-        let wcu = obj.get("WriteCapacityUnits");
-        let rcu = obj.get("ReadCapacityUnits");
-        if wcu.is_none() || wcu == Some(&serde_json::Value::Null) {
-            errors.push("Value null at 'provisionedThroughput.writeCapacityUnits' failed to satisfy constraint: Member must not be null".to_string());
-        } else if let Some(w) = wcu.and_then(|v| v.as_i64())
-            && w < 1
-        {
-            errors.push(format!("Value '{}' at 'provisionedThroughput.writeCapacityUnits' failed to satisfy constraint: Member must have value greater than or equal to 1", w));
+        errors.extend(json_capacity_unit_errors("provisionedThroughput", obj));
+    }
+}
+
+/// Whether a request that names no billing mode is made on demand by the MCP
+/// tool and schema files, which make a plain table rather than refuse it as
+/// DynamoDB does: it must have no throughput of its own and no index with
+/// units. An index's throughput of 0 and 0, or with no units, counts as none,
+/// since DescribeTable gives an on-demand table's indexes 0 and 0. An index
+/// with units means a provisioned table was meant, so the request is left to
+/// be refused for its missing throughput.
+pub(crate) fn defaults_to_on_demand<'a>(
+    billing_mode_given: bool,
+    throughput_given: bool,
+    index_throughputs: impl IntoIterator<Item = &'a ProvisionedThroughput>,
+) -> bool {
+    let has_units = |pt: &ProvisionedThroughput| {
+        [pt.read_capacity_units, pt.write_capacity_units]
+            .into_iter()
+            .any(|units| units.is_some_and(|units| units != 0))
+    };
+    !billing_mode_given && !throughput_given && !index_throughputs.into_iter().any(has_units)
+}
+
+/// Make a request on demand by [`defaults_to_on_demand`]'s rule, dropping its
+/// indexes' throughputs, which all have no units.
+#[cfg(feature = "mcp-server")]
+pub(crate) fn default_to_on_demand(request: &mut CreateTableRequest) {
+    let index_throughputs = (request.global_secondary_indexes.iter().flatten())
+        .filter_map(|gsi| gsi.provisioned_throughput.as_ref());
+    if !defaults_to_on_demand(
+        request.billing_mode.is_some(),
+        request.provisioned_throughput.is_some(),
+        index_throughputs,
+    ) {
+        return;
+    }
+    request.billing_mode = Some("PAY_PER_REQUEST".to_string());
+    for gsi in request.global_secondary_indexes.iter_mut().flatten() {
+        gsi.provisioned_throughput = None;
+    }
+}
+
+/// [`capacity_unit_errors`] for a throughput held as JSON. A unit that isn't
+/// a whole number is left to the deserialisation that follows.
+fn json_capacity_unit_errors(
+    path: &str,
+    throughput: &serde_json::Map<String, serde_json::Value>,
+) -> Vec<String> {
+    let unit = |key: &str| match throughput.get(key) {
+        None | Some(serde_json::Value::Null) => Some(None),
+        Some(value) => value.as_i64().map(Some),
+    };
+    let mut errors = Vec::new();
+    for (key, member) in [
+        ("WriteCapacityUnits", "writeCapacityUnits"),
+        ("ReadCapacityUnits", "readCapacityUnits"),
+    ] {
+        if let Some(units) = unit(key) {
+            errors.extend(capacity_unit_error(path, member, units));
         }
-        if rcu.is_none() || rcu == Some(&serde_json::Value::Null) {
-            errors.push("Value null at 'provisionedThroughput.readCapacityUnits' failed to satisfy constraint: Member must not be null".to_string());
-        } else if let Some(r) = rcu.and_then(|v| v.as_i64())
-            && r < 1
-        {
-            errors.push(format!("Value '{}' at 'provisionedThroughput.readCapacityUnits' failed to satisfy constraint: Member must have value greater than or equal to 1", r));
-        }
+    }
+    errors
+}
+
+/// The faults in a throughput's units, write first, as DynamoDB lists them:
+/// each must be given and at least 1. `path` is the throughput's place in the
+/// request, such as `provisionedThroughput` or
+/// `globalSecondaryIndexes.1.member.provisionedThroughput`.
+fn capacity_unit_errors(path: &str, write: Option<i64>, read: Option<i64>) -> Vec<String> {
+    [("writeCapacityUnits", write), ("readCapacityUnits", read)]
+        .into_iter()
+        .filter_map(|(member, units)| capacity_unit_error(path, member, units))
+        .collect()
+}
+
+fn capacity_unit_error(path: &str, member: &str, units: Option<i64>) -> Option<String> {
+    match units {
+        None => Some(format!(
+            "Value null at '{path}.{member}' failed to satisfy constraint: Member must not be null"
+        )),
+        Some(units) if units < 1 => Some(format!(
+            "Value '{units}' at '{path}.{member}' failed to satisfy constraint: Member must \
+             have value greater than or equal to 1"
+        )),
+        Some(_) => None,
     }
 }
 
@@ -1102,22 +1526,11 @@ fn collect_gsi_errors(gsi_val: &Option<serde_json::Value>, errors: &mut Vec<Stri
                 }
                 // GSI ProvisionedThroughput
                 if let Some(pt) = obj.get("ProvisionedThroughput").and_then(|v| v.as_object()) {
-                    let wcu = pt.get("WriteCapacityUnits");
-                    let rcu = pt.get("ReadCapacityUnits");
-                    if let Some(w) = wcu.and_then(|v| v.as_i64()) {
-                        if w < 1 {
-                            errors.push(format!("Value '{}' at 'globalSecondaryIndexes.{}.member.provisionedThroughput.writeCapacityUnits' failed to satisfy constraint: Member must have value greater than or equal to 1", w, i + 1));
-                        }
-                    } else if wcu.is_none() || wcu == Some(&serde_json::Value::Null) {
-                        errors.push(format!("Value null at 'globalSecondaryIndexes.{}.member.provisionedThroughput.writeCapacityUnits' failed to satisfy constraint: Member must not be null", i + 1));
-                    }
-                    if let Some(r) = rcu.and_then(|v| v.as_i64()) {
-                        if r < 1 {
-                            errors.push(format!("Value '{}' at 'globalSecondaryIndexes.{}.member.provisionedThroughput.readCapacityUnits' failed to satisfy constraint: Member must have value greater than or equal to 1", r, i + 1));
-                        }
-                    } else if rcu.is_none() || rcu == Some(&serde_json::Value::Null) {
-                        errors.push(format!("Value null at 'globalSecondaryIndexes.{}.member.provisionedThroughput.readCapacityUnits' failed to satisfy constraint: Member must not be null", i + 1));
-                    }
+                    let path = format!(
+                        "globalSecondaryIndexes.{}.member.provisionedThroughput",
+                        i + 1
+                    );
+                    errors.extend(json_capacity_unit_errors(&path, pt));
                 }
             }
         }
@@ -1131,8 +1544,8 @@ fn collect_gsi_errors(gsi_val: &Option<serde_json::Value>, errors: &mut Vec<Stri
 /// The MCP surface builds its request field by field, so without this it skips
 /// every constraint collected here. Feed it the canonical PascalCase form: the
 /// collectors read the wire spelling, and MCP names its fields in snake_case,
-/// so re-serialising the typed value first is what makes the two agree.
-#[cfg(feature = "mcp-server")]
+/// so re-serialising the typed value first is what makes the two agree. A
+/// restore's `VectorIndexOverride` is checked here too, in every build.
 pub(crate) fn vector_indexes_request_model_error(
     vix_val: &Option<serde_json::Value>,
 ) -> Option<String> {
@@ -1545,10 +1958,10 @@ fn validate_lsi_list(
         validate_lsi_structure(lsi, ks)?;
     }
 
-    // Duplicate index names, ignoring case (see `validate_gsi_list`)
+    // Duplicate index names, compared exactly (see `validate_gsi_list`)
     let mut seen = std::collections::HashSet::new();
     for lsi in lsis {
-        if !seen.insert(lsi.index_name.to_ascii_lowercase()) {
+        if !seen.insert(lsi.index_name.as_str()) {
             return Err(format!(
                 "One or more parameter values were invalid: Duplicate index name: {}",
                 lsi.index_name
@@ -1583,13 +1996,12 @@ fn validate_gsi_list(
         validate_gsi_structure(gsi)?;
     }
 
-    // Duplicate index names,
-    // ignoring case: each index is stored in an SQLite table named after it,
-    // and SQLite compares table names ignoring case, so `byG` and `BYG` would
-    // share one. DynamoDB itself treats them as different indexes.
+    // Duplicate index names, compared exactly: DynamoDB accepts `byG` and
+    // `BYG` on one table as two indexes (captured against eu-west-2 on
+    // 29 November 2026), and each has an SQLite table of its own.
     let mut seen = std::collections::HashSet::new();
     for gsi in gsis {
-        if !seen.insert(gsi.index_name.to_ascii_lowercase()) {
+        if !seen.insert(gsi.index_name.as_str()) {
             return Err(format!(
                 "One or more parameter values were invalid: Duplicate index name: {}",
                 gsi.index_name
@@ -1670,7 +2082,7 @@ fn validate_proj_structure(p: &Projection) -> std::result::Result<(), String> {
     // Matched on the projection type regardless of whether NonKeyAttributes is
     // present, so the INCLUDE-without-list case (DynamoDB rejects it) is
     // reachable. ALL and KEYS_ONLY must not carry a list; INCLUDE requires a
-    // non-empty one. Reached by both GSI and LSI validation.
+    // non-empty one. Reached by GSI, LSI and vector index validation.
     match &p.projection_type {
         None => Err(
             "One or more parameter values were invalid: Unknown ProjectionType: null".to_string(),

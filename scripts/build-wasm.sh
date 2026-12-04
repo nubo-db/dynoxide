@@ -40,24 +40,6 @@ if [ "$feature" = "wasm-harness" ]; then harness_define="true"; else harness_def
 wasm-pack build "--$profile" --target web --out-dir pkg -- \
   --no-default-features --features "$feature"
 
-# 1b. wasm-bindgen copies the bridge (referenced via #[wasm_bindgen(module =
-#     "/js/sqlite-wasm-bridge.js")]) into pkg/snippets/<hash>/js/ but does not
-#     follow its local imports - only the bare @sqlite.org/sqlite-wasm specifier,
-#     which esbuild later resolves from node_modules. Copy the shared fnv1a
-#     helper the bridge imports alongside it so that relative import resolves at
-#     bundle time.
-shopt -s nullglob
-snippet_js_dirs=(pkg/snippets/*/js)
-shopt -u nullglob
-if [ ${#snippet_js_dirs[@]} -eq 0 ]; then
-  echo "error: no pkg/snippets/*/js directory found - did wasm-pack run, or did" >&2
-  echo "       wasm-bindgen change how it emits the bridge module snippet?" >&2
-  exit 1
-fi
-for snippet_js in "${snippet_js_dirs[@]}"; do
-  cp js/fnv1a.js "$snippet_js/"
-done
-
 # 2. Bundle the Worker into one ES module. esbuild follows the chain
 #    (worker -> wasm-bindgen glue -> the inlined bridge -> @sqlite.org/sqlite-wasm)
 #    and resolves the official engine's bare specifier from node_modules. The two
@@ -95,12 +77,12 @@ npx esbuild js/dynoxide-worker.js \
 #     block; the export names usually fold to `void 0` in a non-harness compile.
 #     If a new harness op is added, mirror it here and in dynoxide-worker.js.
 if [ "$feature" != "wasm-harness" ]; then
-  if grep -qE 'SMOKE_OPS|smoke_test|index_scan_test|error_fidelity_test|legacy_multi_attribute_gsi_fixture' dist/dynoxide-worker.js; then
+  if grep -qE 'SMOKE_OPS|smoke_test|index_scan_test|error_fidelity_test|legacy_multi_attribute_gsi_fixture|pre_19_names_fixture|missing_table_fixture|legacy_index_tie_order_fixture|legacy_index_tie_order_check' dist/dynoxide-worker.js; then
     echo "error: harness-only ops leaked into the shipping worker bundle (#69)" >&2
     exit 1
   fi
 else
-  if ! grep -qE 'smoke_test|index_scan_test|error_fidelity_test' dist/dynoxide-worker.js; then
+  if ! grep -qE 'smoke_test|index_scan_test|error_fidelity_test|legacy_multi_attribute_gsi_fixture|pre_19_names_fixture|missing_table_fixture' dist/dynoxide-worker.js; then
     echo "error: harness ops missing from the --harness worker bundle (#69)" >&2
     exit 1
   fi

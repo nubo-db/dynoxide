@@ -7,6 +7,3193 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.9.0] - 2026-12-04
+
+The first writable open by this release moves a database to schema version
+18, which 1.3.0 to 1.8.x refuse, copies its secondary index tables and writes
+every item again, which takes a while on a large file. Stop every other process using the file before
+you upgrade. See the second entry under Behaviour changes. The crate moves to
+`dynoxide-rs` 5.0.0: see Breaking (Rust API).
+
+The product takes a minor for its new operations. Each behaviour change is a
+conformance fix that cites the DynamoDB answer it matches, directly or by
+inference from a captured case of the same rule, or a fix to Dynoxide's own
+tools, and the schema upgrade follows 1.3.0's and 1.7.0's, which also took
+minors. [versioning.md](docs/versioning.md) has the rules.
+
+### Behaviour changes
+
+- **Table and index names that differ only in case are accepted and kept
+  apart.** CreateTable `users` beside an existing `Users` now makes a second
+  table with items of its own, as DynamoDB does, where 1.8.1 refused it with
+  `ResourceInUseException`. GSIs, LSIs and vector indexes whose names differ
+  only in case, such as `byG` and `BYG`, can sit on one table, whether created
+  together in CreateTable or one at a time through UpdateTable, and each holds
+  its own entries. Index names are compared exactly, so a Query naming `byg`
+  on a table with only `byG` is refused with `The table does not have the
+  specified index: byg`. Captured against eu-west-2 on 29 November 2026.
+  Table names matching one of Dynoxide's own tables (`_tables`, `_config`,
+  `_stream_records`) in any case, and names starting `sqlite_`, are valid
+  DynamoDB names, and Dynoxide no longer refuses them either.
+  ([#366](https://github.com/nubo-db/dynoxide/issues/366))
+
+  Each table and index created from this release is stored in an SQLite table
+  whose name is built from its DynamoDB name (`t::` followed by the name in
+  hex), and `_tables` records it. Tables and indexes created by earlier
+  releases keep the SQLite names they have.
+
+  When several processes share a file, each reads a table's details again
+  once another has written to the file. An item read or write whose details
+  another process makes stale between its read of them and its use, by
+  deleting or recreating the table, can get `ResourceNotFoundException`, and
+  the next request sees the table as it now is. A single-item request that
+  gets it changes nothing, and neither does the item of a batch that gets it,
+  but a BatchWriteItem may already have written its items for other tables in
+  the request. DeleteTable and UpdateTable read the table's details again
+  under the write lock. DeleteTable deletes the table as it now is, after
+  checking deletion protection and vector indexes still being created
+  against those details. UpdateTable goes ahead only if the table's id, keys,
+  attribute definitions, indexes and stored names are unchanged, and
+  otherwise gets `ResourceInUseException`, which the SDKs retry. Both get
+  `ResourceNotFoundException` only when the table has gone.
+
+- **Database files move to schema version 18 on their first writable open,
+  which copies their secondary index tables and writes every item again.**
+  1.3.0 to 1.8.x refuse a file once this release has opened it, and leave it
+  as it is. A healthy file gains two columns in `_tables` and two tables:
+  `_dynoxide::streams`, which records each table's stream (see the entry on
+  disabled streams below), and `_dynoxide::restore_journal`, which holds what
+  a point-in-time restore undoes and is empty until point-in-time recovery is
+  turned on for a table. `_stream_records` gains an index on the table name
+  and sequence number, and a `created_at_ms` column holding each new
+  record's write time in milliseconds; a record already there is left
+  without one. That step took about half a second on a file of 1,000,000
+  stream records and grew it by 24 MB, from 373 MB to 397 MB. Each index row now stores the digest it is
+  ordered by among rows sharing its index key, and the digest of its
+  partition key (see the entries on rows sharing an index key and on Scan
+  order below), so the open also copies every GSI and LSI table an earlier
+  release made into a table keyed on the first and holding the second. Each
+  item is then written again with the whole digest of its partition key,
+  where earlier releases stored its first six hex digits, and each table,
+  GSI and LSI gets an index in the order a Scan reads it. An item and an
+  index row keep every other column as they were. The
+  one exception is a multi-attribute GSI in a file recorded below schema
+  version 10, which that version's own step rebuilds first, as it has since
+  1.3.0. A file with a table that a CreateTable before 1.8.1 left listed
+  without a table of its own gets new, empty tables for it: the items written
+  to it back then went into the table whose name it collided with, and stay
+  there, because they can't be told apart from that table's own. Two indexes
+  whose names differ only in case and shared one SQLite table before 1.8.1
+  are each rebuilt from the base table.
+  [installation.md](docs/installation.md#upgrading-to-190) has the upgrade
+  steps.
+  - **Stop every other process using the file first.** An earlier release
+    still running on the file once this one has opened it fails every write
+    that puts an entry into a secondary index, with a raw SQLite error. An
+    index it creates there is in the old layout, and this release can't read
+    it until its next start, which copies it. An item it writes keeps the
+    shorter key digest, and a Scan can return that item out of DynamoDB's
+    order. Once this release turns point-in-time recovery on for a table, an
+    earlier release still running on the file fails every write to that
+    table with SQLite's `no such function: dynoxide_journal_ms`, and writes
+    nothing.
+  - **The first open can take a while.** Each index is copied in a
+    transaction of its own, and each table's items are written again in
+    another. On one laptop that took about 3 seconds for a 255 MB file
+    holding 200,000 items with a GSI and an LSI, and longer on a busy
+    machine. The server answers nothing until it is done. It prints
+    a line to stderr that starts `Dynoxide is upgrading this database` before
+    the steps from schema version 10 on, which a file recorded below version
+    10 runs only after its older steps, and one that starts `Dynoxide
+    finished upgrading this database` at the end, with the time taken, the
+    number of index tables and rows it copied and the number of items it
+    wrote again.
+  - **The npm and Python launchers wait for it.** `start()` stops counting
+    `readyTimeoutMs` (`ready_timeout` in Python) when it sees the first of
+    those lines, and waits for the server to be ready or to exit. A launcher
+    that doesn't know the line, such as an earlier version of either package,
+    still stops the server at its timeout. `docs/launcher.md` has the rule
+    for other launchers, as launcher contract 3.
+  - **An upgrade that is stopped carries on at the next open.** Whether the
+    process is killed, stopped by a launcher or fails, every index table is
+    left whole, in the old layout or the new, and the next open copies the
+    ones still in the old. Only the index being copied at the time is done
+    again. Each table's items are written again whole or not at all, and the
+    next open carries on from the first table not yet done.
+  - **It needs room.** At its peak the copy takes free space of about 3.1
+    times the size of the largest index, beside the database: 289 MB for a
+    255 MB file whose two indexes are 95 MB each, with 200,000 rows. It also
+    writes temporary files of about 207 bytes for each row of that index
+    between them, wherever SQLite keeps temporary files (the directory
+    `SQLITE_TMPDIR` or `TMPDIR` names, or else the system's temporary
+    directory). Writing a table's items again takes free space of about 1.7
+    times the size of the table, 106 MB for that file's table of 66 MB, and
+    temporary files of about 75 bytes for each item. Builds with encryption
+    keep those temporary files in memory instead (SQLCipher is built with
+    `SQLITE_TEMP_STORE=2`), so there the copy needs about 207 bytes of memory
+    for each row of the largest index, 41 MB for 200,000 rows, on top of what
+    the process already uses. A process killed for running out of memory
+    leaves that index in the old layout, and the next open copies it again
+    and needs the same memory. The database ends up larger than it began,
+    412 MB in that case, part of the difference being free pages that later
+    writes reuse. If either place fills, the open fails with an error that
+    names the index or table it was working on and the room it needs in
+    each, and the `-wal` file can stay at the size of that index or table
+    until the next open.
+  - **It is one way.** Dynoxide 1.3.0 to 1.8.x read no further than version
+    12 and refuse the file afterwards, so copy it first if you might go back.
+    The open records versions 13 and 14 before it copies any index, so they
+    refuse a file whose upgrade was stopped part way too, with one exception:
+    a file recorded below version 10 that has a GSI keyed on more than one
+    attribute. The step to version 10 remakes that index in this release's
+    layout, so if the open stops before it records version 13, those
+    releases open the file and fail every write that puts an entry into that
+    index, until this release opens it again. Releases before 1.3.0 don't
+    check the version: they open the file, and then fail every write that
+    puts an entry into a secondary index, so they must not open it.
+  - **A read-only database may need one writable open.** See the next
+    entry.
+
+- **A read-only open of a file an earlier release wrote is refused when the
+  upgrade has something to change.** That is any file holding an item, since
+  every item an earlier release wrote needs its key digest written in full,
+  as well as one with a secondary index an earlier release made, one with a
+  table that has or had a stream, and one damaged by a CreateTable before
+  1.8.1. The open leaves the file as it was and says to open it writable once
+  to upgrade it, with its `-wal` and `-shm` files writable too, naming the
+  tables whose indexes need copying or whose items need writing again. After
+  that it opens read-only as it is. A healthy file with no item, no stream
+  and no secondary index an earlier release made opens read-only as it is
+  from the start, if 1.5.0 or later last opened it writable. One that only an
+  earlier release has opened writable is refused whatever it holds, since the
+  upgrade must first add a column to it, and the refusal says to open it
+  writable once in the same way. A file shipped read-only, such as one bundled with an app
+  or kept as a CI fixture, needs that writable open before it is used with
+  this release.
+
+- **`dynoxide mcp --read-only --db-path` opens the file read-only.** It used
+  to open it writable and refuse only the agent's write tools, so the server
+  upgraded a file from an earlier release on its way in. It now changes
+  nothing in the file, so a file the upgrade has something to change in is
+  refused as the entry above describes, and needs one writable open, for
+  example `dynoxide serve --db-path` stopped once it is ready. The file must
+  exist: a path with no file is refused rather than made into an empty
+  database. On Windows a path on a network share or a device is refused too.
+  `serve --mcp-read-only` and `import --mcp --mcp-read-only` open
+  the database writable as before.
+
+- **Rows that share a secondary index key come back in the order recorded
+  from DynamoDB.** A Query or Scan of a local or global secondary index, and
+  a PartiQL SELECT qualified by one, used to return rows with the same index
+  key in table key order. DynamoDB doesn't. In every read recorded from it,
+  such rows ascend by `MD5("Outliers" + key bytes)`, where the key bytes are
+  those of the table's key attributes that aren't part of the index key,
+  partition key first, and a descending read is the exact reverse. Dynoxide
+  now orders them by that digest, and `Limit`, `LastEvaluatedKey`,
+  `ExclusiveStartKey` and `NextToken` page through such a group in that
+  order. The rule reproduces every recorded read. That doesn't make it
+  DynamoDB's own rule: a shorter prefix of the same digest fits the
+  recordings equally well.
+
+  Recorded on DynamoDB in eu-west-2 and us-east-1 from 3 to 12 November 2026
+  and in eu-west-2 on 15 August 2026, with ASCII string keys on a table with
+  a partition key and a sort key: a local index by Query and by PartiQL
+  SELECT in both directions, and a global index that shares no attribute with
+  the table key by Query in both directions, by an ascending PartiQL SELECT
+  and, for one with no sort key, by Scan. One recorded pair of rows of a
+  global index whose sort key is the table's fits the rule, and fits plain
+  table key order as well.
+
+  The rest follows the same rule with no recording behind it: a global index
+  keyed on the table's partition key, an index on a table with no sort key,
+  number and binary keys, string keys outside ASCII, a Scan of a local index
+  or of a global index that has a sort key, and a descending PartiQL read of
+  a global index. Two table keys whose bytes run together into the same bytes
+  (`ab` + `c` and `a` + `bc`) share a digest, and such rows fall back to
+  table key order. That wasn't recorded either.
+
+  A `NextToken` or `LastEvaluatedKey` issued by an earlier release is still
+  accepted, but a walk begun before the upgrade and carried on after it can
+  skip or repeat rows, because its two halves follow different orders. That
+  goes for any Scan, and any PartiQL SELECT that reads a whole table or
+  index, anywhere in the table, since those now follow DynamoDB's digest
+  order (next entry), and for an index Query inside a group sharing an index
+  key. A parallel Scan's `ExclusiveStartKey` from before the upgrade can
+  also be refused as belonging to another segment. Start such walks again
+  after upgrading.
+  ([#285](https://github.com/nubo-db/dynoxide/issues/285))
+- **A Scan returns rows in DynamoDB's order, and a parallel Scan splits them
+  into DynamoDB's segments.** A Scan of a table, a GSI or an LSI, and a
+  PartiQL SELECT that reads a whole table or index, used to return rows in
+  key order. DynamoDB orders them by `MD5("Outliers" + key bytes)` of the
+  partition key it reads by, then by sort key, then, on an index, as rows
+  sharing an index key are ordered in the entry above. A GSI is read by its
+  own partition key and an LSI by the table's. A partition key of two or
+  more attributes gives, for each attribute in key order, its length in
+  bytes as a 4-byte big-endian number and then its bytes. Dynoxide now
+  returns rows in that order, and `Limit`, `LastEvaluatedKey`,
+  `ExclusiveStartKey` and `NextToken` page through it. A Scan given the key
+  of an item that has since been deleted carries on from where that item
+  was.
+  - **Segments.** Segment `s` of `N` holds the rows whose digest, read as a
+    128-bit number, lies from `s * floor((2^128 - 1) / N)` up to the next
+    segment's start, the last segment running to the top. Rows used to be
+    placed by a hash of a shorter digest, so the same row could be in a
+    different segment from DynamoDB's.
+  - **A parallel Scan of a GSI or an LSI refuses an `ExclusiveStartKey` from
+    another segment**, as a table Scan already did, with the same message.
+  - **Captured** in eu-west-2 and us-east-1 on 6 November 2026, the same in
+    both regions, with string keys: the order of a 46-item table, by Scan
+    and by PartiQL, and the rows of each of its four segments; a 60-item
+    table's order by Scan, its GSI's by Scan and PartiQL and its LSI's by
+    Scan, and the four segments of the GSI and the LSI; the four segments of
+    a 300-item GSI; a GSI keyed on a string and a number, in order and in
+    four segments; and the refusal of a start key from another segment, on
+    a table, a GSI and an LSI.
+  - **Not captured, and following the same rule:** a PartiQL read of a whole
+    LSI, a number or binary partition key of a table, and string keys
+    outside ASCII.
+  - **Not changed:** a whole Scan of an on-demand GSI is still charged on
+    the rows it read, rounded once. DynamoDB charged one as the sum of four
+    partitions, as it charges a table: 2.0 on the 60-item table, where
+    Dynoxide charges 0.5, and 38.5 on the 300-item one, where Dynoxide
+    charges 37.5. A whole Scan of an LSI is charged by partition already.
+  - Internal walks, such as a new index's backfill and the time to live
+    sweep, still read in key order.
+  - **What it costs a write.** Each table, GSI and LSI keeps an index in the
+    order a Scan reads it, which every write keeps up to date. To win most of
+    that back, a connection now prepares the statements that put, get and
+    delete an item once and keeps them. Counted in instructions by the
+    repository's benchmarks, against the same operations just before this
+    change, on a connection that has already written: a PutItem of a 1 KB
+    item costs 19% less and one of 50 KB 3% less, a GetItem 12% less, an
+    UpdateItem 7% less, a DeleteItem 1% more and a batch of 25 PartiQL
+    inserts 28% less. The first use of each kept statement on a new
+    connection costs more, as it is prepared then: there a PutItem of a 1 KB
+    item costs 25% more, a PutItem to a table with a vector index 20% more
+    and a DeleteItem 2 to 6% more. A Query or Scan costs within 1% of what
+    it did. A test run shaped like a typical CI suite, which creates tables
+    one after another, makes a few requests on each and deletes it, runs 10%
+    fewer instructions than before, or 2.5% fewer when each table has a GSI.
+    A connection keeps up to 128 statements, so a run with 24 tables in use
+    at once keeps every table's statements rather than evicting one table's
+    to prepare another's. The first request of each kind on a new table
+    still pays to prepare its statement.
+- **A Query or Scan page cut by the 1 MB limit ends on the item that takes it
+  to 1 MB.** The page used to stop one item short while `ScannedCount` still
+  counted that item, so an unfiltered page reported a `ScannedCount` one above
+  its `Count` and the counts summed over every page came to more than the
+  items read. The item that brings the data read to 1,048,576 bytes or more is
+  now the last on the page, as on DynamoDB: it is returned, counted once,
+  charged for in `ConsumedCapacity`, and its key is the `LastEvaluatedKey`.
+  Twenty-five items of 51,217 bytes give a first page of 21 where they gave
+  20. A filter, a projection and `Select: COUNT` leave the cut where it is,
+  and a global secondary index projecting every attribute pages as its table
+  does. A Scan whose last item is the one that reached 1 MB returns a
+  `LastEvaluatedKey` and the next Scan comes back empty, as DynamoDB's does. A
+  Query in that position returns none: DynamoDB gives both answers there, and
+  [the compatibility summary](docs/compatibility-summary.md#where-aws-answers-the-same-request-differently)
+  has the captures. Captured in eu-west-2 and us-west-2 on 2026-11-29. Three
+  things follow the same rule without a capture of their own: the exact byte
+  on a Scan, a page cut on a local secondary index, and the capacity charged
+  for a Scan page cut by size. A Query of a local secondary index with
+  `Select: ALL_ATTRIBUTES` also stops charging for the row behind the page.
+  (#347)
+- **A condition or filter is checked for operands DynamoDB refuses, whatever
+  the table holds.** Dynoxide used to run these requests. They are now a
+  `ValidationException`, in a `ConditionExpression` on PutItem, UpdateItem,
+  DeleteItem and each TransactWriteItems action, and in a `FilterExpression`
+  on Query and Scan:
+  - `<`, `<=`, `>`, `>=` or `BETWEEN` with a value that has no order (a
+    boolean, null, list, map or set): `Incorrect operand type for operator or
+    function; operator or function: <, operand type: BOOL`;
+  - a comparison, `begins_with`, `contains` or `attribute_type` whose operands
+    are the same attribute, such as `a = a`: `The first operand must be
+    distinct from the remaining operands for this operator or function;
+    operator: =, first operand: [a]`;
+  - `attribute_type` with a type name DynamoDB doesn't have, such as
+    `STRING`: `Invalid attribute type name found; type: STRING, valid types:
+    {S,SS,N,NS,B,BS,BOOL,NULL,L,M}`;
+  - on Query and Scan, `BETWEEN` bounds of two different types or with the
+    lower above the upper, which the write operations already refused.
+
+  Captured on DynamoDB in eu-west-2 on 2026-11-29, each in a request with
+  nothing else wrong: the operand type on all nine of those, with every
+  comparison and kind of value on PutItem and fewer on the others; the repeated
+  operand on DeleteItem and in a Scan filter; the type name on DeleteItem, in
+  a Query filter and on a transaction's ConditionCheck; `BETWEEN` bounds the
+  wrong way round in a Query and a Scan filter, and of two types in a Scan
+  filter. Each rule on the other operations is inferred from those, and so is
+  the repeated operand's message for a path ending in a list index
+  (`first operand: [l, [0]]`).
+
+  Inside a transaction these are a request-level `ValidationException`. That
+  was captured for the operand type and the type name. It is inferred for the
+  repeated operand, and for three conditions that used to cancel the
+  transaction as a failed condition and now get the same answer: `BETWEEN`
+  bounds of two types or the wrong way round, and `begins_with` with a value
+  that is no string.
+
+  Nothing captured says which fault DynamoDB reports when a request has one
+  of these and another besides. Dynoxide reports the other, as it did before:
+  an undefined `#name` or `:value`, a missing table, a key that doesn't fit
+  the schema, a bad starting key, an update refused after its condition has
+  held, an action that cancels a transaction with a `ValidationError` reason.
+  One of these checks refuses only a request that would otherwise have run,
+  whether or not there is an item to evaluate.
+- **Function names in a condition are matched as written.** `Size(a)` or
+  `BEGINS_WITH(a, :v)` used to be read as `size` and `begins_with`. They are
+  now refused with `Invalid function name; function: Size`. Captured for
+  `Size` and `SIZE` on the left of a comparison in a Scan `FilterExpression`,
+  in eu-west-2 on 2026-11-29. The other functions, the other operations and a
+  `KeyConditionExpression` are inferred from it. Which fault DynamoDB
+  reports when a condition has a wrongly cased name and another fault was
+  not captured, so the name is looked at only once everything checked before
+  this rule has passed: `BEGINS_WITH(sk, :n)` with a number in a key
+  condition is still refused for the number's type. A SearchVectors
+  `SearchConditionExpression` refuses `begins_with`, `contains`,
+  `attribute_type` and `size` whatever case they are written in, and names
+  them in lower case, so `Size(a) > :v` is refused as `size`. The two
+  existence functions, which it allows, are held to the rule:
+  `ATTRIBUTE_EXISTS(a)` is refused with `Invalid function name; function:
+  ATTRIBUTE_EXISTS` once the index's own rules have passed. That is
+  inferred too.
+- **A condition or filter is held to 300 operators and an `IN` to 100
+  operands.** One with more used to run. It is now refused with `The
+  expression contains too many operators; operator count: 301` or `The IN
+  operator is provided with too many operands; number of operands: 101`. An
+  `IN` counts as one operator however many operands it has. Captured in
+  eu-west-2 on 2026-11-29: a Scan `FilterExpression` of `#a = :v` comparisons
+  joined by `AND` runs with 150 of them and is refused with 151, the same
+  when the last is an `IN` of 100 operands; and a Query `FilterExpression`
+  runs an `IN` of 100 and refuses one of 101. Both limits on every other
+  operation, and what `NOT`, `OR`, `BETWEEN` and each function count, are
+  taken from DynamoDB's documentation and were not captured. The
+  documentation gives the 300 for an `UpdateExpression` too, and Dynoxide
+  does not apply it to one. PartiQL's limits are unchanged. An import rule's
+  `match` is read by the same parser, so both limits apply to it too, and it
+  gets the operand checks and the function names above. A SearchVectors
+  `SearchConditionExpression` has limits of its own, captured on 2 December
+  2026 and described in the SearchVectors entry below. An import rule
+  whose `match` has `BETWEEN` bounds it refuses no longer puts `Invalid ConditionExpression: ` in front
+  of the reason.
+- **A legacy `ScanFilter` or `QueryFilter` with `BETWEEN` bounds the wrong way
+  round is refused.** It used to match nothing. The message is `One or more
+  parameter values were invalid: The BETWEEN condition was provided a range
+  where the lower bound is greater than the upper bound`. Captured for a
+  `ScanFilter` of one condition with binary bounds, in eu-west-2 on
+  2026-11-29. String and number bounds, a `QueryFilter` and a filter of
+  several conditions are inferred from it.
+- **A Query with an empty `AttributesToGet` is refused.** It used to return
+  each item with no attributes. The message is `1 validation error detected:
+  Value at 'AttributesToGet' failed to satisfy constraint: Member must have
+  length greater than or equal to 1`. Captured on a Query of a global
+  secondary index through `KeyConditions`, in eu-west-2 on 2026-11-29, in a
+  request with nothing else wrong. A Query of the table is inferred. Where it
+  comes among a request's other faults was not captured, so the list is
+  checked only once the request has passed every check it had before, and a
+  request with another fault besides is answered for that fault, as it was.
+- **A transaction's Delete or ConditionCheck with a condition over 4,096
+  bytes is answered by how deep its key nests.** To 31 levels it is refused
+  for the condition's size, with no figure, as before. From 32 to 60 levels
+  it is refused for the key's depth (`Nesting Levels have exceeded supported
+  limits: ...`), where Dynoxide reported the size. From 61 levels it is
+  refused with the size and its figure, `... size; expression size: 4097`,
+  where Dynoxide left the figure out. Captured in eu-west-2 and us-west-2 on
+  2026-12-01, with the same answers in both, for a table that doesn't exist
+  and a key holding a string inside N maps: on a Delete at N = 0, 1, 31 to
+  34, 40, 50, 55 to 65, 70, 80, 90, 99 and 100, and on a ConditionCheck at
+  0, 1, 31, 32, 33 and 100. The switch at 61 levels is DynamoDB's; a
+  ConditionCheck between 34 and 99 levels is inferred to switch at the same
+  level. DeleteItem already gave the answers captured for it.
+- **A Query whose key condition gives a table key an empty string is
+  refused.** `pk = :v` with `:v` an empty string used to return no items. It
+  is now `One or more parameter values are not valid. The AttributeValue for a
+  key attribute cannot contain an empty string value. Key: pk`, for the sort
+  key too. Captured for both keys in a `KeyConditionExpression`, in eu-west-2
+  on 2026-11-29. The same value through legacy `KeyConditions` is inferred. A
+  Query of an index is left as it was.
+- **A key of `ExpressionAttributeNames` or `ExpressionAttributeValues` must
+  be its `#` or `:` followed by letters, digits or underscores, in at most 255
+  bytes.** A 256-byte key used to be accepted, and `#` alone or `#a-b`
+  surfaced as an error about the expression. The key is now reported ahead of
+  the expression: `ExpressionAttributeNames contains invalid key: Syntax
+  error; key: "#a-b"`, or `... The expression attribute map contains a key
+  that is too long; size of key: 256`.
+
+  Captured in eu-west-2 on 2026-11-29: keys that are only a prefix, hold a
+  `-` or run to 256 bytes, as name keys on GetItem and value keys on Scan,
+  each a key its expression didn't use. The rest is inferred: the same
+  messages on the other operations, and inside the `1 validation error
+  detected: ` envelope on PutItem, UpdateItem and DeleteItem; a key the
+  expression does use; `#a.b`, `#a b`, `##a` and `#a#`; and the length
+  counted in bytes, which matters to a key outside ASCII. Such a key of more
+  than 255 bytes was a `Syntax error` and is now too long.
+
+  GetItem, PutItem, UpdateItem, DeleteItem, Query and Scan make this check.
+  BatchGetItem and SearchVectors keep the older check (a missing prefix, a
+  character outside ASCII), and the transaction operations check nothing
+  about a key.
+
+  A request with several bad keys could name a different one from run to
+  run. It now names the same one each time, taking the keys in byte order.
+  Which key DynamoDB names was not captured. Nor was what it reports when a
+  bad key sits beside a fault in a value, or in a request with an expression
+  over 4,096 bytes (which a long key the expression uses can make it), where
+  Dynoxide reports what it did before.
+- **A parallel Scan refuses an `ExclusiveStartKey` from another segment.**
+  Dynoxide used to return the rest of the named segment from the key's place.
+  It now answers `The provided starting key is invalid: Invalid
+  ExclusiveStartKey. Please use ExclusiveStartKey with correct Segment.
+  TotalSegments: 2 Segment: 1`. This holds on a table, a GSI and an LSI
+  (captured eu-west-2 and us-east-1, 6 November 2026), and the segment is
+  the one the key's digest falls in, as the entry on Scan order describes.
+- **A SET value in an `UpdateExpression` may nest 300 levels deep.** Deeper
+  is refused with `Invalid UpdateExpression: The expression is nested too
+  deeply; maximum depth: 300`. The limit and its message are Dynoxide's own
+  and were not captured from DynamoDB.
+
+- **An Update in TransactWriteItems can no longer write to a key attribute.**
+  `SET pk = :v` in a transacted Update was accepted, and the item stayed under
+  its old key with the new key value stored inside it. The transaction is now
+  cancelled with one `ValidationError` reason, `One or more parameter values
+  were invalid: Cannot update attribute pk. This attribute is part of the
+  key`, as DynamoDB answered in eu-west-2 on 29 November 2026.
+  A REMOVE, ADD or DELETE of a key attribute is refused the same way, as
+  UpdateItem already refuses it. Those three were not captured for a
+  transaction.
+- **An UpdateExpression is held to more of DynamoDB's grammar.** Four shapes
+  that were accepted and applied are now refused with DynamoDB's
+  `ValidationException`. They were captured for UpdateItem, the first three
+  in eu-west-2 and the list index in eu-west-2 and us-west-2, on 29 November
+  2026. The Update of a transaction refuses them too because it shares the
+  parser, which is not captured:
+  - parentheses around nothing but another pair, `SET n = ((:v))`: `The
+    expression has redundant parentheses;`
+  - a `list_append` as the first operand of another,
+    `list_append(list_append(#l, :a), :b)`: `The function is not allowed to be
+    used this way in an expression; function: list_append`
+  - a second operator after a sum in parentheses, `SET n = (n + :x) - :y`:
+    a syntax error at the `-`
+  - a list index above 2,147,483,647, which used to append: `List index is
+    not within the allowable range; index: [2147483648]`
+- **A legacy `Expected` NOT_CONTAINS fails on a missing attribute.** It was
+  read as the negation of CONTAINS, so a PutItem, UpdateItem or DeleteItem
+  guarded by it went ahead when the item lacked the attribute, and created
+  the item when the key held none. The write is now refused with
+  `ConditionalCheckFailedException`, `The conditional request failed`, and
+  nothing is created, as DynamoDB answered on all three operations in
+  eu-west-2 and us-west-2 on 30 November 2026. The expression form
+  `NOT contains(a, :v)` still holds of a missing attribute, as it does on
+  DynamoDB. NOT_CONTAINS in a legacy QueryFilter or ScanFilter now fails on
+  a missing attribute too (see the entry on legacy `NOT_CONTAINS` below).
+- **UpdateItem no longer creates an item when it has nothing to store.** An
+  update made only of REMOVE and DELETE clauses, or only of legacy
+  `AttributeUpdates` DELETE actions, against a key with no item used to write
+  an item holding just the key, with an index entry and a stream record to
+  match. It now writes nothing and returns no `Attributes`, whatever
+  `ReturnValues` asks for. A REMOVE or DELETE through a nested path such as
+  `REMOVE a.b` is accepted on a missing item too, where it was refused as an
+  invalid document path. SET and ADD still create the item. Captured on
+  DynamoDB in eu-west-2 and us-west-2 on 29 November 2026.
+- **An Update in TransactWriteItems no longer creates an item when it has
+  nothing to store.** An Update made only of REMOVE and DELETE clauses on a
+  key with no item stored an item holding just the key, with an index entry
+  and a stream record. The transaction now commits and that Update stores
+  nothing, as UpdateItem does, and a nested target such as `REMOVE b.c` no
+  longer cancels it as an invalid document path. The Update is charged one
+  write, doubled for the transaction, with no index line, and
+  `ItemCollectionMetrics` still names its item collection. DynamoDB answered
+  each of these in eu-west-2 and us-west-2 on 30 November 2026.
+- **A transacted Update whose DELETE operand isn't a set refuses the whole
+  request.** `DELETE a :v` with `:v` a string, a number or any other type that
+  isn't a set was accepted: it cancelled the transaction on a stored set, and
+  on a key with no item it stored an item holding just the key. It is now a
+  top-level `ValidationException`, `Invalid UpdateExpression: Incorrect
+  operand type for operator or function; operator: DELETE, operand type:
+  STRING, typeSet: ALLOWED_FOR_DELETE_OPERAND`, and no action in the
+  transaction is applied, whatever the key holds and although the Update's
+  own condition fails. Captured in eu-west-2 and us-west-2 on 30 November
+  2026. Where it meets another fault, such as a failing ConditionCheck in
+  another action, a key of the wrong type, a key attribute as the DELETE's
+  target, an empty key value, a condition the operand rules refuse, a
+  missing table or two actions on one item, that fault is reported as
+  before; how DynamoDB orders the two is not captured.
+- **`ReturnValues` UPDATED_OLD and UPDATED_NEW return only the list elements
+  an update touched.** `SET l[1] = :v` used to return the whole of `l`. It now
+  returns a one-element list, and the elements of several clauses come back
+  packed together in index order, with only the addressed children of a map
+  inside a list element. Each target is read at the index the expression
+  wrote. A SET at or past the end of the list appends, and its value is
+  returned only when the index it named is where the value landed: at exactly
+  the list's length it is, further out it is not. A REMOVE returns under
+  UPDATED_NEW the element that moved into the index it named. Captured on
+  DynamoDB in eu-west-2 and us-west-2 on 29 November 2026.
+- **A TransactGetItems projection returns only the attributes it names.** The
+  key attributes were added to every projected item, so `ProjectionExpression:
+  "a.b, x"` returned `pk` as well. It now returns `a.b` and `x` and nothing
+  else, as DynamoDB did in eu-west-2 on 29 November 2026 for a table keyed on
+  a partition key alone. A table with a sort key is treated the same way,
+  which was not part of that run. Name the key in the projection to get it
+  back. GetItem and BatchGetItem never added it and are unchanged.
+- **TransactGetItems refuses a response of more than 4 MB.** Eleven items of
+  about 390 KB each were all returned. The request is now refused with
+  `Payload in response is too large.`, as DynamoDB refused it in eu-west-2 on
+  29 November 2026, where ten of the same items (3,993,720 bytes) came back
+  and eleven (4,393,092) did not. AWS's API reference says the items in the
+  transaction cannot exceed 4 MB between them. That the limit is 4,194,304
+  bytes exactly, counted on item sizes and not on the bytes of the response,
+  is inferred from that and has not been captured. The size is measured on the
+  items as returned, after any projection. Whether DynamoDB lets through a
+  projection that brings a larger read under the limit has not been captured.
+- **A TransactWriteItems `ClientRequestToken` is matched on the return options
+  too.** A replay that changed `ReturnConsumedCapacity`, or added
+  `ReturnItemCollectionMetrics`, was answered from the first call's result. It
+  is now an `IdempotentParameterMismatchException`, as DynamoDB answered in
+  eu-west-2 on 29 November 2026 for `TOTAL` then `NONE` and for `SIZE` added.
+  Any other change of either option is treated the same way, and either
+  option left out matches `NONE`, as eu-west-2 and us-west-2 answered for
+  every pair on 30 November 2026. An action's
+  `ReturnValuesOnConditionCheckFailure` left out and then sent as `NONE` is
+  still a mismatch, without a capture, so "left out is `NONE`" goes for the
+  two request-level options only.
+- **An ExecuteTransaction `ClientRequestToken` is matched on
+  `ReturnConsumedCapacity` and on what each statement means, not how it is
+  written.** A replay that changed `ReturnConsumedCapacity` was answered from
+  the first call's result. It is now an `IdempotentParameterMismatchException`,
+  with the mode left out matching `NONE`. A replay whose statement differed
+  only in spacing or a keyword's case, or wrote a number another way (`1`,
+  `1.0`, `1e0`), as a parameter or in the statement, was a mismatch and is now
+  a replay. DynamoDB answered each of these in eu-west-2 and us-west-2 on
+  30 November 2026. A name in another case, such as `N` for `n`, is still
+  another request, and so is a statement in which a keyword's spelling
+  stands as a name, such as `SET select = 1`. A number inside a set, list or
+  map, as a parameter or in the statement, is still matched as written. None
+  of these three is captured.
+- **A TransactWriteItems `ClientRequestToken` matches a number in an Update's
+  `ExpressionAttributeValues` by value.** An ADD operand of `1` and then `1.0`
+  or `1e0` under one token was a mismatch. It is now a replay, and `1` then
+  `2` is still a mismatch, as DynamoDB answered in eu-west-2 and us-west-2 on
+  30 November 2026. A number anywhere else outside a set, in an item, a key,
+  a list or a map, or among another action's values, is still matched as it
+  is spelt, which is not captured.
+- **A PartiQL INSERT is held to more of DynamoDB's grammar.** Two shapes that
+  were accepted and wrote the item are now refused, as DynamoDB refused them
+  in eu-west-2 on 29 November 2026:
+  - a table name in single quotes, `INSERT INTO 'Things' VALUE {...}`:
+    `Statement wasn't well formed, can't be processed: Expected identifier for
+    simple path`. Double quotes are the way to quote a table name;
+  - an unquoted keyword as an attribute name, `VALUE {'pk': 'a', size: 'x'}`:
+    `Statement wasn't well formed, can't be processed: Unexpected keyword`.
+    The capture is for `size`, at the top of the item. Other keywords are
+    refused in the words DynamoDB used for them in eu-west-2 and us-west-2 on
+    30 November 2026: `select` is an `Unexpected term`, `values` is `Expected
+    LEFT_PAREN for row value constructor`, `update` is `Expected identifier
+    for simple path`, `delete` is `Expected FROM after DELETE`, `and` is an
+    `Unexpected operator`, and `date`, `time` and `cast` each have a message
+    of their own. Refused the same way, and not captured: the other words
+    DynamoDB refused as the part of a path after a dot (`a.size`) in
+    eu-west-2 and us-east-1 on 9 October 2026, each in the words of the
+    captured keyword it reads like, and any of them as a name in a map or a
+    list nested in the item;
+  - any other key that isn't a string in single quotes: `Tuple keys must be
+    of type String. Actual type: Id under root at`, then where the key is.
+    The type is `Id` for a name, bare or in double quotes (`foo`, `"value"`),
+    `NULL`, `BOOL`, `Missing` or `INT` for `null`, `true` or `false`,
+    `missing` and a number, as captured in eu-west-2 and us-west-2 on 30
+    November 2026, and the same for a key of a nested map. `year: 1` and
+    `"size": 1`, which were stored, are refused this way. A map written in an
+    UPDATE's SET or in a WHERE clause (`SET h = {size: 1}`) is read as it was;
+    that was not captured.
+
+  Both statements captured had nothing else wrong with them. An INSERT that
+  is refused for something else as well is still refused for that: a table
+  that isn't there, a missing key, a key of the wrong type, a number too
+  large, an item already there. The new refusal is made only of an INSERT
+  that would have been carried out, and nothing is written. In
+  BatchExecuteStatement the statement still counts towards `Provided list of
+  item keys contains duplicates` and, refused, adds nothing to the batch's
+  `ConsumedCapacity`; in ExecuteTransaction the refusal is reported against
+  its statement once no statement is cancelled.
+- **A name as a value inside a PartiQL INSERT's item is refused where it
+  stands.** A bare word in a map nested in the item, `{'pk': 'a', 'm': {'f':
+  yes}}`, was refused with `Unexpected value in item literal: yes`, and one in
+  a list, `'l': [yes]`, was stored as the string `yes`. Both are now refused
+  as DynamoDB refused them in eu-west-2 and us-west-2 on 30 November 2026:
+  `Unsupported data type: Id under key root.f at`, then where the word is,
+  the path naming where it stands inside the top-level attribute's value
+  (`root.a.b`, `root[0]`, `root[0].a`). A
+  name in double quotes is an `Id` too, a dotted or indexed name (`foo.bar`)
+  a `Path`, `missing` a `Missing`, and a `?` in a nested map a `Parameter`.
+  A name in double quotes at the top of the item names itself without its
+  quotes, `Unsupported data type: foo under key root at`, and a name after a
+  string in a set, `<<'a', foo>>`, is `Unsupported data type: Id under key
+  root at`. A name in a list used to be stored, so an INSERT that is refused
+  for something else as well is still refused for that, as above.
+- **A PartiQL SELECT list can't name two paths that come back under one
+  name.** `SELECT m.a.b, m.l[0].b FROM ...` returned a single `b`, the second
+  path's. It is now refused with `Duplicate identifiers in select clause: b`,
+  as DynamoDB refused it in eu-west-2 on 29 November 2026. That statement is
+  what was captured, and so, on 30 November 2026 in eu-west-2 and us-west-2,
+  were `a, a`, `a, "a"`, `a.b, c.b` and `l[0], l[0]`, the last naming
+  `l[0]`. Any other two paths that come back under one name are refused the
+  same way and were not captured. A list where one path leads into another,
+  `SELECT a, a.b`, which returned both, is refused with `Two document paths
+  overlap with each other; must remove or rewrite one of these paths; path
+  one: [a, b], path two: [a]`, the later path named first, as `a.b, a` and
+  `l, l[0]` were in the same capture; a list holding both faults reports the
+  duplicate, which was not captured. `SELECT *, x` is refused with
+  `Statement wasn't well formed, can't be processed: Other expressions may
+  not be present in the select list when '*' is used without dot notation.`
+  where it said `Expected 'FROM' but got ','`, and so is a star followed by
+  any other name; a star and a comma followed by no name, such as
+  `SELECT * ,`, still says `Expected 'FROM' but got ','`, which was not
+  captured. A statement that is refused for something else as well is
+  still refused for that, as nothing captured says which DynamoDB reports: a
+  table or index that isn't there, an attribute the index doesn't carry, a
+  number too large, an unknown function, a refused ORDER BY. The capture is
+  an ExecuteStatement. A BatchExecuteStatement member is refused the same way
+  as its own error, and an ExecuteTransaction reports the refusal against its
+  statement once no statement is cancelled; neither was captured. An
+  `EXISTS(SELECT ...)` returns nothing under any name and runs as it did.
+- **A PartiQL SELECT that DynamoDB answers with a scan is charged as a scan of
+  the whole table.** Two shapes pin the partition key and are still scanned by
+  DynamoDB, with the clause as the scan's filter: a sort-key range written as
+  two comparisons, `pk = 'k' AND sk >= 'a' AND sk <= 'b'`, or an OR of such
+  ranges; and ANDed pairs that each OR a sort-key equality with a condition on
+  another attribute, `pk = 'k' AND (sk = 's0' OR x = 0) AND (sk = 's1' OR x =
+  1)`. Both were charged by key, half a unit for a small read; `pk = 1` on a
+  string key was charged half a unit for each range.
+  - **What is charged now.** What a scan of the table cost DynamoDB, which
+    rounds each of the table's partitions up to 4 KB by itself and charges one
+    unit for an empty one. Eventually consistent, then with `ConsistentRead`:
+    2 and 4 on a small on-demand table, 0.5 and 1 on a provisioned 5/5 table
+    of six rows, 13.5 and 27 on 100 rows of 1 KB, 125.5 and 251 on 1,000.
+    An on-demand table is taken to be in four partitions and a provisioned
+    one in `ceil(RCU / 3000 + WCU / 1000)`, with a key placed among them as
+    the parallel scans captured on 6 November 2026 placed it.
+  - **Captured**, in eu-west-2 and us-east-1 on 5, 6 and 13 November 2026:
+    one, two and three ranges beside a partition key with rows in the range,
+    with none, one that isn't in the table, and `true` or `1` on a string key;
+    and two and nine pairs beside a partition key that has rows.
+  - **Under a `Limit`.** A partition key value that can't be the key beside a
+    range walks the whole table as that scan, every page empty: on a table of
+    three rows, Limit 1 takes four pages costing 2, 0.5, 0.5 and 0.5, Limit 2
+    or 3 two pages costing 2 and 0.5, and Limit 4 one page costing 2 (captured
+    eu-west-2 and us-west-2, 30 November 2026). It used to be one empty page
+    with no `NextToken`, and a list or map value still is: nothing captured
+    shows how DynamoDB pages one, and a statement with one as a parameter is
+    never resumed. The same paging on an index, by the index's own
+    partitions, is inferred. The pairs page the same way beside a partition key
+    that has rows, the first page charged as described below. A range beside
+    a partition key that has rows is still read by key, and a page of it that
+    leaves a `NextToken` is still charged on the rows it read: nothing
+    captured shows how DynamoDB pages one.
+  - **Rows.** The rows returned and their order are as they were. Nothing
+    captured shows the order DynamoDB returns matching rows in for these
+    statements.
+  - **Charged the same way and not captured:** a strict bound (`sk > 'a' AND
+    sk < 'b'`), four or more ranges, any other number of pairs, a condition
+    on another attribute beside one range, the pairs beside a partition key
+    value that can't be the key, other values that can't be the key and
+    other key types, provisioned capacities other than 5/5, and the same
+    statements on an index, which is charged by the index's own partitions.
+  - **Not changed.** `BETWEEN`, and one bound beside a filter, are read and
+    charged by key, as DynamoDB charged them. Beside a partition key value
+    that can't be the key, any other clause Dynoxide accepts (two equalities
+    on the sort key, two lower bounds, `BETWEEN` with a further bound, `pk IN
+    [true]`) still costs half a unit.
+
+- **A Scan of a whole table is charged by partition.** A Scan from the start
+  that reaches the end, not a parallel one, costs what each of the table's
+  partitions holds rounded up to 4 KB by itself, and a unit for each partition
+  that holds nothing. It was charged on the items it read, rounded once.
+  That a filter doesn't change the charge is inferred from the PartiQL
+  capture below. On an on-demand table of three small rows that is 2,
+  or 4 with `ConsistentRead`, where it was 0.5 and 1; on a provisioned 5/5
+  table of six rows 0.5 and 1; on 100 rows of 1 KB 13.5 and 27, where it was
+  12.5 and 25 (captured eu-west-2 and us-east-1, 13 November 2026). A page a
+  `Limit` or 1 MB cuts, a parallel Scan, one resumed from an
+  `ExclusiveStartKey`, and a Scan of a GSI are charged as they were, on the
+  rows they read. Each segment of the four-segment Scans captured on 6
+  November 2026 cost what that gives, on tables and indexes, now that a
+  segment holds DynamoDB's rows. A whole Scan of an on-demand GSI didn't:
+  see the entry on Scan order. (#288)
+
+- **A PartiQL SELECT that names no partition is charged as a scan.**
+  `SELECT * FROM T`, and a SELECT whose clause names no partition, such as
+  `WHERE x = 1` or `WHERE pk = 'k' OR x = 1`, cost what a Scan of the table
+  costs. They were charged on the rows they read, rounded once. `SELECT *`
+  cost what the Scan did in the 13 November 2026 capture. A filter
+  matching one row or none cost what the unfiltered read cost (captured
+  eu-west-2, 15 and 16 August 2026), so the filtered figures follow from the
+  unfiltered ones and weren't captured themselves. An unkeyed SELECT of a
+  local index is charged as a Scan of the index is, which is inferred.
+  - **Under a `Limit`.** The first page costs what it read from each
+    partition, rounded by itself, and a unit for each partition it read
+    nothing from. Each later page costs what it read. A SELECT of three small
+    rows under Limit 1 costs 4, 1, 1 and 1 with `ConsistentRead` (captured
+    eu-west-2 and us-west-2, 30 November 2026). That the first page is
+    charged by the partitions it read from is inferred: on three rows it
+    can't be told from the whole table.
+  - **Not changed.** A SELECT of a global index with no key condition is
+    charged as it was, on the entries it read rounded once, as a Scan of a
+    global index is.
+
+- **PartiQL OR branches that name different partitions are read a partition
+  at a time.** `(pk = 'z' AND sk = 'row-1') OR (pk = '0' AND sk = 'row-1')`,
+  and `pk IN ['z', '0'] AND sk = 'row-1'`, used to scan the table. Each
+  partition is now read by the sort keys its branches name, in the byte order
+  of the partition keys, whatever order the branches are written in, and
+  then by sort key (captured eu-west-2 and us-west-2, 30 November 2026).
+  - **What is charged.** Each key costs half a unit, or one with
+    `ConsistentRead`, whether or not it finds a row, and a range what it
+    finds: four keys in four partitions cost 2, and a range in each of two
+    partitions 1. A partition read with no sort-key condition costs what it
+    holds, rounded once, and a partition read from its start costs at least
+    half a unit, or one with `ConsistentRead`; both are inferred.
+  - **Paging.** `Limit` counts the rows found, so two keys that find nothing
+    are one empty page with no `NextToken` even under Limit 1. A page that
+    fills hands back a `NextToken` while a row or a partition is left, and a
+    missing key in a later partition keeps it for one empty page costing half
+    a unit. Three keys under Limit 1 take a page each.
+  - **Not changed.** A table with no sort key is still scanned. That is
+    inferred: nothing captured shows how DynamoDB reads one this way.
+    `ORDER BY` the sort key across partitions is refused, as it was.
+
+- **A PartiQL read of a global index reads the other OR branches before
+  refusing one filtered on an attribute it doesn't project.** With
+  `(gsiPk = 'y' AND nonproj = 'np1') OR (gsiPk = 'y2')` on a KEYS_ONLY index,
+  the rows under `y2` come back with a `NextToken`, and the request that uses
+  it is refused with `Secondary index ... does not project one or more filter
+  attributes: [nonproj]`. A branch under a key with no rows still gives one
+  empty page first. When every branch filters on such an attribute, the
+  statement is refused at once. It used to be read as a scan of the index,
+  returning what the filters matched and refusing nothing (captured
+  eu-west-2 and us-west-2, 30 November 2026, on a KEYS_ONLY index). That an
+  INCLUDE index refuses the same way is inferred.
+
+- **BatchWriteItem with an empty `RequestItems` is refused as a missing one
+  again.** `{"RequestItems": {}}` answers `The requestItems parameter is
+  required for BatchWriteItem`, as DynamoDB did in eu-west-2 on 29 November
+  2026. 1.7.0 moved it to BatchGetItem's answer, `Value at 'RequestItems'
+  failed to satisfy constraint: Member must have length greater than or equal
+  to 1`, which eu-west-2 gave on 11 and 12 November. DynamoDB has given both,
+  and Dynoxide follows eu-west-2's latest. The same map given by position,
+  the body `[{}]`, was not sent again and keeps the 1.7.0 answer. BatchGetItem
+  is unchanged.
+- **BatchWriteItem echoes the request in its Java form when a malformed table
+  name is the request's only fault.** One request was captured: on 29
+  November 2026 eu-west-2 answered a put of an empty item to the table name
+  `ab` with `Value '{ab=[WriteRequest(putRequest=PutRequest(item={},
+  workloadProfileName=null), deleteRequest=null)]}' at 'requestItems' failed
+  to satisfy constraint: Map keys must satisfy constraint: ...`. Every other
+  request whose only fault is a table name that breaks its constraints now
+  follows from that one. An item that isn't empty prints each value with all
+  its fields (`AttributeValue(s=a, n=null, ...)`), the form us-east-1 gave on
+  13 November. 1.7.0 echoed these requests as JSON, which eu-west-2 did on 12
+  and 13 November. Beside a `ReturnConsumedCapacity` or
+  `ReturnItemCollectionMetrics` outside its enum the echo is still JSON, the
+  last answer captured for that shape. No capture shows the form depending on
+  the enum, so that split is not a rule DynamoDB is known to follow.
+  BatchGetItem's echo is JSON throughout.
+- **BatchWriteItem with `ReturnItemCollectionMetrics: SIZE` always answers
+  with an `ItemCollectionMetrics` map.** A request whose tables have no local
+  secondary index now gets `"ItemCollectionMetrics": {}` where it got no
+  member at all, and a table without one is still left out of the map beside
+  a table that has one, as DynamoDB answered in eu-west-2 and us-west-2 on 30
+  November 2026. `NONE` and no parameter still give no member. In the Rust
+  API the response's `item_collection_metrics` is `Some` of an empty map.
+- **BatchWriteItem echoes the request when one table's list holds more than
+  25 requests.** When that is the request's only fault it now answers `Value
+  '{<table>=[WriteRequest(putRequest=PutRequest(item={pk=AttributeValue(s=k0,
+  n=null, ...)}, workloadProfileName=null), deleteRequest=null), ...]}' at
+  'requestItems' failed to satisfy constraint: Map value must satisfy
+  constraint: [Member must have length less than or equal to 25, Member must
+  have length greater than or equal to 1]`. This was captured on 29 November
+  2026 for 26 puts to one table. us-west-2 gave the text in full. eu-west-2
+  gave the same form, of which only the end was recorded, and printed each
+  attribute value as an object identity (`AttributeValue@c58d821b`) where
+  us-west-2 printed its fields. An identity can't be reproduced, so Dynoxide
+  prints the fields. 1.7.0 answered `Value at 'RequestItems.<table>.member'
+  failed to satisfy constraint: Member must have length less than or equal to
+  25`, which eu-west-2 gave on 13 November. An empty list, two or more lists
+  at fault, and a list over 25 beside a bad enum or a malformed table name
+  were not captured again and keep the 1.7.0 answers. A fault that is checked
+  after the list's length, such as a duplicate key, a write request holding
+  both a put and a delete, or a table that doesn't exist, was never reported
+  for such a request and still isn't, so the request gets the new form. Of
+  those, only the missing table has been captured, in us-east-1 on 13
+  November.
+
+- **CreateTable refuses a vector index whose `INCLUDE` projection lists no
+  attributes.** A vector index with `ProjectionType: INCLUDE` and no
+  `NonKeyAttributes` now fails with `One or more parameter values were
+  invalid: ProjectionType is INCLUDE, but NonKeyAttributes is not specified`,
+  the answer a GSI or an LSI already got, and no table is created. It used to
+  be accepted, and DescribeTable gave the projection back as `INCLUDE` with no
+  attributes. Captured against eu-west-2 on 29 November 2026. Adding a vector
+  index through UpdateTable hasn't been captured and is unchanged.
+- **SearchVectors answers `SearchConditionExpression` by DynamoDB's current
+  filter rules.** Any comparator other than `=` used to be refused
+  with `Invalid SearchConditionExpression: Invalid comparator used in
+  SearchConditionExpression`, before the table was looked up. That was
+  DynamoDB's answer until November 2026. In eu-west-2 and us-west-2 on 30
+  November 2026 it answered by the rules below, identically in both regions
+  and on every repeat, and Dynoxide now does the same. A missing table
+  answers `Requested resource not found` and a missing index `The table does
+  not have the specified index: <name>` before any of them, and an index
+  still being built and a search vector of the wrong dimension come first
+  too. With the index in hand:
+  - Any operator other than `=` on the SearchSchema's HASH attribute, written
+    either way round and even beside an `=` on it, answers
+    `SearchConditionExpression must use = on the HASH attribute, not inside
+    OR or NOT; HASH attribute: tenant`. So does the HASH attribute inside OR,
+    NOT, IN or BETWEEN.
+  - An expression with no `=` on the HASH attribute answers
+    `SearchConditionExpression must have all HASH attributes in configured
+    SearchSchema`, whatever else it compares. It used to answer
+    `SearchConditionExpression must be provided when SearchSchema has a HASH
+    key`, which is still the answer when there is no expression at all.
+  - A range (`<`, `<=`, `>`, `>=` or BETWEEN) on an INLINE_FILTER attribute
+    that isn't declared as a number answers `SearchConditionExpression allows
+    this operator only on Number (N) attributes; operator: <, attribute:
+    category, attribute type: S`, naming the first such operator in the
+    expression as it is written.
+  - Range operators and BETWEEN on a Number INLINE_FILTER attribute, `<>`,
+    IN, `attribute_exists` and `attribute_not_exists` on any INLINE_FILTER
+    attribute, OR and NOT around them, a comparison written value first
+    (`:lo < price`) and `=` beside a range operator on one Number attribute
+    are accepted, and every condition is applied as stated. An item without
+    the attribute fails `=`, a range, BETWEEN, IN and `attribute_exists`, and
+    passes `<>` and `attribute_not_exists`, wherever the condition stands, so
+    `category <> :c` and `NOT category = :c` keep the same items. Captured in
+    eu-west-2 and us-west-2 on 2 December 2026.
+  - Numbers on an INLINE_FILTER attribute compare as doubles, so `price = :v`
+    with 20 matches a stored 20.000000000000001 and `price > :v` doesn't, as
+    DynamoDB's documentation says and the 2 December captures show. Dynoxide
+    used to compare them exactly, to 38 digits. The `=` on a Number HASH
+    attribute still matches exactly, as DynamoDB does: `2E1` and `20.0` find
+    an item stored as 20, and 20.000000000000001 doesn't. Query, Scan and the
+    item writes keep their exact comparison.
+  - A value whose type isn't the attribute's declared one is refused on an
+    INLINE_FILTER attribute too, with `Type of 'price' attribute in
+    SearchConditionExpression (S) does not match type in search schema (N)`.
+    It used to be accepted and match nothing.
+
+  Some shapes are refused before the table is looked up, as the generic
+  message was. Each function (`begins_with`, `contains`, `attribute_type` and
+  `size`) answers `Invalid SearchConditionExpression: The function is not
+  allowed in a search condition; function: begins_with`, naming it. A
+  comparison between two values answers `Invalid SearchConditionExpression:
+  Invalid condition in SearchConditionExpression: No attribute names used in a
+  condition`, and one between two attributes ends `Multiple attribute names
+  used in one condition` instead. A nested path answers `cannot have
+  conditions on nested attributes` inside OR, NOT, IN and BETWEEN too. The
+  attribute itself as an IN value or a BETWEEN bound (`price IN (:v,
+  price)`) answers `The first operand must be distinct from the remaining
+  operands for this operator or function; operator: IN, first operand:
+  [price]`, and another attribute there answers `The IN operator list must
+  contain only expression attribute values (:value), not attribute names` or
+  `The BETWEEN operator bounds must be expression attribute values (:value),
+  not attribute names`. Those two messages come from DynamoDB's
+  documentation and weren't captured. Only a BETWEEN or IN whose first
+  operand is a value (`:a IN (:b)`) keeps the generic message.
+
+  Faults found before the table is looked up are still reported first: a
+  syntax error, an undefined name or value, an unused one, a nested path and
+  a faulty `ProjectionExpression`. With the index in hand, the partition key
+  checks come before the checks on each attribute, as DynamoDB's
+  documentation says. Two `=` on the HASH attribute answer
+  `SearchConditionExpression must contain only one condition on the HASH
+  attribute; to search more than one HASH value, make one SearchVectors call
+  for each value`, after a missing table or index and after `must use =`
+  however the conditions are ordered. Two `=` on an INLINE_FILTER attribute
+  are accepted and both applied, so two different values match nothing.
+  Both used to answer `SearchConditionExpression must only contain one
+  condition per attribute` before the table was looked up, DynamoDB's answer
+  in August and October 2026. Captured in eu-west-2 and us-west-2 on 30
+  November and 2 December 2026.
+
+  The expression has limits of its own, checked before the table is looked
+  up (captured in eu-west-2 and us-west-2 on 2 December 2026):
+  - At most 50 conditions. The HASH condition counts, an IN counts as one
+    however many values it lists, and AND groups nested inside each other
+    count every condition in them. The 51st answers `Invalid
+    SearchConditionExpression: The expression contains too many conditions;
+    number of conditions: 51, maximum: 50`.
+  - At most 300 operators, reported with the real total, so 301 NOTs answer
+    `The expression contains too many operators; operator count: 302`.
+  - At most 100 values in an IN and 4,096 bytes in all, and no parentheses
+    that group nothing, with the messages Query and Scan give.
+  - An `ExpressionAttributeValues` key may be 255 characters long, colon
+    included. A longer one answers `ExpressionAttributeValues contains
+    invalid key: The expression attribute map contains a key that is too
+    long; size of key: 256`. Where this sits beside a malformed key or a map
+    with no expression wasn't captured.
+
+  The first fault in the expression as it is written is the one reported,
+  whatever kind each fault is, so an undefined value written before a
+  reserved word is the one named, and a BETWEEN with its bounds the wrong way
+  round is named before an IN of 101 values written after it. A fault in any
+  condition comes before the condition limit, wherever it stands against the
+  HASH condition, and the operator limit is held to the same order, which
+  wasn't captured. A syntax error comes ahead of everything else, even a
+  reserved word or an undefined value written before it, though an unknown
+  function isn't a syntax error and comes after them. A comparison between
+  two attributes or two values is refused only once its first operand has
+  been checked, so `name = category` names the reserved word and `:nope =
+  :p` the undefined value, while `category.x = price` is still refused for
+  its two attribute names. `size(name) > :p` names the reserved word before
+  the function. Unused names and values are reported after a syntax error or
+  a function. The order of these was captured in eu-west-2 and us-west-2 on
+  3 December 2026.
+- **`VectorSearchRequestBytes` follows DynamoDB's formula.** It used to be
+  the size of every entry the search scanned, so it grew with the number of
+  items in the index and took no account of `TopK`: a `TopK` of 1 over 25
+  small items reported 7462. It's now the larger of 1,024 and a fixed part
+  plus a cost for each result returned, the formula captured in eu-west-2 and
+  us-west-2 on 30 November 2026. Each result costs 66 bytes, plus each
+  attribute its stored index entry holds, plus `4 x Dimensions + 1` when the
+  result carries its vector. A string, number or binary costs its size plus 2
+  (plus 3 for a value of 200 bytes or more), `BOOL` 2 and `NULL` 1; a set, a
+  list and a map cost what their members do, with a byte or two beside each.
+  Within one index those terms held in both regions and on every repeat, so
+  the difference between two searches of one index matches DynamoDB, a
+  search that comes to less than 1,024 bytes reports exactly 1024, and
+  returning the vector through a `ProjectionExpression` now adds to the
+  figure. The fixed part grows with the index's dimensions, at between 18 and
+  32 bytes per dimension in the captures, and DynamoDB doesn't repeat it
+  between identical searches, nor between the partitions of an index with a
+  HASH element. Dynoxide fixes it at 28 bytes per dimension, so an absolute
+  figure above the floor is still Dynoxide's own. Two things are readings of
+  too few captures: where the 3 bytes beside a value start, known only to lie
+  between 21 and 200 bytes (Dynoxide starts them at 200), and what a set,
+  list or map costs beyond the one of each captured.
+- **`SearchVectors` returns the vector when a `ProjectionExpression` names it,
+  whatever the index projects.** A `KEYS_ONLY` index, or an `INCLUDE` index
+  whose `NonKeyAttributes` leave the vector out, used to leave it out of the
+  results. DynamoDB returned it from both in eu-west-2 and us-west-2 on 30
+  November 2026, at 128, 256 and 1,024 dimensions, and so does Dynoxide now.
+  It is the index's `f32` copy, as from an index that projects it.
+
+- **ARNs and stream records carry the region the request was signed for.**
+  Over HTTP, the ARNs Dynoxide builds (`TableArn`, `IndexArn`,
+  `LatestStreamArn`, the `StreamArn` of each stream ListStreams lists, the
+  generated `KMSMasterKeyArn`) and each stream record's `awsRegion` held the
+  fixed region `dynoxide`. They now hold the region in the request's SigV4
+  credential scope, as DynamoDB's do: a client configured for `eu-west-2` gets
+  `arn:aws:dynamodb:eu-west-2:000000000000:table/Users`. Code that compares an
+  ARN with a literal `arn:aws:dynamodb:dynoxide:...` needs updating. The
+  account is still `000000000000`, and data still isn't split by region: two
+  clients signing for different regions see the same tables, each with its own
+  region in the ARNs.
+  - **The generated KMS key.** A table created with encryption on and no key
+    gets a generated one. Its ARN is built for each answer, so it names the
+    same region as the `TableArn` beside it, on tables an earlier release
+    created too. A key ARN supplied in full comes back as supplied, unless it
+    has the form earlier releases stored for a generated key
+    (`arn:aws:kms:dynoxide:000000000000:key/<id>`), which is read as one.
+  - **`awsRegion` is the reader's region.** A stream record stores no region,
+    so it carries the region of the request that reads it. That is Dynoxide's
+    choice: the record captured on DynamoDB (eu-west-2, 2026-11-29) was
+    written and read in one region, which doesn't show which of the two
+    DynamoDB reports.
+  - **Requests with no usable region keep `dynoxide`.** That is the Rust API,
+    the MCP tools, the wasm engine's `execute` (its `dispatchHttp` takes the
+    region a request was signed for, as the server does), a request signed
+    in its query string, a
+    header whose credential scope isn't
+    `<key>/<date>/<region>/<service>/aws4_request`, and a scope whose region
+    is longer than 64 characters or has a character outside `a-z`, `0-9` and
+    `-` (`EU-WEST-2`, `local_dev`). No request is refused for its scope. A
+    client in that last group that builds a table ARN from its own region is
+    refused with `Invalid AWS region`, though, because the ARN doesn't name
+    `dynoxide`; the ARNs Dynoxide gave it work.
+  - **An ARN passed to a stream or tag operation isn't held to a region.**
+    DescribeStream and GetShardIterator read the table name and stream label
+    from the ARN, and the tag operations check the ARN's shape and read the
+    same two, none of them comparing its region or account. An ARN from an
+    earlier release or from a client in another region still resolves.
+    DescribeStream echoes `StreamArn` as it was sent, so an ARN passed with
+    another region comes back with that region. ListStreams matches
+    `ExclusiveStartStreamArn` on its table and stream label.
+- **CreateTable refuses a stream enabled with no view type.** A
+  `StreamSpecification` of `StreamEnabled: true` and no `StreamViewType`
+  created the table with `NEW_AND_OLD_IMAGES`. It is now a
+  `ValidationException`, `One or more parameter values were invalid: Table is
+  being created with a stream enabled, UpdateViewType is required`, and no
+  table is created, as DynamoDB answered in eu-west-2 on 29 November 2026 and
+  in eu-west-2 and us-west-2 on 30 November. Set `StreamViewType` to keep the
+  stream. It is checked after the faults earlier releases reported, and an
+  `SSEType` outside its enum is reported ahead of it. UpdateTable enabling a
+  stream with no view type wasn't captured and still defaults to
+  `NEW_AND_OLD_IMAGES`.
+- **Breaking: CreateTable refuses a table given neither `BillingMode` nor
+  `ProvisionedThroughput`.** Such a request made a provisioned table with no
+  throughput. It is now a `ValidationException`, `One or more parameter values
+  were invalid: ReadCapacityUnits and WriteCapacityUnits must both be
+  specified when BillingMode is PROVISIONED`, and no table is created, as
+  DynamoDB answered in eu-west-2 and us-west-2 on 30 November 2026. Set
+  `BillingMode` to `PAY_PER_REQUEST` for an on-demand table, or give a
+  `ProvisionedThroughput`. `Database::create_table` refuses it too, so Rust
+  code that builds a `CreateTableRequest` needs `billing_mode` set. A
+  `ProvisionedThroughput` built in code, or sent to the MCP `create_table`
+  tool, now needs both units, each at least 1, as one in a client's JSON
+  does, whether it is the table's or a GSI's, and gets the same `validation
+  error detected` answer. One without them used to make the table or the
+  index provisioned at 0 and 0.
+
+  Whether the request names `PROVISIONED` or no billing mode, the missing
+  throughput is reported ahead of a key attribute with no definition, as
+  DynamoDB did in eu-west-2 on 29 November 2026, and ahead of an empty list
+  of global or local secondary indexes, an attribute definition no key or
+  index uses and a disabled stream given a view type, as it did in eu-west-2
+  and us-west-2 on 2 December 2026. An `SSEType` or `StreamViewType` outside
+  its enum and more than 50 `Tags` are reported ahead of the missing
+  throughput, and the missing throughput ahead of an `OnDemandThroughput`,
+  as DynamoDB answered in both regions on 2 December 2026. A reserved or
+  repeated tag key is reported where more than 50 tags are. In 1.8.1 a
+  request naming `PROVISIONED` reported the missing throughput ahead of more
+  than 50 tags and an `OnDemandThroughput`, and one naming no billing mode
+  with an `OnDemandThroughput` was refused for that.
+
+  The MCP `create_table` tool makes the table on demand when given neither
+  `billing_mode` nor `provisioned_throughput` and no index has a throughput
+  with units, so an agent asking for a plain table still gets one. An index
+  throughput of 0 and 0, as an on-demand table's describe gives, counts as
+  none and is dropped. When only an index has units, the table is refused
+  for its missing throughput. In 1.8.1 the tool made such a table
+  provisioned with no throughput, so a table made through it with no
+  billing mode now describes as `PAY_PER_REQUEST`, and an
+  `on_demand_throughput` sent with no `billing_mode`, which was refused, is
+  now taken for an on-demand table.
+
+  A table in a schema file, for `dynoxide --schema` or `dynoxide import
+  --schema`, with no `BillingModeSummary`, `BillingMode` or
+  `ProvisionedThroughput` is made on demand, by the tool's rule, as a
+  hand-written schema often leaves all three out. So is a saved
+  DescribeTable of a table an earlier release created with neither, which
+  Dynoxide describes that way. A hand-written file whose table has neither
+  setting but whose GSI has units of its own loaded on 1.8.x, making the
+  table provisioned with no throughput. It is now refused for the table's
+  missing throughput, and the error names the table. A schema table
+  `dynoxide --schema` can't create is now named in the startup error. A
+  table already in the `--db-path` file is skipped before its schema is
+  checked, so a database made from such a file still starts with it, and
+  tables an earlier release created with neither stay in the file as they
+  are.
+- **UpdateTable refuses to disable a stream the table doesn't have.**
+  `StreamEnabled: false` on a table with no enabled stream was accepted and
+  did nothing. It is now a `ValidationException`, `Table has no stream to
+  disable: TableName: <table>`, as on DynamoDB (eu-west-2, 2026-11-29, on a
+  table that never had a stream). A table whose stream is already disabled
+  wasn't captured and gets the same answer.
+- **ListStreams refuses a `Limit` over 100.** A larger `Limit` was accepted.
+  It is now a `ValidationException`, `One or more parameter values were
+  invalid: Limit cannot be greater than the maximum allowed size: 100`, as on
+  DynamoDB (eu-west-2, 2026-11-29).
+- **A disabled stream stays, enabling a stream again makes a second one,
+  and each stream holds only its own records.** UpdateTable with
+  `StreamEnabled: false` made the stream vanish: DescribeStream and
+  GetShardIterator answered `ResourceNotFoundException`, ListStreams stopped
+  listing it and DescribeTable lost `LatestStreamArn`. Enabling a stream
+  again gave the table a new ARN, and the stream under it returned every
+  record the table had ever produced, and so did an old stream's ARN, which
+  described the current stream
+  ([#363](https://github.com/nubo-db/dynoxide/issues/363)). Deleting a table
+  deleted its streams. Now, as on DynamoDB (eu-west-2, 2026-11-26 and
+  2026-11-29):
+  - DescribeStream reports the disabled stream as `DISABLED`, with the view
+    type and the shard it had, and the shard has an `EndingSequenceNumber`.
+  - DescribeTable keeps the stream's ARN as `LatestStreamArn` and has no
+    `StreamSpecification`.
+  - The stream's records can still be read, and the read ends: a page comes
+    back with no `NextShardIterator`. A read past the end of an open shard
+    still returns one with its empty page.
+  - Enabling a stream again makes a new stream with a new ARN, which starts
+    empty. The first stays `DISABLED` with its own view type and its own
+    records, and an iterator handed out on it before the disable reads only
+    those.
+  - ListStreams lists every stream a table has had, newest first.
+  - Deleting a table keeps its streams: the one it had enabled is listed and
+    described as `DISABLED`. A table created again under the name gets a new
+    stream, and ListStreams then lists all three.
+
+  The rest wasn't captured and follows from the above:
+  - Each stream returns the records written while it was enabled and no
+    others, and each has a shard of its own. A record's `StreamViewType` is
+    its stream's, not the table's current one.
+  - A closed shard ends at its last record's sequence number, where
+    DynamoDB's end was at or after it, and a stream that took no record ends
+    where it starts. The page with no `NextShardIterator` is the one that
+    reaches the end. A read from `LATEST` on a closed shard ends at once.
+  - `TRIM_HORIZON` starts at the stream's own start, and every iterator
+    names the stream it reads. An iterator from an earlier release names
+    none: it reads the stream whose sequence numbers hold its position, or,
+    from the start, the table's current stream. The `ShardId` forms from
+    earlier releases (`shardId-00000001-<table>`, and the form an import
+    used before 1.5.0) name no stream, so they are read through any of the
+    table's stream ARNs, and return that stream's records only. Records an
+    import wrote under the second form stay readable through the stream that
+    holds them after the table's stream is disabled and enabled again.
+  - ListStreams lists a disabled stream that is the only one its table has.
+    With no `TableName`, tables come in name order.
+  - `LatestStreamLabel` stays with `LatestStreamArn`, and UpdateTable answers
+    the disabling request with the description DescribeTable then gives.
+  - A deleted table's streams can still be read through their ARNs, where
+    DynamoDB's reads of them were inconsistent, and the table created again
+    under the name starts after their last record.
+
+  The open that moves a file to schema version 14 records each table's
+  stream from `_tables`, and that stream holds the records stored before,
+  apart from a deleted table's.
+  A stream an earlier release disabled, which it answered as missing, is now
+  listed and described as `DISABLED`, can be read, and shows as its table's
+  `LatestStreamArn`. Earlier releases kept no record of a deleted table, so
+  a table deleted before the upgrade gets no stream and isn't listed. In a
+  file where an earlier release deleted a table and created it again with a
+  stream, the table gets one stream, holding the records of both, since they
+  can't be told apart. Created again without a stream, it gets none, and a
+  stream enabled on it later starts empty, so the deleted table's records
+  aren't read through any stream, as they weren't before. Dynoxide keeps
+  every stream and its records, where DynamoDB documents that a stream's
+  records go after 24 hours.
+
+  The MCP tools follow. `describe_table`'s `stream_enabled` says whether a
+  stream is enabled now, `list_streams` takes `exclusive_start_stream_arn`
+  and `describe_stream` takes `exclusive_start_shard_id`.
+- **An open shard has a start and no end.** DescribeStream gave a shard no
+  `SequenceNumberRange` members until its first record, and from then on its
+  first and last records' numbers. A shard now has a `StartingSequenceNumber`
+  from the moment its stream is enabled, below its first record's number, and
+  no `EndingSequenceNumber` until the stream is disabled, as on DynamoDB
+  (eu-west-2, 2026-11-29). A table's first stream starts at
+  `100000000000000000000`. `AT_SEQUENCE_NUMBER` and `AFTER_SEQUENCE_NUMBER`
+  accept a shard's `StartingSequenceNumber`, and read from its first record.
+- **A stream ARN names one stream of its table.** DescribeStream and
+  GetShardIterator read only the table name from a stream ARN, so any label
+  reached the table's stream. A table can now have several streams, so the
+  label is read too, and an ARN whose label none of them has gets the two
+  missing-stream answers under Fixed below. That wasn't captured for these
+  two operations. It was for the tag operations, in the next entry.
+- **A stream has tags of its own.** TagResource, UntagResource and
+  ListTagsOfResource given a stream's ARN worked on its table's tags. They
+  now work on the stream's own, and neither shows in the other's list, as on
+  DynamoDB (eu-west-2, 2026-11-29). TagResource and ListTagsOfResource given
+  a stream ARN whose label none of the table's streams has now answer
+  `ResourceNotFoundException`, `Requested resource not found: ResourceArn:
+  <arn> not found`, as captured there. Tags already put on a table through
+  its stream's ARN stay on the table. Not captured:
+  - UntagResource refuses such an ARN too, with `Requested resource not
+    found`, its answer for a table that doesn't exist.
+  - A stream's tags are merged and limited to 50 as a table's are.
+  - A disabled stream keeps its tags and can still be tagged, and a stream
+    enabled after it starts with none.
+  - A deleted table's stream can still be read, but its tags can't be
+    listed or changed: the three operations answer its ARN as they answer
+    a table that doesn't exist.
+
+- **A Query or Scan of a global secondary index refuses a projection naming
+  an attribute the index doesn't hold.** A `ProjectionExpression` or
+  `AttributesToGet` naming one used to return each item without it. It is now
+  refused with `One or more parameter values were invalid: Global secondary
+  index gsi1 does not project [dropped]`. The index keys and the table keys
+  are always held. Captured in eu-west-2 on 2026-11-29, for a
+  `ProjectionExpression` on both operations and for `AttributesToGet` on a
+  Query. These follow without a capture of their own:
+  - `AttributesToGet` on a Scan, and a path such as `dropped.a`, which counts
+    as `dropped`.
+  - The order of the list when it names more than one attribute, which is the
+    order they were asked for. DynamoDB's refusal of a PartiQL statement
+    naming two listed them in an order that followed neither the statement
+    nor the alphabet, and was the same for both orders of the statement
+    (captured 2026-11-14). If a Query's list is built the same way, the order
+    asked for is wrong for one of the two orders a pair can be asked in.
+  - Where the refusal falls among the other checks. On a Scan it comes ahead
+    of the checks on `ExclusiveStartKey`, beside the refusal of
+    `Select: ALL_ATTRIBUTES`, which was captured there on 20 October 2026. A
+    Scan with such a projection and a malformed or wrongly typed start key
+    used to be answered for the key and is now answered for the projection.
+    On a Query it comes after the checks on the start key and the key
+    condition, after the refusal of a filter on a key attribute and after the
+    refusal of `ConsistentRead` on a global secondary index. Both operations
+    refuse before anything is read, so a Query of a partition holding nothing
+    is refused too.
+- **A Query of an index refuses a filter on an attribute the index doesn't
+  hold.** `FilterExpression: dropped = :d` used to match nothing. On a global
+  or a local secondary index it is now `One or more parameter values were
+  invalid: Secondary index gsi1 does not project one or more filter
+  attributes: [dropped]`. A Scan of the index still accepts the filter, as
+  DynamoDB's does. Captured in eu-west-2 on 2026-11-29. The filter is refused
+  on a local secondary index even when the Query reads its items from the
+  table (next entry), because a `ProjectionExpression` names the attribute
+  or `Select` is `ALL_ATTRIBUTES`: the filter runs on what the index holds
+  (captured eu-west-2 and us-west-2, 30 November 2026). Under
+  `Select: ALL_ATTRIBUTES` such a filter used to read the item and could
+  match. These were not captured:
+  - A legacy `QueryFilter` naming such an attribute. It is never refused, and
+    reads what the Query read. On a global secondary index, and on a local
+    one that reads the index alone, it matches nothing, as before. Where
+    `AttributesToGet` names an attribute a local secondary index doesn't hold,
+    it now reads the item from the table and can match, where it used to
+    match nothing.
+  - The order of the list when the filter names more than one attribute. It
+    is alphabetical, where the same refusal of a PartiQL statement lists them
+    in the statement's order.
+  - Where the refusal falls among the other checks: after the same checks as
+    the projection's refusal above, and after that refusal when a Query is
+    owed both.
+- **A Query of a local secondary index reads an attribute the index doesn't
+  hold from the table.** A `ProjectionExpression` naming one used to return
+  each item without it and charge the index alone. Each item is now read from
+  the table, as `Select: ALL_ATTRIBUTES` already did, and the reads are
+  charged to the `Table` arm of `ConsumedCapacity`. Naming only what the index
+  holds still reads the index alone. Captured in eu-west-2 on 2026-11-29.
+  `AttributesToGet` does the same without a capture of its own. Where a page
+  ends moves with the fetch, and was not captured either: the page is cut at
+  1 MB on the bytes of the items read from the table, as it already was under
+  `Select: ALL_ATTRIBUTES`. Eight items of 300,000 bytes read with
+  `ProjectionExpression: payload` used to come back on one page and now come
+  back four and four. Three hundred items of 299 bytes still come back on one
+  page, for 300 read units on the `Table` arm of a strongly consistent read.
+- **Each item a local secondary index Query reads from the table is charged
+  rounded up to 4 KB on its own.** The items' bytes used to be added up and
+  rounded once. Items of 1,024, 5,120 and 9,216 bytes now cost the table
+  1 + 2 + 3 = 6 read units under `Select: ALL_ATTRIBUTES`, where they cost 4,
+  and 3 on a read that isn't strongly consistent. The index arm is unchanged:
+  its entries are still added up and rounded once. Captured in eu-west-2 on
+  2026-11-29.
+- **A Scan of a local secondary index reads what the index doesn't hold from
+  the table.** A `ProjectionExpression` or `AttributesToGet` naming an
+  attribute the index doesn't hold used to return each item without it, and
+  `Select: ALL_ATTRIBUTES` used to return only what the index holds. Each item
+  is now read from the table, as on a Query. None of this was captured on
+  DynamoDB for a Scan. It follows the API reference, which says under `Select`
+  that a Query or Scan of a local secondary index fetches such attributes from
+  the table, and the Query capture above for what the fetch costs:
+  - Each item read is charged to the `Table` arm of `ConsumedCapacity`,
+    rounded up to 4 KB on its own. Every entry the Scan walks is fetched and
+    charged, whatever a filter goes on to keep.
+  - A page is cut at 1 MB on the bytes of the items read from the table.
+    Eight items of 300,000 bytes come back four to a page, where their
+    entries fit on one.
+  - An unkeyed PartiQL `SELECT` from the index already returned these items.
+    It differs on the page: the PartiQL read is not cut at 1 MB, so it
+    returns the eight large items at once.
+
+  Captured since for a Scan, in eu-west-2 and us-west-2 on 30 November 2026,
+  on a KEYS_ONLY index of three entries whose items are 1, 2 and 3 units:
+  - **The filter reads the item fetched.** A filter on an attribute the index
+    doesn't hold sees the fetched value when the Scan fetches, and the
+    attribute is absent when it doesn't. It used to read the entry, and match
+    nothing, either way. A filter that keeps nothing doesn't move where a
+    page is cut at 1 MB.
+  - **The index's arm.** A Scan of a local secondary index is charged on the
+    index's arm whether or not it fetches, with the `Table` arm at 0 when it
+    fetches nothing. One that reads the index alone used to report its
+    entries as a `Table` figure with no `LocalSecondaryIndexes` arm.
+  - **A whole Scan is charged by partition.** A Scan from the start that
+    reaches the end, not a parallel one, charges the index each partition's
+    entries rounded up to 4 KB by itself and a unit for each partition that
+    holds none: 4 on that index, 2 when not strongly consistent. When it
+    fetches, the table is charged the items and a unit for each of those
+    empty partitions: 9, so 13 in all, or 6.5 when not strongly consistent.
+    That the table's 9 is the items' 6 and a unit for each of the three
+    empty partitions is inferred. A page a `Limit` cuts is charged its
+    entries rounded once and the items it fetched: Limit 1 costs 1 and 1,
+    Limit 2 costs 1 and 3, and Limit 3 costs 1 and 6, or 1 and 0 with
+    nothing to fetch.
+  - **Not changed.** An unkeyed PartiQL `SELECT` from the index still filters
+    on the entry. It is charged as the Scan is, which is inferred. A
+    parallel Scan of a local index, and a Scan resumed from an
+    `ExclusiveStartKey`, are charged on the entries rounded once.
+
+- **A secondary index key value is held to the size of a table key.** A write
+  that set a global secondary index's partition key attribute to more than
+  2,048 bytes was accepted and the item stored. It is now refused with
+  `One or more parameter values were invalid: Size limit exceeded for Index
+  Key gpk Actual Size: 2049 bytes Max Size: 2048 bytes IndexName: gsi1`, and
+  nothing is written: a BatchWriteItem is refused whole. DynamoDB gave that
+  answer to BatchWriteItem and UpdateItem in eu-west-2 on 29 November 2026,
+  each time to a request with nothing else wrong with it. The rest is taken
+  from that capture and was not captured:
+  - PutItem, a transaction's Put and Update (as a `ValidationError`
+    cancellation reason), a PartiQL INSERT and UPDATE and an import get the
+    same answer. An import fails whole, so data an earlier release stored
+    with an index key over the limit cannot be imported again as it is.
+  - A sort key attribute of a global or local secondary index is held to
+    1,024 bytes in the same words. That is the table sort key's limit,
+    inferred for an index.
+  - A table's own key attribute keeps the table's limits when an index uses
+    it too. A table partition key that is also an index's sort key can still
+    be 2,048 bytes long, on every route.
+  - Each attribute of a multi-attribute index key is held to the limit on its
+    own.
+  - An item is refused for an oversized index key even when it would not be
+    in the index, because the index's other key attribute is absent.
+  - A request with another fault as well is still answered for that fault:
+    the limit is checked last, just before the write. In a transaction it is
+    reported only when nothing else cancels the transaction.
+  - An update is refused when its statement names the attribute, even to
+    write the value already stored. An update that does not name it is not
+    refused for an oversized value the item already holds, whether an earlier
+    release stored it or it was there before the index was created.
+- **An item's local secondary index entries count towards the 400 KB
+  limit.** On a table with a local secondary index every write sized the item
+  alone, so a 390,000-byte item was stored beside an ALL-projected index
+  entry of the same size. A write now adds the size of each index entry the
+  item has, and is refused when the total is over 409,600 bytes: `Item size
+  has exceeded the maximum allowed size` from PutItem and BatchWriteItem,
+  which stores none of the batch, and `Item size to update has exceeded the
+  maximum allowed size` from UpdateItem. DynamoDB gave those answers for one
+  ALL-projected index in eu-west-2 on 29 November 2026, each time to a
+  request with nothing else wrong with it. The rest is taken from that
+  capture and was not captured:
+  - DynamoDB documents the limit as the table's, so the other routes that
+    write an item are held to it too, each in the words it uses for an item
+    over 400 KB: a transaction's Put (a ValidationException for the whole
+    request) and Update (a `ValidationError` cancellation reason), a PartiQL
+    INSERT and UPDATE on their own, in BatchExecuteStatement and in
+    ExecuteTransaction, and an import, which fails whole.
+  - Where exactly DynamoDB draws the line, and how it counts a KEYS_ONLY or
+    INCLUDE entry or several indexes. An entry is counted at the size of what
+    the index stores.
+  - A request with another fault as well is still answered for that fault:
+    the entries are counted last, just before the write, and in a transaction
+    only when nothing else cancels it.
+  - Which refusal a request over more than one of these limits gets. An item
+    over the limit with its index entries is refused for that ahead of an
+    oversized index key, and a BatchWriteItem over a limit in more than one
+    table is answered for the table whose name sorts first, so the same
+    request gets the same answer each time.
+
+  A database written by an earlier release can hold an item that is over the
+  limit with its index entries. It can be read, deleted, taken out of the
+  index or shrunk until it fits. Any other write to it is refused, including
+  an update that makes it smaller but leaves it over the limit.
+- **PutItem refuses an attribute name over 65,535 bytes.** A longer name was
+  stored. It is now refused with `1 validation error detected: Attribute name
+  is too large, must be less than 65536 bytes`, as DynamoDB refused it in
+  eu-west-2 on 29 November 2026. The check covers the top-level attribute
+  names of a PutItem item, which is what was captured. The other write paths,
+  and names nested inside a map, are not checked. The captured request had
+  nothing else wrong with it, so the name is checked last: a PutItem with
+  another fault as well, from a missing table to a failing condition, is
+  still answered for that fault.
+- **UpdateItem refuses more than 2 MB of `ExpressionAttributeValues`.** A
+  request whose placeholder names and values come to more than 2,097,152
+  bytes was accepted. It is now refused with `1 validation error detected:
+  ExpressionAttributeValues exceeds max size` and the item is left as it was.
+  DynamoDB applied 1,900 KB of values and refused 2,940 KB in eu-west-2 on
+  29 November 2026; the boundary between the two is the documented 2 MB, not
+  a measured one. Other operations are not checked. The refused request had a
+  condition that passed and an update that would otherwise have been applied,
+  so the values are sized last, just before the write: a request with another
+  fault as well, from an unused value to a failing condition, is still
+  answered for that fault. An update that would store nothing, REMOVE and
+  DELETE alone at a key with no item, is refused the same way.
+- **An import refuses an item over 400 KB.** An item over 409,600 bytes was
+  imported and stored as it was, and any later update that left it over the
+  limit was refused. An import (the `import` command, `Database::import_items`
+  and the MCP `bulk_put_items` tool) now refuses it with `Item size has
+  exceeded the maximum allowed size`, PutItem's words, as it already refuses
+  an item over the limit with its local secondary index entries, and fails
+  whole. An import has no DynamoDB counterpart, so none of this was captured.
+  Under `--continue-on-error` the item is left out and the rest imported (see
+  the next entry).
+- **`import --continue-on-error` leaves out only the items it refuses.** The
+  flag worked by the batch of up to 10,000 items of one table: one refused
+  item dropped its whole batch, sound items with it, with one warning such as
+  `Batch import error for 'Users': Item size has exceeded the maximum allowed
+  size`, and the run exited 0, so a small import could finish with an empty
+  table. Now a batch that fails for an item the import refuses is sent again
+  without that item, and the rest of it is imported. That covers every item
+  the import refuses: a missing key or one of the wrong type, an index key of
+  the wrong type, an invalid value, an item over 400 KB and an index key over
+  its size limit. Each item left out is named in a warning with its table and
+  its key, as it would have been written:
+
+  ```
+  table 'Users': skipped the item with key {"pk":{"S":"USER#16"},"sk":{"S":"PROFILE"}}, which the import refused: Item size has exceeded the maximum allowed size
+  ```
+
+  An item holding no key is `an item with no key`. The summary adds a
+  `Refused:` line with the count, and `ImportSummary` and `TableImportResult`
+  carry it (see Breaking (Rust API)). With `--mcp`, the `import` object
+  `get_database_info` returns has it as `refused`, beside `skipped`. What the rules saw of an item left out
+  counts for nothing, as for a batch that rolled back: a value it kept, a
+  rule that only matched it, or its key. A batch with nothing refused is sent
+  once, and each batch is still written in one transaction. A batch that
+  fails for any other reason, such as a storage error, is dropped whole and
+  reported as before. Without the flag the import still fails whole, and its
+  error now names the item, for example `Batch import error for 'Users': Item
+  size has exceeded the maximum allowed size (the item with key
+  {"pk":{"S":"USER#16"},"sk":{"S":"PROFILE"}})`. `Database::import_items` and
+  the MCP `bulk_put_items` tool have no such flag and still fail whole.
+- **`if_not_exists` can no longer fall back to a `list_append`.**
+  `SET c = if_not_exists(c, list_append(:a, :b))` was accepted. It is now
+  refused with `1 validation error detected: Invalid UpdateExpression: The
+  function is not allowed to be used this way in an expression; function:
+  list_append`, as DynamoDB refused it in eu-west-2 and us-west-2 on
+  30 November 2026 with `c` present. The Update of a transaction refuses it
+  too, as DynamoDB did in eu-west-2 on 4 December 2026: `Invalid
+  UpdateExpression: The function is not allowed to be used this way in an
+  expression; function: list_append`, without the envelope and not wrapped in
+  a `TransactionCanceledException`.
+
+  A pair of parentheses around the inner `list_append` no longer gets it past
+  either refusal: `list_append((list_append(#l, :a)), :b)` and
+  `if_not_exists(c, (list_append(:a, :b)))` were accepted and are now refused
+  in the same words, on UpdateItem and in a transaction. One pair around a
+  `list_append` that nests nothing, `SET #l = (list_append(#l, :a))`, is
+  still accepted. Captured against eu-west-2 on 4 December 2026.
+
+- **A new index's backfill leaves out items whose key is of the wrong type.**
+  An item holding a number where the new index declares a string used to be
+  indexed under the number. It is now left out of the index and kept in the
+  table, as eu-west-2 did on 29 November 2026. A table restored from a
+  backup or to a point in time builds its indexes the same way, so such an
+  item stays out of the restored copy of the index, and out of an index an
+  override keys on an attribute the item holds with another type. That a
+  restore does this is inference.
+- **UpdateItem refuses an update that keeps an index key of the wrong type.**
+  An item can hold one if it was written before the index existed or, with
+  strict timing on, while it was being created. Once the index is active,
+  which by default is as soon as it is added, an update that leaves the
+  attribute as it is gets `ValidationException` with `The update expression
+  attempted to update the secondary index key to unsupported type`, and one
+  that sets the attribute to a value of the declared type is accepted
+  (eu-west-2, 29 November 2026). These updates used to be accepted. What was
+  captured is an UpdateItem `SET` of another attribute on an item holding a
+  number under a string key. The rest follows from it without a capture: an
+  update that removes the attribute is accepted; a key of any other wrong
+  type, the legacy `AttributeUpdates` form, an index with two key attributes
+  of which one stays mistyped, a TransactWriteItems Update and a PartiQL
+  `UPDATE` all get the same refusal; and an update that writes the attribute
+  itself, even to the wrong-typed value it already holds, gets the `Type
+  mismatch for Index Key` message any write of that value gets. A database
+  written by an earlier release can hold such an item with an entry in the
+  index, because the backfill used to index it. The entry stays where it is
+  and stays readable, and the item is refused the same updates until its key
+  is fixed.
+- **UpdateTable refuses the index changes DynamoDB refuses.** These requests
+  used to be accepted and are now answered as DynamoDB answered them in
+  eu-west-2 on 29 November 2026, except where a line says the answer is
+  extended from what was sent:
+  - More than one index create or delete in a call, in any mix, gets
+    `LimitExceededException` with `Subscriber limit exceeded: Only 1 online
+    index can be created or deleted simultaneously per table`. The actions
+    are counted before the indexes are looked up, so two deletes of indexes
+    the table never had get this too. It used to take six actions.
+  - A new index on a provisioned table needs its own
+    `ProvisionedThroughput`: `Both ReadCapacityUnits and WriteCapacityUnits
+    must be specified for index: <name>`. The throughput was ignored before
+    and is now stored and described until the table switches to on demand,
+    when it is dropped and the index is described at 0/0 again. An index made
+    with its table keeps its throughput through such a switch, as it always
+    has. What DynamoDB describes for either after a switch wasn't captured.
+    On an on-demand table it is refused
+    with `Neither ReadCapacityUnits nor WriteCapacityUnits can be specified
+    for index: <name> when BillingMode is PAY_PER_REQUEST`. DynamoDB was sent
+    an index with no throughput at all. One naming a single unit, or
+    neither, gets the same message by extension. A table an earlier
+    release created with neither a billing mode nor throughput, which
+    CreateTable now refuses, takes an index without any, and keeps an index's throughput only when it
+    names both units. A capacity above 1,000,000,000,000 is still accepted
+    for an index, as it is on CreateTable, where the table's own is refused.
+  - A new index's `ProvisionedThroughput` with a unit below 1 gets
+    `ValidationException`. For a read unit of 0 that is `1 validation error
+    detected: Value '0' at
+    'globalSecondaryIndexUpdates.1.member.create.provisionedThroughput.readCapacityUnits'
+    failed to satisfy constraint: Member must have value greater than or
+    equal to 1`, the words an Update action's unit gets. 1.8.1 accepted it and
+    made the index. This wasn't sent to DynamoDB: AWS's API reference gives
+    each capacity unit a minimum of 1.
+  - An `INCLUDE` projection with no `NonKeyAttributes`: `ProjectionType is
+    INCLUDE, but NonKeyAttributes is not specified`.
+  - The same name twice in the request's `AttributeDefinitions`: `Attribute
+    Name is duplicated: <name>`. DynamoDB was sent this beside an index
+    create; Dynoxide answers it on any UpdateTable carrying the list. A
+    definition that clashes with one the table already stores is still
+    accepted, and the stored type still wins.
+  - A 21st global secondary index: `LimitExceededException` with `Subscriber
+    limit exceeded: Number of global secondary indexes exceeds per-table
+    limit of 20`.
+- **A table's indexes can project 100 attributes between them.** CreateTable
+  refuses more with `Number of projected attributes in all indexes exceeds
+  limit of 100, number of projected attributes:<count>`, as DynamoDB did in
+  eu-west-2 on 29 November 2026 for a table of global secondary indexes. A
+  name projected into two indexes counts twice. Two things are extended from
+  that capture: local secondary indexes count against the same budget, and
+  UpdateTable applies the rule, with CreateTable's message, to an index added
+  later.
+- **A request body over 16 MiB gets DynamoDB's 413.** The DynamoDB listener
+  answered it with `413 Payload Too Large`, a `text/plain` body (`Failed to
+  buffer the request body: length limit exceeded`) and the connection kept
+  open. It now answers `413 Request Entity Too Large` with no body, no
+  `Content-Type`, `Content-Length: 0` and `Connection: close`, which is
+  DynamoDB's answer to a body one byte over 16 MiB, ahead of authentication.
+  The MCP HTTP server's 413 keeps its body and takes the same reason phrase.
+  The `http-server` and `mcp-server` features name `hyper` directly to set
+  the phrase. It was already in the tree through `axum`, so no crate is
+  added.
+
+### Added
+
+- **The browser engine serves every operation except bulk put.**
+  `@dynoxide/wasm-engine` now answers TransactWriteItems, the tag
+  operations and tags on CreateTable, the streams operations, time to live,
+  on-demand backups, point-in-time recovery, resource policies, Contributor
+  Insights, DescribeLimits and DescribeEndpoints, through the same handlers
+  as the native engine and with the same messages. Where it used to refuse
+  a CreateTable or UpdateTable carrying a stream specification or tags, it
+  now applies them. Nothing in the Worker sweeps expired items, as nothing
+  does on the native server, and a stream is read by polling GetRecords. The
+  bulk put operations still answer with an `UnsupportedOperation` envelope.
+  `dispatchHttp` now answers for the region a request was signed for, as the
+  native server does, so the ARNs it returns and each stream record's
+  `awsRegion` name that region where they named `dynoxide`. See
+  [WebAssembly](docs/wasm.md).
+- **The `bulk-put` and `bulk-put-ion` features, and the S3 root folder.** Bulk
+  put reads its input from a local folder that stands in for S3: bucket `b`
+  is the folder `b` inside it, and an object's key is its path below that.
+  Start Dynoxide with `--s3-root <folder>` or `DYNOXIDE_S3_ROOT` (on the
+  top-level command, `serve`, `mcp`, and `import` with `--serve` or `--mcp`),
+  or call `Database::with_s3_root` on a library database. A path that isn't
+  an existing folder stops Dynoxide from starting, naming the path. Every
+  native build has the flag, but one without `bulk-put` refuses it and stops,
+  naming the feature.
+  `bulk-put` reads DynamoDB JSON input, plain or compressed with GZIP or ZSTD,
+  using the `flate2` and `zstd` crates the import already uses, and `libc`,
+  which the MCP server already uses.
+  `bulk-put-ion` adds Amazon Ion text input and the `ion-rs` dependency
+  (Apache-2.0). Both are on by default and in `full` and `encrypted-full`, and
+  neither builds with `wasm-sqlite`. Build with `--no-default-features` and
+  the features you need to leave either out.
+
+- **StartBulkPutItems, DescribeBulkOperation, ListBulkOperations and
+  CancelBulkOperation.** A start reads DynamoDB JSON or Ion objects under a
+  bucket and key prefix in the S3 root folder and writes each record on a
+  background thread through PutItem, so it writes stream records with their
+  millisecond times, index entries and, with point-in-time recovery on, the
+  restore journal. It answers at once with the operation `IN_PROGRESS`, and
+  Describe follows it to `COMPLETED`, `COMPLETED_WITH_ERRORS`, `CANCELLED` or
+  `FAILED`. Refused records and condition failures go to gzip reports in the
+  output bucket, with a manifest per operation, in DynamoDB's layout. The
+  start's refusals, the token replays, the cancel and list answers, the Ion
+  type rules, the stopped-object and report formats and the metering follow
+  DynamoDB as captured in eu-west-2 and us-west-2 on 2 December 2026; what
+  wasn't captured, and what differs because the input is a local folder, is
+  listed in [bulk put](docs/bulk-put.md). On one laptop 100,000 records into
+  a file-backed table with a `NEW_AND_OLD_IMAGES` stream took 11 seconds.
+  Without the `bulk-put` feature the four operations still answer, and a
+  start is refused naming the feature. The library has the same four as
+  `Database` methods, and `Database::stop_bulk_operations`, which an
+  application calls before dropping its last handle; the `dynoxide` binary
+  calls it when its server stops.
+
+- **MCP tools `start_bulk_put_items`, `describe_bulk_operation`,
+  `list_bulk_operations` and `cancel_bulk_operation`,** reading from the
+  folder given by `--s3-root`. `--read-only` refuses the start and the cancel.
+  The existing `bulk_put_items` tool, which writes items given in the call,
+  now names `start_bulk_put_items` in its description, and the other way
+  round. The server has 55 tools.
+
+- **GetShardIterator takes `AT_TIMESTAMP`.** With a `Timestamp` in seconds
+  since the epoch, the iterator starts at the first record written at or
+  after that time, compared with each record's write time to the millisecond
+  as DynamoDB compares it, not with the whole second its
+  `ApproximateCreationDateTime` shows. A record a release before 1.9.0 wrote
+  holds whole seconds only, and counts as written at the last millisecond of
+  its second. A time before the stream's first record starts where
+  `TRIM_HORIZON` does. After the last record, an enabled stream returns no
+  records and a `NextShardIterator` that reads the next one written, and a
+  disabled stream returns no records and no `NextShardIterator`. A missing,
+  `null`, zero or negative `Timestamp`, one more than a second after the
+  clock, a `Timestamp` with another iterator type, a `SequenceNumber` with
+  `AT_TIMESTAMP`, and a `Timestamp` that isn't a JSON number each get
+  DynamoDB's answer. All of these were captured in eu-west-2 and us-west-2 on
+  2 December 2026, except the allowance of exactly 1 second, which is an
+  inference: DynamoDB accepted a time 1 second ahead and refused one 2
+  seconds ahead. The MCP `get_shard_iterator` tool takes `timestamp`.
+  [streams.md](docs/streams.md#reading-from-a-time) has the details.
+
+- **CreateBackup, DescribeBackup, ListBackups, DeleteBackup and
+  RestoreTableFromBackup.** These used to get `UnknownOperationException`. A
+  backup copies its table's items into the database file, with what a
+  restore needs of the table's schema, and outlives the table. As the
+  conformance suite's on-demand backup file pins them, from runs on DynamoDB:
+  - CreateBackup answers `CREATING`, and DescribeBackup `AVAILABLE` from its
+    first call, with the backup's name, the `USER` type and the source
+    table's name, key schema and billing mode. DeleteBackup answers the
+    backup with status `DELETED`, and it is gone from DescribeBackup and
+    ListBackups at once.
+  - A backup that doesn't exist gets `BackupNotFoundException` `Backup not
+    found: <arn>` from DescribeBackup, DeleteBackup and
+    RestoreTableFromBackup. CreateBackup of a table that doesn't exist gets
+    `TableNotFoundException` `Table not found: <name>`, and ListBackups of
+    one lists nothing.
+  - A restore to the name of a table that exists gets
+    `TableAlreadyExistsException` `Table already exists: <name>`.
+  - A restored table has the source's key schema, attribute definitions,
+    billing mode and the items backed up, and starts without its tags,
+    stream, time to live setting or deletion protection. The answer says
+    `CREATING`, and DescribeTable gives the table's `RestoreSummary` for the
+    rest of its life.
+  - With strict timing on, a restored table is `CREATING` until its second
+    DescribeTable or the eighth other request about it, each of the three
+    refusals below counting as one, so a client that only resends a refused
+    request gets through. Until then another restore to its name gets
+    `TableInUseException` `Table: <name> is already being restored from
+    backup: <arn>`, and DeleteBackup of its backup gets
+    `BackupInUseException` `Backup is being used to restore table: <arn>`.
+    A restore from the same backup to another name gets
+    `BackupInUseException` `Backup is being used to restore another table:
+    <arn>`, which was captured on DynamoDB in eu-west-2 and us-west-2 on 3
+    December 2026, after the checks for a target being restored and a
+    target that exists. With it off the restore is finished when it answers.
+
+  Beyond the file, following DynamoDB's API reference: a restored table also
+  takes the source's provisioned and on-demand throughput and its secondary
+  and vector indexes, and not its table class, encryption settings, resource
+  policy or contributor insights. CreateBackup of a table still being
+  created (strict timing on) gets `TableNotFoundException`. ListBackups lists
+  in creation order and honours `TableName`, `Limit` (1 to 100) with
+  `LastEvaluatedBackupArn` and `ExclusiveStartBackupArn`, the two time
+  bounds (the lower inclusive, the upper exclusive) and `BackupType`
+  (`USER` when absent; `SYSTEM` and `AWS_BACKUP` list nothing). The restore
+  overrides are applied as the API reference describes them:
+  `BillingModeOverride`, `ProvisionedThroughputOverride` and
+  `OnDemandThroughputOverride` replace the source's settings, and
+  `GlobalSecondaryIndexOverride`, `LocalSecondaryIndexOverride` and
+  `VectorIndexOverride` list the source's indexes to keep, an empty list
+  keeping none. Captured on DynamoDB in eu-west-2 and us-west-2 on 3
+  December 2026, a global index named as in the source may take another key
+  schema, and the restored index is built on it, so its Query and Scan
+  return what they return from a table made with that index; another
+  projection is refused with `ValidationException` `Invalid Request: Index
+  <name> does not match a secondary index that existed in the source table
+  and cannot be created during the restore operation`; and a change to its
+  `ProvisionedThroughput` alone is applied. A local index follows the same
+  rule, and a vector index given another attribute, search schema,
+  dimension count, distance function or projection is refused, since it
+  would start without the source's vectors: both are inference. The table a
+  restore makes is checked as CreateTable checks one, with or without
+  overrides, and refused in CreateTable's words, so a provisioned source
+  with units on its indexes but none of its own needs a
+  `ProvisionedThroughputOverride` or `BillingModeOverride`, and an index
+  override keyed on an attribute the source doesn't define is refused as
+  CreateTable refuses an undefined key attribute. An index the source
+  doesn't have, a vector index given another structure and a
+  `WarmThroughput` in a global index override are refused with
+  `ValidationException` in Dynoxide's own words. `SSESpecificationOverride`
+  is accepted and ignored. A
+  source whose row stores no throughput and no index with units, which only
+  a release from before CreateTable required one can have made, is restored
+  on demand. Each item is sized for the restored table's own vector indexes,
+  so `TableSizeBytes` is what a table made with those indexes reports. A restore writes the table in one write transaction and holds the write lock
+  until it has finished; a restored table's rows are stored as writes store
+  them, so every Scan, parallel Scan segment and index Query returns what it
+  returns from the source, in the same order. `TableInUseException`,
+  `TableAlreadyExistsException`, `BackupInUseException`,
+  `BackupNotFoundException` and `TableNotFoundException` are new
+  `DynoxideError` variants. Each operation has a `Database` method and an MCP
+  tool, and the wasm engine serves them.
+- **DescribeContinuousBackups, UpdateContinuousBackups and
+  RestoreTableToPointInTime.** These used to get `UnknownOperationException`.
+  With point-in-time recovery on, every write to a table is journalled in
+  the database file, and a restore makes a new table holding the items as
+  they were at any time in the window. As the conformance suite's continuous
+  backups file pins them, from runs on DynamoDB:
+  - A new table answers `PointInTimeRecoveryStatus` `DISABLED`. Once
+    UpdateContinuousBackups has
+    answered it is `ENABLED`, with `RecoveryPeriodInDays` 35 and both
+    restorable times. Enabling what is enabled is accepted.
+  - `EarliestRestorableDateTime` is the second recovery was turned on in.
+    `LatestRestorableDateTime` is that same second at first, and five
+    minutes behind the clock once that is later. A restore accepts any time
+    from the earliest to now, so a moment seconds old can be restored to at
+    once. The journal starts when recovery is turned on, not at the start of
+    that second, so a restore to a time in that second holds a write made
+    earlier in it, before recovery was on. Refusing those times would
+    refuse the earliest restorable time itself, which the suite restores to.
+  - A restored table holds the source's items as they were at that time,
+    with its key schema, attribute definitions and billing mode, and
+    point-in-time recovery off. The answer says `CREATING`, with a
+    `RestoreSummary` naming the source's ARN and the time.
+  - A table that doesn't exist gets `TableNotFoundException` `Table not
+    found: <name>` from all three, and a source with recovery off
+    `PointInTimeRecoveryUnavailableException` `Point in time recovery is not
+    enabled for table '<name>'`. A restore with neither or both of
+    `RestoreDateTime` and `UseLatestRestorableTime` gets DynamoDB's
+    `ValidationException`, checked before the source. A time outside the
+    window gets `InvalidRestoreTimeException`, quoting the time asked for and
+    both ends of the window, before the target's name is checked; a target
+    that exists gets `TableAlreadyExistsException`.
+  - With strict timing on, a restored table is `CREATING` until its second
+    DescribeTable or the eighth other request about it, and another restore
+    to its name gets `TableInUseException` `Table is in the process of being
+    created: <name>`. That refusal counts as a request about the table, so
+    resending it gets through in the end.
+
+  Beyond the file, following DynamoDB's API reference:
+  `ContinuousBackupsStatus` is always `ENABLED`. `UseLatestRestorableTime`
+  restores to the latest restorable time reported, so it leaves out the
+  writes of the last five minutes. `RecoveryPeriodInDays` is 1 to 35 and 35
+  when left out, even when recovery is already on with another, and the window
+  never reaches back further than the period. A shorter period moves the
+  window's start forward at once, and a longer one doesn't move it back over
+  writes the shorter one let go. `SourceTableArn` names the source as
+  `SourceTableName` does, and a request naming the source both ways, or
+  neither, is refused with `ValidationException` in Dynoxide's own words.
+  `TargetTableName` takes a name only, on both restores: a table's ARN there
+  is refused at `targetTableName` for the name's pattern, before the backup
+  or the source is looked up, as CreateTable refuses an ARN as its
+  `TableName`. That is inference.
+  The restore overrides are those of a restore from a backup, applied and
+  checked the same way. The restored table takes the source's indexes and
+  throughput as they are when the restore runs, which the API reference's
+  page for the operation says; the developer guide's page on restoring to a
+  point in time says the settings at the restore point. Turning recovery
+  off, or deleting the table, discards its journal.
+
+  The journal costs time and room. Triggers on each table with recovery on
+  write one row for every item written, holding the item as it was before,
+  so a put to such a table took 20 to 25 µs longer in two measurements on one
+  laptop, a third to a half as long again, and a table with recovery off
+  costs nothing. The journal grows with each write by the item as it was,
+  its key and about 120 bytes more: 179 bytes a write for an item of 16
+  bytes. Rows older than the period are removed only when
+  UpdateContinuousBackups runs for the table, so a journal holds every write
+  since the last such call. A restore
+  writes the table in one write transaction and holds the write lock until it
+  has finished. A time is placed by the database's clock; after the clock has
+  been set back, a restore holds every write made up to the last one stamped
+  at or before the time asked for. `PointInTimeRecoveryUnavailableException`
+  and `InvalidRestoreTimeException` are new `DynoxideError` variants. Each
+  operation has a `Database` method and an MCP tool, and the wasm engine
+  serves them and writes to a table with recovery on, whichever build turned
+  it on.
+- **PutResourcePolicy, GetResourcePolicy and DeleteResourcePolicy.** These
+  used to get `UnknownOperationException`. A table's policy is kept with its
+  revision and enforced nowhere, and goes when the table is deleted. As the
+  conformance suite's resource policy file pins them, from runs on DynamoDB:
+  - A `ResourceArn` that doesn't start `arn:` gets `ValidationException`
+    `One or more parameter values were invalid: ARNs must start with 'arn:':
+    <arn>`, the ARN of another service `... Invalid resource Arn: <arn>`, and
+    a table that doesn't exist `ResourceNotFoundException` `Requested
+    resource not found: Table: <name> not found`.
+  - A table with no policy gets `PolicyNotFoundException` `Resource-based
+    policy not found for the provided ResourceArn: <arn>` from
+    GetResourcePolicy. DeleteResourcePolicy succeeds there with no
+    `RevisionId`.
+  - `ExpectedRevisionId` makes a put or a delete conditional on the revision
+    attached, `NO_POLICY` standing for none. A condition that doesn't hold is
+    refused with `PolicyNotFoundException`, the message naming the revision
+    found or saying the table has no associated policy.
+  - A policy of more than 20,480 bytes, counted as sent with its whitespace,
+    gets `One or more parameter values were invalid: Maximum policy size of
+    20480 bytes exceeded`.
+  - The document comes back compact, `Version` and `Statement` first, each
+    statement's `Sid`, `Effect`, `Principal`, `Action` and `Resource` first,
+    other keys as sent, and a one-element `Action` array as the string.
+    Putting the attached document again returns its revision.
+
+  Beyond the file: a revision is a time in milliseconds, each later than the
+  last; an ARN in another region than the request's is refused as an invalid
+  resource ARN; and a document that isn't a JSON object gets `One or more
+  parameter values were invalid: Invalid policy document`. Following
+  DynamoDB's documentation, not a capture: a stream's ARN takes a policy of
+  its own, beside its table's and going with the table, and an index's ARN
+  is refused as an invalid resource ARN. A stream ARN with a label the table
+  has never had gets `ResourceNotFoundException` `Requested resource not
+  found: Stream: <arn> not found`, the words DescribeStream uses. `PolicyNotFoundException` is a new
+  `DynoxideError` variant. Each operation has a `Database` method and an MCP
+  tool, and the wasm engine serves them.
+- **DescribeContributorInsights, UpdateContributorInsights and
+  ListContributorInsights.** These used to get `UnknownOperationException`.
+  Dynoxide has no CloudWatch, so it keeps the switch and publishes nothing.
+  Each of the three refuses a table that doesn't exist with
+  `ResourceNotFoundException` `Requested resource not found: Table: <name>
+  not found`, ahead of anything else. Captured on DynamoDB in eu-west-2 and
+  us-west-2 on 3 December 2026, UpdateContributorInsights ENABLE answers
+  `ENABLING`, and ListContributorInsights naming a table never enabled
+  answers an empty `ContributorInsightsSummaries`, listing neither the table
+  nor its global secondary index. The rest follows DynamoDB's API reference
+  rather than a capture:
+  - A table, and each of its global secondary indexes, starts `DISABLED`.
+  - ENABLE and DISABLE apply at once, with strict timing on or off, so every
+    describe after an ENABLE says `ENABLED`. Only the ENABLE's own answer
+    says `ENABLING`, for an index or a table already on as well, and a
+    DISABLE answers `DISABLED`, never `DISABLING`: both are inference.
+    DescribeContributorInsights gives `LastUpdateDateTime` once the switch
+    has been changed.
+  - `ContributorInsightsMode` is `ACCESSED_AND_THROTTLED_KEYS` unless the
+    ENABLE names `THROTTLED_KEYS`, and is reported only while enabled.
+  - An `IndexName` the table has no global secondary index of is refused
+    with `ResourceNotFoundException` `Requested resource not found: Index:
+    <name> not found`.
+  - ListContributorInsights lists only the tables and indexes that are on,
+    with a `TableName` or without. Leaving out one enabled and then disabled
+    is inference: DynamoDB was asked only about one never enabled.
+    `MaxResults` runs up to 100.
+
+  The status is stored with the database, goes when the table is deleted,
+  and a table created again under the name starts `DISABLED`. Each operation
+  has a `Database` method and an MCP tool, and the wasm engine serves them.
+- **DescribeLimits and DescribeEndpoints.** Both used to get
+  `UnknownOperationException`. DescribeLimits answers with DynamoDB's
+  initial default quotas, from the quotas page of its developer guide:
+  40,000 read and 40,000 write capacity units per table, and 80,000 of each
+  per account. Nothing in Dynoxide is held to them: CreateTable and
+  UpdateTable still accept more. DescribeEndpoints answers with one
+  endpoint, the host and port the request was sent to (its `Host` header),
+  with a `CachePeriodInMinutes` of 1,440. DynamoDB gives its regional
+  endpoint there, which would send a client that follows the answer to AWS.
+  Through the Rust API and the MCP tools, which have no request address, the
+  address is `localhost`, as it is in the wasm engine. Both have a
+  `Database` method and an MCP tool, `describe_limits` and
+  `describe_endpoints`.
+- **Strict timing: a setting that makes tables and indexes take time to be
+  ready. It is off by default.** DynamoDB answers CreateTable, DeleteTable and
+  some UpdateTable requests before the work is done, and reports a transient
+  state and refuses some requests until it is. Dynoxide does the work inside
+  the request. By default that is the end of it, as in 1.8.1: a table is
+  `ACTIVE` and usable as soon as CreateTable returns, an index added by
+  UpdateTable is `ACTIVE` and readable as soon as UpdateTable returns, a
+  deleted table is gone at once, and nothing is refused because something is
+  still being built. Test code that creates a table and uses it straight away
+  keeps working, and an SDK table waiter returns on its first poll. With the
+  setting off, every answer described in this entry is the one 1.8.1 gave.
+
+  With strict timing on, Dynoxide reports DynamoDB's transient states and
+  gives its refusals, so code that uses a table or an index before it is
+  ready fails locally as it would against DynamoDB. Switch it on with any of:
+  - `--strict-timing` on `dynoxide`, `dynoxide serve`, `dynoxide mcp` and
+    `dynoxide import` with `--serve` or `--mcp`.
+  - `DYNOXIDE_STRICT_TIMING=1` in the server's environment. `true`, `yes` and
+    `on` do the same. `0`, `false`, `no`, `off` and an empty value leave it
+    off.
+  - `Database::with_strict_timing(true)` in Rust. `Database::strict_timing()`
+    reads it back, and clones of a database share it.
+  - `strictTiming: true` in the npm package's `start()` and
+    `strict_timing=True` in the Python package's.
+  - `strictTiming: true` in the wasm engine's `EngineClient`, or in the
+    Worker's `open` payload.
+
+  **A state ends after a set number of requests about its table, never after
+  a delay.** A new table, a deleted table and a new index each end at their
+  second DescribeTable: the first reports the state and the second ends it. A
+  throughput change ends at its first. Whatever comes first, a state also
+  ends at the eighth other request about its table, refused or not, so a
+  client that sends a refused request again gets through after at most seven
+  refusals, as it would once DynamoDB finished the work. That count is
+  Dynoxide's own. The item operations, UpdateTable, DeleteTable,
+  DescribeStream, a ListStreams that names the table, and the tag, time to
+  live and stream read operations count,
+  each once however many of its items name the table. ListTables, CreateTable
+  and the request that started the state don't. A restart or a restore ends
+  every state, because the states are kept in memory.
+
+  **Answers never go backwards.** The request that ends a state is answered
+  as though it were over, and so is everything after it. A request served as
+  on an active table (TagResource, UntagResource, ListTagsOfResource,
+  UpdateTimeToLive, DescribeTimeToLive, GetShardIterator, GetRecords) ends a
+  table's `CREATING` state at once. A request answered as though a deleted
+  table isn't there (anything but DescribeTable and DeleteTable, and any
+  ListTables) ends its `DELETING` state at once, so a DescribeTable after it
+  gets `ResourceNotFoundException` too.
+
+  **Waiting on a new table's stream waits out the table.** While a table is
+  `CREATING`, DescribeStream of a stream asked for in CreateTable reports
+  `StreamStatus` `ENABLING`, and it counts as a DescribeTable of the table. A
+  client that describes the table once and then waits for the stream can
+  write when the stream is ready. `ENABLING` is the state AWS's API reference
+  gives a stream being enabled; what DynamoDB reports for the stream of a
+  table still being created wasn't captured.
+
+  An SDK waiter for the table describes it until it is `ACTIVE`, so code that
+  waits works as it does against DynamoDB. The waiter polls twice per state
+  and sleeps in between, 20 seconds by default in boto3 and the AWS SDK for
+  JavaScript, so each state costs one poll interval unless you give the
+  waiter a shorter delay.
+
+  The states are held by the engine that made the change: the HTTP server,
+  the MCP tools and an embedded `Database` with its clones. A second
+  `Database` opened on the same file, in the same process or another, sees
+  every table and index as finished. A state applies only to the table and
+  index it began on. An engine reads a table's definition again once
+  another engine has written to the file, so when another engine makes a
+  new table or index under the same name, the first answers for the new one
+  from its next request and treats it as finished. A `DeleteTable` of the
+  other engine's table is accepted. Switching strict timing off
+  on one clone settles every state, even one another clone starts at the
+  same moment. Tables made at startup by `--schema` or
+  by `import` are ready when the server is. A vector index's lifecycle is
+  timed, as it was in 1.8.1, and is the same with the setting on or off.
+
+  What the setting covers:
+
+  - **A new table is `CREATING` until it has been described twice.**
+    CreateTable answers `CREATING` in both modes, as it always has. With
+    strict timing on, the first DescribeTable reports the table `CREATING`,
+    with its global secondary indexes and vector indexes `CREATING` beside
+    it, and the second reports it `ACTIVE`. Until the state ends:
+    - UpdateTable and DeleteTable get `ResourceInUseException` with `Attempt
+      to change a resource which is still in use: Table is being created:
+      <table>`, as DynamoDB answered in eu-west-2 on 29 November 2026.
+    - GetItem, PutItem, UpdateItem, DeleteItem, Query, Scan, the batch and
+      transaction operations, PartiQL statements and SearchVectors answer as
+      they do for a table that isn't there, which for a single-item call is
+      `ResourceNotFoundException` with `Requested resource not found`.
+      DynamoDB's API reference gives that error for a table whose "status
+      might not be `ACTIVE`". No request was sent to a table being created,
+      so the message is Dynoxide's own for a missing table.
+    - ListTables lists the table, a second CreateTable of the name gets
+      `Table already exists`, and TagResource, UntagResource,
+      ListTagsOfResource, UpdateTimeToLive, DescribeTimeToLive and the
+      stream operations answer as they do with the setting off, apart from
+      the stream's `ENABLING` status. What DynamoDB does with these wasn't
+      captured.
+  - **A deleted table is `DELETING` until it has been described twice.** The
+    table's data goes with the request, as before, and DeleteTable answers
+    `DELETING` in both modes. With strict timing on, the first DescribeTable
+    describes the table as it was, `DELETING`, with the key schema, indexes
+    and creation time that DeleteTable's own answer leaves out, and the
+    second gets
+    `ResourceNotFoundException`. Until the state ends, another DeleteTable
+    gets `ResourceInUseException` with `Attempt to change a resource which is
+    still in use: Table is being deleted: <table>`.
+    DynamoDB reported `DELETING` to a describe and then gave that refusal in
+    eu-west-2 on 29 November 2026, which is why the state lasts for two
+    describes. Its API reference says a DeleteTable of a table in the
+    `DELETING` state returns no error. The capture is what Dynoxide follows.
+    A CreateTable of the name gets `ResourceInUseException` with `Table
+    already exists: <table>`, makes no table and leaves the old one
+    `DELETING`, as DynamoDB answered in eu-west-2 and us-west-2 on 30
+    November 2026. Nothing else was captured, so the rest is as with the
+    setting off: item operations and UpdateTable answer as for a table that
+    isn't there, and ListTables doesn't list it.
+  - **A global secondary index added by UpdateTable is `CREATING` until the
+    table has been described twice.** UpdateTable answers with the table
+    `UPDATING` and the index `CREATING`, with `Backfilling` false and an
+    `ItemCount` of 0, and the first DescribeTable after it shows the same, as
+    DynamoDB did in eu-west-2 on 29 November 2026. The second DescribeTable
+    reports the index `ACTIVE`. The index is still built inside the request.
+    Until the state ends:
+    - Query and Scan of the index get `ValidationException` with `The table
+      does not have the specified index: <index>`. A PartiQL `SELECT` from
+      the index gets `The table does not have the specified index`, as it
+      does for a name the table never had.
+    - Creating the same index again gets `ResourceInUseException` with
+      `Attempt to change a resource which is still in use: Index is being
+      created.`, then two spaces and `Table: <table> Index: <index>`.
+    - Creating another index, or deleting another one, gets the
+      `LimitExceededException` for one index change at a time.
+    - Deleting the index being created gets `ResourceInUseException` with
+      `Attempt to change a resource which is still in use: Index creation is
+      in resource allocation phase. Retry deletion during backfilling phase
+      or when the index is active. Table: <table> Index: <index>`.
+    - DeleteTable gets `ResourceInUseException` with `Attempt to change a
+      resource which is still in use: Cannot delete table while indexes are
+      being created, updated, or deleted.`
+    - A write whose key for the new index is of the wrong type is accepted,
+      and the item is left out of the index.
+
+    Code that doesn't use a waiter needs two DescribeTable calls, or eight
+    other requests about the table, in three places: before it reads an index it has just added, between one index
+    change and the next when it adds several in a row, and before a
+    DeleteTable that follows an index create, which is usually a test's
+    teardown. An index created with its table has no window of its own: it is
+    ready when the table is.
+
+    What DynamoDB was seen to do, and what is inferred. Its answers to
+    UpdateTable, to a DescribeTable sent straight after it, to Query and
+    Scan, to a second create of the same index and to the wrong-type write
+    are from eu-west-2 on 29 November 2026, and the DeleteTable refusal is
+    from us-west-2 on the same day. The refusal of another index create was
+    seen that day too, in a run that failed at a later step. The rest is
+    inferred:
+    - A delete of another index, and a delete naming an index the table
+      doesn't have, weren't sent to DynamoDB during a build. They follow the
+      vector index family, which refuses both this way.
+    - DynamoDB was seen to refuse a delete of the index being created while
+      it was in its resource allocation phase, but its code and message
+      weren't recorded. The ones used are those captured for a vector index
+      in that phase (eu-west-2, 23 August 2026). DynamoDB accepts the delete
+      later in a build, to cancel it. Dynoxide's window has no later phase,
+      so it refuses throughout.
+    - The PartiQL answer follows Query and Scan.
+    - A Query or Scan of the index with `ConsistentRead: true` gets the
+      consistent-read refusal every global secondary index gives, ahead of
+      the missing-index one.
+    - A write that gives the new index's key an empty string is refused
+      during the build as it is after it. Only a key of the wrong type is let
+      through.
+    - A vector index can be created or deleted while a global secondary
+      index is being built, and the reverse. The two windows don't hold each
+      other.
+  - **A second throughput change is refused until the table is described.**
+    UpdateTable with `ProvisionedThroughput` answers with the table
+    `UPDATING` in both modes, as it did in 1.8.1. With strict timing on, a
+    second change gets `ResourceInUseException` with `Attempt to change a
+    resource which is still in use: Table IOPS are currently being updated.
+    Table: <table>`, as DynamoDB answered in eu-west-2 on 29 November 2026,
+    until a DescribeTable for the table has reported it `ACTIVE` or the
+    eighth other request about it. One DescribeTable is enough here. What was captured is a second change of the
+    table's throughput sent straight after the first. The edges are
+    Dynoxide's own reading: any accepted request carrying
+    `ProvisionedThroughput` starts the wait, a switch to `PROVISIONED`
+    included; a throughput Update for one index, a switch to
+    `PAY_PER_REQUEST` and an UpdateTable that changes no throughput are
+    accepted meanwhile; and a request for the values the table already has
+    is told they will not change, ahead of this refusal. A DeleteTable
+    meanwhile gets `ResourceInUseException` with `Attempt to change a
+    resource which is still in use: Table: <table> is in the process of being
+    updated.`, and the table stays `UPDATING`, as DynamoDB answered for a 1/1
+    table changed to 2/2 in eu-west-2 and us-west-2 on 30 November 2026.
+
+  - **A table's class can change twice in 30 days.** With strict timing on,
+    a third change gets `LimitExceededException` with `Subscriber limit
+    exceeded: Updates to TableClass are limited to 2 times in 30 day(s).` and
+    leaves the class as it was, as eu-west-2 answered on 29 November 2026.
+    With it off every change is taken, as in 1.8.1. A change counts against
+    the table for 30 days from when it was made, which is Dynoxide's reading
+    of the message. A request naming the class the table already has isn't
+    counted or refused, and one that asks for a refused class change and
+    something else applies none of it. DynamoDB wasn't sent either.
+  - **Time to live can be turned on or off once an hour.** With strict timing
+    on, for an hour after a call that turns time to live on or off, a call
+    that would turn it on or off again gets `ValidationException` with `Time
+    to live has been modified multiple times within a fixed interval` and
+    leaves time to live as it was. With it off every change is taken at once,
+    as in 1.8.1. A call that would change nothing, or that names another
+    attribute while time to live is on, gets its own refusal first, inside
+    the hour or not, and starts no wait.
+    - Captured: DynamoDB refused a disable that way straight after the enable
+      in eu-west-2 and us-west-2 on 30 November 2026, and in eu-west-2 on 29
+      November 2026 after DescribeTimeToLive had reported the enable as
+      `ENABLED`, so describing the table doesn't end the wait.
+    - From the documentation, not captured: the hour, and the refusal of an
+      enable inside the hour after a disable. DynamoDB's API reference for
+      UpdateTimeToLive says a change can take up to one hour to process and
+      that any additional UpdateTimeToLive call for the table during that
+      hour results in a `ValidationException`. "Up to one hour" makes
+      Dynoxide's fixed hour an upper bound: DynamoDB may take a call sooner
+      than Dynoxide does.
+
+    Unlike the states above, these two limits run on the database's clock,
+    and the time of every change is stored in the database whether or not
+    strict timing is on. A restart doesn't end them, deleting the table does,
+    and switching strict timing on applies them to changes already made. A
+    test that changes time to live twice on one table can open it with
+    `Database::memory_with_clock` and move a `ManualClock` forward an hour.
+    The two latest class changes by time are the ones kept and counted. An
+    earlier release doesn't write the times, so once one has written to the
+    file they are stale: a limit can be applied on a count that misses that
+    release's changes, and a change can be described with an older time than
+    the last one. The same goes for the time of a switch to on-demand
+    billing. A stored value that can't be read as a record of these times is
+    treated as no record.
+
+  Not built yet: real delays in seconds for the states above, a time limit
+  that ends a state nobody asks about, and index reads that lag behind
+  writes.
+- **TagResource refuses a reserved or repeated key, and words its refusal of
+  more than 50 tags as DynamoDB does.** These used to be accepted, and none of
+  the refused requests applies any of its tags:
+  - A key that starts `aws:`, in any case, gets `ValidationException` with
+    `Tag Key cannot be prefixed with aws:, Key: <key>`, the key as it was
+    sent.
+  - A key sent twice, with the same value or another, gets `Duplicate Tag
+    Keys provided as input: Duplicate Tag Key found <key>`.
+
+  The tags are read in the order they were sent, and the first that is
+  reserved or repeats an earlier key is the one reported. Either comes ahead
+  of the count, so 51 keys with one of them sent again get the repeat.
+
+  A request naming 51 keys, and one that would take the table past 50 tags,
+  were already refused, with `One or more parameter values were invalid: Too
+  many tags: tag limit is 50`. Both now get `Number of Tags exceed the current
+  limit for the provided ResourceArn`. A key the table already holds counts
+  once, so a table holding 30 takes 30 of which 10 it holds, and a table
+  holding 50 takes an overwrite. The reserved key, the repeat and the count of
+  the request are checked before the table is looked up, and a table that
+  doesn't exist is reported after them, as `Requested resource not found:
+  ResourceArn: <arn> not found`. It used to say `ResourcArn`.
+  `Storage::set_tags`, for a Rust caller using `Storage` directly, refuses a
+  merge past 50 tags in the same words, where it still gave the old ones.
+
+  All as eu-west-2 and us-west-2 answered on 30 November 2026, after
+  eu-west-2 had answered the reserved key and the 51 keys on 29 November.
+  Not captured: a key or value of the wrong length is still reported ahead of
+  all of these, and a reserved key ahead of a table that would hold more than
+  50.
+- **UpdateTimeToLive refuses an attribute name longer than 255 characters.**
+  A name of any length used to be accepted. One of 256 characters now gets
+  `1 validation error detected: Value '<name>' at
+  'timeToLiveSpecification.attributeName' failed to satisfy constraint: Member
+  must have length less than or equal to 255` and leaves time to live as it
+  was. A name of 255 is accepted. DynamoDB answered that way in eu-west-2 on 29
+  November 2026, and in eu-west-2 and us-west-2 on 30 November 2026 with
+  `Enabled` true and false, on a table whose time to live was off, on one
+  where it was on another attribute and on a table that doesn't exist. So the
+  length is checked first: a missing table or time to live on another
+  attribute is no longer the fault reported. By extension, the length is
+  counted in UTF-16 units, as a table name's is: only ASCII was sent.
+- **UpdateTimeToLive refuses a call that would change nothing.** An enable of
+  the attribute time to live is already on gets `ValidationException` with
+  `TimeToLive is already enabled`, and a disable while it is off gets
+  `TimeToLive is already disabled`, whatever attribute it names. Both used to
+  be accepted. Neither changes anything or starts the wait between changes
+  that strict timing applies, and both are given inside that wait, ahead of
+  its own refusal. A disable naming another attribute than the one time to
+  live is on gets `TimeToLive is active on a different AttributeName: current
+  AttributeName is <attribute>`, as an enable of another attribute does. It
+  used to turn time to live off. All as eu-west-2 and us-west-2 answered on 30
+  November 2026.
+- **UpdateTimeToLive names a member left out.** A request without
+  `TimeToLiveSpecification`, or whose specification has no `AttributeName` or
+  no `Enabled`, used to get a `ValidationException` worded by the JSON reader.
+  It now gets `1 validation error detected: Value null at
+  'timeToLiveSpecification.enabled' failed to satisfy constraint: Member must
+  not be null`, with `timeToLiveSpecification` or
+  `timeToLiveSpecification.attributeName` where those are the member left
+  out, and `2 validation errors detected` with `attributeName` then `enabled`
+  when both are, as eu-west-2 and us-west-2 answered on 30 November 2026. The
+  members are checked before the table is looked up.
+- **CreateTable refuses a key attribute name longer than 255 characters.** It
+  used to create the table. A 256-character name is now listed once for the
+  key schema and once for its definition: `2 validation errors detected: Value
+  '<name>' at 'keySchema.1.member.attributeName' failed to satisfy constraint:
+  Member must have length less than or equal to 255; Value '<name>' at
+  'attributeDefinitions.1.member.attributeName' failed to satisfy constraint:
+  Member must have length less than or equal to 255`, as eu-west-2 answered on
+  29 November 2026. A name of 255 is accepted. The names in an index's key
+  schema aren't checked on their own account, because that wasn't captured,
+  but an index key has to be defined, and its definition is checked. Beyond
+  the capture, which was of 256 ASCII characters in a request with no other
+  fault:
+  - The length is counted in UTF-16 units, as a table name's is.
+  - The length is checked after every other check, a table that already
+    exists included, so a request with an over-long name and another fault
+    reports the other fault, as it did before.
+  - A name of 256 characters in an UpdateTable `AttributeDefinitions` list,
+    or among an index's `NonKeyAttributes`, is still accepted. Neither was
+    captured.
+- **CreateTable refuses a stream view type or an encryption type it doesn't
+  have or doesn't take, and tags TagResource would refuse.** Each of these
+  used to create the table, and is now refused as eu-west-2 and us-west-2
+  answered on 30 November 2026, with no table made:
+  - A `StreamViewType` outside its enum, on an enabled stream or a disabled
+    one, gets `1 validation error detected: Value '<type>' at
+    'streamSpecification.streamViewType' failed to satisfy constraint: Member
+    must satisfy enum value set: [OLD_IMAGE, KEYS_ONLY, NEW_AND_OLD_IMAGES,
+    NEW_IMAGE]`. On a disabled stream it used to get `Table is being created
+    with a stream disabled, UpdateViewType should not be specified`, which a
+    view type in the enum still gets.
+  - An `SSEType` outside its enum, whatever `Enabled` says, gets the same
+    kind of message at `sSESpecification.sSEType`, with `[AES256, KMS]`. With
+    both, the two are listed in one `2 validation errors detected` message,
+    the `SSEType` first.
+  - `SSEType` `AES256` gets `One or more parameter values were invalid:
+    SSEType AES256 is not supported`, and an `SSEType` with `Enabled` false
+    gets `One or more parameter values were invalid: SSEType can not be
+    specified if Enabled is false`.
+  - `Tags` with a reserved key, a repeated key or more than 50 keys get the
+    TagResource refusals above. 51 tags used to get `Too many tags: tag limit
+    is 50`.
+
+  These are checked after the table name is looked up, so a request that
+  also names a table that exists, or has a fault an earlier release
+  reported, still reports that: no capture orders them. A stream view type
+  or an `SSEType` outside its enum and more than 50 tags are reported ahead
+  of a missing throughput: see Behaviour changes. An enabled stream with no
+  view type is now refused too.
+
+### Changed
+
+#### Breaking (Rust API)
+
+The crate moves to `dynoxide-rs` 5.0.0.
+
+- `actions::get_shard_iterator::GetShardIteratorRequest` gains a public
+  `timestamp: Option<f64>` field, the `Timestamp` an `AT_TIMESTAMP` request
+  needs. Code that builds the request with a struct literal needs to set it
+  to `None` or add `..Default::default()`.
+- `actions::TableDescription` gains a public `restore_summary` field, of the
+  new type `actions::RestoreSummary`. It is `None` for a table no restore
+  made. Code that builds a `TableDescription` with a struct literal needs to
+  set it or add `..Default::default()`.
+- `Database::create_table` refuses a `CreateTableRequest` with neither
+  `billing_mode` nor `provisioned_throughput`, as CreateTable over the wire
+  now does: see Behaviour changes. Set `billing_mode` to
+  `Some("PAY_PER_REQUEST".into())` for an on-demand table.
+- `Database::create_table` refuses a `ProvisionedThroughput`, the table's or
+  a GSI's, whose units are `None` or below 1, with the `validation error
+  detected` answer a client's JSON gets. One used to make the table or the
+  index provisioned at 0 and 0.
+- Every `StorageBackend` method that reads or writes a data or index table
+  takes a `DataTable` or `IndexTable` (from the new `storage_backend::names`
+  module, also re-exported from `storage_backend`) in place of a table name and
+  index name. The matching `Storage` methods and `sql_builders` functions
+  change the same way. Get the names from
+  `TableMetadata::data_table()` and `TableMetadata::index_table()`.
+- `IndexWriteOp`'s variants carry `index: IndexTable<'static>` in place of
+  `table_name` and `index_name`.
+- `StorageBackend` gains `fresh_table_metadata`, `sqlite_table_names`,
+  `add_physical_name_columns`, `set_physical_names`, `set_index_tables` and
+  `reload_metadata_columns`, and loses `table_name_taken`. The trait is
+  sealed, so only Dynoxide's own backends implement it.
+- `TableMetadata` gains the `physical_name` and `index_tables` fields and is
+  now `#[non_exhaustive]`, so a column added later is not a breaking change.
+  Code outside the crate can no longer build one with a struct literal; read
+  it with `Storage::get_table_metadata`.
+- `sql_builders::escape_table_name` and `sql_builders::TABLE_NAME_TAKEN` are
+  removed, `sql_builders::get_table_metadata` takes a second argument,
+  `physical_names: bool`, saying whether to select the two new columns, and
+  `sql_builders::SCHEMA_VERSION` is 18.
+- `sql_builders::INIT_SCHEMA` creates `_dynoxide::streams` as well, and is
+  what an open runs on a new database. An open of an existing one runs the
+  new `sql_builders::METADATA_SCHEMA`, which leaves that table to the step to
+  schema version 14. `sql_builders::INIT_SCHEMA` creates
+  `_dynoxide::restore_journal` too, as the step to schema version 17 does
+  for an existing file, and the index `_dynoxide::stream_records::by_table`
+  and the `created_at_ms` column of `_stream_records`, as the step to schema
+  version 18 does. `sql_builders::OWN_TABLES` has five entries.
+- `IndexWriteOp::InsertGsi`, `IndexWriteOp::InsertLsi` and `GsiItemRow` gain
+  a `tie_hash` field, and `Storage::insert_gsi_item`,
+  `Storage::insert_lsi_item` and the `StorageBackend` methods of the same
+  names take it as an argument after the index sort key. It is the digest
+  that orders rows sharing an index key, from `IndexDef::tie_hash`.
+- `QueryParams` and `ScanParams` gain `exclusive_start_tie_hash`, the digest
+  of the base key a cursor names. An index read given
+  `exclusive_start_base_pk` and `exclusive_start_base_sk` without it is
+  refused with an `InternalServerError` that says so. It could only resume
+  from the index key alone, which skips the rest of a group of rows sharing
+  that key, and code that fills the params with `..Default::default()`
+  compiles unchanged.
+- The GSI and LSI tables have a `tie_hash` column in their primary key, so
+  SQL run against them through `Storage::conn()` needs it on an insert.
+- The GSI and LSI tables also have a `partition_hash` column, the digest of
+  the entry's partition key that a Scan orders it by
+  (`sql_builders::INDEX_PARTITION_HASH_COLUMN`). `IndexWriteOp::InsertGsi`,
+  `IndexWriteOp::InsertLsi` and `GsiItemRow` gain a `partition_hash` field,
+  and `Storage::insert_gsi_item`, `Storage::insert_lsi_item` and the
+  `StorageBackend` methods of the same names take it as their last argument.
+  Work it out with `IndexDef::partition_hash` or
+  `storage::index_partition_hash`.
+- A base row's `hash_prefix` holds the whole digest of its partition key, 32
+  hex characters, where it held the first 6. `storage::compute_hash_prefix`
+  returns the whole digest. Storage works it out from the key it writes, so
+  `Storage::put_item_with_hash`, the `StorageBackend` method of the same
+  name, `sql_builders::put_item_with_hash` and `BaseItemRow::hash_prefix` are
+  removed: use `put_item`, which no longer writes an empty digest, and
+  `sql_builders::put_item`.
+- `storage::hash_in_segment` takes a whole digest and places it by the rule
+  DynamoDB splits a parallel Scan by, with the new
+  `storage::segment_bounds`. `storage::hash_bucket` is removed, and the
+  native and wasm backends no longer register the `fnv1a_hash` SQL function.
+- `ScanParams` gains `exclusive_start_digest`, the stored digest of the
+  partition key a parallel scan's cursor names. Code that fills the params
+  with `..Default::default()` compiles unchanged.
+- A parallel scan through `Storage::scan_items`, `scan_gsi_items` or
+  `scan_lsi_items` returns its segment's rows in Scan order rather than key
+  order. The signatures are unchanged.
+- `sql_builders::scan_items`, `scan_gsi_items` and `scan_lsi_items` select a
+  fourth column, the row's digest, and take their order from the new
+  `sql_builders::ScanOrder` through `scan_items_in`, `scan_gsi_items_in` and
+  `scan_lsi_items_in`. `sql_builders::create_data_table` makes the table's
+  Scan-order index beside the table, as two statements.
+- `StorageBackend::rekey_index_rows` takes and returns each row's partition
+  key digest as well (`storage_backend::IndexRowKeys`), and the trait gains
+  `rewrite_key_digests`, `create_scan_order_index`, `scan_items_by_digest`,
+  `scan_gsi_items_by_digest` and `scan_lsi_items_by_digest`
+  (`storage_backend::ScannedRow`), which the open and a Scan call. The trait
+  is sealed, so only Dynoxide's own backends implement it.
+- `StorageBackend` gains `table_has_column`, `begin_index_rekey`,
+  `rekey_index_rows`, `finish_index_rekey`, `count_index_rows`,
+  `page_cache_size`, `set_page_cache_size` and `truncate_log`, which the open
+  that copies a database's index tables calls. Those that work on an index
+  table take its `IndexTable`. The trait is sealed, so only Dynoxide's own
+  backends implement it.
+- `actions::describe_stream::StreamDescription` has a new public field,
+  `key_schema`. Code that builds one with a struct literal needs to set it or
+  add `..Default::default()`.
+- `Storage::enable_stream` keeps the table's earlier streams. It ends a
+  stream the table already has enabled and starts another, which starts
+  empty. Given a label the table name has already had, it takes the next one
+  free. `Storage::disable_stream` keeps the stream, as the table's latest.
+- `storage::TableStream`, `Storage::table_streams`, `Storage::all_streams`,
+  `Storage::close_stream`, `Storage::set_stream_tags` and
+  `Storage::remove_stream_tags` are new, and `StorageBackend` gains them too,
+  with `get_stream_records_between`, `streams_to_record` and
+  `record_stream_history`.
+- `TableDescription::latest_stream_arn` and `latest_stream_label` are set on
+  a table whose stream is disabled. Read `stream_specification` to tell
+  whether a stream is enabled.
+- SQL run through `Storage::conn()`, or on the file directly, that names a
+  table's data table as `"TableName"` no longer reaches a table created from
+  this release, which is stored under its encoded name. Read the name from
+  `TableMetadata::data_table()`, or from `physical_name` in `_tables`.
+- `BackendError` gains `MissingTable`, returned when a data or index table a
+  request was about to use isn't there. `BackendError` is
+  `#[non_exhaustive]`, so this alone breaks nothing.
+- `import::ImportSummary` gains `total_refused` and `import::TableImportResult`
+  gains `items_refused`, the items an import refused and left out under
+  `--continue-on-error`. Code that builds either struct literally must set
+  the new field.
+- `mcp::ImportReport` gains a public `refused` field, the same count, which
+  `get_database_info` reports. Code that builds one with a struct literal
+  needs to set it or add `..Default::default()`.
+- `actions::update_table::CreateGsiAction` gains a public
+  `provisioned_throughput` field, so code that builds one with a struct
+  literal needs to set it or add `..Default::default()`.
+- `actions::GlobalSecondaryIndexDescription` gains a public `backfilling`
+  field, `Some(false)` while the index is being created, which only happens
+  with strict timing on, and `None` otherwise. Code that builds one with a
+  struct literal needs to set it or add `..Default::default()`.
+- Not breaking, but new: `Database::with_strict_timing(bool)` switches strict
+  timing on or off and hands the database back, and
+  `Database::strict_timing()` reads it. Both are there for every backend, the
+  wasm one included.
+- Not breaking, but new: `actions::pending_changes::PendingChanges` holds what
+  strict timing keeps in a transient state, and `wasm_api::DispatchContext`
+  takes one through `with_pending_changes`. A dispatch context built without
+  it, or with one whose strict timing is off, finishes every change inside the
+  request, as before.
+- Not breaking, but new: the MCP `describe_table` summary gives each entry
+  in `gsis` an `index_status`.
+- `actions::TableClassSummary` gains a public `last_update_date_time` field,
+  `None` until UpdateTable changes the table's class. Code that builds one
+  with a struct literal needs to set it or add `..Default::default()`.
+- Not breaking to compile, but a change for code that reads it:
+  `DeleteTableResponse::table_description` comes back with `key_schema` and
+  `attribute_definitions` empty and with `creation_date_time`,
+  `global_secondary_indexes`, `local_secondary_indexes` and `vector_indexes`
+  `None`, to match what the serialised answer leaves out. Read those from
+  `describe_table` before deleting.
+- Not breaking, but new: `StorageBackend` gains `get_record`, `set_record`,
+  `delete_records` and `list_records`, and `Storage` has methods of the same
+  names. They read and write what Dynoxide keeps about a table beyond its
+  schema (when its settings last changed, its contributor insights status,
+  its resource policy and the backup it was restored from) and the backup
+  catalogue, as one JSON value per record in the `_config` table, under a key
+  such as `setting_changes:<table>`. `_config` has been in every database
+  since the first schema version, so the schema version doesn't move, a
+  database written by an earlier release needs nothing added to it, and an
+  earlier release opening a newer database ignores the rows.
+- Not breaking, but new: `StorageBackend` gains `copy_into_backup`,
+  `backup_items_page` and `drop_backup_table`, and `Storage` has methods of
+  the same names, with the new `storage_backend::BackupTable` and
+  `BackupItemRow` types and `sql_builders` functions for each. A backup's
+  items are kept in an SQLite table named `b::<backup id>`, which no table a
+  DynamoDB table is stored in can be named, and has none of a data table's
+  columns past the item's. The schema version doesn't move.
+- Not breaking, but new: `StorageBackend` gains `data_items_page`,
+  `create_journal_triggers`, `stop_journal`, `journal_triggers_on`,
+  `drop_every_journal_trigger`, `journal_cut`, `trim_journal`,
+  `journal_rows_page` and `recreate_restore_journal`, with the new
+  `storage_backend::JournalChange` type, one journal row, and `Storage` has
+  methods of the same names. Every connection Dynoxide opens to write a file registers the
+  SQL function `dynoxide_journal_ms`, which the journal's triggers call, so
+  SQL run through `Storage::conn()` that writes a table with point-in-time
+  recovery on is journalled too; a connection opened some other way can't
+  write such a table. `storage_backend::clock` gains `unix_millis` and
+  `now_unix_millis`.
+- Not breaking, but new: `StorageBackend` gains `insert_stream_record_at_ms`,
+  `index_stream_records` and `stream_position_at`, and `sql_builders` gains
+  `STREAM_RECORDS_INDEX`, `CREATE_STREAM_RECORDS_INDEX`,
+  `STREAM_RECORDS_HAVE_CREATED_AT_MS`, `ADD_STREAM_RECORD_CREATED_AT_MS`,
+  `insert_stream_record` and `stream_position_at`.
+  `Storage::insert_stream_record` and
+  `Storage::insert_stream_record_with_identity` keep their arguments and
+  store no time in milliseconds, so a lookup by time counts their records as
+  written at the last millisecond of their second. SQL run through
+  `Storage::conn()` that inserts into `_stream_records` without naming its
+  columns needs a value for the new last column, `created_at_ms`.
+
+### Fixed
+
+- **Writes to a table with a stream no longer slow down as its stream records
+  build up.** Each write read the highest sequence number of its table's
+  stream records from a table with no index on it, so it went through every
+  record of every table, and nothing trims those records. On one laptop,
+  100,000 PutItem calls of 200-byte items to a file-backed table with a
+  `NEW_AND_OLD_IMAGES` stream took 508 seconds, the last 10,000 of them 98
+  seconds. With the index the step to schema version 18 adds they take 9.9
+  seconds, the last 10,000 of them 1.1 seconds. The same calls to a table
+  without a stream took 6.2 to 6.5 seconds before and 6.5 to 6.7 seconds
+  after. GetRecords reads the records through the index too, and so does
+  GetShardIterator's `AT_TIMESTAMP` lookup.
+
+- **A request built in Rust with an unrecognised `ReturnConsumedCapacity` is
+  refused.** `Database::get_item`, `put_item`, `update_item`, `delete_item`
+  and `query` served a request whose `return_consumed_capacity` was outside
+  `INDEXES`, `TOTAL` and `NONE`, which the same request over HTTP is refused
+  for. They now refuse it with the message HTTP gives, beside a bad table
+  name and in the same order. Scan, the batch operations and the
+  transactions already did.
+
+- **A request built in Rust with another Return member outside its enum is
+  refused too.** `Database::put_item` and `delete_item` served a
+  `return_item_collection_metrics` outside `SIZE` and `NONE` or a
+  `return_values_on_condition_check_failure` outside `ALL_OLD` and `NONE`,
+  and refused a `return_values` outside the enum in other words than HTTP's.
+  `update_item` served the first two. Each now refuses what HTTP refuses, in
+  HTTP's words and order: PutItem and DeleteItem list every faulty member
+  beside the table name, and UpdateItem reports the first. A lower-case
+  `return_values` such as `all_old`, which PutItem and UpdateItem took as
+  its upper-case form, is refused as over HTTP. The batch operations, the
+  transactions, the PartiQL operations and SearchVectors already gave
+  HTTP's answers.
+
+- **A TransactWriteItems request built in Rust with a value HTTP can't read
+  is refused as HTTP refuses it.** `Database::transact_write_items` given
+  `{"N": "abc"}` in a Put's item, an action's key or its expression values,
+  at any depth or in a number set, cancelled the transaction with a
+  `ValidationError` reason. It now answers `ValidationException` `The
+  parameter cannot be converted to a numeric value: abc`, or the overflow or
+  underflow message, before any action is run, as the same request over HTTP
+  is answered. Given `{"NULL": false}` in the same places, it wrote the
+  value; it now answers `ValidationException` `One or more parameter values
+  were invalid: Null attribute value types must have the value of true`, as
+  HTTP does.
+
+- **A BatchWriteItem or an import built in Rust with a NULL that isn't true
+  is refused as HTTP refuses it.** `Database::batch_write_item` given
+  `{"NULL": false}` in a put's item or a delete's key, at any depth, wrote
+  it. It now answers `ValidationException` `One or more parameter values were
+  invalid: Null attribute value types must have the value of true`, without
+  the envelope, ahead of every other fault in the request, as over HTTP. A
+  malformed number in an item or a key is now refused at the same point, so
+  of the two, the one HTTP's reader meets first is reported when they are in
+  different requests or list elements, and a number is no longer reported
+  after a fault such as a missing table or an empty request list. Over HTTP,
+  two in one map are reported in the order the request's text gives them; a
+  request built in Rust has no such order, so Dynoxide picks one. `Database::import_items` imported such an item; it now
+  refuses it with the answer a PutItem of the item gets, `1 validation error
+  detected: ` and the same sentence, before checking its keys. It refuses a
+  malformed number at the same point, in the same envelope, where it used to
+  check the keys first and give the number's message bare.
+
+- **UntagResource reads and writes a table's tags in one write
+  transaction.** It read them, then wrote back what was left, without one,
+  so a TagResource from another process between the two could be lost.
+  TagResource already used one.
+
+- **GetShardIterator refuses an unknown `ShardIteratorType` in DynamoDB's
+  words.** `AT_TIME`, for one, answered `Invalid ShardIteratorType: AT_TIME`.
+  It now gets `1 validation error detected: Value at 'shardIteratorType'
+  failed to satisfy constraint: Member must satisfy enum value set:
+  [AFTER_SEQUENCE_NUMBER, LATEST, AT_TIMESTAMP, AT_SEQUENCE_NUMBER,
+  TRIM_HORIZON]`, as in eu-west-2 and us-west-2 on 2 December 2026, before
+  the stream is looked up. That order is an inference, from the
+  `SequenceNumber` length fault, which is given first too.
+
+- **A deeply nested PartiQL statement is read on a small stack.** Brackets,
+  NOT, AND and OR in a WHERE clause, list, map and bag literals, a SET
+  value's brackets and `list_append` and `if_not_exists` calls, and a
+  statement with no verb were each read one function call per level, so a
+  statement nested fewer than 40 levels deep could exhaust a 512 KB thread
+  stack in a debug build. The parser now keeps what it has open in a list, and reads each of
+  them to its limit of 64 levels, refusing one nested deeper with `Statement
+  is nested too deeply to parse` as before.
+
+- **PutItem reports a missing table before an oversized item.** A PutItem of
+  an item over 400 KB to a table that doesn't exist answered `Item size has
+  exceeded the maximum allowed size`. It is now `ResourceNotFoundException`,
+  as in eu-west-2 on 29 November 2026. BatchWriteItem still reports the size
+  first, as DynamoDB does. An unused value in `ExpressionAttributeValues` is
+  now reported ahead of the size too. That was not captured: it follows from
+  the missing table being reported first, since DynamoDB checks a request's
+  own parameters before it looks the table up.
+- **UpdateItem is held to the two size limits DynamoDB uses.** An UpdateItem
+  was held to a charge worked out from its statement: three bytes, nineteen
+  for each SET clause and more for each function, with the key left out. So
+  `SET b = :v` at a one-byte key stopped at a finished item of 409,581 bytes.
+  DynamoDB was measured again in eu-west-2 and us-west-2 on 30 November 2026,
+  in 196 cases (97 statements, each at one or more key sizes), and the two
+  regions agreed on every one. It holds an
+  update to two limits, and Dynoxide now does the same:
+  - The finished item, key included, may be at most 409,600 bytes. Nothing is
+    added for the statement.
+  - The statement may be at most 409,600 bytes, summed over its SET and ADD
+    clauses: the attribute names in each target path, with an alias counted
+    as the name it stands for and a list index free, and each value operand
+    as the request gives it, counted at every use. A path used as a value,
+    REMOVE and DELETE count nothing. The statement is sized before the item
+    is read, so it is refused ahead of a condition that fails, as it was on
+    9 October 2026.
+
+  Both are refused with `Item size to update has exceeded the maximum allowed
+  size`. Of the 90 updates captured on 9 October 2026, 78 now stop later and
+  12 where they did. A value given to `if_not_exists` is counted at its size
+  whatever its type, as measured for a string, a number, binary, a boolean,
+  null, a list, a map and a string set.
+
+  The Update of a transaction and an update given in AttributeUpdates are
+  held to the statement limit too, to the byte, as DynamoDB held them in
+  eu-west-2 and us-west-2 on 30 November and 1 December 2026:
+  - A transacted Update whose statement is over the limit is refused with a
+    top-level `ValidationException` in the same words, not a cancellation,
+    and nothing in the transaction is written. Each Update is held to the
+    limit on its own, so two Updates of 205,800 bytes each are accepted
+    together. A transaction used to accept such an Update and leave the item
+    small, for example `SET c = if_not_exists(c, :v)` with `c` present.
+  - In AttributeUpdates each PUT or ADD costs the attribute's name and the
+    value it is given, and a DELETE nothing. It binds ahead of the finished
+    item only where the item keeps less than it was given, as when an ADD
+    cancels the number stored: a 20-byte number added to its negative counts
+    20 bytes and leaves a zero.
+
+  Where these two sit among a request's other faults was not captured, so
+  both are checked last, before anything is written: a transaction with a
+  condition that fails, a missing table or a finished item over 400 KB, in
+  any action, is answered for that as before, and so is an AttributeUpdates
+  request with another fault. A PartiQL UPDATE is still held to the finished
+  item alone, as DynamoDB held it on all three PartiQL routes.
+- **PutItem, DeleteItem and UpdateItem let through an expression value nested
+  32 levels.** A value in `ExpressionAttributeValues` nested 32 levels, one
+  more than an item may store, was refused for its depth. In eu-west-2 and
+  us-west-2 on 30 November 2026 DynamoDB let it through on all three, and
+  Dynoxide now does too:
+  - A PutItem or DeleteItem whose condition compares it is applied.
+  - An UpdateItem whose condition compares it is applied, or answered for the
+    condition when it fails.
+  - `SET v = if_not_exists(v, :d)` with `v` present is applied, and the deep
+    value is not stored.
+  - An UpdateItem that would store it, by `SET deep = :d` or by an
+    `if_not_exists` whose attribute is absent, is refused for the finished
+    item with `Nesting Levels have exceeded supported limits`.
+
+  A value nested 33 levels is still refused in the request-validation
+  envelope, as is an AttributeUpdates PUT of a 32-level value. A request
+  with a 32-level value and another fault, such as an unused value, a syntax
+  error, a missing table or a failing condition, is now answered for that
+  fault on all three operations, where it was answered for the depth. Only
+  UpdateItem's failing condition and missing table were captured; the rest
+  follows from the value no longer being refused. An UpdateItem that would
+  store the value is answered for those faults too, because the depth is
+  found only when the finished item is built. GetItem, Query and Scan are
+  unchanged.
+
+- **A write records its stream record as the stream is when the write is
+  made, when another process sharing the file changed the stream.** A
+  process that had read a table before another process changed its stream
+  went by what it had read: once the stream was switched to `KEYS_ONLY` its
+  records still carried item images, a write after another process enabled
+  a stream wasn't recorded in it, and one after the stream was disabled was
+  stored where no stream reads it. Each write now checks inside its
+  transaction whether another connection has committed to the file since the
+  table was read, and if one has, reads the stream from the file. This covers
+  PutItem, UpdateItem, DeleteItem, BatchWriteItem, TransactWriteItems,
+  PartiQL writes, TTL deletions and imports that record stream records.
+
+- **A process sharing a file sees a table as another process left it.** A
+  process kept the details of a table it had read until it changed that
+  table itself. After another process changed the table's class or time to
+  live, or deleted it and created it again, it went on answering for the
+  table as it had read it: DescribeTable gave the old class and the old
+  `TableId`, and an UpdateTable asking for the class the table had before
+  was accepted and changed nothing. Each read of a table's details now
+  checks whether another connection has committed to the file since they
+  were read, and if one has, reads them again.
+
+- **A list index in an UpdateExpression may have whitespace inside its
+  brackets.** `SET l[ 1 ] = :v` was a syntax error and is now read as
+  `l[1]`, as DynamoDB read it in eu-west-2 and us-west-2 on 29 November 2026.
+  A ConditionExpression, a FilterExpression, a KeyConditionExpression and a
+  ProjectionExpression accept the whitespace too, because they share the
+  tokenizer. That is not captured for those four.
+- **A malformed list index is refused at the token DynamoDB names.**
+  `SET l[-1] = :v` is a syntax error at the `-` (`token: "-", near: "[-1"`)
+  and `SET l[1.5] = :v` at the `.`, where both were reported at the digit
+  after.
+- **Overlapping paths in different clauses are named in the order they were
+  written.** `REMOVE a SET a.b = :v` reported `path one: [a, b], path two:
+  [a]`, and now names `[a]` first.
+- **A DELETE clause with an operand that isn't a set names DELETE's own type
+  set.** The refusal ended `typeSet: ALLOWED_FOR_ADD_OPERAND`. It now ends
+  `typeSet: ALLOWED_FOR_DELETE_OPERAND` whatever the key holds: a set, a value
+  of another type, an item without the attribute or no item at all, for every
+  operand type. DynamoDB answered that way in eu-west-2 and us-west-2 on
+  30 November 2026. The refusal is made from the request alone, so UpdateItem
+  no longer reads the item to word it.
+- **`list_append` is read only in lower case.** An UpdateExpression that wrote
+  `LIST_APPEND(...)`, or the name in any case but lower case, appended as
+  `list_append` does. It is now refused as an unknown function, `Invalid
+  UpdateExpression: Invalid function name; function: LIST_APPEND`, and
+  nothing is changed, as DynamoDB answers in eu-west-2. `if_not_exists` in
+  another case is not captured and is still read as the function.
+- **Three UpdateItem refusals use DynamoDB's words.** All three were refused
+  before, in other words:
+  - a SET `+` or `-`, or an ADD, whose result needs more than 38 significant
+    digits is `Number overflow. Attempting to store a number with magnitude
+    larger than supported range`, where it was `Attempting to store more than
+    38 significant digits in a Number`. Captured for UpdateItem's SET and
+    ADD in eu-west-2 on 29 November 2026. A legacy `AttributeUpdates` ADD
+    and the Update of a transaction share the arithmetic and so the message,
+    which is not captured for them.
+  - an empty set among `ExpressionAttributeValues` is `1 validation error
+    detected: One or more parameter values were invalid: An string set  may
+    not be empty` (or the number set and binary set forms), without the
+    `ExpressionAttributeValues contains invalid value: ... for key :e`
+    wrapper.
+  - a legacy `AttributeUpdates` ADD of a Binary value has the `1 validation
+    error detected: ` lead it lacked. Only Binary was captured. The other
+    values ADD can't add to, a string, a BOOL, a NULL and a map, get the same
+    lead from the same code.
+
+- **Scan's refusal of a vector index ends with a full stop.** It's now `Scan
+  operation not supported on this index type.`, as Query's already was and as
+  DynamoDB answered in eu-west-2 on 29 November 2026. It had no full stop when
+  first captured, in August 2026.
+
+- **A table's ARN is accepted wherever a request names its table.** DynamoDB
+  takes `arn:aws:dynamodb:<region>:<account>:table/<name>` in every
+  `TableName` and as a key of a batch request's `RequestItems`. Dynoxide
+  refused one as a malformed table name. It is now taken by GetItem, PutItem,
+  UpdateItem, DeleteItem, Query, Scan, SearchVectors, BatchGetItem,
+  BatchWriteItem, TransactGetItems, TransactWriteItems, CreateTable,
+  DescribeTable, UpdateTable, DeleteTable, DescribeTimeToLive and
+  UpdateTimeToLive, over HTTP, through the Rust API and the MCP tools, and in
+  the wasm build for the operations it serves. The ARN must name the request's
+  own region (the one it was signed for, or `dynoxide` where there is no
+  usable one) and the account `000000000000`. `ConsumedCapacity.TableName` and
+  the keys of a batch's `Responses`, `UnprocessedKeys`, `UnprocessedItems` and
+  `ItemCollectionMetrics` spell the table the way the request did, and a table
+  description gives the bare name. A transaction naming one item by ARN and by
+  name is refused as two operations on one item. A batch naming one table both
+  ways works on one of the two entries and drops the other, as DynamoDB's
+  does; DynamoDB's choice between them varied from call to call, and Dynoxide
+  keeps the ARN's. A faulty ARN is refused in DynamoDB's words for the part at
+  fault (`Invalid AWS region`, `Invalid resource type`, the ARN format for an
+  index or stream ARN), an ARN for another account with
+  `AccessDeniedException`, and the batch operations with the one message they
+  give any unusable ARN. A value that doesn't start `arn:` is held to the
+  table-name rules as before.
+
+  Most of this was captured on DynamoDB in eu-west-2 and us-west-2 on
+  2026-11-29, and some of it follows from what was:
+  - The refusal for another account's ARN was captured on GetItem, PutItem
+    and DescribeTable. The other operations follow those three.
+  - Where that refusal falls beside a second fault was captured on 30
+    November 2026 for the item operations, the batch operations and the
+    transactions. The item operations, BatchGetItem and the transactions
+    report a fault the request shows by itself first, such as an expression
+    that doesn't parse, a value an expression doesn't define, a missing key
+    condition, a key given twice in a BatchGetItem, a `Keys` list that is
+    empty or over 100, or a `ReturnConsumedCapacity` outside its enum. They
+    refuse the account where the table would be looked up, so a fault about
+    the key, such as one of the wrong type or an update to a key attribute,
+    is never reached. Every other check Dynoxide makes before it looks a
+    table up now comes ahead of the account too, such as an empty attribute
+    name or an unused expression value; those follow from the captured ones
+    and weren't captured themselves. BatchWriteItem refuses the account
+    ahead of every other fault. The control plane and SearchVectors refuse
+    it first too; SearchVectors wasn't captured.
+  - A batch or a transaction naming tables of two accounts, the caller's
+    own beside another's or two others, is refused with `Invalid request!
+    All tables in the request must be from a single account.` and writes
+    nothing (captured 30 November 2026). Where that falls beside a second
+    fault wasn't captured; it comes ahead of the operation's own checks.
+  - Every fault but one was sent to GetItem, PutItem and DescribeTable. The
+    one is a table name of more than 255 characters, which wasn't captured
+    and is worded after the too-short one. Five of the faults (another
+    region, an unknown resource type, an index's ARN, a stream's ARN and an
+    empty service) were also sent to UpdateItem, DeleteItem, Query, Scan, the
+    batch operations, the transactions, UpdateTable and DescribeTimeToLive.
+    The other faults are worded on each of those the way it worded the five. CreateTable, UpdateTimeToLive and DeleteTable were
+    captured taking a sound ARN (DeleteTable also refusing another region's,
+    in us-west-2 only), and word a faulty one as DescribeTable does.
+    SearchVectors wasn't captured with an ARN at all, and words a faulty one
+    as GetItem does.
+  - `UnprocessedKeys` and `UnprocessedItems` only ever came back empty, so
+    keying them by the request's spelling follows `Responses`, which was
+    captured with items in it. BatchWriteItem's `ItemCollectionMetrics` was
+    captured keyed by the ARN on 30 November 2026. TransactWriteItems keys its `ItemCollectionMetrics` by the request's
+    spelling too, which wasn't captured for a table named by ARN.
+  - A TransactWriteItems retry that reuses a `ClientRequestToken` and
+    switches a table between its ARN and its name is the same request, so it
+    is answered as a replay in read units rather than refused with
+    `IdempotentParameterMismatchException`. The replay's `ConsumedCapacity`
+    names the table the way the retry did (captured 30 November 2026). Its
+    `ItemCollectionMetrics` is keyed the same way, which wasn't captured.
+
+  In the Rust API, `validation::validate_table_name` and
+  `validation::table_name_constraint_errors` now pass a usable table ARN and
+  report a faulty one in the ARN's wording, reading the region of the request
+  in hand, and `AuthMaterial::signing_region` is new.
+- **A PartiQL statement naming its table by ARN gets DynamoDB's refusal.** A
+  statement holds its table to the table-name rules, so
+  `SELECT * FROM "arn:aws:dynamodb:..."` is a `ValidationException` saying
+  `Table name should be within the length [3, 255] and only contain 'a-z',
+  'A-Z', '0-9', '-', '_', '.'.`, on ExecuteStatement, in a
+  BatchExecuteStatement member and in ExecuteTransaction. Dynoxide answered
+  `Requested resource not found`. Any table name outside those rules in a
+  statement now gets the same answer (captured for ARNs, in eu-west-2 and
+  us-west-2 on 2026-11-29).
+- **ListStreams refuses a table's ARN as its `TableName`.** ListStreams filters
+  on a table name and takes no ARN in its place, so a table's ARN, with or
+  without a stream, a stream's ARN, and an ARN for a missing table or another
+  account are each a `ValidationException` saying `TableName must be at least
+  3 characters long and at most 255 characters long`, as DynamoDB answered in
+  eu-west-2 and us-west-2 on 30 November 2026. Dynoxide matched none of them
+  and listed no streams. Any other name outside the table-name rules, such as
+  `ab`, gets the same answer, which follows the rules AWS's API reference
+  gives for this member and wasn't captured.
+
+- **A `ScanFilter`, `QueryFilter` or `Expected` condition of any size runs.**
+  Dynoxide writes an expression for a legacy condition, and measured it
+  against the 4,096 bytes a caller's expression may have, so a long `IN`
+  list was refused with `Expression size has exceeded the maximum allowed
+  size`. DynamoDB runs a `ScanFilter` `IN` with 27,500 values (captured in
+  eu-west-2 on 2026-11-29), and so does Dynoxide now. A `QueryFilter`, an
+  `Expected` condition and a filter naming thousands of attributes run too,
+  by inference. The values of a long `IN` list are looked up once for a
+  request, not once for each item it reads.
+- **Legacy `NOT_CONTAINS` no longer matches an item that lacks the
+  attribute.** A `ScanFilter` or `QueryFilter` with `NOT_CONTAINS` returned
+  items without the attribute. It now returns only items that have it and
+  don't contain the value. Captured for a `ScanFilter` in eu-west-2 on
+  2026-11-29; a `QueryFilter` is inferred. `Expected` changes the same way
+  (see the entry on `Expected` with `NOT_CONTAINS` above).
+- **A refused key condition is worded as DynamoDB words it.** `sk <> :v`, an
+  `OR`, `contains` or `attribute_type` in a `KeyConditionExpression` is
+  `Invalid KeyConditionExpression: Invalid operator used in
+  KeyConditionExpression`, and `size(pk) = :n` is `Invalid
+  KeyConditionExpression: KeyConditionExpressions cannot contain nested
+  operations`. A reserved word gets the `Invalid KeyConditionExpression: `
+  prefix it lacked. A range comparison on a partition key with a value of the
+  wrong type is `Condition parameter type does not match schema type` ahead of
+  `Query key condition not supported`. A legacy `KeyConditions` entry with
+  `NE`, `CONTAINS` or `NULL` is `One or more parameter values were invalid:
+  Attempted conditional constraint is not an indexable operation`. Dynoxide
+  used to give each of these a wording of its own.
+
+  Each of those was captured in eu-west-2 on 2026-11-29 as the only fault in
+  its request: the range comparison on a table with no sort key, and the
+  legacy operators on a table's sort key. Inferred from them: `NOT`, `IN`,
+  `attribute_exists` and `attribute_not_exists` in a `KeyConditionExpression`;
+  `size()` on the sort key or on the right of a comparison; the range
+  comparison on a table with a sort key and on an index; and legacy `IN`,
+  `NOT_NULL` and `NOT_CONTAINS`, and all six legacy operators on a partition
+  key, an index's keys or an attribute that is no key.
+
+  When a key condition has two faults, the one that comes first in its text
+  is reported, as it was before these wordings changed. An operand in
+  parentheses, such as `pk = (:v)`, is still the syntax error it was.
+  DynamoDB was not asked about either.
+- **`size()` in parentheses is read as an operand.** `(size(a)) = :n` was a
+  syntax error and now runs. Captured for `(size(a)) = :n` in a Scan
+  `FilterExpression`, in eu-west-2 on 2026-11-29. The other side of a
+  comparison, `BETWEEN` and `IN`, and every other operation that takes a
+  condition or filter, are inferred from it. Any other operand in
+  parentheses, such as `a = (:n)`, `(a) = :n`, `a IN ((:n), :n2)` and
+  `contains((s), :v)`, is still the syntax error it was, at the same token:
+  nothing captured says DynamoDB reads it. `attribute_exists((` reports
+  `Syntax error; token: "<EOF>", near: "("`, captured on PutItem and on a
+  transaction's Put; the same text after any other function is still the
+  syntax error at the second `(`.
+- **A placeholder key without its `#` or `:` is reported inside the
+  `1 validation error detected: ` envelope on PutItem, UpdateItem and
+  DeleteItem.** It was sent bare, as GetItem still sends it. Captured on all
+  four in eu-west-2 on 2026-11-29.
+- **The size message for a Scan `FilterExpression` and a transaction's
+  `ConditionExpression` ends at `size;`.** Both used to end `expression size:
+  4097`, which us-east-1 sent on 2026-10-09. eu-west-2 left the figure out
+  then and again on 2026-11-29, as every other expression does, and Dynoxide
+  now follows it. The 2026-11-29 capture was a Scan of a table, and a
+  transaction's ConditionCheck, Delete and Put. A Scan of an index and the
+  condition of a transaction's Update are inferred. A Delete or
+  ConditionCheck whose key nests 61 levels or more still gets the figure:
+  see Behaviour changes.
+
+- **UpdateTable names the index when one isn't there.** Deleting a global
+  secondary index the table doesn't have answered `Requested resource not
+  found: Table: <index> not found`. It now answers `Requested resource not
+  found: Index <index> for table <table>`. An Update of such an index gets the
+  same `ResourceNotFoundException`, where it used to get a
+  `ValidationException` ending `Action Blocked: IndexUpdate`. A Delete naming
+  a local secondary index gets `ValidationException` with `Cannot delete an
+  index that is not a GlobalSecondaryIndex: <index>`. Captured against
+  eu-west-2 on 29 November 2026. The one case left as it was is an Update of
+  such an index with a capacity above 1,000,000,000,000, which still gets the
+  `Action Blocked` message. DynamoDB wasn't sent that request.
+- **UpdateTable's answer to a vector index delete lists the index as
+  `DELETING`.** The index was missing from the answer. It is now in
+  `VectorIndexes` with `IndexStatus` `DELETING`, as eu-west-2 answered on 29
+  November 2026, and gone from the next DescribeTable as before. A deleted
+  global secondary index is still left out of the answer.
+- **UpdateTable's wording for three refusals matches DynamoDB's.** Creating an
+  index under a name a global secondary index already has answers `Attempting
+  to create an index which already exists`. `BillingMode: PAY_PER_REQUEST`
+  sent with `ProvisionedThroughput` answers `ProvisionedThroughput cannot be
+  specified when BillingMode is PAY_PER_REQUEST`. Switching a table that has a
+  vector index to `PROVISIONED` answers `Vector indexes are only supported for
+  PAY_PER_REQUEST tables`, which replaces the message captured for it on 12
+  August 2026. The first and the third are as eu-west-2 answered on 29
+  November 2026. The second was captured that day on a table that was already
+  on demand, and is also given to a provisioned table the request would
+  switch, which wasn't sent. Nor was the third request with a delete of the
+  table's last vector index beside the switch: it was refused on 12 August,
+  and now gets the new message.
+- **DeleteTable's answer carries the members DynamoDB's does.** It described
+  the deleted table almost as DescribeTable would, with its indexes each still
+  `ACTIVE` beside a `TableStatus` of `DELETING`. `TableDescription` now has no
+  `AttributeDefinitions`, `KeySchema`, `CreationDateTime`,
+  `GlobalSecondaryIndexes`, `LocalSecondaryIndexes` or `VectorIndexes` member.
+  For an on-demand table that leaves `TableName`, `TableId`, `TableArn`,
+  `TableStatus`, `ItemCount` and `TableSizeBytes` (both 0),
+  `ProvisionedThroughput`, `BillingModeSummary`, `TableThroughputModeSummary`
+  and `DeletionProtectionEnabled`. That is what DynamoDB answered for an
+  on-demand table with a global and a local secondary index in eu-west-2 and
+  us-east-1 on 9 October 2026 and for one with a vector index as well in
+  eu-west-2. In eu-west-2 and us-west-2 on 30 November 2026 it left the six
+  out for tables with a hash key alone or with a range key, with a local
+  index, a global one or both, on demand and provisioned. A provisioned table
+  keeps its throughput and has no billing summary, and a table with a stream
+  and a table class keeps `LatestStreamArn`, `LatestStreamLabel`,
+  `StreamSpecification` and `TableClassSummary`, as they are answered.
+  Keeping the encryption and on-demand throughput members is by extension.
+  An on-demand table keeps `TableThroughputModeSummary`, as DeleteTable and
+  DescribeTable both answered it on 9 October 2026. The 30 November answers were read through
+  an AWS SDK for JavaScript whose model has no such member, so they could
+  not show it either way.
+- **A DeleteTable that fails part way leaves the table whole.** The table's
+  SQLite tables were dropped one statement at a time and its metadata row
+  deleted afterwards, so a failure in between left a table that was still
+  listed with its data gone. The drops and the deletes are now one
+  transaction, and a failure at any step leaves the table as it was, with its
+  data and indexes.
+- **UpdateTimeToLive names the attribute time to live is already on.**
+  Enabling it on a second attribute answered `TimeToLive is already enabled
+  with a different attribute name`. It now answers `TimeToLive is active on a
+  different AttributeName: current AttributeName is <attribute>`, as eu-west-2
+  did on 29 November 2026. It is still a `ValidationException`, and time to
+  live stays on the first attribute.
+- **CreateTable's answers to an unknown table class and to missing throughput
+  match DynamoDB's.** Both as eu-west-2 answered on 29 November 2026:
+  - A `TableClass` DynamoDB doesn't have answers `Invalid table-class
+    parameter provided. Please try again with a valid table-class value:
+    [STANDARD, STANDARD_INFREQUENT_ACCESS].` It used to answer with the `1
+    validation error detected` message for an enum. UpdateTable now answers
+    the same, `standard` and an empty string included, and ahead of a table
+    that doesn't exist, as eu-west-2 and us-west-2 did on 30 November 2026.
+  - A request with no `BillingMode`, no `ProvisionedThroughput` and an empty
+    `AttributeDefinitions` answers `One or more parameter values were
+    invalid: ReadCapacityUnits and WriteCapacityUnits must both be specified
+    when BillingMode is PROVISIONED`. It used to answer `Invalid KeySchema:
+    Some index key attribute have no definition`. The capture was of a key
+    schema naming one attribute twice. A request with neither a billing
+    mode nor throughput is now refused whatever else it holds: see Behaviour
+    changes.
+- **`TableClassSummary` carries `LastUpdateDateTime` after a class change.**
+  DescribeTable gave `TableClass` alone. Once UpdateTable has changed the
+  class it gives the time of the last change as well, as eu-west-2 did on 29
+  November 2026. A table still in the class it was created with has no
+  `LastUpdateDateTime`.
+- **A table's billing summaries carry the time it became on-demand, and
+  `BillingModeSummary` survives a switch to `PROVISIONED`.** An on-demand
+  table was described with the mode alone in `BillingModeSummary` and
+  `TableThroughputModeSummary`, and a table switched to `PROVISIONED` with no
+  `BillingModeSummary`.
+  - An on-demand table now carries `LastUpdateToPayPerRequestDateTime` in
+    both summaries. For a table created on demand it equals
+    `CreationDateTime`, as eu-west-2 and us-east-1 answered on 9 October 2026
+    and eu-west-2 on 29 November 2026. For a table UpdateTable switched to on
+    demand it is the time of the switch, as eu-west-2 answered in
+    `BillingModeSummary` on 29 November 2026. The same time in
+    `TableThroughputModeSummary` after a switch is by inference. DescribeTable,
+    UpdateTable and DeleteTable carry it. CreateTable's own answer, which
+    describes the table as `CREATING`, has the mode without the time, as
+    before.
+  - A table switched to `PROVISIONED` is described with a `BillingModeSummary`
+    of `PROVISIONED`, as eu-west-2 answered on 29 November 2026. Whether that
+    summary keeps the time of an earlier switch to on demand, and what
+    `TableThroughputModeSummary` says of such a table, weren't captured: the
+    summary has no time and `TableThroughputModeSummary` is left out, as
+    before.
+  - A table that has been provisioned since it was created still has no
+    `BillingModeSummary`.
+
+  The time of a switch is stored in the database. A table with no stored
+  switch reports its creation time, which is every table an earlier release
+  created, including one that release switched to on demand later.
+
+- **An `EXISTS(SELECT ...)` statement works in ExecuteTransaction.** Every one
+  was refused with `EXISTS can only be used in ExecuteTransaction write
+  requests.` A statement such as `EXISTS(SELECT * FROM "t" WHERE pk = ? AND sk
+  = ? AND flag = ?)` is now a condition check beside the transaction's writes.
+  ExecuteStatement and BatchExecuteStatement refuse the statement as before.
+  (#226)
+
+  Three things about it were captured on DynamoDB:
+  - the transaction commits when the item meets the condition (eu-west-2, 29
+    November 2026);
+  - when it doesn't, the transaction is cancelled with
+    `ConditionalCheckFailed` for that statement and `None` for the others,
+    and the reason carries no `Item` even when the statement asks for
+    `ReturnValuesOnConditionCheckFailure: ALL_OLD` (eu-west-2 and us-east-1,
+    10 October 2026);
+  - a statement naming the key and no further condition is refused with
+    `EXISTS() must contain a single item read with additional condition`
+    (eu-west-2, us-east-1, eu-west-1 and us-west-2, 9 October 2026).
+
+  The rest is decided without a capture:
+  - an item that isn't there fails the check;
+  - a statement with no WHERE clause, with part of the key, with its key
+    under a top-level `OR` or given by `IN`, or naming a key attribute twice
+    and nothing else, gets the refusal a statement naming only the key gets;
+  - a read of an index is refused as a SELECT of one is in a transaction;
+  - a key of the wrong type cancels the transaction with `ValidationError`,
+    and a table that isn't there with `ResourceNotFound`;
+  - the statement counts as an operation on its item, so a write to the same
+    item beside it is refused, and beside a SELECT it gets the refusal for
+    mixing reads and writes;
+  - a transaction holding nothing but an EXISTS is accepted;
+  - the check is charged as a TransactWriteItems ConditionCheck is, 2 write
+    units for an item up to 1 KB;
+  - a list of attributes in place of `*` is accepted and changes nothing;
+  - a replay under a `ClientRequestToken` answers as the first call did,
+    though the item checked has changed since;
+  - a comment ahead of the statement is read as whitespace, as it is ahead
+    of any other;
+  - one with an `ORDER BY` is refused as every EXISTS was.
+- **TransactWriteItems returns `ItemCollectionMetrics`.** With
+  `ReturnItemCollectionMetrics: SIZE`, a committed transaction now reports
+  each item collection its Puts, Updates and Deletes wrote to, for tables with
+  a local secondary index, under the table's name. The field was always left
+  out. DynamoDB's answer was captured for one Put, in eu-west-2 on 29 November
+  2026. Updates and Deletes are counted as BatchWriteItem counts its writes,
+  a ConditionCheck is left out, and a same-token replay returns the first
+  call's metrics; none of those three has been captured. A cancelled
+  transaction carries no metrics, as on DynamoDB in the same region on the
+  same day. (#344)
+- **The `transact_write_items` and `batch_write_item` MCP tools take
+  `return_item_collection_metrics`.** Neither tool had a way to ask for
+  `ReturnItemCollectionMetrics`, though both descriptions said the reply
+  carried the metrics. `SIZE` now returns them, as the HTTP operations do.
+- **A reused `ClientRequestToken` is refused in DynamoDB's words.** The
+  `IdempotentParameterMismatchException` from TransactWriteItems and
+  ExecuteTransaction now reads `Specified idempotent token was used with
+  different request parameters within the idempotency window`, where it read
+  `An error occurred (IdempotentParameterMismatchException)`. The MCP tools and
+  the wasm build carry the same message.
+- **A number set with a member spelt another way is the same TransactWriteItems
+  request.** Under one `ClientRequestToken`, a Put whose item held
+  `{"NS": ["1.0", "2"]}` where the first call's held `{"NS": ["1", "2"]}` was
+  a mismatch. A number set's members are now compared by value, so it replays,
+  as it did on DynamoDB in eu-west-2 and us-east-1 on 9 October 2026. That
+  capture was of a top-level attribute of a Put's item. A number set inside a
+  list or a map, or among an expression's values, is matched the same way,
+  which has not been captured. Two things are left as they were, and neither
+  has been captured: a number outside a set is compared as written, so
+  `{"N": "1"}` then `{"N": "1.0"}` is a mismatch, and ExecuteTransaction
+  compares a number set among a statement's parameters as written. (#233)
+- **A transacted key that doesn't fit its table's schema is the only reason
+  reported.** When one action's key had the wrong type and another action's
+  condition failed, the cancellation listed both. It now gives `None` for
+  every action but the one with the bad key. DynamoDB did that in eu-west-2 on
+  29 November 2026 for a Delete whose key had the wrong type, on a table keyed
+  on a partition key alone, beside a ConditionCheck that failed and beside an
+  Update refused for an `ADD` to a string.
+
+  The rest follows from that run and has not been captured. Any key refused
+  with `The provided key element does not match the schema` has the same
+  effect: one of the wrong type, one missing an attribute or carrying one too
+  many, on a Delete, an Update or a ConditionCheck, on a table with a sort key
+  as well. Every other reason is reported `None`, so a failed condition that
+  asked for `ALL_OLD` loses its `Item` too. A Put whose key attribute has the
+  wrong type is refused in other words, `Type mismatch for key`, and is
+  treated as any other reason is: it keeps its own reason, leaves the others
+  as they are, and is itself reported `None` beside another action's schema
+  mismatch.
+- **TransactWriteItems runs each action's own checks in request order.** It
+  ran each kind of check across every action in turn, so a condition syntax
+  error in the second action was reported ahead of a Delete key nested too
+  deep in the first, and a request nested too deep for the JSON parser
+  followed a different order again. On both paths the actions are now taken
+  one at a time, and within each an empty attribute name comes first, then
+  the checks of its expressions, then a key nested too deep.
+
+  DynamoDB's order was captured in 14 requests, each setting a value nested
+  too deep against one of five other faults: an empty attribute name, a
+  condition's syntax error, an unused value, a condition that is too long and
+  an UpdateExpression that is too long (eu-west-2 and us-east-1 on 9 October
+  2026, and eight more regions). That any two of those faults are reported in
+  action order is taken from those requests and has not been captured.
+
+  Three kinds of fault are still looked for in every action first, as they
+  were, so one in a later action is reported ahead of any of the above in an
+  earlier one: a value refused as the request is read (a malformed number,
+  say), a table name outside its pattern, and a
+  `ReturnValuesOnConditionCheckFailure` outside its values. A missing table
+  and two actions on one item are still reported after every action's own
+  checks, as on DynamoDB, where a later action's syntax error came ahead of an
+  earlier action's missing table (us-east-1 and eu-west-2 on 9 October 2026).
+- **A TransactWriteItems request over 4 MB says how large it was.** The
+  refusal now reads `Transaction payload size cannot exceed 4MB. Payload Size:
+  4393092`, with the request's own total, where it read `Collection size of
+  items exceeded, ...`. DynamoDB gave that message and that figure for eleven
+  Puts of 399,372 bytes each, in eu-west-2 on 29 November 2026: the figure is
+  the sum of the items' sizes. What an Update, a Delete or a ConditionCheck
+  adds to it (its key, and an Update's expression values) has not been
+  captured. The limit has not moved. That it is 4,194,304 bytes exactly is
+  taken from the 4 MB in AWS's API reference and has not been captured
+  either.
+- **TransactGetItems refuses a key's malformed number or repeated set member
+  as GetItem does.** A key such as `{"N": "abc"}` is refused up front with
+  `The parameter cannot be converted to a numeric value: abc`, and a repeated
+  set member with `One or more parameter values were invalid: Input collection
+  ["a", "b", "b"] contains duplicates.`, the wording 31 of 33 regions gave on
+  13 November 2026 and eu-west-2 still gave on 29 November. The
+  `transact_get_items` MCP tool follows.
+- **A PartiQL statement DynamoDB can't read is refused in DynamoDB's words.**
+  Each of these was refused already, with a detail of Dynoxide's own after
+  `Statement wasn't well formed, can't be processed: `. They now end as
+  DynamoDB's did in eu-west-2 on 29 November 2026:
+  - a string that never closes, and a backslash before a quote
+    (`'rock\'n\'roll'`): nothing after the colon;
+  - `SELECT *` with no FROM: `Expected FROM after SELECT list`;
+  - an UPDATE with no SET or REMOVE, and one with a FROM after its table
+    (`UPDATE "t" FROM "t" SET ...`, which read `Aliasing is not supported`):
+    `Expected data manipulation`;
+  - an INSERT with nothing after its table, and a point with no digit after
+    it (`.e5`): `Unexpected term`.
+
+  Answered the same way and not captured: a backslash anywhere else in a
+  statement (nothing after the colon), and a `-` or `+` with no number after
+  it (`Unexpected term`).
+- **A PartiQL statement DynamoDB reads and then refuses says why, without the
+  envelope.** These read `Statement wasn't well formed, can't be processed:
+  Unexpected token after expression` or another syntax error, and now give
+  what DynamoDB gave in eu-west-2 on 29 November 2026:
+  - `DROP TABLE "t"`: `Unsupported operation: DropTable`;
+  - a `LIMIT` clause: `Unsupported clause: LIMIT at`, then where the token
+    after `LIMIT` is. The capture is `SELECT * FROM "t" LIMIT 1`. Refused the
+    same way and not captured: a `LIMIT` after a WHERE clause or an ORDER BY
+    or inside a transaction's `EXISTS(SELECT ...)`, and one followed by a
+    longer number, a string, a name or a `?`, placed at that token with its
+    length. Page a SELECT with the request's `Limit`;
+  - `RETURNING` on an INSERT: `RETURNING is not supported in INSERT`. It was
+    captured as a member of a BatchExecuteStatement, where it is the
+    statement's own error and the rest of the batch runs; ExecuteStatement is
+    taken to say the same;
+  - a bare word as a value, `VALUE {'pk': 'a', 'flag': yes}`: `Unsupported
+    data type: yes under key root at`, then where the word is. The capture is
+    one word at the top of the item. Not captured: of two words the first is
+    named, as it was before;
+  - a negative list index in an UPDATE, `SET tags[-1] = ?`: `List index is
+    not within the allowable range; index: [-1] at`, then where its digits
+    are. Refused the same way and not captured: a REMOVE path, and an index
+    written `-0`, `- 1`, `-1.5`, `-1e2` or `-01`, named as written after the
+    sign.
+- **A SELECT with many ANDed OR pairs that each name the sort key runs.**
+  `pk = 'k' AND (sk = 's0' OR x = 0) AND ... AND (sk = 's8' OR x = 8)`, nine
+  pairs, was refused with `WHERE clause is too complex to evaluate`, where two
+  pairs ran. It now runs and returns no rows, as on DynamoDB in eu-west-2 and
+  us-east-1 between 3 and 5 November 2026, where it cost 2 read units on a
+  table of four small rows: a scan of the whole table, which is what it is
+  charged here (see Behaviour changes). A clause whose key conditions come to
+  more than 256 OR branches is checked for overlapping sort-key conditions
+  branch by branch, and is still refused when none of the first 256 settles
+  it. That lets other wide clauses run that were refused, none of them
+  captured: pairs of two sort-key equalities, of `sk <` and `sk >`, of `sk <>`
+  and a filter, pairs with a third arm, and two wide alternations on the sort
+  key. Each reads its partition and is charged for that read and for 256
+  branches, at one unit each with `ConsistentRead` and half a unit without
+  (128.5 for a small partition), which is what the same clause one pair
+  narrower costs at most when its rows are small.
+- **A SELECT on an index may filter on an attribute the index doesn't carry
+  when the key is named inside each OR branch.** `(pk = 'P' AND lsk = 1 AND
+  not_projected = 'a') OR (pk = 'P' AND lsk = 3 AND projected = 'b')` on a
+  local index was refused with `Secondary index lsi1 does not project one or
+  more filter attributes`. It now runs, as on DynamoDB in eu-west-2 on 29
+  November 2026. The branch that filters on the missing attribute is tested
+  against the index's copy of the row, where the attribute is absent: it
+  matched nothing there though the table's item held the value it asked for.
+  The refusal stands when the index's partition key is beside the filter,
+  joined to the rest of the clause by AND. That one statement is what was
+  captured. Other clauses that pin a local index's key only inside their
+  branches run the same way and were not: both branches filtering on what the
+  index lacks, three branches, a range on the index's sort key in a branch, an
+  OR nested in a branch, and a test an absent attribute passes
+  (`attribute_not_exists`, `IS MISSING`, `<>`), which returns the row. On a
+  global index nothing was captured, and the statement is refused as it was.
+- **A SELECT list naming attributes a global index doesn't carry is refused
+  with them in DynamoDB's order.** `Global secondary index gsi-keys does not
+  project [...]` listed the attributes in the order the statement named them.
+  `SELECT nonproj, lsiSk` and `SELECT lsiSk, nonproj` now both get `[nonproj,
+  lsiSk]`, as DynamoDB gave in eu-west-2 and us-east-1 on 14 November 2026.
+  The order used is a Java hash set's, which fits that one pair of names and
+  has not been captured for others.
+- **A BatchExecuteStatement SELECT refused for overlapping key conditions
+  fails alone.** A SELECT such as `pk = 'p' AND hue = 'red' OR pk = 'p' AND sk
+  = '2'` beside a statement reading the same key had the whole batch refused
+  with `Provided list of item keys contains duplicates`. The SELECT now gets
+  `Overlapping conditions with range keys are not supported in where clause`
+  as its own error and the other statement runs, as on DynamoDB in eu-west-2
+  on 29 November 2026. The batch captured had the refused SELECT first; the
+  other order is answered the same way and was not. Two SELECTs each refused
+  that way for one key are still duplicates, as they were, which was not
+  captured either.
+- **A BatchExecuteStatement UPDATE that fails on the stored value names its
+  table.** When an UPDATE is refused for what it finds in the item, with `An
+  operand in the update expression has an incorrect data type` or `The
+  document path provided in the update expression is invalid for update`, its
+  response now carries `TableName` beside the error, as DynamoDB's did in
+  eu-west-2 on 29 November 2026. The two statements captured were `SET s = s +
+  1` on a stored string and `SET m.x.y = 1` through a stored number. Other
+  UPDATEs that fail for the same two reasons name their table too and were
+  not captured: a stored value of the wrong type for the operation
+  (`list_append` on a number, `set_add` of a number to a string set), and a
+  path the stored item can't hold (`SET nope.x = 1`, `REMOVE n.x`, `SET s[0] =
+  1`), with or without RETURNING. A statement refused before it reads the
+  item still names no table, and neither does one that fails on its item for
+  another reason, such as an attribute that isn't there, a number too large
+  or two paths that overlap.
+
+- **BatchGetItem names no table when the 100-key cap is passed across
+  several tables.** A request for more than 100 keys in all, with no table
+  over 100 by itself, is now refused with `Too many items requested for the
+  BatchGetItem call`, as DynamoDB answered in eu-west-2 on 29 November 2026
+  for 60 keys on one table and 41 on another. It used to get the
+  single-table message, `Value at 'RequestItems.<table>.member.Keys' failed to
+  satisfy constraint: Member must have length less than or equal to 100`,
+  naming the table with the most keys. A table holding more than 100 keys by
+  itself still gets that message.
+- **The batch operations report a fault the request shows by itself ahead of
+  their count across tables.** BatchGetItem for more than 100 keys across
+  tables, with none over 100 by itself, now reports a
+  `ReturnConsumedCapacity` outside its enum, a `ProjectionExpression` that
+  doesn't parse, or a key given twice, even in a table that doesn't exist,
+  ahead of `Too many items requested for the BatchGetItem call`.
+  BatchWriteItem for more than 25 writes across tables reports a
+  `ReturnConsumedCapacity` or `ReturnItemCollectionMetrics` outside its enum
+  ahead of `Too many items requested for the BatchWriteItem call`. Both used
+  to give the count. A key that doesn't fit its table and a table that
+  doesn't exist still give way to the count, and so does a key written twice
+  on BatchWriteItem. Captured on DynamoDB in eu-west-2 and us-west-2 on 30
+  November 2026. Any other fault beside the count, such as an empty attribute
+  name, wasn't captured and still gets the count.
+- **DescribeStream returns the table's `KeySchema`.** `StreamDescription` had
+  no `KeySchema`. It now carries the key schema of the stream's table, as
+  DynamoDB's does (eu-west-2, 2026-11-29).
+- **A stream ARN that names no stream gets DynamoDB's two messages.**
+  DescribeStream and GetShardIterator both answered `Requested resource not
+  found: Stream: <arn>`. DescribeStream now says `Requested resource not
+  found: Stream: <arn> not found` and GetShardIterator `Requested resource not
+  found: Stream does not exist`, as DynamoDB does for an ARN whose table
+  doesn't exist (eu-west-2, 2026-11-29). An ARN for a table that has no
+  stream, and a string with no table in it, weren't captured and get the same
+  two answers.
+- **GetRecords words an unreadable iterator as DynamoDB does.** The
+  `ValidationException` said `Invalid shard iterator`. It now says `Invalid
+  ShardIterator` (eu-west-2, 2026-11-29).
+
 ## [1.8.2] - 2026-12-03
 
 The crate moves to `dynoxide-rs` 4.2.0. `ServerOptions::with_allowed_origins`

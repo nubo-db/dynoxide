@@ -37,12 +37,13 @@ compile_error!(
         feature = "cli",
         feature = "http-server",
         feature = "mcp-server",
-        feature = "import"
+        feature = "import",
+        feature = "bulk-put"
     )
 ))]
 compile_error!(
     "The `wasm-sqlite` backend is mutually exclusive with the native backends and \
-     with the CLI, server and MCP features, which are native-only.\n\
+     with the CLI, server, MCP and bulk put features, which are native-only.\n\
      If your manifest names none of those, they came from the defaults: Cargo adds \
      the default features to whatever you list, so `features = [\"wasm-sqlite\"]` \
      enables the native backend as well. Turn them off:\n  \
@@ -63,12 +64,19 @@ compile_error!(
 pub mod actions;
 pub mod auth_material;
 pub mod bench_counters;
+// StartBulkPutItems' input and reports, read from and written to a local
+// folder that stands in for S3.
+#[cfg(any(feature = "native-sqlite", feature = "_has-encryption"))]
+pub(crate) mod bulk_put;
 // Where DynamoDB refuses an empty attribute name, and how it words it.
 pub(crate) mod empty_names;
 pub mod errors;
 pub(crate) mod expressions;
 #[cfg(feature = "import")]
 pub mod import;
+// The bounded line reader the import and bulk put share.
+#[cfg(any(feature = "import", feature = "bulk-put"))]
+pub(crate) mod line_reader;
 #[doc(hidden)]
 pub mod macros;
 #[cfg(feature = "mcp-server")]
@@ -76,7 +84,12 @@ pub mod mcp;
 #[cfg(any(feature = "http-server", feature = "mcp-server"))]
 pub(crate) mod net;
 pub(crate) mod partiql;
+// The region a request is answered for: its SigV4 credential scope's.
+pub(crate) mod region;
+pub(crate) mod request_address;
 pub mod schema;
+// A table's ARN given in place of its name, read and resolved in one place.
+pub(crate) mod table_arn;
 // The order DynamoDB returns set members in, per operation.
 pub(crate) mod set_order;
 // Surface-neutral mapping of serde failures to DynamoDB errors; the HTTP
@@ -89,11 +102,12 @@ pub(crate) mod number_tokens;
 // Shared by the HTTP server, the wasm dispatch and the MCP tools that decode
 // a wire request: all must reject a mistyped field with the same
 // SerializationException, or the surfaces disagree on requests none has
-// deserialised yet.
+// deserialised yet. Bulk put reads each record through it too.
 #[cfg(any(
     feature = "http-server",
     feature = "wasm-sqlite",
     feature = "mcp-server",
+    feature = "bulk-put",
     test
 ))]
 pub(crate) mod serialization_checks;
@@ -103,6 +117,7 @@ pub(crate) mod serialization_checks;
     feature = "http-server",
     feature = "wasm-sqlite",
     feature = "mcp-server",
+    feature = "bulk-put",
     test
 ))]
 pub(crate) mod json_text;
@@ -182,6 +197,7 @@ pub use stderr::stderr_line;
 /// `docs/versioning.md`.
 pub const PRODUCT_VERSION: &str = env!("DYNOXIDE_PRODUCT_VERSION");
 
+use actions::pending_changes::PendingChanges;
 use actions::vector_lifecycle::VectorIndexLifecycle;
 
 /// Options for `Database::import_items()`.
@@ -232,13 +248,6 @@ type ExecuteTransactionTokenCache = TokenCache<actions::execute_transaction::Cac
 /// with [`TokenCaches::new`] and lend it to a dispatch that needs it.
 #[derive(Default)]
 pub struct TokenCaches {
-    // Read by the native transactional path; a backend-neutral build has no
-    // such caller yet, so scope the exemption to exactly that configuration
-    // rather than blanket-allowing it.
-    #[cfg_attr(
-        not(any(feature = "native-sqlite", feature = "_has-encryption")),
-        allow(dead_code)
-    )]
     transact_write: Mutex<TransactWriteTokenCache>,
     execute_transaction: Mutex<ExecuteTransactionTokenCache>,
 }
@@ -252,6 +261,11 @@ impl TokenCaches {
     #[cfg(any(feature = "wasm-sqlite", test))]
     pub(crate) fn execute_transaction(&self) -> &Mutex<ExecuteTransactionTokenCache> {
         &self.execute_transaction
+    }
+
+    #[cfg(any(feature = "wasm-sqlite", test))]
+    pub(crate) fn transact_write(&self) -> &Mutex<TransactWriteTokenCache> {
+        &self.transact_write
     }
 
     /// Lock both caches, for a restore that replaces the data their results
@@ -345,12 +359,18 @@ pub(crate) fn older_token_constraint_error(token: Option<&str>) -> Option<String
     ))
 }
 
+/// What DynamoDB says of a `ClientRequestToken` reused with a different
+/// request, on TransactWriteItems and ExecuteTransaction alike (captured
+/// eu-west-2 and us-east-1, 2026-10-09 and 2026-10-10; run again in eu-west-2,
+/// 2026-11-29).
+const TOKEN_MISMATCH_MESSAGE: &str = "Specified idempotent token was used with different request parameters within the idempotency window";
+
 /// Hash the idempotency key material.
 ///
-/// The input is the items or statements only, never `ReturnConsumedCapacity`,
-/// so a same-token call differing only in the capacity mode replays rather than
-/// mismatching. Hashed through [`canonical_json`], so the digest does not depend
-/// on map iteration order.
+/// The input is what each operation matches a token on, which the operation
+/// decides: see `transact_write_items::token_material` and
+/// `execute_transaction::token_material`. Hashed through
+/// [`canonical_json`], so the digest does not depend on map iteration order.
 fn request_hash<H: serde::Serialize>(input: &H) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -462,7 +482,7 @@ where
     let cached = match cache.get(token) {
         Some((_, cached_hash, _)) if *cached_hash != hash => {
             return Err(DynoxideError::IdempotentParameterMismatchException(
-                "An error occurred (IdempotentParameterMismatchException)".to_string(),
+                TOKEN_MISMATCH_MESSAGE.to_string(),
             ));
         }
         // A claimed-but-unfinished slot is treated as absent: this driver
@@ -619,7 +639,7 @@ where
         TokenClaim::Hit(cached) => return Ok(replay(&cached)),
         TokenClaim::Mismatch => {
             return Err(DynoxideError::IdempotentParameterMismatchException(
-                "An error occurred (IdempotentParameterMismatchException)".to_string(),
+                TOKEN_MISMATCH_MESSAGE.to_string(),
             ));
         }
         TokenClaim::InFlight => {
@@ -674,11 +694,9 @@ pub type WasmDatabase = Database<WasmBridgeBackend>;
 /// Build-visible discriminator for the wasm-sqlite backend.
 ///
 /// `true` when built with `--no-default-features --features wasm-sqlite`,
-/// `false` otherwise. The wasm backend covers CRUD, query, scan, GSI/LSI and
-/// PartiQL and passes the conformance cases for all of them, but it leaves
-/// several operations unimplemented (`TransactWriteItems`, streams, tags, TTL).
-/// Read this constant to tell which build you hold; see `docs/versioning.md`
-/// for what each one covers.
+/// `false` otherwise. The wasm engine serves every DynamoDB operation the
+/// native one does except bulk put, which reads from a local folder. Read this
+/// constant to tell which build you hold; see `docs/wasm.md` for what differs.
 ///
 /// This names the build path rather than a maturity level, so it stays correct
 /// as the wasm backend matures.
@@ -704,6 +722,8 @@ pub struct Database<S = RusqliteBackend> {
     inner: Arc<handoff_mutex::HandoffMutex<S>>,
     tokens: Arc<TokenCaches>,
     vector_lifecycle: Arc<VectorIndexLifecycle>,
+    pending_changes: Arc<PendingChanges>,
+    bulk_put: Arc<bulk_put::EngineState>,
 }
 
 /// Serialises backend access on the backend-neutral build. On wasm this is an
@@ -736,6 +756,7 @@ pub struct Database<S> {
     inner: Arc<BackendMutex<S>>,
     tokens: Arc<TokenCaches>,
     vector_lifecycle: Arc<VectorIndexLifecycle>,
+    pending_changes: Arc<PendingChanges>,
 }
 
 // Hand-written so cloning never requires `S: Clone`; only the `Arc`s clone.
@@ -745,7 +766,62 @@ impl<S> Clone for Database<S> {
             inner: Arc::clone(&self.inner),
             tokens: Arc::clone(&self.tokens),
             vector_lifecycle: Arc::clone(&self.vector_lifecycle),
+            pending_changes: Arc::clone(&self.pending_changes),
+            #[cfg(any(feature = "native-sqlite", feature = "_has-encryption"))]
+            bulk_put: Arc::clone(&self.bulk_put),
         }
+    }
+}
+
+impl<S> Database<S> {
+    /// Switch strict timing on or off, and hand the database back.
+    ///
+    /// Off, which is how every database starts, a table or an index is ready
+    /// the moment the request that made it returns, a deleted table is gone
+    /// at once, and nothing is refused because something is still being
+    /// built. That suits local code that creates a table and uses it straight
+    /// away, and it hides one kind of bug: code that uses a table or an index
+    /// before DynamoDB would have finished making it.
+    ///
+    /// On, tables and indexes pass through DynamoDB's transient states. A new
+    /// table is `CREATING`, a deleted one lingers as `DELETING`, an index
+    /// added by `UpdateTable` is `CREATING`, and a changed provisioned
+    /// throughput holds the table `UPDATING`, each with the refusals DynamoDB
+    /// gives meanwhile. A state moves on with requests about its table, not
+    /// on a clock. It ends when the table has been described twice for a new
+    /// table, a deleted table and a new index, once for a throughput change,
+    /// or at the eighth other request about the table, so a caller that
+    /// retries a refused request gets through in the end. A request answered
+    /// as though the state were over ends it at once. An SDK table waiter
+    /// does the describing.
+    ///
+    /// The setting belongs to the engine, so every clone shares it, and any
+    /// clone can switch it. Switching it off settles everything that was in a
+    /// transient state, including a change another clone makes at the same
+    /// moment. The states are held in memory: another `Database` opened on
+    /// the same file, in this process or another, sees every table and index
+    /// as finished. A `Database` reads a table's definition from the file
+    /// again once another engine has written to the file since its last
+    /// read. When another engine replaces a table or index under the same
+    /// name, this one answers for the new one from its next request, and a
+    /// state begun on the old table or index is dropped.
+    ///
+    /// ```
+    /// # fn main() -> dynoxide::errors::Result<()> {
+    /// let db = dynoxide::Database::memory()?.with_strict_timing(true);
+    /// assert!(db.strict_timing());
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn with_strict_timing(self, strict: bool) -> Self {
+        self.pending_changes.set_strict_timing(strict);
+        self
+    }
+
+    /// Whether strict timing is on. See
+    /// [`with_strict_timing`](Self::with_strict_timing).
+    pub fn strict_timing(&self) -> bool {
+        self.pending_changes.strict_timing()
     }
 }
 
@@ -758,6 +834,8 @@ impl Database<RusqliteBackend> {
             inner: Arc::new(handoff_mutex::HandoffMutex::new(storage)),
             tokens: Arc::new(TokenCaches::new()),
             vector_lifecycle: Arc::new(VectorIndexLifecycle::new()),
+            pending_changes: Arc::new(PendingChanges::new()),
+            bulk_put: Arc::default(),
         })
     }
 
@@ -794,6 +872,8 @@ impl Database<RusqliteBackend> {
             inner: Arc::new(handoff_mutex::HandoffMutex::new(storage)),
             tokens: Arc::new(TokenCaches::new()),
             vector_lifecycle: Arc::new(VectorIndexLifecycle::new()),
+            pending_changes: Arc::new(PendingChanges::new()),
+            bulk_put: Arc::default(),
         })
     }
 
@@ -804,7 +884,21 @@ impl Database<RusqliteBackend> {
             inner: Arc::new(handoff_mutex::HandoffMutex::new(storage)),
             tokens: Arc::new(TokenCaches::new()),
             vector_lifecycle: Arc::new(VectorIndexLifecycle::new()),
+            pending_changes: Arc::new(PendingChanges::new()),
+            bulk_put: Arc::default(),
         })
+    }
+
+    /// An engine over `storage`, for tests that open the storage themselves.
+    #[cfg(test)]
+    pub(crate) fn from_storage(storage: storage::Storage) -> Self {
+        Self {
+            inner: Arc::new(handoff_mutex::HandoffMutex::new(storage)),
+            tokens: Arc::new(TokenCaches::new()),
+            vector_lifecycle: Arc::new(VectorIndexLifecycle::new()),
+            pending_changes: Arc::new(PendingChanges::new()),
+            bulk_put: Arc::default(),
+        }
     }
 
     /// Open an in-memory database reading time from `clock`.
@@ -819,10 +913,63 @@ impl Database<RusqliteBackend> {
             inner: Arc::new(handoff_mutex::HandoffMutex::new(storage)),
             tokens: Arc::new(TokenCaches::new()),
             vector_lifecycle: Arc::new(VectorIndexLifecycle::new()),
+            pending_changes: Arc::new(PendingChanges::new()),
+            bulk_put: Arc::default(),
         })
     }
 
+    /// Set the folder that stands in for S3 for StartBulkPutItems, and hand the
+    /// database back.
+    ///
+    /// Bucket `b` is the folder `b` inside `path`, and an object's key is its
+    /// path below that folder with `/` between the parts. A bulk put reads its
+    /// input from there and writes its reports there, and never reads or
+    /// writes anything outside it, whatever the request holds. Point it at a
+    /// folder that holds only data meant for loading: anyone who can send
+    /// this database requests can load what is under it.
+    ///
+    /// The path must be an existing folder. It is resolved once, here, and
+    /// the error names it as given. The setting belongs to the engine, so
+    /// every clone shares it. Only this builder and the `--s3-root` flag set
+    /// it; no request can.
+    ///
+    /// A build without the `bulk-put` feature can't read the folder, and
+    /// refuses the setting with a `ValidationException` naming the feature.
+    ///
+    /// ```
+    /// # fn main() -> dynoxide::errors::Result<()> {
+    /// # #[cfg(feature = "bulk-put")] {
+    /// let folder = std::env::temp_dir();
+    /// let db = dynoxide::Database::memory()?.with_s3_root(&folder)?;
+    /// # let _ = db;
+    /// # }
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn with_s3_root(self, path: impl AsRef<std::path::Path>) -> Result<Self> {
+        #[cfg(feature = "bulk-put")]
+        {
+            let root = bulk_put::folder::S3Root::open(path.as_ref())
+                .map_err(DynoxideError::ValidationException)?;
+            self.bulk_put.set_s3_root(root);
+            Ok(self)
+        }
+        #[cfg(not(feature = "bulk-put"))]
+        {
+            let _ = path;
+            Err(DynoxideError::ValidationException(
+                "This Dynoxide build was compiled without the bulk-put feature, which the S3 \
+                 root folder needs"
+                    .to_string(),
+            ))
+        }
+    }
+
     /// Execute a closure with exclusive access to the storage layer.
+    ///
+    /// Every operation on this engine comes through here or through
+    /// [`with_storage_mut`](Self::with_storage_mut), so this is where its
+    /// handlers are given the engine's pending changes to read and arm.
     pub(crate) fn with_storage<F, T>(&self, f: F) -> Result<T>
     where
         F: FnOnce(&storage::Storage) -> Result<T>,
@@ -831,7 +978,7 @@ impl Database<RusqliteBackend> {
             .inner
             .lock()
             .map_err(|e| DynoxideError::InternalServerError(format!("Lock poisoned: {e}")))?;
-        f(&guard)
+        actions::pending_changes::scope(&self.pending_changes, || f(&guard))
     }
 
     /// Execute a closure with mutable exclusive access to the storage layer.
@@ -843,7 +990,129 @@ impl Database<RusqliteBackend> {
             .inner
             .lock()
             .map_err(|e| DynoxideError::InternalServerError(format!("Lock poisoned: {e}")))?;
-        f(&mut guard)
+        actions::pending_changes::scope(&self.pending_changes, || f(&mut guard))
+    }
+
+    // -------------------------------------------------------------------
+    // Bulk put
+    // -------------------------------------------------------------------
+
+    /// Start a bulk put: load the items under an S3 prefix into a table, in
+    /// the background.
+    ///
+    /// S3 is the folder set with [`with_s3_root`](Self::with_s3_root). The
+    /// call checks the request, records the operation and starts a thread
+    /// that writes each record through PutItem, then returns with the
+    /// operation `IN_PROGRESS`.
+    /// [`describe_bulk_operation`](Self::describe_bulk_operation) shows how
+    /// it goes. The thread holds a
+    /// clone of this database, so the file stays open until it ends; call
+    /// [`stop_bulk_operations`](Self::stop_bulk_operations) to end it sooner.
+    /// See `docs/bulk-put.md`.
+    pub fn start_bulk_put_items(
+        &self,
+        request: actions::start_bulk_put_items::StartBulkPutItemsRequest,
+    ) -> Result<actions::start_bulk_put_items::StartBulkPutItemsResponse> {
+        let started = std::cell::RefCell::new(None::<String>);
+        let result = self.with_storage(|s| {
+            pollster::block_on(actions::start_bulk_put_items::execute(
+                s,
+                request,
+                &self.bulk_put,
+                &self.vector_lifecycle,
+                |id, nonce| {
+                    #[cfg(feature = "bulk-put")]
+                    {
+                        bulk_put::worker::spawn(self, id, nonce)?;
+                        *started.borrow_mut() = Some(id.to_string());
+                        Ok(())
+                    }
+                    // The parameter checks refuse every start on a build
+                    // without the feature, before this is reached.
+                    #[cfg(not(feature = "bulk-put"))]
+                    {
+                        let _ = (id, nonce, &started);
+                        Err(DynoxideError::InternalServerError(
+                            "this build can't run a bulk operation".to_string(),
+                        ))
+                    }
+                },
+            ))
+        });
+        // A start that spawned its worker and then failed to commit leaves
+        // no row, so the worker finds none and exits: forget it now.
+        #[cfg(feature = "bulk-put")]
+        if result.is_err()
+            && let Some(id) = started.take()
+        {
+            self.bulk_put.unregister(&id);
+        }
+        result
+    }
+
+    /// Describe a bulk operation.
+    pub fn describe_bulk_operation(
+        &self,
+        request: actions::describe_bulk_operation::DescribeBulkOperationRequest,
+    ) -> Result<actions::describe_bulk_operation::DescribeBulkOperationResponse> {
+        self.with_storage(|s| {
+            pollster::block_on(actions::describe_bulk_operation::execute(
+                s,
+                request,
+                &self.bulk_put,
+            ))
+        })
+    }
+
+    /// List the bulk operations started in the last 90 days, newest first.
+    pub fn list_bulk_operations(
+        &self,
+        request: actions::list_bulk_operations::ListBulkOperationsRequest,
+    ) -> Result<actions::list_bulk_operations::ListBulkOperationsResponse> {
+        self.with_storage(|s| {
+            pollster::block_on(actions::list_bulk_operations::execute(
+                s,
+                request,
+                &self.bulk_put,
+            ))
+        })
+    }
+
+    /// Ask a running bulk operation to stop. It reads `CANCELLING` at once
+    /// and `CANCELLED` once its worker has stopped, keeping the items it
+    /// wrote.
+    pub fn cancel_bulk_operation(
+        &self,
+        request: actions::cancel_bulk_operation::CancelBulkOperationRequest,
+    ) -> Result<actions::cancel_bulk_operation::CancelBulkOperationResponse> {
+        self.with_storage(|s| {
+            pollster::block_on(actions::cancel_bulk_operation::execute(
+                s,
+                request,
+                &self.bulk_put,
+            ))
+        })
+    }
+
+    /// Stop every bulk operation this database (and its clones) is running,
+    /// and wait for their threads.
+    ///
+    /// Each worker is asked to stop at its next record. Any still running
+    /// after five seconds has its operation ended anyway, a write tried for
+    /// up to two seconds more if the file can't be written. Either way the
+    /// operation reads `FAILED`, with the message "Dynoxide shut down before
+    /// this bulk operation finished. Items it wrote stay in the table.", and
+    /// a new operation can start on its table at once. The `dynoxide` binary
+    /// calls this once its server has stopped. An application that embeds
+    /// the server, or runs bulk puts through this API, calls it before
+    /// dropping its last handle: a running worker keeps the database open
+    /// until it ends. Without it, the operation reads `FAILED` with a
+    /// stopped-process message once its lease has run out.
+    pub fn stop_bulk_operations(&self) -> Result<()> {
+        #[cfg(feature = "bulk-put")]
+        return bulk_put::worker::stop_all(self);
+        #[cfg(not(feature = "bulk-put"))]
+        Ok(())
     }
 
     // -------------------------------------------------------------------
@@ -928,6 +1197,175 @@ impl Database<RusqliteBackend> {
         self.with_storage(|s| pollster::block_on(actions::untag_resource::execute(s, request)))
     }
 
+    // -------------------------------------------------------------------
+    // Account
+    // -------------------------------------------------------------------
+
+    /// The account's capacity quotas: DynamoDB's initial defaults, which
+    /// nothing in Dynoxide is held to.
+    pub fn describe_limits(
+        &self,
+        request: actions::describe_limits::DescribeLimitsRequest,
+    ) -> Result<actions::describe_limits::DescribeLimitsResponse> {
+        actions::describe_limits::execute(request)
+    }
+
+    /// The address to send requests to: the host and port the request came
+    /// in on over HTTP, and `localhost` from here.
+    pub fn describe_endpoints(
+        &self,
+        request: actions::describe_endpoints::DescribeEndpointsRequest,
+    ) -> Result<actions::describe_endpoints::DescribeEndpointsResponse> {
+        actions::describe_endpoints::execute(request)
+    }
+
+    // -------------------------------------------------------------------
+    // Contributor insights
+    // -------------------------------------------------------------------
+
+    /// Whether contributor insights is on for a table or one of its global
+    /// secondary indexes. Dynoxide keeps the switch and publishes nothing.
+    pub fn describe_contributor_insights(
+        &self,
+        request: actions::contributor_insights::DescribeContributorInsightsRequest,
+    ) -> Result<actions::contributor_insights::DescribeContributorInsightsResponse> {
+        self.with_storage(|s| {
+            pollster::block_on(actions::contributor_insights::describe(s, request))
+        })
+    }
+
+    /// Turn contributor insights on or off for a table or one of its global
+    /// secondary indexes. The change takes effect at once.
+    pub fn update_contributor_insights(
+        &self,
+        request: actions::contributor_insights::UpdateContributorInsightsRequest,
+    ) -> Result<actions::contributor_insights::UpdateContributorInsightsResponse> {
+        self.with_storage(|s| pollster::block_on(actions::contributor_insights::update(s, request)))
+    }
+
+    /// List contributor insights: a table's and its indexes', or every table
+    /// and index that has it on.
+    pub fn list_contributor_insights(
+        &self,
+        request: actions::contributor_insights::ListContributorInsightsRequest,
+    ) -> Result<actions::contributor_insights::ListContributorInsightsResponse> {
+        self.with_storage(|s| pollster::block_on(actions::contributor_insights::list(s, request)))
+    }
+
+    // -------------------------------------------------------------------
+    // On-demand backups
+    // -------------------------------------------------------------------
+
+    /// Back up a table: copy its items and keep what a restore needs of its schema. The
+    /// answer says `CREATING`; the backup is `AVAILABLE` from the first describe. Backups
+    /// outlive their table.
+    pub fn create_backup(
+        &self,
+        request: actions::backups::CreateBackupRequest,
+    ) -> Result<actions::backups::CreateBackupResponse> {
+        self.with_storage(|s| pollster::block_on(actions::backups::create(s, request)))
+    }
+
+    /// Describe a backup, the table it was made from and that table's features.
+    pub fn describe_backup(
+        &self,
+        request: actions::backups::DescribeBackupRequest,
+    ) -> Result<actions::backups::DescribeBackupResponse> {
+        self.with_storage(|s| pollster::block_on(actions::backups::describe(s, request)))
+    }
+
+    /// List backups in the order they were made, filtered by table, time and type.
+    pub fn list_backups(
+        &self,
+        request: actions::backups::ListBackupsRequest,
+    ) -> Result<actions::backups::ListBackupsResponse> {
+        self.with_storage(|s| pollster::block_on(actions::backups::list(s, request)))
+    }
+
+    /// Delete a backup. The answer describes it with status `DELETED`.
+    pub fn delete_backup(
+        &self,
+        request: actions::backups::DeleteBackupRequest,
+    ) -> Result<actions::backups::DeleteBackupResponse> {
+        self.with_storage(|s| pollster::block_on(actions::backups::delete(s, request)))
+    }
+
+    /// Create a table from a backup: the key schema, attribute definitions, billing
+    /// mode, throughput, indexes and items it was made with. It holds the database's
+    /// write lock until every item and index entry is written.
+    pub fn restore_table_from_backup(
+        &self,
+        request: actions::backups::RestoreTableFromBackupRequest,
+    ) -> Result<actions::backups::RestoreTableFromBackupResponse> {
+        self.with_storage(|s| pollster::block_on(actions::backups::restore(s, request)))
+    }
+
+    // -------------------------------------------------------------------
+    // Point-in-time recovery
+    // -------------------------------------------------------------------
+
+    /// Whether point-in-time recovery is on for a table, and the window a
+    /// restore can reach back over while it is.
+    pub fn describe_continuous_backups(
+        &self,
+        request: actions::continuous_backups::DescribeContinuousBackupsRequest,
+    ) -> Result<actions::continuous_backups::DescribeContinuousBackupsResponse> {
+        self.with_storage(|s| pollster::block_on(actions::continuous_backups::describe(s, request)))
+    }
+
+    /// Turn point-in-time recovery on or off for a table, or change its
+    /// recovery period. While it is on, every write to the table is journalled
+    /// in the database file so that a restore can undo it.
+    pub fn update_continuous_backups(
+        &self,
+        request: actions::continuous_backups::UpdateContinuousBackupsRequest,
+    ) -> Result<actions::continuous_backups::UpdateContinuousBackupsResponse> {
+        self.with_storage(|s| pollster::block_on(actions::continuous_backups::update(s, request)))
+    }
+
+    /// Create a table holding a table's items as they were at a time in its
+    /// restorable window. It holds the database's write lock until every item
+    /// and index entry is written.
+    pub fn restore_table_to_point_in_time(
+        &self,
+        request: actions::continuous_backups::RestoreTableToPointInTimeRequest,
+    ) -> Result<actions::continuous_backups::RestoreTableToPointInTimeResponse> {
+        self.with_storage(|s| {
+            pollster::block_on(actions::continuous_backups::restore_to_point_in_time(
+                s, request,
+            ))
+        })
+    }
+
+    // -------------------------------------------------------------------
+    // Resource policies
+    // -------------------------------------------------------------------
+
+    /// Attach a resource-based policy to a table, or replace the one it has.
+    /// Dynoxide keeps the policy and enforces nothing.
+    pub fn put_resource_policy(
+        &self,
+        request: actions::resource_policy::PutResourcePolicyRequest,
+    ) -> Result<actions::resource_policy::PutResourcePolicyResponse> {
+        self.with_storage(|s| pollster::block_on(actions::resource_policy::put(s, request)))
+    }
+
+    /// The resource-based policy attached to a table, and its revision.
+    pub fn get_resource_policy(
+        &self,
+        request: actions::resource_policy::GetResourcePolicyRequest,
+    ) -> Result<actions::resource_policy::GetResourcePolicyResponse> {
+        self.with_storage(|s| pollster::block_on(actions::resource_policy::get(s, request)))
+    }
+
+    /// Remove the resource-based policy attached to a table.
+    pub fn delete_resource_policy(
+        &self,
+        request: actions::resource_policy::DeleteResourcePolicyRequest,
+    ) -> Result<actions::resource_policy::DeleteResourcePolicyResponse> {
+        self.with_storage(|s| pollster::block_on(actions::resource_policy::delete(s, request)))
+    }
+
     /// List tags for a DynamoDB table.
     pub fn list_tags_of_resource(
         &self,
@@ -994,10 +1432,13 @@ impl Database<RusqliteBackend> {
         self.with_storage(|s| pollster::block_on(actions::batch_write_item::execute(s, request)))
     }
 
-    /// Import items in bulk, bypassing per-item size validation.
+    /// Import items in bulk.
     ///
     /// All items are inserted in a single transaction. If any item fails,
-    /// the entire import is rolled back. Items with duplicate keys within
+    /// the entire import is rolled back: an item missing a key or with a key
+    /// of the wrong type, an index key of the wrong type, an invalid value,
+    /// or an item over the limits a PutItem is held to, 400 KB and the size
+    /// of an index key. Items with duplicate keys within
     /// the batch are resolved by last-write-wins (later items in the vec
     /// overwrite earlier items with the same primary key).
     ///
@@ -1021,23 +1462,34 @@ impl Database<RusqliteBackend> {
         })
     }
 
-    /// Import items in bulk, skipping GSI DELETE-before-INSERT.
+    /// Import one batch of the `import` command, keeping the items so that a
+    /// batch that failed can be sent again.
     ///
-    /// Same as `import_items` but assumes the database is fresh (no
-    /// pre-existing rows), so GSI cleanup deletes are skipped entirely.
-    /// This eliminates the dominant bottleneck for large imports.
+    /// `fresh` assumes the database has no rows the batch could replace, so
+    /// GSI cleanup deletes are skipped, the dominant cost of a large import.
+    /// `skip_refused` leaves out an item the import refuses rather than
+    /// failing the batch, and returns each with its position. See
+    /// `actions::import_items::execute_batch`.
     #[cfg(feature = "import")]
-    pub(crate) fn import_items_fresh(
+    pub(crate) fn import_batch(
         &self,
         table_name: &str,
-        items: Vec<Item>,
-        options: ImportOptions,
-    ) -> Result<ImportResult> {
+        items: &mut [Item],
+        fresh: bool,
+        skip_refused: bool,
+    ) -> std::result::Result<
+        (ImportResult, Vec<(usize, DynoxideError)>),
+        actions::import_items::Failure,
+    > {
         self.with_storage(|s| {
-            pollster::block_on(actions::import_items::execute_skip_gsi_deletes(
-                s, table_name, items, &options,
-            ))
-        })
+            Ok(pollster::block_on(actions::import_items::execute_batch(
+                s,
+                table_name,
+                items,
+                fresh,
+                skip_refused,
+            )))
+        })?
     }
 
     // -------------------------------------------------------------------
@@ -1103,13 +1555,23 @@ impl Database<RusqliteBackend> {
         request: actions::transact_write_items::TransactWriteItemsRequest,
     ) -> Result<actions::transact_write_items::TransactWriteItemsResponse> {
         // Ahead of the cache, not only inside the work: a replayed token skips
-        // the work entirely, and the token is keyed on the items alone, so a
-        // replay may carry a capacity mode the first call never did.
+        // the work entirely, so a request the cache would answer still has its
+        // members checked. Under a token already used, that puts a fault
+        // these request-level checks find ahead of a mismatch. A fault only
+        // the work finds, in an action's expression or key, comes after the
+        // cache, so there the mismatch is what is reported. Neither order is
+        // captured.
         actions::transact_write_items::check_request(&request)?;
+        // Built only for a request that carries a token: nothing else is
+        // matched against the cache, and building it copies every item.
+        let token_material = request
+            .client_request_token
+            .as_ref()
+            .map(|_| actions::transact_write_items::token_material(&request));
         run_idempotent(
             &self.tokens.transact_write,
             request.client_request_token.as_deref(),
-            &request.transact_items,
+            &token_material,
             || {
                 self.with_storage(|s| {
                     pollster::block_on(actions::transact_write_items::execute_cached(
@@ -1122,11 +1584,9 @@ impl Database<RusqliteBackend> {
                 // The replay recomputes a transactional read cost against the
                 // image sizes the first call recorded (4KB read granularity,
                 // diverging from that call's 1KB-granular write above 1KB) and
-                // carries over its item collection metrics.
-                actions::transact_write_items::replay_response(
-                    cached,
-                    &request.return_consumed_capacity,
-                )
+                // carries over its item collection metrics. Its return options
+                // are the first call's: a change of either is a mismatch.
+                actions::transact_write_items::replay_response(cached, &request)
             },
         )
         .map(|cached| cached.response)
@@ -1268,14 +1728,20 @@ impl Database<RusqliteBackend> {
         request: actions::execute_transaction::ExecuteTransactionRequest,
     ) -> Result<actions::execute_transaction::ExecuteTransactionResponse> {
         // Ahead of the cache, not only inside the work: a replayed token skips
-        // the work entirely, and the token is keyed on the statements alone, so
-        // a replay may carry a capacity mode or token the first call never did.
-        // The token, statements and mode are refused together, listed.
+        // the work entirely, so a request the cache would answer still has its
+        // members checked. The token, statements and mode are refused
+        // together, listed.
         actions::execute_transaction::check_members(&request)?;
+        // Built only for a request that carries a token: nothing else is
+        // matched against the cache.
+        let token_material = request
+            .client_request_token
+            .as_ref()
+            .map(|_| actions::execute_transaction::token_material(&request));
         run_idempotent(
             &self.tokens.execute_transaction,
             request.client_request_token.as_deref(),
-            &actions::execute_transaction::token_statements(&request.transact_statements),
+            &token_material,
             || {
                 self.with_storage(|s| {
                     pollster::block_on(actions::execute_transaction::execute_cached(
@@ -1321,7 +1787,10 @@ impl Database<RusqliteBackend> {
         sk: &str,
         timestamp: f64,
     ) -> Result<()> {
-        self.with_storage(|s| s.touch_cached_at(table_name, pk, sk, timestamp))
+        self.with_storage(|s| {
+            let meta = s.require_table_metadata(table_name)?;
+            s.touch_cached_at(meta.data_table(), pk, sk, timestamp)
+        })
     }
 
     /// Get items ordered by `cached_at` (oldest first) for LRU eviction.
@@ -1333,7 +1802,10 @@ impl Database<RusqliteBackend> {
         table_name: &str,
         limit: usize,
     ) -> Result<Vec<(String, String, i64)>> {
-        self.with_storage(|s| s.get_lru_items(table_name, limit))
+        self.with_storage(|s| {
+            let meta = s.require_table_metadata(table_name)?;
+            s.get_lru_items(meta.data_table(), limit)
+        })
     }
 
     // -------------------------------------------------------------------
@@ -1401,13 +1873,16 @@ impl Database<RusqliteBackend> {
     /// the current database as it was. A snapshot in WAL mode may be left with
     /// its `-wal` and `-shm` files beside it. After a restore, transactions
     /// cached for idempotent retries and vector index creation windows are
-    /// forgotten, as the data they described has been replaced.
+    /// forgotten, as the data they described has been replaced. So is an
+    /// index still held as being created: every index in the restored data is
+    /// active.
     pub fn restore_from(&self, path: &str) -> Result<()> {
         self.restore_with(|s| s.restore_from(path))
     }
 
     /// Run `restore` and forget what this engine remembers about the data it
-    /// replaced: the idempotency caches and the vector index creation windows.
+    /// replaced: the idempotency caches, the vector index creation windows and
+    /// the changes held as pending.
     ///
     /// Lock ordering is cache-then-storage, as in [`run_idempotent`]: both
     /// token caches are taken before the storage lock, never after it, so a
@@ -1423,6 +1898,7 @@ impl Database<RusqliteBackend> {
             restore(s)?;
             tokens.clear();
             self.vector_lifecycle.forget_all();
+            self.pending_changes.forget_all();
             Ok(())
         })
     }
@@ -1478,6 +1954,7 @@ impl Database<WasmBridgeBackend> {
             inner: Arc::new(BackendMutex::new(backend)),
             tokens: Arc::new(TokenCaches::new()),
             vector_lifecycle: Arc::new(VectorIndexLifecycle::new()),
+            pending_changes: Arc::new(PendingChanges::new()),
         })
     }
 
@@ -1523,13 +2000,28 @@ impl Database<WasmBridgeBackend> {
         &self.vector_lifecycle
     }
 
+    /// The changes this instance holds as pending, for a dispatch that has to
+    /// report or enforce them. Outlives any single call, so an index added by
+    /// one dispatch is still being created when the next one looks.
+    pub(crate) fn pending_changes(&self) -> &Arc<PendingChanges> {
+        &self.pending_changes
+    }
+
+    /// Run one handler call with this instance's pending changes as the ones
+    /// it reads and arms, as `with_storage` does on the native build.
+    async fn scoped<F: std::future::Future>(&self, handler: F) -> F::Output {
+        actions::pending_changes::scope_async(Some(Arc::clone(&self.pending_changes)), handler)
+            .await
+    }
+
     /// Create a new DynamoDB table.
     pub async fn create_table(
         &self,
         request: actions::create_table::CreateTableRequest,
     ) -> Result<actions::create_table::CreateTableResponse> {
         let backend = self.backend().await;
-        actions::create_table::execute(&*backend, request).await
+        self.scoped(actions::create_table::execute(&*backend, request))
+            .await
     }
 
     /// Delete a DynamoDB table.
@@ -1538,7 +2030,12 @@ impl Database<WasmBridgeBackend> {
         request: actions::delete_table::DeleteTableRequest,
     ) -> Result<actions::delete_table::DeleteTableResponse> {
         let backend = self.backend().await;
-        actions::delete_table::execute(&*backend, request, &self.vector_lifecycle).await
+        self.scoped(actions::delete_table::execute(
+            &*backend,
+            request,
+            &self.vector_lifecycle,
+        ))
+        .await
     }
 
     /// Describe a DynamoDB table.
@@ -1547,7 +2044,12 @@ impl Database<WasmBridgeBackend> {
         request: actions::describe_table::DescribeTableRequest,
     ) -> Result<actions::describe_table::DescribeTableResponse> {
         let backend = self.backend().await;
-        actions::describe_table::execute(&*backend, request, &self.vector_lifecycle).await
+        self.scoped(actions::describe_table::execute(
+            &*backend,
+            request,
+            &self.vector_lifecycle,
+        ))
+        .await
     }
 
     /// List DynamoDB tables.
@@ -1556,7 +2058,8 @@ impl Database<WasmBridgeBackend> {
         request: actions::list_tables::ListTablesRequest,
     ) -> Result<actions::list_tables::ListTablesResponse> {
         let backend = self.backend().await;
-        actions::list_tables::execute(&*backend, request).await
+        self.scoped(actions::list_tables::execute(&*backend, request))
+            .await
     }
 
     /// Put an item into a DynamoDB table.
@@ -1565,7 +2068,8 @@ impl Database<WasmBridgeBackend> {
         request: actions::put_item::PutItemRequest,
     ) -> Result<actions::put_item::PutItemResponse> {
         let backend = self.backend().await;
-        actions::put_item::execute(&*backend, request).await
+        self.scoped(actions::put_item::execute(&*backend, request))
+            .await
     }
 
     /// Get an item from a DynamoDB table.
@@ -1574,7 +2078,8 @@ impl Database<WasmBridgeBackend> {
         request: actions::get_item::GetItemRequest,
     ) -> Result<actions::get_item::GetItemResponse> {
         let backend = self.backend().await;
-        actions::get_item::execute(&*backend, request).await
+        self.scoped(actions::get_item::execute(&*backend, request))
+            .await
     }
 
     /// Delete an item from a DynamoDB table.
@@ -1583,7 +2088,8 @@ impl Database<WasmBridgeBackend> {
         request: actions::delete_item::DeleteItemRequest,
     ) -> Result<actions::delete_item::DeleteItemResponse> {
         let backend = self.backend().await;
-        actions::delete_item::execute(&*backend, request).await
+        self.scoped(actions::delete_item::execute(&*backend, request))
+            .await
     }
 
     /// Query a DynamoDB table or secondary index.
@@ -1592,7 +2098,8 @@ impl Database<WasmBridgeBackend> {
         request: actions::query::QueryRequest,
     ) -> Result<actions::query::QueryResponse> {
         let backend = self.backend().await;
-        actions::query::execute(&*backend, request).await
+        self.scoped(actions::query::execute(&*backend, request))
+            .await
     }
 
     /// Scan a DynamoDB table or secondary index.
@@ -1601,7 +2108,8 @@ impl Database<WasmBridgeBackend> {
         request: actions::scan::ScanRequest,
     ) -> Result<actions::scan::ScanResponse> {
         let backend = self.backend().await;
-        actions::scan::execute(&*backend, request).await
+        self.scoped(actions::scan::execute(&*backend, request))
+            .await
     }
 
     /// Search a vector index, as [`Database::search_vectors`] on the native
@@ -1612,7 +2120,12 @@ impl Database<WasmBridgeBackend> {
         request: actions::search_vectors::SearchVectorsRequest,
     ) -> Result<actions::search_vectors::SearchVectorsResponse> {
         let backend = self.backend().await;
-        actions::search_vectors::execute(&*backend, request, &self.vector_lifecycle).await
+        self.scoped(actions::search_vectors::execute(
+            &*backend,
+            request,
+            &self.vector_lifecycle,
+        ))
+        .await
     }
 }
 
@@ -1637,6 +2150,53 @@ mod tests {
         .unwrap();
         db.vacuum_into(&snapshot).unwrap();
         (db, snapshot)
+    }
+
+    // What is pending on a table goes with it. Left behind, an entry would
+    // apply to nothing, since a new table of the name has an id of its own,
+    // but every write to every table would go on asking the registry. The
+    // one entry a delete can find is for an index the table no longer
+    // defines (dropped by something that doesn't come through the registry),
+    // since every other change refuses the delete.
+    #[test]
+    fn deleting_a_table_forgets_what_was_pending_on_it() {
+        let db = Database::memory().unwrap().with_strict_timing(true);
+        fn request<T: serde::de::DeserializeOwned>(value: serde_json::Value) -> T {
+            serde_json::from_value(value).unwrap()
+        }
+        db.create_table(request(serde_json::json!({
+            "TableName": "Paid",
+            "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}],
+            "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
+            "ProvisionedThroughput": {"ReadCapacityUnits": 1, "WriteCapacityUnits": 1}
+        })))
+        .unwrap();
+        db.describe_table(request(serde_json::json!({"TableName": "Paid"})))
+            .unwrap();
+        db.describe_table(request(serde_json::json!({"TableName": "Paid"})))
+            .unwrap();
+        let meta = db
+            .with_storage(|s| s.get_table_metadata("Paid"))
+            .unwrap()
+            .unwrap();
+        db.pending_changes.arm(
+            &meta,
+            actions::pending_changes::Subject::Index("dropped".to_string()),
+            2,
+            0,
+        );
+        assert!(!db.pending_changes.holds_nothing());
+
+        db.delete_table(request(serde_json::json!({"TableName": "Paid"})))
+            .unwrap();
+        // The deleted name is held until it is described twice.
+        db.describe_table(request(serde_json::json!({"TableName": "Paid"})))
+            .unwrap();
+        assert!(
+            db.describe_table(request(serde_json::json!({"TableName": "Paid"})))
+                .is_err()
+        );
+        assert!(db.pending_changes.holds_nothing());
     }
 
     /// Stand in for a tokened transaction that has taken its cache (the first
@@ -1784,6 +2344,44 @@ mod tests {
     }
 
     #[test]
+    fn a_restore_leaves_no_index_held_as_being_created() {
+        let dir = tempfile::tempdir().unwrap();
+        let (db, _) = database_with_snapshot(&dir);
+        let db = db.with_strict_timing(true);
+        db.update_table(
+            serde_json::from_value(serde_json::json!({
+                "TableName": "tbl",
+                "AttributeDefinitions": [{"AttributeName": "g", "AttributeType": "S"}],
+                "GlobalSecondaryIndexUpdates": [{"Create": {
+                    "IndexName": "byG",
+                    "KeySchema": [{"AttributeName": "g", "KeyType": "HASH"}],
+                    "Projection": {"ProjectionType": "ALL"}
+                }}]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let scan_index = || {
+            db.scan(
+                serde_json::from_value(serde_json::json!({"TableName": "tbl", "IndexName": "byG"}))
+                    .unwrap(),
+            )
+        };
+        assert!(
+            scan_index().is_err(),
+            "with strict timing on, the index is held as being created until the table is described"
+        );
+
+        // A snapshot taken now holds the index, and restoring it starts a
+        // table whose index nothing is building.
+        let with_index = dir.path().join("with-index.db");
+        let with_index = with_index.to_str().unwrap();
+        db.vacuum_into(with_index).unwrap();
+        db.restore_from(with_index).unwrap();
+        assert_eq!(scan_index().unwrap().count, 0);
+    }
+
+    #[test]
     fn a_restore_forgets_cached_transactions_and_vector_windows() {
         let dir = tempfile::tempdir().unwrap();
         let snapshot = dir.path().join("before.db");
@@ -1843,7 +2441,7 @@ mod tests {
     }
 
     #[test]
-    fn an_unrelated_update_leaves_an_unsorted_stored_set_under_an_index_key_alone() {
+    fn an_unrelated_update_reads_an_unsorted_stored_set_under_an_index_key_as_unchanged() {
         let db = Database::memory().unwrap();
         db.create_table(
             serde_json::from_value(serde_json::json!({
@@ -1866,13 +2464,15 @@ mod tests {
         // As a build before sets were sorted would have stored it.
         let stored: String = db
             .with_storage(|s| {
+                let meta = s.require_table_metadata("tbl")?;
+                let table = meta.data_table().name();
                 s.conn().execute(
-                    "UPDATE \"tbl\" SET item_json = replace(item_json, '\"SS\":[\"a\",\"b\"]', '\"SS\":[\"b\",\"a\"]') \
-                     WHERE item_json LIKE '%\"SS\":[\"a\",\"b\"]%'",
+                    &format!("UPDATE \"{table}\" SET item_json = replace(item_json, '\"SS\":[\"a\",\"b\"]', '\"SS\":[\"b\",\"a\"]') \
+                     WHERE item_json LIKE '%\"SS\":[\"a\",\"b\"]%'"),
                     [],
                 )?;
                 Ok(s.conn()
-                    .query_row("SELECT item_json FROM \"tbl\"", [], |row| row.get(0))?)
+                    .query_row(&format!("SELECT item_json FROM \"{table}\""), [], |row| row.get(0))?)
             })
             .unwrap();
         assert!(
@@ -1895,16 +2495,29 @@ mod tests {
         )
         .unwrap();
 
-        db.update_item(
-            serde_json::from_value(serde_json::json!({
-                "TableName": "tbl",
-                "Key": {"pk": {"S": "k"}},
-                "UpdateExpression": "SET note = :v",
-                "ExpressionAttributeValues": {":v": {"S": "x"}}
-            }))
-            .unwrap(),
-        )
-        .expect("an update that doesn't touch g must not re-check g against the index");
+        // The update doesn't touch g, and the stored set in its old order has
+        // to read as untouched: the refusal is the one for a key the update
+        // keeps at the wrong type, where a key it had changed would be named
+        // as a type mismatch against the index. DynamoDB gave that refusal
+        // for a number kept under a string key (eu-west-2, 29 November 2026).
+        // A set kept under one was not sent, so the message asserted here is
+        // an extension of the capture; what the test is for is the set
+        // reading as unchanged.
+        let err = db
+            .update_item(
+                serde_json::from_value(serde_json::json!({
+                    "TableName": "tbl",
+                    "Key": {"pk": {"S": "k"}},
+                    "UpdateExpression": "SET note = :v",
+                    "ExpressionAttributeValues": {":v": {"S": "x"}}
+                }))
+                .unwrap(),
+            )
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "The update expression attempted to update the secondary index key to unsupported type"
+        );
     }
 
     #[test]
@@ -1942,6 +2555,7 @@ mod tests {
 
         db.create_table(actions::create_table::CreateTableRequest {
             table_name: "tbl".to_string(),
+            billing_mode: Some("PAY_PER_REQUEST".to_string()),
             key_schema: vec![types::KeySchemaElement {
                 attribute_name: "pk".to_string(),
                 key_type: types::KeyType::HASH,

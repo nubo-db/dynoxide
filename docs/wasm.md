@@ -4,7 +4,7 @@ Dynoxide compiles to `wasm32-unknown-unknown` and runs in the browser. The same 
 
 Both backends issue the same SQL. The native and wasm code share one set of query builders, so a query fixed on one is fixed on both.
 
-The wasm build is a scored target in the same conformance suite that backs the native build, and its current results are published alongside every other target. Its skip count is far higher than any other target's because several operations are still missing, so read its row as "correct on what it implements" rather than as a like-for-like comparison. `docs/versioning.md` names what the suite does and doesn't exercise.
+The wasm build is a scored target in the same conformance suite that backs the native build, and its current results are published alongside every other target. The bulk put operations are the only operations the native engine serves that it doesn't, and the suite skips them rather than failing them. `docs/versioning.md` names what the suite does and doesn't exercise.
 
 A build made with `--no-default-features --features wasm-sqlite` exposes `dynoxide::WASM_BACKEND` (`true`) so you can tell which path you're on.
 
@@ -14,25 +14,28 @@ A build made with `--no-default-features --features wasm-sqlite` exposes `dynoxi
 - updating tables: adding or deleting a GSI (existing rows are backfilled into the new index), and changing provisioned throughput, billing mode, table class, on-demand throughput and deletion protection
 - putting, getting, deleting and updating items
 - query and scan
-- batch reads and writes (`BatchGetItem`, `BatchWriteItem`) and transactional reads (`TransactGetItems`)
+- batch reads and writes (`BatchGetItem`, `BatchWriteItem`) and transactions (`TransactGetItems`, `TransactWriteItems`)
 - PartiQL (`ExecuteStatement`, `BatchExecuteStatement`, `ExecuteTransaction`), including `RETURNING` and `ClientRequestToken` idempotency
 - vector indexes, with `SearchVectors` over all three distance functions
+- streams (`ListStreams`, `DescribeStream`, `GetShardIterator`, `GetRecords`), turned on by `CreateTable` or `UpdateTable`
+- time to live (`UpdateTimeToLive`, `DescribeTimeToLive`)
+- tags, on `CreateTable` and through `TagResource`, `UntagResource` and `ListTagsOfResource`
+- on-demand backups and point-in-time recovery, restores included
+- resource policies, Contributor Insights, `DescribeLimits` and `DescribeEndpoints`
 
 These work over base tables and both secondary index types (GSI and LSI). Index maintenance is atomic with the base write, as on native, and that includes vector shadow tables.
 
-One caveat on PartiQL writes: they record a stream event when the table has a stream enabled, but the wasm build can't enable one, so that path is unreachable rather than supported.
+**What doesn't:**
 
-**What doesn't, yet:**
-
-- TTL returns a typed `Unsupported` error, because it needs a background sweep the browser doesn't drive.
-- Streams are planned but not wired up, as the delivery mechanism is still to be decided. An `UpdateTable` that changes a stream specification is refused, and `CreateTable` applies the same rule up front: a request carrying an enabled stream specification or tags is refused before anything is created, so a refusal never leaves a half-made table.
-- `TransactWriteItems`, tags (on `CreateTable` as well as the `TagResource` family), table stats and bulk import return a typed "not yet implemented" error.
-
-These gaps account for the whole of the conformance skip count.
+- The bulk put operations (`StartBulkPutItems`, `DescribeBulkOperation`, `ListBulkOperations`, `CancelBulkOperation`) read from a local folder, which the browser doesn't have. They answer with an `UnsupportedOperation` envelope.
+- Nothing deletes expired items. Time to live is recorded and described, but the Worker has no sweep, so an expired item stays until something deletes it. The native HTTP server doesn't sweep either; a native caller runs `Database::sweep_ttl` or the MCP `sweep_ttl` tool.
+- A stream is read by polling `GetRecords`. The Worker doesn't push records to the page.
+- `DescribeEndpoints` through `dispatchHttp` gives `localhost`, as the Rust API does, where the native server gives the address the request was sent to.
+- The Rust API's database stats and `vacuum` aren't available on the wasm backend. They aren't DynamoDB operations, so the Worker doesn't expose them.
 
 Vector search is the same engine as native: exact brute-force KNN, the same `f32` storage, the same scoring and the same tie break, so a query answers identically either side. The candidate load for a search is a single bridge crossing rather than one per entry. A database persisted before the vector column existed is migrated on open, so an OPFS database created by an older build keeps working and gains vector search.
 
-One fidelity note on what *is* supported: adding a GSI is synchronous. The new index is immediately `ACTIVE` and immediately usable, where AWS reports it `CREATING` and backfills in the background. The backfilled data matches; only the lifecycle is compressed. This is the same behaviour as the native build.
+One fidelity note on what *is* supported: adding a GSI is synchronous. The new index is immediately `ACTIVE` and immediately usable, where AWS reports it `CREATING` and backfills in the background. The backfilled data matches; only the lifecycle is compressed. This is the same behaviour as the native build at its defaults. Either build can be asked to report DynamoDB's transient states for tables and indexes ([strict timing](compatibility-summary.md#strict-timing)): pass `strictTiming: true` to `new EngineClient()`, or `strictTiming: true` in the `open` payload. Rust code that embeds `WasmDatabase` directly can call `with_strict_timing(true)` on it.
 
 A vector index added through `UpdateTable` is different. It:
 
@@ -53,11 +56,13 @@ Keeping secondary indexes in step with a write means a delete and a re-insert pe
 
 The database lives in OPFS, reached through the official OPFS SAHPool VFS (a pool of synchronous access handles). Some browsers can't provide those handles, such as a Firefox private window or an older Safari. There the engine falls back to an in-memory database that works for the session but doesn't survive a reload. `open` reports which mode you got as `persistenceMode`, so you can warn the user.
 
+An OPFS database an earlier engine wrote is upgraded when this release opens it, as a native file is: it moves to schema version 18, its secondary index tables are copied into a new layout and every item is written again, so the first `open` takes longer on a large database. After that, the engines from 1.3.0 to 1.8.x refuse it with `this database was written by a newer version of Dynoxide`, so a page can't go back to one of those without losing the database. [Upgrading to 1.9.0](installation.md#upgrading-to-190) has the details.
+
 Each database name gets its own OPFS directory and its own pool of file handles, so opening several databases on one page never makes them contend for a shared pool. Opening the *same* database a second time while another tab or client still holds it fails with a clear "OPFS is busy" error. It doesn't quietly fork to a private in-memory copy, which would split reads from writes and lose everything on reload. The error doesn't stick: once the holder releases the database, a later open of the same name succeeds. Closing a database releases its access handles (without destroying the data) so another tab can pick it up.
 
 The wasm path runs in rollback-journal mode, not WAL. The SAHPool VFS doesn't implement WAL's shared-memory interface, so `PRAGMA journal_mode = WAL` is a no-op there and SQLite keeps a rollback journal. That costs no atomicity: the backend funnels every write through a single connection it serialises, so it never needs the concurrent readers WAL buys, and each commit flushes through the synchronous handle. (The native build enables WAL because it has the concurrency to gain from it.)
 
-`ClientRequestToken` idempotency runs the same ten-minute window as the native build: a same-token `ExecuteTransaction` replays inside it and re-executes after. What differs is where the cache lives. It belongs to the database handle, so each `open()` starts with an empty one, even when re-opening the same name in the same Worker. The native server keeps one for as long as the process runs.
+`ClientRequestToken` idempotency runs the same ten-minute window as the native build: a same-token `TransactWriteItems` or `ExecuteTransaction` replays inside it and re-executes after. What differs is where the cache lives. It belongs to the database handle, so each `open()` starts with an empty one, even when re-opening the same name in the same Worker. The native server keeps one for as long as the process runs.
 
 Integers round-trip at full 64-bit width: a value past 2^53 crosses the bridge as a BigInt rather than losing precision as a JavaScript double. DynamoDB number attributes travel as text inside the item JSON regardless, so this only touches the engine's own integer columns.
 
@@ -74,12 +79,12 @@ npm run build:wasm
 
 | File | Size | What |
 |---|---|---|
-| `dynoxide_bg.wasm` | ~1.9 MB | the engine (release, wasm-opt) |
+| `dynoxide_bg.wasm` | ~3.0 MB | the engine (release, wasm-opt) |
 | `sqlite3.wasm` | ~865 KB | SQLite (the official @sqlite.org/sqlite-wasm build) |
 | `dynoxide-worker.js` | ~230 KB | the bundled Web Worker (engine glue + bridge, fully minified) |
 | `manifest.json` | <1 KB | engine version, contract version, file list |
 
-About 3 MB raw, but that's not the number that reaches a browser. The `.wasm` and the Worker JS all compress well, so served with gzip it's around 1.2 MB over the wire, and brotli takes it lower again - turn one of them on at the host (most CDNs do by default). The `.wasm` files are immutable, so they cache hard after the first load. The SAHPool VFS is synchronous, so the engine needs neither the larger Asyncify async build nor `SharedArrayBuffer`.
+About 4.1 MB raw, but that's not the number that reaches a browser. The `.wasm` and the Worker JS all compress well, so served with gzip it's around 1.6 MB over the wire, and about 1.25 MB with brotli - turn one of them on at the host (most CDNs do by default). The `.wasm` files are immutable, so they cache hard after the first load. The SAHPool VFS is synchronous, so the engine needs neither the larger Asyncify async build nor `SharedArrayBuffer`.
 
 Drop `dist/` on any origin that's a [secure context](https://developer.mozilla.org/en-US/docs/Web/Security/Secure_Contexts) - HTTPS in production, or `localhost` for development. OPFS needs a secure context, but **no COOP/COEP headers and no cross-origin isolation**, so plain static hosting works. (SQLite in the browser usually needs cross-origin isolation, because the common technique makes an async storage API look synchronous via `SharedArrayBuffer`. Dynoxide avoids that by running the official synchronous OPFS SAHPool VFS inside a Worker, where synchronous file handles are available directly.) One header does matter: if you set a Content-Security-Policy it must allow `'wasm-unsafe-eval'`, or the engine won't instantiate. Serve the `.wasm` as `application/wasm` while you're at it.
 
@@ -95,7 +100,7 @@ out:  { id, ok: true,  result }      // result is a JSON string
 
 Four ops carry the engine:
 
-- `open` - `payload: { name, ephemeral? }` opens (or reopens) the OPFS-backed database and resolves with the contract descriptor, `{ contractVersion, capabilities, persistenceMode }`. `ephemeral: true` forces an in-memory session. Call it once before any operation.
+- `open` - `payload: { name, ephemeral?, strictTiming? }` opens (or reopens) the OPFS-backed database and resolves with the contract descriptor, `{ contractVersion, capabilities, persistenceMode }`. `ephemeral: true` forces an in-memory session, and `strictTiming: true` switches strict timing on for the session. Call it once before any operation.
 - `execute` - `payload: { op, request }` runs one DynamoDB operation, where `op` is the operation name (`PutItem`, `Query`, `Scan`, ...) and `request` is a plain DynamoDB-JSON object. It resolves with the response JSON and rejects with an error envelope (the same `__type`/`message` shape the native HTTP server speaks). Ask `capabilities` for the supported set rather than guessing; anything outside it comes back as an `UnsupportedOperation` envelope.
 - `dispatchHttp` - `payload: { target, body }` resolves one whole DynamoDB HTTP request, where `target` is the raw `X-Amz-Target` header (or `null`) and `body` is the raw request body. It resolves with `{ status, body }` for a transport to write verbatim. Where `execute` takes an already-resolved operation, this hands the engine the request as it arrived, so target resolution, body parsing, and the unimplemented-operation response all happen in the engine. A protocol rejection comes back as a status rather than a rejected promise; only calling it before `open` rejects.
 - `capabilities` and `contractVersion` - the supported op list and the engine's contract version, for a client that wants them without opening a database.
@@ -155,12 +160,10 @@ Two things about it are deliberate:
 
 An operation the wasm build does not implement returns HTTP 501 with an
 `UnsupportedOperation` envelope, so a conformance runner can tell "out of scope"
-from "implemented and wrong" without guessing. An implemented operation can
-return the same envelope for a specific unsupported field (`CreateTable` or
-`UpdateTable` carrying streams or tags). So `capabilities()` tells you whether
-an operation is routed at all, not whether every request to it will succeed.
-`tests/bridge` drives the whole path over a socket; run it with
-`npm run test:bridge`.
+from "implemented and wrong" without guessing. A request is answered for the
+region it was signed for, which every ARN and each stream record's `awsRegion`
+names, as on the native server. `tests/bridge` drives the whole path over a
+socket; run it with `npm run test:bridge`.
 
 ## The engine package
 

@@ -10,6 +10,7 @@ use dynoxide::types::{
 fn create_test_table(db: &Database, table_name: &str) {
     let request = CreateTableRequest {
         table_name: table_name.to_string(),
+        billing_mode: Some("PAY_PER_REQUEST".to_string()),
         key_schema: vec![KeySchemaElement {
             attribute_name: "pk".to_string(),
             key_type: KeyType::HASH,
@@ -606,52 +607,146 @@ fn test_execute_transaction_same_token_replays_without_reapplying() {
     );
 }
 
-/// A same-token replay honours the replay request's own ReturnConsumedCapacity
-/// mode, not the first call's. First call INDEXES; a TOTAL replay reports read
-/// capacity in TOTAL shape (no Table breakdown); a no-mode replay reports none.
+const TOKEN_MISMATCH: &str = "Specified idempotent token was used with different request parameters within the idempotency window";
+
+fn assert_token_mismatch<T: std::fmt::Debug>(result: Result<T, DynoxideError>, case: &str) {
+    match result {
+        Err(DynoxideError::IdempotentParameterMismatchException(message)) => {
+            assert_eq!(message, TOKEN_MISMATCH, "{case}")
+        }
+        other => panic!("{case}: expected IdempotentParameterMismatchException, got {other:?}"),
+    }
+}
+
+/// A same-token call whose ReturnConsumedCapacity changes is a mismatch, and
+/// the first request sent again still replays, in the shape it asked for. Left
+/// out and NONE are the same request. Captured in eu-west-2 and us-west-2,
+/// 2026-11-30, for each of these ordered pairs.
 #[test]
-fn test_execute_transaction_replay_honours_replay_mode() {
+fn test_execute_transaction_replay_with_a_changed_capacity_mode_is_a_mismatch() {
+    const REFUSED: &[(Option<&str>, Option<&str>)] = &[
+        (Some("INDEXES"), Some("TOTAL")),
+        (Some("INDEXES"), Some("NONE")),
+        (Some("INDEXES"), None),
+        (Some("TOTAL"), Some("INDEXES")),
+        (Some("TOTAL"), Some("NONE")),
+        (Some("TOTAL"), None),
+        (Some("NONE"), Some("INDEXES")),
+        (Some("NONE"), Some("TOTAL")),
+        (None, Some("INDEXES")),
+        (None, Some("TOTAL")),
+    ];
+    const REPLAYED: &[(Option<&str>, Option<&str>)] = &[(Some("NONE"), None), (None, Some("NONE"))];
+
+    let db = Database::memory().unwrap();
+    create_test_table(&db, "Counters");
+    let call = |pk: &str, token: &str, mode: Option<&str>| {
+        db.execute_transaction(ExecuteTransactionRequest {
+            transact_statements: increment_counter(pk),
+            client_request_token: Some(token.to_string()),
+            return_consumed_capacity: mode.map(str::to_string),
+        })
+    };
+    for (n, (from, to)) in REFUSED.iter().chain(REPLAYED).enumerate() {
+        let (pk, token, case) = (
+            format!("c{n}"),
+            format!("mode-{n}"),
+            format!("{from:?} then {to:?}"),
+        );
+        seed_counter(&db, "Counters", &pk);
+        call(&pk, &token, *from).unwrap();
+        if n < REFUSED.len() {
+            assert_token_mismatch(call(&pk, &token, *to), &case);
+            let again = call(&pk, &token, *from).unwrap();
+            if let Some(entry) = again.consumed_capacity.as_ref().map(|c| &c[0]) {
+                assert_eq!(entry.read_capacity_units, Some(2.0), "{case}");
+                assert_eq!(entry.write_capacity_units, None, "{case}");
+                assert_eq!(entry.table.is_some(), *from == Some("INDEXES"), "{case}");
+            } else {
+                assert!(matches!(from, Some("NONE") | None), "{case}");
+            }
+        } else {
+            let replay = call(&pk, &token, *to).unwrap();
+            assert!(replay.consumed_capacity.is_none(), "{case}");
+        }
+        assert_eq!(counter_value(&db, "Counters", &pk), 1, "{case}");
+    }
+}
+
+/// A number among a statement's parameters, or written in the statement, is
+/// matched by its value: `1`, `1.0`, `1e0` and `1.00` are one number and `2`
+/// is another. Captured in eu-west-2 and us-west-2, 2026-11-30.
+#[test]
+fn test_execute_transaction_token_matches_a_number_by_value() {
+    let db = Database::memory().unwrap();
+    create_test_table(&db, "Counters");
+    let parameter = |pk: &str, amount: &str| ParameterizedStatement {
+        parameters: Some(vec![
+            AttributeValue::N(amount.to_string()),
+            AttributeValue::S(pk.to_string()),
+        ]),
+        ..stmt("UPDATE \"Counters\" SET n = n + ? WHERE pk = ?")
+    };
+    let literal = |pk: &str, amount: &str| {
+        stmt(&format!(
+            "UPDATE \"Counters\" SET n = n + {amount} WHERE pk = '{pk}'"
+        ))
+    };
+    let call = |token: &str, statement: ParameterizedStatement| {
+        db.execute_transaction(ExecuteTransactionRequest {
+            transact_statements: vec![statement],
+            client_request_token: Some(token.to_string()),
+            return_consumed_capacity: None,
+        })
+    };
+    type Build = fn(&str, &str) -> ParameterizedStatement;
+    let forms: [(&str, Build); 2] = [("parameter", parameter), ("literal", literal)];
+    for (form, build) in forms {
+        for (first, second) in [("1", "1.0"), ("1.0", "1"), ("1", "1e0"), ("1", "1.00")] {
+            let pk = format!("{form}-{first}-{second}");
+            seed_counter(&db, "Counters", &pk);
+            call(&pk, build(&pk, first)).unwrap();
+            call(&pk, build(&pk, second)).unwrap_or_else(|e| panic!("{pk}: {e:?}"));
+            assert_eq!(counter_value(&db, "Counters", &pk), 1, "{pk}");
+        }
+        let pk = format!("{form}-changed");
+        seed_counter(&db, "Counters", &pk);
+        call(&pk, build(&pk, "1")).unwrap();
+        assert_token_mismatch(call(&pk, build(&pk, "2")), &pk);
+        assert_eq!(counter_value(&db, "Counters", &pk), 1, "{pk}");
+    }
+}
+
+/// A statement that differs only in spacing or a keyword's case is the same
+/// request (captured in eu-west-2 and us-west-2, 2026-11-30). A name is not a
+/// keyword: `N` is another attribute from `n`, so a statement naming it is
+/// another request, which is not captured.
+#[test]
+fn test_execute_transaction_token_ignores_spacing_and_keyword_case_but_not_a_names_case() {
     let db = Database::memory().unwrap();
     create_test_table(&db, "Counters");
     seed_counter(&db, "Counters", "c1");
-
-    db.execute_transaction(ExecuteTransactionRequest {
-        transact_statements: increment_counter("c1"),
-        client_request_token: Some("mode-token".to_string()),
-        return_consumed_capacity: Some("INDEXES".to_string()),
-    })
-    .unwrap();
-
-    let total = db
-        .execute_transaction(ExecuteTransactionRequest {
-            transact_statements: increment_counter("c1"),
-            client_request_token: Some("mode-token".to_string()),
-            return_consumed_capacity: Some("TOTAL".to_string()),
-        })
-        .unwrap();
-    let entry = &total.consumed_capacity.unwrap()[0];
-    assert_eq!(entry.capacity_units, 2.0);
-    assert_eq!(entry.read_capacity_units, Some(2.0));
-    assert_eq!(entry.write_capacity_units, None);
-    assert!(
-        entry.table.is_none(),
-        "TOTAL mode carries no Table breakdown"
-    );
-
-    let none = db
-        .execute_transaction(ExecuteTransactionRequest {
-            transact_statements: increment_counter("c1"),
-            client_request_token: Some("mode-token".to_string()),
+    let call = |statement: &str| {
+        db.execute_transaction(ExecuteTransactionRequest {
+            transact_statements: vec![stmt(statement)],
+            client_request_token: Some("respelt".to_string()),
             return_consumed_capacity: None,
         })
-        .unwrap();
-    assert!(none.consumed_capacity.is_none());
-
-    assert_eq!(
-        counter_value(&db, "Counters", "c1"),
-        1,
-        "all three same-token calls apply the increment once"
+    };
+    call("UPDATE \"Counters\" SET n = n + 1 WHERE pk = 'c1'").unwrap();
+    call("UPDATE \"Counters\"  SET n = n + 1 WHERE pk = 'c1'").unwrap();
+    call("update \"Counters\" set n = n + 1 where pk = 'c1'").unwrap();
+    call("UPDATE \"Counters\"\n  SET n=n+1\n  WHERE pk='c1'").unwrap();
+    assert_eq!(counter_value(&db, "Counters", "c1"), 1);
+    assert_token_mismatch(
+        call("UPDATE \"Counters\" SET N = N + 1 WHERE pk = 'c1'"),
+        "a name in another case",
     );
+    assert_token_mismatch(
+        call("UPDATE \"Counters\" SET n = n + 1 WHERE pk = 'C1'"),
+        "a string in another case",
+    );
+    assert_eq!(counter_value(&db, "Counters", "c1"), 1);
 }
 
 /// An all-SELECT transaction is a read set: the first call reports transactional
@@ -744,41 +839,13 @@ fn test_execute_transaction_same_token_different_statements_mismatch() {
             return_consumed_capacity: None,
         })
         .unwrap_err();
-    assert!(
-        matches!(err, DynoxideError::IdempotentParameterMismatchException(_)),
-        "expected IdempotentParameterMismatchException, got: {err:?}"
-    );
-}
-
-/// A same-token call differing only in ReturnConsumedCapacity replays rather
-/// than mismatching (the hash covers the statements and parameters, not the
-/// capacity mode).
-#[test]
-fn test_execute_transaction_same_token_differing_only_in_capacity_mode_replays() {
-    let db = Database::memory().unwrap();
-    create_test_table(&db, "Counters");
-    seed_counter(&db, "Counters", "c1");
-
-    db.execute_transaction(ExecuteTransactionRequest {
-        transact_statements: increment_counter("c1"),
-        client_request_token: Some("mode-only-token".to_string()),
-        return_consumed_capacity: None,
-    })
-    .unwrap();
-
-    // Same statements, same token, different capacity mode: must replay, not error.
-    let replay = db
-        .execute_transaction(ExecuteTransactionRequest {
-            transact_statements: increment_counter("c1"),
-            client_request_token: Some("mode-only-token".to_string()),
-            return_consumed_capacity: Some("INDEXES".to_string()),
-        })
-        .unwrap();
-    assert_eq!(
-        replay.consumed_capacity.unwrap()[0].read_capacity_units,
-        Some(2.0)
-    );
-    assert_eq!(counter_value(&db, "Counters", "c1"), 1);
+    match err {
+        DynoxideError::IdempotentParameterMismatchException(message) => assert_eq!(
+            message,
+            "Specified idempotent token was used with different request parameters within the idempotency window"
+        ),
+        other => panic!("expected IdempotentParameterMismatchException, got: {other:?}"),
+    }
 }
 
 /// A statement written out through serde and read back keeps a mode that was
@@ -832,11 +899,43 @@ fn a_left_out_mode_counts_as_none_in_the_token_match() {
     assert_eq!(counter_value(&db, "Counters", "c1"), 2, "left out replays");
 
     let err = call("left-out-first", Some("ALL_OLD")).unwrap_err();
-    assert!(
-        matches!(err, DynoxideError::IdempotentParameterMismatchException(_)),
-        "expected IdempotentParameterMismatchException, got: {err:?}"
-    );
+    match err {
+        DynoxideError::IdempotentParameterMismatchException(message) => assert_eq!(
+            message,
+            "Specified idempotent token was used with different request parameters within the idempotency window"
+        ),
+        other => panic!("expected IdempotentParameterMismatchException, got: {other:?}"),
+    }
     assert_eq!(counter_value(&db, "Counters", "c1"), 2);
+}
+
+/// Not captured, and as it was before: a number set among a statement's
+/// parameters is matched as it is written, so a member respelt under one
+/// token is a mismatch here, where TransactWriteItems replays a respelt
+/// member of a number set in an item.
+#[test]
+fn a_respelt_number_set_parameter_is_a_mismatch_in_the_token_match() {
+    let db = Database::memory().unwrap();
+    create_test_table(&db, "Counters");
+    seed_counter(&db, "Counters", "c1");
+    let call = |members: [&str; 2]| {
+        db.execute_transaction(ExecuteTransactionRequest {
+            transact_statements: vec![ParameterizedStatement {
+                parameters: Some(vec![AttributeValue::NS(
+                    members.iter().map(|m| m.to_string()).collect(),
+                )]),
+                ..stmt("UPDATE \"Counters\" SET s = ? WHERE pk = 'c1'")
+            }],
+            client_request_token: Some("respelt-set".to_string()),
+            return_consumed_capacity: None,
+        })
+    };
+    call(["1", "2"]).unwrap();
+    call(["1", "2"]).unwrap();
+    assert!(matches!(
+        call(["1.0", "2"]),
+        Err(DynoxideError::IdempotentParameterMismatchException(_))
+    ));
 }
 
 /// A tokenless transaction is never cached: repeated calls re-execute.
@@ -1310,4 +1409,415 @@ fn a_cancelled_transaction_leaves_indexes_streams_and_sizes_as_they_were() {
 
     assert_eq!(reasons(db.execute_transaction(request())), expected);
     assert_eq!(indexed_state(&db), before);
+}
+
+// -----------------------------------------------------------------------
+// An EXISTS(SELECT ...) statement is a condition check
+// -----------------------------------------------------------------------
+
+/// A table keyed on a string `pk` and `sk`, holding a `sentinel` item whose
+/// `flag` is `yes` and a `target` item whose `v` is 0.
+fn exists_fixture() -> Database {
+    use serde_json::json;
+    let db = Database::memory().unwrap();
+    db.create_table(from_json(json!({
+        "TableName": "Gate",
+        "KeySchema": [
+            {"AttributeName": "pk", "KeyType": "HASH"},
+            {"AttributeName": "sk", "KeyType": "RANGE"}
+        ],
+        "AttributeDefinitions": [
+            {"AttributeName": "pk", "AttributeType": "S"},
+            {"AttributeName": "sk", "AttributeType": "S"}
+        ],
+        "BillingMode": "PAY_PER_REQUEST"
+    })))
+    .unwrap();
+    for item in [
+        json!({"pk": {"S": "sentinel"}, "sk": {"S": "s1"}, "flag": {"S": "yes"}}),
+        json!({"pk": {"S": "target"}, "sk": {"S": "s1"}, "v": {"N": "0"}}),
+    ] {
+        db.put_item(from_json(json!({"TableName": "Gate", "Item": item})))
+            .unwrap();
+    }
+    db
+}
+
+/// A statement with its parameters: a number where the text is one, a string
+/// otherwise.
+fn with_parameters(statement: &str, parameters: &[&str]) -> ParameterizedStatement {
+    ParameterizedStatement {
+        statement: statement.to_string(),
+        parameters: Some(
+            parameters
+                .iter()
+                .map(|value| match value.parse::<i64>() {
+                    Ok(_) => AttributeValue::N(value.to_string()),
+                    Err(_) => AttributeValue::S(value.to_string()),
+                })
+                .collect(),
+        ),
+        ..Default::default()
+    }
+}
+
+fn transaction(
+    db: &Database,
+    statements: Vec<ParameterizedStatement>,
+) -> Result<dynoxide::actions::execute_transaction::ExecuteTransactionResponse, DynoxideError> {
+    db.execute_transaction(ExecuteTransactionRequest {
+        transact_statements: statements,
+        client_request_token: None,
+        return_consumed_capacity: None,
+    })
+}
+
+fn target_v(db: &Database) -> String {
+    use serde_json::json;
+    let resp = db
+        .get_item(from_json(json!({
+            "TableName": "Gate",
+            "Key": {"pk": {"S": "target"}, "sk": {"S": "s1"}}
+        })))
+        .unwrap();
+    match resp.item.unwrap().get("v") {
+        Some(AttributeValue::N(n)) => n.clone(),
+        other => panic!("no v: {other:?}"),
+    }
+}
+
+/// A cancelled transaction's own message, and each reason's code and message.
+fn cancellation(err: DynoxideError) -> (String, Vec<(String, Option<String>)>) {
+    match err {
+        DynoxideError::TransactionCanceledException(message, reasons) => (
+            message,
+            reasons.into_iter().map(|r| (r.code, r.message)).collect(),
+        ),
+        other => panic!("expected TransactionCanceledException, got {other:?}"),
+    }
+}
+
+const EXISTS_CHECK: &str = "EXISTS(SELECT * FROM \"Gate\" WHERE pk = ? AND sk = ? AND flag = ?)";
+const TARGET_UPDATE: &str = "UPDATE \"Gate\" SET v = ? WHERE pk = ? AND sk = ?";
+const CHECK_FAILED: &str = "Transaction cancelled, please refer cancellation reasons for specific reasons [ConditionalCheckFailed, None]";
+const NOT_ONE_ITEM: &str = "Validation failed in TransactStatements[0]: EXISTS() must contain a single item read with additional condition";
+
+/// Run on DynamoDB in eu-west-2, 2026-11-29: an `EXISTS(SELECT ...)` naming
+/// one item by its whole key and a further condition is a condition check.
+/// When the condition holds the UPDATE beside it commits; when it does not the
+/// transaction is cancelled, the EXISTS reported `ConditionalCheckFailed` and
+/// the UPDATE `None`, and nothing is written.
+#[test]
+fn an_exists_statement_lets_the_transaction_commit_or_cancels_it() {
+    let db = exists_fixture();
+
+    let resp = transaction(
+        &db,
+        vec![
+            with_parameters(EXISTS_CHECK, &["sentinel", "s1", "yes"]),
+            with_parameters(TARGET_UPDATE, &["1", "target", "s1"]),
+        ],
+    )
+    .unwrap();
+    assert_eq!(resp.responses.map(|r| r.len()), Some(0));
+    assert_eq!(target_v(&db), "1");
+
+    let err = transaction(
+        &db,
+        vec![
+            with_parameters(EXISTS_CHECK, &["sentinel", "s1", "no"]),
+            with_parameters(TARGET_UPDATE, &["2", "target", "s1"]),
+        ],
+    )
+    .unwrap_err();
+    let (message, reasons) = cancellation(err);
+    assert_eq!(message, CHECK_FAILED);
+    assert_eq!(
+        reasons,
+        [
+            (
+                "ConditionalCheckFailed".to_string(),
+                Some("The conditional request failed".to_string())
+            ),
+            ("None".to_string(), None)
+        ]
+    );
+    assert_eq!(target_v(&db), "1");
+}
+
+/// A failed `EXISTS(SELECT ...)` carries no item on its reason, even when it
+/// asks for `ALL_OLD` and the item it read is there (captured eu-west-2 and
+/// us-east-1, 2026-10-10, on a table keyed on a partition key alone).
+#[test]
+fn a_failed_exists_statement_returns_no_item_with_all_old() {
+    let db = exists_fixture();
+    let mut check = with_parameters(EXISTS_CHECK, &["sentinel", "s1", "no"]);
+    check.return_values_on_condition_check_failure = Some("ALL_OLD".to_string());
+    let err = transaction(
+        &db,
+        vec![
+            check,
+            with_parameters(TARGET_UPDATE, &["2", "target", "s1"]),
+        ],
+    )
+    .unwrap_err();
+    let DynoxideError::TransactionCanceledException(message, reasons) = err else {
+        panic!("expected TransactionCanceledException, got {err:?}");
+    };
+    assert_eq!(message, CHECK_FAILED);
+    assert_eq!(reasons.len(), 2);
+    assert_eq!(reasons[0].code, "ConditionalCheckFailed");
+    assert_eq!(
+        reasons[0].message.as_deref(),
+        Some("The conditional request failed")
+    );
+    assert!(reasons[0].item.is_none(), "{:?}", reasons[0].item);
+    assert_eq!(reasons[1].code, "None");
+    assert_eq!(target_v(&db), "0");
+}
+
+/// A comment ahead of an `EXISTS(SELECT ...)` is read as whitespace, as it is
+/// ahead of any other statement, so the check runs. DynamoDB reading `--` and
+/// `/* ... */` as whitespace was captured on other statements (eu-west-2,
+/// 2026-10-09); a comment ahead of an EXISTS in particular is not captured.
+#[test]
+fn an_exists_statement_runs_after_a_leading_comment() {
+    for lead in ["-- c\n", "/* c */ ", "  /* a */\n-- b\n\t"] {
+        let db = exists_fixture();
+        let check = |flag: &str| {
+            with_parameters(&format!("{lead}{EXISTS_CHECK}"), &["sentinel", "s1", flag])
+        };
+        transaction(
+            &db,
+            vec![
+                check("yes"),
+                with_parameters(TARGET_UPDATE, &["1", "target", "s1"]),
+            ],
+        )
+        .unwrap_or_else(|e| panic!("{lead:?}: {e:?}"));
+        assert_eq!(target_v(&db), "1", "{lead:?}");
+
+        let (message, _) = cancellation(
+            transaction(
+                &db,
+                vec![
+                    check("no"),
+                    with_parameters(TARGET_UPDATE, &["2", "target", "s1"]),
+                ],
+            )
+            .unwrap_err(),
+        );
+        assert_eq!(message, CHECK_FAILED, "{lead:?}");
+        assert_eq!(target_v(&db), "1", "{lead:?}");
+    }
+}
+
+/// An `EXISTS(SELECT ...)` naming the key and nothing more is refused, with
+/// the statement's index, and nothing beside it is written (captured
+/// eu-west-2, us-east-1, eu-west-1 and us-west-2, October 2026, on a table
+/// keyed on a partition key alone).
+#[test]
+fn an_exists_statement_naming_only_the_key_is_refused() {
+    let db = exists_fixture();
+    let err = transaction(
+        &db,
+        vec![
+            stmt("EXISTS(SELECT * FROM \"Gate\" WHERE pk = 'sentinel' AND sk = 's1')"),
+            stmt("UPDATE \"Gate\" SET v = 9 WHERE pk = 'target' AND sk = 's1'"),
+        ],
+    )
+    .unwrap_err();
+    match err {
+        DynoxideError::ValidationException(message) => assert_eq!(message, NOT_ONE_ITEM),
+        other => panic!("expected ValidationException, got {other:?}"),
+    }
+    assert_eq!(target_v(&db), "0");
+}
+
+/// None of this is captured. It is taken from what an EXISTS is: a check of
+/// one item that writes nothing. One naming part of the key, with no WHERE
+/// clause, or with its key under a top-level `OR`, is not a read of a single
+/// item; one on its own is accepted; an item that is not there fails the
+/// check; and it counts as a write beside a SELECT, and as an operation on its
+/// item.
+#[test]
+fn an_exists_statement_is_a_check_of_one_item() {
+    let db = exists_fixture();
+    let refused = |statements: Vec<ParameterizedStatement>| match transaction(&db, statements) {
+        Err(DynoxideError::ValidationException(message)) => message,
+        other => panic!("expected ValidationException, got {other:?}"),
+    };
+    for statement in [
+        "EXISTS(SELECT * FROM \"Gate\")",
+        "EXISTS(SELECT * FROM \"Gate\" WHERE pk = 'sentinel' AND flag = 'yes')",
+        "EXISTS(SELECT * FROM \"Gate\" WHERE flag = 'yes')",
+        "EXISTS(SELECT * FROM \"Gate\" WHERE pk = 'sentinel' OR sk = 's1' AND flag = 'yes')",
+    ] {
+        assert_eq!(refused(vec![stmt(statement)]), NOT_ONE_ITEM, "{statement}");
+    }
+
+    // Alone, and true: nothing to answer with and nothing written.
+    let resp = transaction(
+        &db,
+        vec![with_parameters(EXISTS_CHECK, &["sentinel", "s1", "yes"])],
+    )
+    .unwrap();
+    assert_eq!(resp.responses.map(|r| r.len()), Some(0));
+
+    // An item that is not there.
+    let (message, reasons) = cancellation(
+        transaction(
+            &db,
+            vec![
+                with_parameters(EXISTS_CHECK, &["absent", "s1", "yes"]),
+                with_parameters(TARGET_UPDATE, &["5", "target", "s1"]),
+            ],
+        )
+        .unwrap_err(),
+    );
+    assert_eq!(message, CHECK_FAILED);
+    assert_eq!(reasons[0].0, "ConditionalCheckFailed");
+    assert_eq!(reasons[1].0, "None");
+    assert_eq!(target_v(&db), "0");
+
+    assert_eq!(
+        refused(vec![
+            with_parameters(EXISTS_CHECK, &["sentinel", "s1", "yes"]),
+            stmt("SELECT * FROM \"Gate\" WHERE pk = 'target' AND sk = 's1'"),
+        ]),
+        "ExecuteTransaction API does not support both read and write operations in the same request."
+    );
+    assert_eq!(
+        refused(vec![
+            with_parameters(EXISTS_CHECK, &["target", "s1", "yes"]),
+            with_parameters(TARGET_UPDATE, &["5", "target", "s1"]),
+        ]),
+        "Transaction request cannot include multiple operations on one item"
+    );
+    assert_eq!(target_v(&db), "0");
+}
+
+/// More that is not captured, each taken from what an EXISTS is or from how
+/// the statement beside it is treated: a key given by `IN`, or named twice
+/// with nothing else, is not a check of one item; a read of an index is
+/// refused as a SELECT's is; a key of the wrong type and a table that is not
+/// there cancel the transaction, as they do for an UPDATE; a projection in
+/// place of `*` changes nothing; the check is charged as a TransactWriteItems
+/// ConditionCheck is; and a replay under a token answers as the first call
+/// did, though the item checked has changed since.
+#[test]
+fn an_exists_statement_in_the_cases_no_capture_covers() {
+    let db = exists_fixture();
+    let refused = |statements: Vec<ParameterizedStatement>| match transaction(&db, statements) {
+        Err(DynoxideError::ValidationException(message)) => message,
+        other => panic!("expected ValidationException, got {other:?}"),
+    };
+    for statement in [
+        "EXISTS(SELECT * FROM \"Gate\" WHERE pk IN ['sentinel'] AND sk = 's1' AND flag = 'yes')",
+        "EXISTS(SELECT * FROM \"Gate\" WHERE pk = 'sentinel' AND sk = 's1' AND pk = 'sentinel')",
+    ] {
+        assert_eq!(refused(vec![stmt(statement)]), NOT_ONE_ITEM, "{statement}");
+    }
+    assert_eq!(
+        refused(vec![stmt(
+            "EXISTS(SELECT * FROM \"Gate\".\"by-flag\" WHERE pk = 'sentinel' AND sk = 's1' AND flag = 'yes')"
+        )]),
+        "Validation failed in TransactStatements[0]: Reads on indices are not supported within transactions."
+    );
+
+    let update = || with_parameters(TARGET_UPDATE, &["5", "target", "s1"]);
+    let (message, reasons) = cancellation(
+        transaction(
+            &db,
+            vec![
+                stmt("EXISTS(SELECT * FROM \"Gate\" WHERE pk = 1 AND sk = 's1' AND flag = 'yes')"),
+                update(),
+            ],
+        )
+        .unwrap_err(),
+    );
+    assert_eq!(
+        message,
+        "Transaction cancelled, please refer cancellation reasons for specific reasons [ValidationError, None]"
+    );
+    assert_eq!(reasons[0].0, "ValidationError");
+    let (message, reasons) = cancellation(
+        transaction(
+            &db,
+            vec![
+                stmt("EXISTS(SELECT * FROM \"Nowhere\" WHERE pk = 'a' AND sk = 's1' AND flag = 'yes')"),
+                update(),
+            ],
+        )
+        .unwrap_err(),
+    );
+    assert_eq!(
+        message,
+        "Transaction cancelled, please refer cancellation reasons for specific reasons [ResourceNotFound, None]"
+    );
+    assert_eq!(reasons[0].0, "ResourceNotFound");
+    assert_eq!(target_v(&db), "0");
+
+    // A projection, and the charge: two write units for a check of an item
+    // under 1 KB, beside the two for the UPDATE.
+    let request = |flag: &str, token: Option<&str>| ExecuteTransactionRequest {
+        transact_statements: vec![
+            with_parameters(
+                "EXISTS(SELECT flag, sk FROM \"Gate\" WHERE pk = ? AND sk = ? AND flag = ?)",
+                &["sentinel", "s1", flag],
+            ),
+            with_parameters(TARGET_UPDATE, &["1", "target", "s1"]),
+        ],
+        client_request_token: token.map(str::to_string),
+        return_consumed_capacity: Some("TOTAL".to_string()),
+    };
+    let resp = db
+        .execute_transaction(request("yes", Some("gate")))
+        .unwrap();
+    assert_eq!(target_v(&db), "1");
+    let capacity = &resp.consumed_capacity.as_ref().unwrap()[0];
+    assert_eq!(capacity.write_capacity_units, Some(4.0));
+
+    // The sentinel's flag changes, so the check would now fail; the replay
+    // still answers OK and writes nothing, and without the token the same
+    // statements are cancelled.
+    db.put_item(from_json(serde_json::json!({
+        "TableName": "Gate",
+        "Item": {"pk": {"S": "sentinel"}, "sk": {"S": "s1"}, "flag": {"S": "no"}}
+    })))
+    .unwrap();
+    let replay = db
+        .execute_transaction(request("yes", Some("gate")))
+        .unwrap();
+    assert_eq!(replay.responses.map(|r| r.len()), Some(0));
+    let (message, _) = cancellation(db.execute_transaction(request("yes", None)).unwrap_err());
+    assert_eq!(message, CHECK_FAILED);
+    assert_eq!(target_v(&db), "1");
+}
+
+/// Outside a transaction the statement is refused as it was (captured
+/// eu-west-2 and us-east-1, 2026-10-09, on ExecuteStatement).
+#[test]
+fn an_exists_statement_is_still_refused_outside_a_transaction() {
+    let db = exists_fixture();
+    let statement =
+        "EXISTS(SELECT * FROM \"Gate\" WHERE pk = 'sentinel' AND sk = 's1' AND flag = 'yes')";
+    let expected = "EXISTS can only be used in ExecuteTransaction write requests.";
+    match db.execute_statement(ExecuteStatementRequest {
+        statement: statement.to_string(),
+        parameters: None,
+        ..Default::default()
+    }) {
+        Err(DynoxideError::ValidationException(message)) => assert_eq!(message, expected),
+        other => panic!("expected ValidationException, got {other:?}"),
+    }
+    let resp = db
+        .batch_execute_statement(from_json(serde_json::json!({
+            "Statements": [{"Statement": statement}]
+        })))
+        .unwrap();
+    assert_eq!(
+        resp.responses[0].error.as_ref().map(|e| e.message.as_str()),
+        Some(expected)
+    );
 }

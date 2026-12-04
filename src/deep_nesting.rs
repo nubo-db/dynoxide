@@ -138,7 +138,58 @@ pub(crate) fn resolve(operation: &str, body: &str) -> DeepBody {
             operation, e,
         ));
     }
+    if operation == "TransactWriteItems"
+        && let Some(e) = first_action_fault(body, &values)
+    {
+        return DeepBody::Refuse(crate::validation::resolve_request_validation_tag(
+            operation, e,
+        ));
+    }
     DeepBody::Refuse(DynoxideError::ValidationException(refusal(first, body)))
+}
+
+/// What a TransactWriteItems request too deep to decode is refused for, when
+/// its actions' own checks find it.
+///
+/// On DynamoDB a value nested too deep is one fault among an action's others,
+/// reported in action order: an earlier action's empty attribute name, syntax
+/// error, oversized expression or unused value is reported ahead of a later
+/// action's deep value, and a condition's faults ahead of the same action's
+/// deep key (captured in eu-west-2 and us-east-1, 2026-10-09, with values
+/// nested 100 levels, and in eight more regions). Those rows are all that was
+/// captured of the order; see `check_actions` for the faults that fall
+/// outside it. So each value past the limit is swapped for one just
+/// past it, which decodes, and the request is put through the checks the
+/// ordinary path runs, in their order. A value nested exactly to the limit
+/// decodes as it is and is left for those checks to judge.
+///
+/// `None` when the rewritten body doesn't decode or the checks pass it, which
+/// leaves the first deep value's own refusal to stand.
+fn first_action_fault(body: &str, values: &[Value]) -> Option<DynoxideError> {
+    use crate::actions::transact_write_items;
+    let stand_in = just_past_the_limit();
+    let rewritten = crate::json_text::splice(
+        body,
+        values
+            .iter()
+            .filter(|value| value.nesting > MAX_NESTING)
+            .map(|value| ((value.start, value.end), stand_in.as_str())),
+    );
+    let checked = crate::serialization_checks::pre_check_serialization_types(
+        "TransactWriteItems",
+        &rewritten,
+    )
+    .ok()?;
+    let request: transact_write_items::TransactWriteItemsRequest =
+        crate::serde_errors::deserialize(checked.as_ref()).ok()?;
+    // The stand-in hides how deep a key went, which decides how a condition
+    // that is too long beside it is answered.
+    let deep_keys: Vec<usize> = values
+        .iter()
+        .filter(|value| value.nesting as usize >= transact_write_items::KEY_NESTING_FOR_SIZE_FIGURE)
+        .filter_map(|value| value.action_key)
+        .collect();
+    transact_write_items::check_actions_with_deep_keys(&request.transact_items, &deep_keys).err()
 }
 
 /// A body too deep to decode is checked by DynamoDB's older validation layer,
@@ -444,8 +495,13 @@ fn check_members(operation: &str, body: &str) -> crate::Result<()> {
         "Query" => deserialize::<query::QueryRequest>(body).map(drop),
         "Scan" => deserialize::<scan::ScanRequest>(body).map(drop),
         "BatchGetItem" => deserialize::<batch_get_item::BatchGetItemRequest>(body).map(drop),
-        "BatchWriteItem" => deserialize::<batch_write_item::BatchWriteItemRequest>(body)
-            .and_then(|request| batch_write_item::check_request(&request)),
+        // The request is checked as it was sent, with no table's ARN swapped
+        // for its name, so there are no spellings to restore in an echo.
+        "BatchWriteItem" => {
+            deserialize::<batch_write_item::BatchWriteItemRequest>(body).and_then(|request| {
+                batch_write_item::check_request(&request, &crate::table_arn::Spellings::default())
+            })
+        }
         "TransactGetItems" => {
             deserialize::<transact_get_items::TransactGetItemsRequest>(body).map(drop)
         }
@@ -486,6 +542,9 @@ struct Value {
     key: (usize, usize),
     /// How many maps or lists deep it goes: a bare scalar is 0.
     nesting: u32,
+    /// Which of a TransactWriteItems request's actions it is a key attribute
+    /// of, if it is one.
+    action_key: Option<usize>,
 }
 
 /// What the members or elements of a JSON container are.
@@ -529,6 +588,22 @@ struct Frame {
     /// For the attribute-value roles: which value, and how deep this one is.
     value: usize,
     nesting: u32,
+    /// For an array: which element is being read, from 0.
+    element: usize,
+}
+
+/// Which action of a TransactWriteItems body a value starting inside `stack`
+/// is a key attribute of: `{"TransactItems": [{"Delete": {"Key": {...}}}]}`.
+fn action_key(stack: &[Frame], bytes: &[u8]) -> Option<usize> {
+    let [top, actions, _, action, key] = stack else {
+        return None;
+    };
+    let member = |frame: &Frame| &bytes[frame.key.0..frame.key.1];
+    (member(top) == b"TransactItems"
+        && !actions.is_object
+        && member(action) == b"Key"
+        && key.role == Role::Values(Origin::Plain))
+    .then_some(actions.element)
 }
 
 /// The role of a value that starts inside a container with role `parent`
@@ -584,6 +659,9 @@ fn scan(body: &str) -> Option<Vec<Value>> {
             b',' => {
                 if let Some(top) = stack.last_mut() {
                     top.expect_key = top.is_object;
+                    if !top.is_object {
+                        top.element += 1;
+                    }
                 }
                 i += 1;
             }
@@ -641,6 +719,7 @@ fn scan(body: &str) -> Option<Vec<Value>> {
                                 origin,
                                 key,
                                 nesting: 0,
+                                action_key: action_key(&stack, bytes),
                             });
                             value = values.len() - 1;
                         }
@@ -663,6 +742,7 @@ fn scan(body: &str) -> Option<Vec<Value>> {
                     expect_key: is_object,
                     value,
                     nesting,
+                    element: 0,
                 });
                 i += 1;
             }

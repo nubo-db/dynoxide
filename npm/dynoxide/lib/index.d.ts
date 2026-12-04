@@ -14,12 +14,23 @@ export interface StartOptions {
   /** A schema file whose tables are created at startup. */
   schema?: string;
   /**
+   * Make tables and indexes pass through DynamoDB's CREATING, UPDATING and
+   * DELETING states, each ending when the table has been described. Off by
+   * default, so a new table is ready at once. Needs Dynoxide 1.9.0 or later;
+   * an older binary rejects with DYNOXIDE_EXITED.
+   */
+  strictTiming?: boolean;
+  /**
    * The port to listen on. Defaults to 0, which lets the OS pick a free one.
    * A port that's taken rejects with DYNOXIDE_PORT_IN_USE from Dynoxide 1.8.0;
    * an older binary rejects with DYNOXIDE_EXITED.
    */
   port?: number;
-  /** How long to wait for the server to be ready. Defaults to 10000. */
+  /**
+   * How long to wait for the server to be ready. Defaults to 10000. A server
+   * that says it is upgrading a database an older Dynoxide wrote is waited
+   * for without this limit.
+   */
   readyTimeoutMs?: number;
 }
 

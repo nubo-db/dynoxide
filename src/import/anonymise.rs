@@ -871,13 +871,17 @@ mod tests {
 
     #[test]
     fn a_short_value_a_mask_kept_does_not_reach_a_later_rule_through_the_cache() {
-        // The mask keeps "ab" whole and, with the attribute under
-        // consistency, records ab -> ab. The fake after it finds that entry,
+        // The mask keeps "a7" whole and, with the attribute under
+        // consistency, records a7 -> a7. The fake after it finds that entry,
         // writes the original back as though it were a pseudonym, and the
         // write clears the mask's pass-through. The output is the real code
         // and the tally has nothing to say about it.
+        //
+        // The code holds a digit so that the fake's own draw can never be it:
+        // `word` draws from a list of lowercase Latin words, "ab" among them,
+        // and a draw that happened to match read as the original surviving.
         let mut it = Item::new();
-        it.insert("code".to_string(), AttributeValue::S("ab".to_string()));
+        it.insert("code".to_string(), AttributeValue::S("a7".to_string()));
         let rules = [
             test_rule("code", short_mask()),
             test_rule(
@@ -900,7 +904,7 @@ mod tests {
             &mut passthroughs,
         );
 
-        let survived = it.get("code") == Some(&AttributeValue::S("ab".to_string()));
+        let survived = it.get("code") == Some(&AttributeValue::S("a7".to_string()));
         assert!(
             !survived || !passthroughs.is_empty(),
             "the original reached the output and nothing reported it: {it:?} {passthroughs:?}"

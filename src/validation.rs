@@ -64,9 +64,13 @@ pub fn table_name_constraint_errors(
         }
         Some(name) => match context {
             TableNameContext::CreateTable => {
-                errors.extend(control_table_name_errors(name));
+                errors.extend(control_plane_table_name_errors(name));
             }
             TableNameContext::ReadWrite => {
+                if crate::table_arn::is_arn(name) {
+                    errors.extend(data_plane_arn_error(name, "tableName"));
+                    return errors;
+                }
                 if name.is_empty() {
                     errors.push(older_empty_table_name_rejection());
                 } else if !name
@@ -130,6 +134,9 @@ fn table_name_pattern_error(name: &str) -> String {
 /// SearchVectors). The length is in characters: `😀😀` is too short and 128
 /// of them aren't too long (captured eu-west-2 and us-east-1, 2026-11-05).
 pub(crate) fn first_table_name_error(name: &str) -> Option<String> {
+    if crate::table_arn::is_arn(name) {
+        return data_plane_arn_error(name, "tableName");
+    }
     let length = length_in_characters(name);
     if length < 3 {
         Some(short_table_name_error(name))
@@ -161,6 +168,11 @@ pub(crate) fn older_empty_table_name_rejection() -> String {
 pub(crate) fn older_table_name_errors(name: &str) -> Vec<String> {
     if name.is_empty() {
         return Vec::new();
+    }
+    if crate::table_arn::is_arn(name) {
+        return data_plane_arn_error(name, "tableName")
+            .into_iter()
+            .collect();
     }
     control_table_name_errors(name)
 }
@@ -233,8 +245,32 @@ pub(crate) fn control_table_name_errors(name: &str) -> Vec<String> {
     name_errors_length_first(name, "tableName", length_in_utf16_units(name))
 }
 
+/// The faults in a `TableName` on those operations when it may be the table's
+/// ARN, which each of them takes in place of the name: an ARN's fault as the
+/// control plane words it, and otherwise [`control_table_name_errors`].
+pub(crate) fn control_plane_table_name_errors(name: &str) -> Vec<String> {
+    if crate::table_arn::is_arn(name) {
+        return crate::table_arn::validation_error(
+            name,
+            "tableName",
+            crate::table_arn::Plane::Control,
+        )
+        .into_iter()
+        .collect();
+    }
+    control_table_name_errors(name)
+}
+
+/// The fault in a table ARN given at `path` on an item operation, a batch or
+/// a transaction, as one of the request's validation errors. `None` for an
+/// ARN with no fault. The caller has checked the value starts `arn:`.
+fn data_plane_arn_error(arn: &str, path: &str) -> Option<String> {
+    crate::table_arn::validation_error(arn, path, crate::table_arn::Plane::Data)
+}
+
 /// The bare refusal DescribeTable, DeleteTable, UpdateTable and
-/// DescribeTimeToLive give an empty `TableName`.
+/// DescribeTimeToLive give an empty `TableName`, and ListStreams any
+/// `TableName` it does not take, a table's ARN included.
 pub(crate) const EMPTY_CONTROL_TABLE_NAME_REJECTION: &str =
     "TableName must be at least 3 characters long and at most 255 characters long";
 
@@ -245,7 +281,7 @@ pub(crate) fn control_table_name_rejection(name: &str) -> Option<String> {
     if name.is_empty() {
         return Some(EMPTY_CONTROL_TABLE_NAME_REJECTION.to_string());
     }
-    format_validation_errors(&control_table_name_errors(name))
+    format_validation_errors(&control_plane_table_name_errors(name))
 }
 
 /// [`control_table_name_errors`] for a request built in code, which these
@@ -255,7 +291,7 @@ pub(crate) fn validate_control_table_name(name: &str) -> Result<()> {
     if name.is_empty() {
         return validate_table_name(name);
     }
-    match format_validation_errors(&control_table_name_errors(name)) {
+    match format_validation_errors(&control_plane_table_name_errors(name)) {
         Some(msg) => Err(DynoxideError::ValidationException(msg)),
         None => Ok(()),
     }
@@ -274,13 +310,58 @@ pub(crate) fn item_table_name_errors(table_name: Option<&str>) -> Vec<String> {
     }
 }
 
-/// [`validate_table_name`] for the operations that take
-/// [`item_table_name_errors`], so a request built in Rust gets the same answer
-/// as one decoded from a body.
-pub(crate) fn validate_item_table_name(name: &str) -> Result<()> {
-    match format_validation_errors(&item_table_name_errors(Some(name))) {
+/// [`validate_table_name`] for GetItem, which takes
+/// [`item_table_name_errors`], joined by an unrecognised
+/// `ReturnConsumedCapacity` as its request decoder joins it, so a request
+/// built in Rust gets the same answer as one decoded from a body. An empty
+/// name is reported on its own, as the decoder reports it. PutItem and
+/// DeleteItem list more members, through their own `member_errors`.
+pub(crate) fn validate_item_table_name_and_capacity_mode(
+    name: &str,
+    return_consumed_capacity: Option<&str>,
+) -> Result<()> {
+    refuse_empty_table_name(name)?;
+    let mut errors = item_table_name_errors(Some(name));
+    errors.extend(return_consumed_capacity_rejection(return_consumed_capacity));
+    match format_validation_errors(&errors) {
         Some(msg) => Err(DynoxideError::ValidationException(msg)),
         None => Ok(()),
+    }
+}
+
+/// Refuse an empty table name on its own, as GetItem's, PutItem's and
+/// DeleteItem's request decoders do, ahead of every other member.
+pub(crate) fn refuse_empty_table_name(name: &str) -> Result<()> {
+    if name.is_empty() {
+        return Err(DynoxideError::ValidationException(envelope_message(
+            EMPTY_TABLE_NAME_REJECTION,
+        )));
+    }
+    Ok(())
+}
+
+/// The four Return members of a single-item write, as the request has them.
+pub(crate) struct ReturnMembers<'a> {
+    pub(crate) consumed_capacity: Option<&'a str>,
+    pub(crate) values: Option<&'a str>,
+    pub(crate) item_collection_metrics: Option<&'a str>,
+    pub(crate) values_on_condition_check_failure: Option<&'a str>,
+}
+
+impl<'a> ReturnMembers<'a> {
+    /// The members of a typed request, in the order their fields are named.
+    pub(crate) fn of(
+        consumed_capacity: &'a Option<String>,
+        values: &'a Option<String>,
+        item_collection_metrics: &'a Option<String>,
+        values_on_condition_check_failure: &'a Option<String>,
+    ) -> Self {
+        ReturnMembers {
+            consumed_capacity: consumed_capacity.as_deref(),
+            values: values.as_deref(),
+            item_collection_metrics: item_collection_metrics.as_deref(),
+            values_on_condition_check_failure: values_on_condition_check_failure.as_deref(),
+        }
     }
 }
 
@@ -294,6 +375,11 @@ pub(crate) fn update_item_table_name_errors(table_name: Option<&str>) -> Vec<Str
         Some("") => return vec![EMPTY_TABLE_NAME_REJECTION.to_string()],
         Some(name) => name,
     };
+    if crate::table_arn::is_arn(name) {
+        return data_plane_arn_error(name, "tableName")
+            .into_iter()
+            .collect();
+    }
     let mut errors = Vec::new();
     if !table_name_pattern_holds(name) {
         errors.push(table_name_pattern_error(name));
@@ -407,7 +493,9 @@ pub(crate) fn envelope_message(msg: &str) -> String {
 /// `BatchGetItem`, `BatchWriteItem`, `TransactGetItems` and
 /// `TransactWriteItems`. The batch operations and TransactGetItems check it in
 /// their `execute` once their own request-level constraints have passed;
-/// TransactWriteItems lists it in the stages of its request check.
+/// TransactWriteItems lists it in the stages of its request check. The six
+/// ask in their `execute` too, beside the table name, so a request built in
+/// Rust is refused as one read from a body is.
 ///
 /// Callers that collect several failures push the message onto their own errors
 /// vec, so the multi-error envelope they report is unchanged.
@@ -470,9 +558,10 @@ pub(crate) fn conditional_operator_rejection(operator: Option<&str>) -> Option<S
 }
 
 /// The rejection for a `ReturnItemCollectionMetrics` outside the enum, or
-/// `None` when the value is one DynamoDB accepts. `BatchWriteItem` and
-/// `TransactWriteItems` ask here; PutItem, UpdateItem and DeleteItem spell the
-/// same check out in their own deserialisation.
+/// `None` when the value is one DynamoDB accepts. Every operation that takes
+/// the member asks here: PutItem, UpdateItem and DeleteItem, both as a body is
+/// read and for a request built in Rust, `BatchWriteItem` and
+/// `TransactWriteItems`.
 pub(crate) fn return_item_collection_metrics_rejection(mode: Option<&str>) -> Option<String> {
     let mode = mode?;
     if ["SIZE", "NONE"].contains(&mode) {
@@ -497,6 +586,15 @@ fn table_name_pattern_holds(name: &str) -> bool {
 /// [`TableNameContext::ReadWrite`]); the batch and transaction operations carry
 /// their table names inside the body and apply the full constraint.
 pub(crate) fn member_table_name_is_valid(name: &str) -> bool {
+    if crate::table_arn::is_arn(name) {
+        return data_plane_arn_error(name, "tableName").is_none();
+    }
+    name_meets_the_table_name_rules(name)
+}
+
+/// Whether `name` is 3 to 255 characters from `[a-zA-Z0-9_.-]`, read as a
+/// name and never as an ARN, which breaks the pattern.
+pub(crate) fn name_meets_the_table_name_rules(name: &str) -> bool {
     (3..=255).contains(&length_in_characters(name)) && table_name_pattern_holds(name)
 }
 
@@ -506,10 +604,26 @@ pub(crate) fn member_table_name_is_valid(name: &str) -> bool {
 /// eu-west-2 gives when a name breaks both (captured eu-west-2 and us-east-1,
 /// 12 November 2026; us-east-1 listed the length first on 9 October 2026).
 pub(crate) fn member_table_name_errors(name: &str, path: &str) -> Vec<String> {
+    if crate::table_arn::is_arn(name) {
+        return data_plane_arn_error(name, path).into_iter().collect();
+    }
     name_pattern_error(name, path)
         .into_iter()
         .chain(name_length_error(name, path, length_in_characters(name)))
         .collect()
+}
+
+/// DynamoDB's refusal of a PartiQL statement whose table breaks the
+/// table-name rules, which the ARN of a table does (captured eu-west-2 and
+/// us-west-2, 2026-11-29).
+pub(crate) const STATEMENT_TABLE_NAME_REJECTION: &str = "Table name should be within the length \
+     [3, 255] and only contain 'a-z', 'A-Z', '0-9', '-', '_', '.'.";
+
+/// Whether the table a PartiQL statement names meets the rules
+/// [`STATEMENT_TABLE_NAME_REJECTION`] states. Only a name outside the
+/// character set is captured; the length is taken from the message.
+pub(crate) fn statement_table_name_is_valid(name: &str) -> bool {
+    (3..=255).contains(&length_in_characters(name)) && table_name_pattern_holds(name)
 }
 
 /// The first fault in a Query or Scan `IndexName`, ahead of the table lookup:
@@ -595,11 +709,13 @@ pub(crate) fn tag_for_envelope(err: DynoxideError) -> DynoxideError {
 /// family bare, and the tag must never reach the wire.
 ///
 /// Compiled only for the surfaces that resolve the tag: the HTTP server, the
-/// MCP tools, the wasm engine API, and the unit tests.
+/// MCP tools, the wasm engine API, bulk put's record decoder, and the unit
+/// tests.
 #[cfg(any(
     feature = "http-server",
     feature = "mcp-server",
     feature = "wasm-sqlite",
+    feature = "bulk-put",
     test
 ))]
 pub(crate) fn strip_request_validation_tag(err: DynoxideError) -> DynoxideError {
@@ -626,11 +742,12 @@ pub(crate) fn strip_request_validation_tag(err: DynoxideError) -> DynoxideError 
 /// operation must update all three.
 ///
 /// Compiled only for the seams that consume it: the HTTP server, the MCP
-/// tools, the wasm engine API, and the unit tests.
+/// tools, the wasm engine API, bulk put's record decoder, and the unit tests.
 #[cfg(any(
     feature = "http-server",
     feature = "mcp-server",
     feature = "wasm-sqlite",
+    feature = "bulk-put",
     test
 ))]
 pub(crate) fn resolve_request_validation_tag(operation: &str, err: DynoxideError) -> DynoxideError {
@@ -648,6 +765,7 @@ pub(crate) fn resolve_request_validation_tag(operation: &str, err: DynoxideError
     feature = "http-server",
     feature = "mcp-server",
     feature = "wasm-sqlite",
+    feature = "bulk-put",
     test
 ))]
 pub(crate) fn resolve_request_validation_on(
@@ -861,6 +979,50 @@ pub(crate) fn java_hash_map_order(names: &[&str]) -> Option<Vec<usize>> {
         ranks[n] = rank;
     }
     Some(ranks)
+}
+
+/// Indexes into `names` in the order the request reader takes them: a Java
+/// `HashMap`'s, or past where the reader follows that, the order the names
+/// were written in, which a map built in Rust doesn't keep, so name order.
+pub(crate) fn reader_order(names: &[&str]) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..names.len()).collect();
+    match java_hash_map_order(names) {
+        Some(ranks) => order.sort_by_key(|&at| ranks[at]),
+        None => order.sort_by_key(|&at| names[at]),
+    }
+    order
+}
+
+/// The number or `{"NULL": false}` in `map` that the request reader would
+/// have refused, for a request built in Rust rather than read from JSON: the
+/// first it meets, taking each map's members in [`reader_order`] and each
+/// list in order. Numbers are held to `layer`'s rule, the layer the
+/// operation's reader is on. The NULL's refusal carries the envelope tag,
+/// which an operation answering without the envelope takes off.
+pub(crate) fn first_unreadable_in_map(
+    map: &std::collections::HashMap<String, AttributeValue>,
+    layer: ValueLayer,
+) -> Result<()> {
+    let names: Vec<&str> = map.keys().map(String::as_str).collect();
+    reader_order(&names)
+        .into_iter()
+        .try_for_each(|at| first_unreadable_in_value(&map[names[at]], layer))
+}
+
+fn first_unreadable_in_value(value: &AttributeValue, layer: ValueLayer) -> Result<()> {
+    let check = |n: &String| layer.check_number(n);
+    match value {
+        AttributeValue::N(n) => check(n),
+        AttributeValue::NS(set) => set.iter().try_for_each(check),
+        AttributeValue::NULL(false) => Err(DynoxideError::EnvelopedValidation(
+            crate::serde_errors::NULL_NOT_TRUE.to_string(),
+        )),
+        AttributeValue::L(list) => list
+            .iter()
+            .try_for_each(|v| first_unreadable_in_value(v, layer)),
+        AttributeValue::M(map) => first_unreadable_in_map(map, layer),
+        _ => Ok(()),
+    }
 }
 
 /// How many buckets a Java hash table that starts with `initial` (a power of
@@ -1231,6 +1393,26 @@ pub fn validate_projection(projection: &crate::types::Projection, _index_name: &
     Ok(())
 }
 
+/// How many non-key attributes the secondary indexes of one table can project
+/// between them.
+const MAX_PROJECTED_ATTRIBUTES: usize = 100;
+
+/// DynamoDB's refusal of a table whose secondary indexes project more than
+/// 100 non-key attributes between them, or `None` when `projected` is within
+/// the budget. `projected` is the sum of every index's `NonKeyAttributes`
+/// count, global and local, so a name projected into two indexes counts
+/// twice (CreateTable with global secondary indexes, eu-west-2, 29 November
+/// 2026; the local indexes' share was not captured).
+pub(crate) fn projected_attribute_budget_error(projected: usize) -> Option<String> {
+    (projected > MAX_PROJECTED_ATTRIBUTES).then(|| {
+        format!(
+            "One or more parameter values were invalid: Number of projected attributes in all \
+             indexes exceeds limit of {MAX_PROJECTED_ATTRIBUTES}, number of projected \
+             attributes:{projected}"
+        )
+    })
+}
+
 /// Extract the partition key name from a key schema.
 pub fn partition_key_name(key_schema: &[KeySchemaElement]) -> Option<&str> {
     key_schema
@@ -1239,10 +1421,18 @@ pub fn partition_key_name(key_schema: &[KeySchemaElement]) -> Option<&str> {
         .map(|k| k.attribute_name.as_str())
 }
 
+/// The most UTF-8 bytes an attribute name can hold.
+pub(crate) const MAX_ATTRIBUTE_NAME_BYTES: usize = 65_535;
+
+/// DynamoDB's refusal of a longer attribute name, which the request-validation
+/// envelope goes in front of.
+pub(crate) const ATTRIBUTE_NAME_TOO_LARGE: &str =
+    "Attribute name is too large, must be less than 65536 bytes";
+
 /// DynamoDB caps document nesting at 32 levels, counting the top-level attribute
 /// value as level 1. Values are validated 0-indexed (top-level = depth 0), so the
 /// deepest permitted leaf sits at depth 31 and a value reaching depth 32 is rejected.
-const MAX_NESTING_DEPTH: usize = 32;
+pub(crate) const MAX_NESTING_DEPTH: usize = 32;
 
 /// Real DynamoDB's verbatim message when document nesting exceeds the limit. Shared
 /// by the stored-item and ExpressionAttributeValue checks so both match AWS.
@@ -1555,13 +1745,14 @@ fn validate_key_attr_value(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ValueLayer {
     /// PutItem, UpdateItem and DeleteItem (inside the envelope), and GetItem,
-    /// BatchGetItem, Query, Scan and TransactWriteItems (bare). Numbers by the
-    /// stored-number rule, an empty one ending `: `; duplicates quoted, in the
-    /// order described at [`duplicate_set_message`]; expression values with no
+    /// BatchGetItem, Query, Scan, TransactWriteItems and TransactGetItems
+    /// (bare). Numbers by the stored-number rule, an empty one ending `: `;
+    /// duplicates quoted, in the order described at
+    /// [`duplicate_set_message`]; expression values with no
     /// `ExpressionAttributeValues contains invalid value` wrapper.
     Current,
-    /// BatchWriteItem, TransactGetItems and the PartiQL operations. Numbers as
-    /// Java's `BigDecimal` reads them, an empty one with no colon; duplicates
+    /// BatchWriteItem and the PartiQL operations. Numbers as Java's
+    /// `BigDecimal` reads them, an empty one with no colon; duplicates
     /// unquoted, as sent.
     Older,
 }
@@ -1575,17 +1766,19 @@ impl ValueLayer {
     /// eu-west-1 and us-west-2) still read them on the older one and named a
     /// refused expression value's key; on 11 November 2026 eu-west-2,
     /// us-east-1, eu-west-1 and us-west-2 all answered bare, by the
-    /// stored-number rule.
+    /// stored-number rule. TransactGetItems reads its keys on the current
+    /// layer too: 31 of 33 regions did on 2026-11-13, and eu-west-2 on
+    /// 2026-11-29.
     #[cfg(any(
         feature = "http-server",
         feature = "mcp-server",
         feature = "wasm-sqlite",
+        feature = "bulk-put",
         test
     ))]
     pub(crate) fn for_operation(operation: &str) -> Self {
         match operation {
             "BatchWriteItem"
-            | "TransactGetItems"
             | "ExecuteStatement"
             | "BatchExecuteStatement"
             | "ExecuteTransaction" => Self::Older,

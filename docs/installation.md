@@ -77,11 +77,86 @@ cargo install dynoxide-rs --no-default-features --features encrypted-full
 ```toml
 [dependencies]
 # Minimal - just the embedded database, no server or CLI dependencies
-dynoxide-rs = { version = "4.2", default-features = false, features = ["native-sqlite"] }
+dynoxide-rs = { version = "5.0", default-features = false, features = ["native-sqlite"] }
 
 # Or with encryption:
-# dynoxide-rs = { version = "4.2", default-features = false, features = ["encryption"] }
+# dynoxide-rs = { version = "5.0", default-features = false, features = ["encryption"] }
 ```
+
+## Upgrading to 1.9.0
+
+**Database files move to schema version 18 when 1.9.0 first opens them
+writable, and the open copies their secondary index tables into a new
+layout and writes every item again.** After that, 1.3.0 to 1.8.x refuse
+them and leave them as they are. 1.2.x and earlier don't check a file's
+schema version at all, so they must not open it.
+
+Before upgrading:
+
+1. Stop every older Dynoxide process using the file, such as a server left
+   running in another terminal or a test run's background process. The check
+   that refuses a newer file runs only when a process opens it, so a process
+   that already has it open would carry on writing to it in the old way, and
+   its writes that put an entry into a secondary index fail once that index
+   has been copied. Once 1.9.0 turns point-in-time recovery on for a table,
+   such a process also fails every write to that table, with SQLite's
+   `no such function: dynoxide_journal_ms`.
+2. Copy the file (and its `-wal` file, if there is one) if you might need to
+   go back to an older release.
+
+On a healthy file the upgrade adds two columns to `_tables` and two tables:
+`_dynoxide::streams`, which records each table's stream, and
+`_dynoxide::restore_journal`, which stays empty until point-in-time recovery
+is turned on for a table. Stream records keep their rows, and
+`_stream_records` gains an index and a `created_at_ms` column, which a record
+already there is left without: on a file of 1,000,000 stream records that took
+about half a second and added 24 MB. Each GSI and LSI table an earlier release made is copied
+into a table keyed on the digest that orders rows sharing an index key, which
+also holds the digest of each row's partition key. Every item is then written
+again with the whole digest of its partition key, which a Scan orders it by,
+and each table, GSI and LSI gets an index in that order. Only
+a file damaged by a CreateTable before 1.8.1 that failed half way gets more:
+new, empty tables for the table that was left listed, and rebuilt indexes
+where two indexes whose names differ only in case shared one SQLite table.
+
+The open takes longer the more items and index rows the file holds: about 3
+seconds for a 255 MB file of 200,000 items with a GSI and an LSI on one laptop,
+and longer on a busy machine. The server prints a line to stderr that
+starts `Dynoxide is upgrading this database` before it begins and answers
+nothing until it is done. The npm and Python launchers wait for it instead of
+giving up at their ready timeout. The copy needs free space of about 3.1 times
+the size of the largest index beside the database while it runs, and about 207
+bytes for each row of that index where SQLite keeps temporary files. Writing a
+table's items again needs about 1.7 times the size of the table, and about 75
+bytes for each item where SQLite keeps temporary files. Builds with encryption
+keep temporary files in memory, so there those are memory the process needs
+(see [encryption](library.md)). If it is stopped part way, the next open
+carries on.
+
+A file opened read-only, such as one bundled with an app or kept as a CI
+fixture, opens as it is if it's healthy, 1.5.0 or later last opened it
+writable, and it holds no item, no table in it has or had a stream and it has
+no secondary index an earlier release made. Any other is refused and left as it is, with a message saying to open it writable
+once to upgrade it and naming the tables whose indexes need copying or whose
+items need writing again. For that writable open, the `-wal` and `-shm` files
+beside the database need to be writable too.
+
+**Depending on the `dynoxide-rs` crate?** It's now 5.0.0.
+`GetShardIteratorRequest`, `TableDescription`, `StreamDescription`,
+`CreateGsiAction`, `GlobalSecondaryIndexDescription` and `TableClassSummary`
+gained fields, so a struct literal of one needs the new field or
+`..Default::default()`. `import::ImportSummary` and `import::TableImportResult`
+have no `Default`, so a literal of either must set `total_refused` or
+`items_refused`. `Database::create_table` refuses a request with neither
+`billing_mode` nor `provisioned_throughput`, as CreateTable over the wire does:
+set `billing_mode` to `Some("PAY_PER_REQUEST".into())` for an on-demand table.
+`delete_table`'s description leaves the key schema, attribute definitions,
+creation time and indexes empty, so read them with `describe_table` first. The
+storage layer takes the stored SQLite names of a table and its indexes, and a
+table created by 1.9.0 is stored under an encoded name, so SQL run through
+`Storage::conn()` reads it from `TableMetadata::data_table()`. `TableMetadata`
+is `#[non_exhaustive]`. The changelog's Breaking (Rust API) section lists each
+change.
 
 ## Upgrading to 1.7.0
 
@@ -182,7 +257,7 @@ became `#[non_exhaustive]`:
 ## GitHub Actions
 
 ```yaml
-- uses: nubo-db/dynoxide/action@v1.8.2
+- uses: nubo-db/dynoxide/action@v1.9.0
   with:
     snapshot-url: https://example.com/test-data.db.zst  # optional
     port: 8000
@@ -192,7 +267,7 @@ See [action/action.yml](../action/action.yml) for all inputs and outputs.
 
 ## Docker
 
-A 5 MB drop-in replacement for `amazon/dynamodb-local` in containerised test suites, with the same DynamoDB-compatible API, a faster start and a smaller image. The image is packaged as a test fixture, and running it as a production database on Kubernetes is out of scope.
+A drop-in replacement for `amazon/dynamodb-local` in containerised test suites, with the same DynamoDB-compatible API, a faster start and a 10 MB image, about 5 MB to pull. The image is packaged as a test fixture, and running it as a production database on Kubernetes is out of scope.
 
 ```sh
 docker run --rm -p 8000:8000 ghcr.io/nubo-db/dynoxide
@@ -207,7 +282,7 @@ docker run --rm -p 8000:8000 \
   serve --host 0.0.0.0 --port 8000 --db-path /data/dynoxide.sqlite
 ```
 
-Image tags follow the version: `dynoxide:1.8.2` is exact, `dynoxide:1.8` floats
+Image tags follow the version: `dynoxide:1.9.0` is exact, `dynoxide:1.9` floats
 across patches, and `dynoxide:1` floats across the whole 1.x line. Both floating
 tags receive conformance fixes, which change behaviour within a major and, from
 1.8.1, ship as patches. Pin the exact tag to hold behaviour still. See
@@ -230,6 +305,25 @@ the port takes well under a second. The ten-second start period is headroom
 for a loaded host; a healthy container doesn't use it. Needs Docker Engine 25.0
 or newer. See [Testcontainers](testcontainers.md) for
 how to wait on it from a test suite.
+
+The first start against a `--db-path` file an earlier release wrote upgrades
+the file before the server answers (see [Upgrading to 1.9.0](#upgrading-to-190)).
+On a large file that can outlast the ten-second start period and then three
+failed probes, 30 seconds apart. The container then
+reports unhealthy, and a `depends_on` with `condition: service_healthy` or
+`docker compose up --wait` gives up on it, though the upgrade carries on.
+For that first start, give the container a longer start period, with
+`docker run --health-start-period=10m` or in Compose:
+
+```yaml
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/dynoxide", "healthcheck"]
+      start_period: 10m
+      start_interval: 250ms
+```
+
+A container still reports healthy at its first passing probe, so a long
+start period doesn't slow a quick start.
 
 ### Docker Compose
 

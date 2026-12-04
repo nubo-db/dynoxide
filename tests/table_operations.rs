@@ -14,6 +14,7 @@ fn make_db() -> Database {
 fn simple_create_request(name: &str) -> CreateTableRequest {
     CreateTableRequest {
         table_name: name.to_string(),
+        billing_mode: Some("PAY_PER_REQUEST".to_string()),
         key_schema: vec![KeySchemaElement {
             attribute_name: "pk".to_string(),
             key_type: KeyType::HASH,
@@ -29,6 +30,7 @@ fn simple_create_request(name: &str) -> CreateTableRequest {
 fn composite_key_create_request(name: &str) -> CreateTableRequest {
     CreateTableRequest {
         table_name: name.to_string(),
+        billing_mode: Some("PAY_PER_REQUEST".to_string()),
         key_schema: vec![
             KeySchemaElement {
                 attribute_name: "pk".to_string(),
@@ -111,7 +113,7 @@ fn test_create_table_with_gsi() {
             },
             provisioned_throughput: None,
         }]),
-        billing_mode: None,
+        billing_mode: Some("PAY_PER_REQUEST".to_string()),
         provisioned_throughput: None,
         stream_specification: None,
         ..Default::default()
@@ -178,6 +180,10 @@ fn test_create_table_missing_key_in_definitions() {
             attribute_name: "pk".to_string(),
             attribute_type: ScalarAttributeType::S,
         }],
+        // On demand, so the key schema is the request's only fault: with no
+        // billing mode and no throughput the missing throughput is reported
+        // instead.
+        billing_mode: Some("PAY_PER_REQUEST".to_string()),
         ..Default::default()
     };
 
@@ -413,6 +419,7 @@ fn test_list_tables_pagination() {
 fn test_create_table_request_from_json() {
     let json = r#"{
         "TableName": "FromJson",
+        "BillingMode": "PAY_PER_REQUEST",
         "KeySchema": [
             {"AttributeName": "id", "KeyType": "HASH"}
         ],

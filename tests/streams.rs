@@ -7,6 +7,7 @@ use serde_json::json;
 fn create_stream_table(db: &Database, name: &str, view_type: &str) {
     let req: serde_json::Value = json!({
         "TableName": name,
+        "BillingMode": "PAY_PER_REQUEST",
         "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
         "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}],
         "StreamSpecification": {
@@ -21,6 +22,7 @@ fn create_stream_table(db: &Database, name: &str, view_type: &str) {
 fn create_table_no_stream(db: &Database, name: &str) {
     let req: serde_json::Value = json!({
         "TableName": name,
+        "BillingMode": "PAY_PER_REQUEST",
         "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
         "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}]
     });
@@ -37,11 +39,28 @@ fn put_item(db: &Database, table: &str, pk: &str, val: &str) {
     db.put_item(put_req).unwrap();
 }
 
+/// The ARN of a table's latest stream. ListStreams lists a table's streams
+/// newest first.
 fn get_stream_arn(db: &Database, table: &str) -> String {
     let req: serde_json::Value = json!({"TableName": table});
     let list_req = serde_json::from_value(req).unwrap();
     let resp = db.list_streams(list_req).unwrap();
-    resp.streams[0].stream_arn.clone()
+    resp.streams.first().unwrap().stream_arn.clone()
+}
+
+/// Make the file at `path` look as a release before Dynoxide 1.9.0 left it,
+/// once `changes` have been made to it: with no record of a table's streams
+/// but what `_tables` holds, at schema version 13. The next open records each
+/// table's stream from `_tables`.
+fn as_a_file_from_before_stream_history(path: &str, changes: &str) {
+    rusqlite::Connection::open(path)
+        .unwrap()
+        .execute_batch(&format!(
+            "{changes}
+             DROP TABLE \"_dynoxide::streams\";
+             UPDATE _config SET value = '13' WHERE key = 'schema_version';"
+        ))
+        .unwrap();
 }
 
 fn get_trim_horizon_iterator(db: &Database, stream_arn: &str, shard_id: &str) -> String {
@@ -742,10 +761,17 @@ fn sequence_numbers_are_aws_shaped_and_drive_every_iterator_type() {
     let desc = db
         .describe_stream(serde_json::from_value(json!({"StreamArn": &arn})).unwrap())
         .unwrap();
+    // An open shard starts before its first record and has no end
+    // (eu-west-2, 29 November 2026).
     let range = &desc.stream_description.shards[0].sequence_number_range;
     let seqs = sequence_numbers(&db, "Evt");
-    assert_eq!(range.starting_sequence_number.as_ref(), seqs.first());
-    assert_eq!(range.ending_sequence_number.as_ref(), seqs.last());
+    let start = range.starting_sequence_number.as_ref().unwrap();
+    assert!(
+        start.len() == 21 && start.chars().all(|c| c.is_ascii_digit()),
+        "{start}"
+    );
+    assert!(start < seqs.first().unwrap(), "{start} against {seqs:?}");
+    assert_eq!(range.ending_sequence_number, None);
 }
 
 fn record_keys(resp: &dynoxide::actions::get_records::GetRecordsResponse) -> Vec<String> {
@@ -760,6 +786,8 @@ fn record_keys(resp: &dynoxide::actions::get_records::GetRecordsResponse) -> Vec
 
 /// A database file whose two stream records carry the short sequence numbers
 /// 1 and 2 and predate the `event_id` column, as an earlier build wrote them.
+/// That build kept no table describing each stream either, so the file has
+/// none.
 fn write_legacy_stream_file(path: &str) {
     {
         let db = Database::new(path).unwrap();
@@ -767,13 +795,12 @@ fn write_legacy_stream_file(path: &str) {
         put_item(&db, "Evt", "k0", "v");
         put_item(&db, "Evt", "k1", "v");
     }
-    let conn = rusqlite::Connection::open(path).unwrap();
-    conn.execute_batch(
+    as_a_file_from_before_stream_history(
+        path,
         "UPDATE _stream_records SET sequence_number = CASE
              WHEN json_extract(keys_json, '$.pk.S') = 'k0' THEN '1' ELSE '2' END;
          ALTER TABLE _stream_records DROP COLUMN event_id;",
-    )
-    .unwrap();
+    );
 }
 
 #[test]
@@ -811,12 +838,14 @@ fn records_from_an_earlier_build_keep_their_ids_and_order_beside_new_ones() {
     let desc = db
         .describe_stream(serde_json::from_value(json!({"StreamArn": &arn})).unwrap())
         .unwrap();
+    // The shard starts just before the oldest record the earlier build wrote
+    // to it, so it still holds them all, and being open it has no end.
     let range = &desc.stream_description.shards[0].sequence_number_range;
     assert_eq!(
         range.starting_sequence_number.as_deref(),
-        Some("100000000000000000001")
+        Some("100000000000000000000")
     );
-    assert_eq!(range.ending_sequence_number.as_ref(), seqs.last());
+    assert_eq!(range.ending_sequence_number, None);
 
     let at = shard_iterator(&db, "Evt", "AT_SEQUENCE_NUMBER", Some(&seqs[1]));
     assert_eq!(record_keys(&get_records(&db, &at)), ["k1", "k2", "k3"]);
@@ -1009,12 +1038,10 @@ fn a_shard_id_carries_the_stream_creation_time() {
         let db = Database::new(path).unwrap();
         create_stream_table(&db, "Evt", "NEW_IMAGE");
     }
-    rusqlite::Connection::open(path)
-        .unwrap()
-        .execute_batch(
-            "UPDATE _tables SET stream_label = '1700000000.123456789' WHERE table_name = 'Evt'",
-        )
-        .unwrap();
+    as_a_file_from_before_stream_history(
+        path,
+        "UPDATE _tables SET stream_label = '1700000000.123456789' WHERE table_name = 'Evt';",
+    );
     let db = Database::new(path).unwrap();
     let id = described_shard_id(&db, "Evt");
     assert_aws_shard_id(&id);
@@ -1168,14 +1195,44 @@ fn an_invalid_request_is_refused_before_its_shard_id_is_looked_up() {
 fn a_shard_id_from_an_earlier_stream_is_refused() {
     let db = Database::memory().unwrap();
     create_stream_table(&db, "Evt", "NEW_IMAGE");
+    let old_arn = get_stream_arn(&db, "Evt");
     let old = described_shard_id(&db, "Evt");
+    put_item(&db, "Evt", "old", "1");
     set_stream(&db, "Evt", false);
     set_stream(&db, "Evt", true);
     put_item(&db, "Evt", "a", "1");
 
+    // The earlier stream's shard is refused through the new stream's ARN,
+    // and reads that stream's own records through its own.
     assert_eq!(shard_not_found(&db, "Evt", &old), SHARD_NOT_FOUND);
+    let through_old = |shard_id: &str| {
+        let request = json!({
+            "StreamArn": old_arn,
+            "ShardId": shard_id,
+            "ShardIteratorType": "TRIM_HORIZON"
+        });
+        db.get_shard_iterator(serde_json::from_value(request).unwrap())
+    };
+    let iterator = through_old(&old).unwrap().shard_iterator.unwrap();
+    let page = get_records(&db, &iterator);
+    assert_eq!(record_keys(&page), ["old"]);
+    assert!(page.next_shard_iterator.is_none());
+
     let current = iterator_for(&db, "Evt", &described_shard_id(&db, "Evt"), "TRIM_HORIZON");
     assert_eq!(record_keys(&get_records(&db, &current)), ["a"]);
+
+    // The shard ID earlier releases described names no stream in particular,
+    // so it reads whichever stream the ARN names, and only that stream's
+    // records.
+    let stored = iterator_for(&db, "Evt", "shardId-00000001-Evt", "TRIM_HORIZON");
+    assert_eq!(record_keys(&get_records(&db, &stored)), ["a"]);
+    let iterator = through_old("shardId-00000001-Evt")
+        .unwrap()
+        .shard_iterator
+        .unwrap();
+    let page = get_records(&db, &iterator);
+    assert_eq!(record_keys(&page), ["old"]);
+    assert!(page.next_shard_iterator.is_none());
 }
 
 #[test]
@@ -1288,6 +1345,123 @@ fn a_shard_iterator_from_an_earlier_release_still_reads() {
     assert_eq!(record_keys(&get_records(&db, &iterator)), ["a"]);
 }
 
+/// The label an iterator names, read from the token itself, or `None` for
+/// one that names none.
+fn iterator_label(iterator: &str) -> Option<String> {
+    use base64::Engine as _;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(iterator)
+        .unwrap();
+    let token: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    token["stream_label"].as_str().map(str::to_string)
+}
+
+fn stream_label(db: &Database, table: &str) -> String {
+    let arn = get_stream_arn(db, table);
+    arn.rsplit_once("/stream/").unwrap().1.to_string()
+}
+
+/// An iterator from a release before 1.9.0 names no stream. One positioned
+/// part way through a stream that has since been disabled reads the rest of
+/// that stream and then ends; one at the start reads the table's current
+/// stream. Either way the next iterator names the stream it read.
+#[test]
+fn an_iterator_that_names_no_stream_reads_the_stream_that_holds_its_position() {
+    use dynoxide::actions::get_shard_iterator::encode_shard_iterator;
+
+    let db = Database::memory().unwrap();
+    create_stream_table(&db, "Evt", "NEW_IMAGE");
+    put_item(&db, "Evt", "a", "1");
+    put_item(&db, "Evt", "b", "2");
+    let first = stream_label(&db, "Evt");
+    let after_a: i64 = sequence_numbers(&db, "Evt")[0]
+        .parse::<i128>()
+        .map(|public| (public - 100_000_000_000_000_000_000) as i64)
+        .unwrap();
+    let from_the_start = encode_shard_iterator("Evt", "shardId-00000001-Evt", 0);
+    let part_way = encode_shard_iterator("Evt", "shardId-00000001-Evt", after_a);
+    assert_eq!(iterator_label(&from_the_start), None);
+
+    // Before any change, both read the one stream, and the next iterator
+    // names it.
+    let page = get_records(&db, &from_the_start);
+    assert_eq!(record_keys(&page), ["a", "b"]);
+    assert_eq!(
+        iterator_label(page.next_shard_iterator.as_deref().unwrap()),
+        Some(first.clone())
+    );
+
+    set_stream(&db, "Evt", false);
+    set_stream(&db, "Evt", true);
+    put_item(&db, "Evt", "c", "3");
+    let second = stream_label(&db, "Evt");
+    assert_ne!(second, first);
+
+    let page = get_records(&db, &part_way);
+    assert_eq!(record_keys(&page), ["b"]);
+    assert!(page.next_shard_iterator.is_none());
+
+    let page = get_records(&db, &from_the_start);
+    assert_eq!(record_keys(&page), ["c"]);
+    let next = page.next_shard_iterator.unwrap();
+    assert_eq!(iterator_label(&next), Some(second));
+    put_item(&db, "Evt", "d", "4");
+    assert_eq!(record_keys(&get_records(&db, &next)), ["d"]);
+}
+
+#[test]
+fn every_iterator_this_build_hands_out_names_its_stream() {
+    let db = Database::memory().unwrap();
+    create_stream_table(&db, "Evt", "NEW_IMAGE");
+    put_item(&db, "Evt", "a", "1");
+    let label = stream_label(&db, "Evt");
+    let id = described_shard_id(&db, "Evt");
+    for kind in ["TRIM_HORIZON", "LATEST"] {
+        let iterator = iterator_for(&db, "Evt", &id, kind);
+        assert_eq!(iterator_label(&iterator), Some(label.clone()), "{kind}");
+        let next = get_records(&db, &iterator).next_shard_iterator.unwrap();
+        assert_eq!(iterator_label(&next), Some(label.clone()), "{kind}");
+    }
+}
+
+/// A TRIM_HORIZON iterator on a table's later stream starts at that
+/// stream's StartingSequenceNumber, not at the table's first record.
+#[test]
+fn a_trim_horizon_iterator_starts_at_its_streams_start() {
+    use base64::Engine as _;
+
+    let db = Database::memory().unwrap();
+    create_stream_table(&db, "Evt", "NEW_IMAGE");
+    put_item(&db, "Evt", "a", "1");
+    put_item(&db, "Evt", "b", "2");
+    set_stream(&db, "Evt", false);
+    set_stream(&db, "Evt", true);
+
+    let req = json!({"StreamArn": get_stream_arn(&db, "Evt")});
+    let described = db
+        .describe_stream(serde_json::from_value(req).unwrap())
+        .unwrap()
+        .stream_description;
+    let start: i128 = described.shards[0]
+        .sequence_number_range
+        .starting_sequence_number
+        .as_deref()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(start > 100_000_000_000_000_000_000, "{start}");
+
+    let iterator = iterator_for(&db, "Evt", &described.shards[0].shard_id, "TRIM_HORIZON");
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(&iterator)
+        .unwrap();
+    let token: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(
+        i128::from(token["position"].as_i64().unwrap()),
+        start - 100_000_000_000_000_000_000
+    );
+}
+
 #[test]
 fn a_stream_with_no_stored_label_still_gets_a_valid_shard_id() {
     let dir = tempfile::tempdir().unwrap();
@@ -1297,10 +1471,10 @@ fn a_stream_with_no_stored_label_still_gets_a_valid_shard_id() {
         let db = Database::new(path).unwrap();
         create_stream_table(&db, "Evt", "NEW_IMAGE");
     }
-    rusqlite::Connection::open(path)
-        .unwrap()
-        .execute_batch("UPDATE _tables SET stream_label = NULL WHERE table_name = 'Evt'")
-        .unwrap();
+    as_a_file_from_before_stream_history(
+        path,
+        "UPDATE _tables SET stream_label = NULL WHERE table_name = 'Evt';",
+    );
 
     let id = {
         let db = Database::new(path).unwrap();

@@ -100,6 +100,11 @@ export class EngineClient {
    *   (postMessage + addEventListener). Overrides workerUrl; used by tests.
    * @param {string} [opts.name] Database name (also the per-instance OPFS pool).
    * @param {boolean} [opts.ephemeral] Force an in-memory, non-persistent session.
+   * @param {boolean} [opts.strictTiming] Hold tables and indexes in DynamoDB's
+   *   transient states: a new table is `CREATING` until it has been described
+   *   twice, a deleted one lingers as `DELETING`, and so on, as the native
+   *   build's `--strict-timing` does. Off by default, when every change is
+   *   finished inside the request that makes it.
    *
    * With none of `workerUrl`, `assetBase` or `createWorker`, the worker
    * resolves next to this module - the layout the published package ships.
@@ -110,9 +115,11 @@ export class EngineClient {
     createWorker,
     name = "dynoxide.db",
     ephemeral = false,
+    strictTiming = false,
   } = {}) {
     this.name = name;
     this.ephemeral = ephemeral;
+    this.strictTiming = strictTiming === true;
 
     // Boot facts, populated by #boot.
     this.contractVersion = null;
@@ -185,6 +192,7 @@ export class EngineClient {
     const raw = await this.#post("open", {
       name: this.name,
       ephemeral: this.ephemeral,
+      strictTiming: this.strictTiming,
     });
     const descriptor = JSON.parse(raw);
     if (descriptor.contractVersion !== CONTRACT_VERSION) {

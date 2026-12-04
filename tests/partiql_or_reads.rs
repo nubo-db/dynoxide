@@ -80,7 +80,49 @@ fn an_or_filter_reads_only_the_shared_partition() {
         true,
     );
     assert_eq!(page.items.unwrap().len(), 5);
-    assert_eq!(page.consumed_capacity.unwrap().capacity_units, 7.0);
+    // A scan of the whole table, charged by partition as a Scan is.
+    assert_eq!(page.consumed_capacity.unwrap().capacity_units, 10.0);
+}
+
+/// ANDed pairs that each name the sort key positively are accepted however
+/// many there are, and here no row passes the first pair (captured eu-west-2
+/// and us-east-1, 3 to 5 November 2026, for two pairs and for nine).
+#[test]
+fn positive_or_pairs_naming_the_sort_key_run_however_many_there_are() {
+    let db = setup("ALL");
+    for count in [2, 9] {
+        let pairs = (0..count)
+            .map(|n| format!("(sk = 's{n}' OR x = {n})"))
+            .collect::<Vec<_>>()
+            .join(" AND ");
+        let page = db
+            .execute_statement(ExecuteStatementRequest {
+                statement: format!("SELECT * FROM \"OrReads\" WHERE pk = 'k' AND {pairs}"),
+                ..Default::default()
+            })
+            .unwrap_or_else(|e| panic!("{count} pairs: {e}"));
+        assert_eq!(page.items.unwrap(), Vec::new(), "{count} pairs");
+    }
+
+    // Nine pairs one row passes: the whole clause still filters what the
+    // partition holds. Not captured.
+    let pairs = (1..=9)
+        .map(|n| format!("(sk = 'row-{n}' OR x = 1)"))
+        .collect::<Vec<_>>()
+        .join(" AND ");
+    let page = db
+        .execute_statement(ExecuteStatementRequest {
+            statement: format!("SELECT sk FROM \"OrReads\" WHERE pk = 'k' AND {pairs}"),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(
+        page.items.unwrap(),
+        vec![std::collections::HashMap::from([(
+            "sk".to_string(),
+            dynoxide::types::AttributeValue::S("row-1".to_string())
+        )])]
+    );
 }
 
 #[test]
@@ -251,7 +293,16 @@ fn many_or_groups_evaluate_as_a_tree_and_keep_the_partition_read() {
         assert!(page.items.unwrap().is_empty());
         let page = read(&db, &sql, Some(1), page.next_token, true);
         assert!(page.items.unwrap().is_empty());
-        let scan_capacity = read(&db, "SELECT * FROM \"OrReads\"", None, None, true)
+        // An unkeyed filter is charged as a filtered Scan of the table is.
+        let scan_capacity = db
+            .scan(
+                serde_json::from_value(json!({
+                    "TableName": "OrReads", "ConsistentRead": true,
+                    "ReturnConsumedCapacity": "TOTAL"
+                }))
+                .unwrap(),
+            )
+            .unwrap()
             .consumed_capacity
             .unwrap()
             .capacity_units;
@@ -434,6 +485,11 @@ fn equivalent_partition_parameters_use_the_same_keyed_read() {
         // (#271).
         assert!(page.next_token.is_none(), "{source}");
     }
+    // A global index that does not carry `x`, with its key pinned only inside
+    // the OR branches. Neither answer is captured: on a local index DynamoDB
+    // ran the like statement (see `partiql_index_filter_scope.rs`), and
+    // nothing was run on a global one, so the refusal Dynoxide always gave
+    // here is kept.
     let db = setup("KEYS_ONLY");
     let err = db
         .execute_statement(ExecuteStatementRequest {

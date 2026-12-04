@@ -18,15 +18,13 @@
 //!
 //! # Coverage
 //!
-//! This backend covers the CRUD, query, scan, GSI/LSI, and PartiQL surface, and
-//! is verified against the conformance suite for those. Capabilities it does
-//! not provide - streams
-//! (delivery mechanism still to be designed), TTL (which needs a background
-//! expiry sweep the browser does not drive), the cross-item `TransactWriteItems`
-//! action, tag and table-setting updates, stats, and bulk import - return the
-//! typed [`BackendError::Unsupported`], tagged with the capability so a caller
-//! can feature-detect on it. See the WASM note in the README.
+//! This backend serves every DynamoDB operation the native one does except
+//! bulk put. What it doesn't provide - the database stats, `vacuum`, and the
+//! cache-tracking calls, none of which a DynamoDB operation reaches - returns
+//! the typed [`BackendError::Unsupported`], tagged with the capability so a
+//! caller can feature-detect on it. See `docs/wasm.md`.
 
+use std::cell::Cell;
 use std::sync::Arc;
 
 use wasm_bindgen::JsCast;
@@ -34,19 +32,26 @@ use wasm_bindgen::prelude::*;
 
 use crate::storage::{
     CreateTableMetadata, DatabaseInfo, QueryParams, ScanParams, StreamRecord, TableMetadata,
-    TableStats,
+    TableStats, TableStream,
 };
-use crate::storage_backend::sql_builders::{self, SqlParam};
+use crate::storage_backend::ScannedRow;
+use crate::storage_backend::journal_time::JournalTime;
+use crate::storage_backend::sql_builders::{self, ScanOrder, SqlParam};
 use crate::storage_backend::{
-    BackendError, BaseItemRow, Clock, GsiItemRow, IndexWriteOp, StorageBackend, SystemClock,
-    VectorCandidateRow, VectorItemRow,
+    BackendError, BackupItemRow, BackupTable, BaseItemRow, Clock, DataTable, GsiItemRow, IndexKind,
+    IndexTable, IndexWriteOp, JournalChange, StorageBackend, SystemClock, VectorCandidateRow,
+    VectorItemRow,
 };
 use crate::types::Tag;
 
 #[wasm_bindgen(module = "/js/sqlite-wasm-bridge.js")]
 extern "C" {
     #[wasm_bindgen(catch, js_name = "open")]
-    async fn bridge_open(name: &str, ephemeral: bool) -> Result<JsValue, JsValue>;
+    async fn bridge_open(
+        name: &str,
+        ephemeral: bool,
+        journal_ms: &js_sys::Function,
+    ) -> Result<JsValue, JsValue>;
 
     #[wasm_bindgen(catch, js_name = "exec")]
     async fn bridge_exec(
@@ -89,6 +94,17 @@ pub struct WasmBridgeBackend {
     persistence_mode: String,
     /// Wall clock for the trait's stream/TTL paths; `web-time`-backed on wasm.
     clock: Arc<dyn Clock>,
+    /// Whether `_tables` has the `physical_name` and `index_tables` columns,
+    /// which a database recorded before schema version 13 lacks until the
+    /// open's step adds them. Decides the column list metadata reads select.
+    physical_name_columns: Cell<bool>,
+    /// The time the restore journal's triggers stamp a row with, read from
+    /// `clock` and fixed for each write transaction, as on native.
+    journal_time: Arc<JournalTime>,
+    /// Whether a write transaction this backend began is open. A change to a
+    /// stream then runs in a savepoint inside it, and otherwise in a
+    /// transaction of its own, as the native backend decides by asking SQLite.
+    transaction_open: Cell<bool>,
 }
 
 impl WasmBridgeBackend {
@@ -104,8 +120,23 @@ impl WasmBridgeBackend {
     /// when `ephemeral` is true regardless of OPFS availability. The persistent
     /// path still degrades to memory on its own when OPFS is unusable.
     pub async fn open_with(name: &str, ephemeral: bool) -> Result<Self, BackendError> {
-        let handle = bridge_open(name, ephemeral).await.map_err(open_err)?;
-        match Self::finish_open(handle.clone()).await {
+        // The bridge registers `dynoxide_journal_ms()` on the connection it
+        // opens, every open a re-open included, and fails the open when it
+        // can't, so no connection this backend holds lacks the function.
+        let clock = SystemClock::arc();
+        let journal_time = JournalTime::new();
+        journal_time.set_clock(Arc::clone(&clock));
+        // Handed over to JS, so the function SQLite holds keeps it alive for
+        // as long as the connection, however this backend is dropped.
+        let time = Arc::clone(&journal_time);
+        let journal_ms: js_sys::Function =
+            Closure::<dyn Fn() -> f64>::new(move || time.now_ms() as f64)
+                .into_js_value()
+                .unchecked_into();
+        let handle = bridge_open(name, ephemeral, &journal_ms)
+            .await
+            .map_err(open_err)?;
+        match Self::finish_open(handle.clone(), clock, journal_time).await {
             Ok(backend) => Ok(backend),
             Err(e) => {
                 // An open that fails after the bridge opened still holds the
@@ -122,7 +153,11 @@ impl WasmBridgeBackend {
     /// bootstrap the schema, bring an earlier build's database up to date and
     /// record the version. [`open_with`](Self::open_with) closes the handle
     /// when this fails.
-    async fn finish_open(handle: JsValue) -> Result<Self, BackendError> {
+    async fn finish_open(
+        handle: JsValue,
+        clock: Arc<dyn Clock>,
+        journal_time: Arc<JournalTime>,
+    ) -> Result<Self, BackendError> {
         // The bridge reports which VFS it actually opened against; read it off
         // the handle before treating the handle as opaque.
         let persistence_mode = js_sys::Reflect::get(&handle, &JsValue::from_str("persistenceMode"))
@@ -133,9 +168,27 @@ impl WasmBridgeBackend {
         // writes to it, so it is left as it was found.
         refuse_newer_schema(&handle).await?;
         // Bootstrap the same metadata/config/stream schema the native backend
-        // creates in `initialize`. `INIT_SCHEMA` is a multi-statement batch;
-        // the bridge runs each statement in turn.
-        bridge_exec(&handle, sql_builders::INIT_SCHEMA, js_sys::Array::new())
+        // creates in `initialize`: all of it on a new database, and all but
+        // the stream history on an existing one, which the step to schema
+        // version 14 creates. Each is a multi-statement batch; the bridge runs
+        // each statement in turn.
+        let tables_exist = bridge_query(
+            &handle,
+            sql_builders::TABLE_EXISTS,
+            params_to_js(&[SqlParam::text("_tables")]),
+        )
+        .await
+        .map_err(js_err)?;
+        let new_database = js_sys::Array::from(&tables_exist)
+            .iter()
+            .next()
+            .is_none_or(|row| col_i64(&js_sys::Array::from(&row), 0) == 0);
+        let schema = if new_database {
+            sql_builders::INIT_SCHEMA
+        } else {
+            sql_builders::METADATA_SCHEMA
+        };
+        bridge_exec(&handle, schema, js_sys::Array::new())
             .await
             .map_err(js_err)?;
         // A database persisted before schema version 9 lacks the
@@ -177,8 +230,14 @@ impl WasmBridgeBackend {
         let backend = Self {
             handle,
             persistence_mode,
-            clock: SystemClock::arc(),
+            clock,
+            physical_name_columns: Cell::new(false),
+            journal_time,
+            transaction_open: Cell::new(false),
         };
+        // A database recorded before schema version 13 has no physical name
+        // columns until its step adds them, so reads select NULL for them.
+        backend.reload_metadata_columns().await?;
         // The version an earlier build recorded, read before this open records
         // its own. None for a database this open is creating, and for one the
         // wasm backend wrote before it began recording a version (v0.10 to
@@ -205,9 +264,88 @@ impl WasmBridgeBackend {
         Ok(backend)
     }
 
+    /// Whether `_tables` has both physical name columns.
+    async fn physical_name_columns_exist(&self) -> Result<bool, BackendError> {
+        let rows = self
+            .query(sql_builders::PHYSICAL_NAME_COLUMNS_EXIST, Vec::new())
+            .await?;
+        if rows.length() == 0 {
+            return Ok(false);
+        }
+        let row: js_sys::Array = rows.get(0).unchecked_into();
+        Ok(col_i64(&row, 0) == 1)
+    }
+
     /// The active persistence mode: `"opfs"`, `"memory"`, or `"unknown"`.
     pub fn persistence_mode(&self) -> &str {
         &self.persistence_mode
+    }
+
+    /// Put an index table back the way a build before the tie digest made
+    /// it, keeping its rows. For the harness fixture that leaves such a
+    /// database behind for the browser spec to open.
+    #[cfg(feature = "wasm-harness")]
+    pub(crate) async fn index_table_before_tie_order(
+        &self,
+        index: &IndexTable<'_>,
+        kind: IndexKind,
+    ) -> Result<(), BackendError> {
+        self.exec(
+            &sql_builders::index_table_before_tie_order(index, kind),
+            Vec::new(),
+        )
+        .await
+    }
+
+    /// Put every item of a data table back the way a build before the whole
+    /// key digest stored it. For the harness fixture that leaves such a
+    /// database behind for the browser spec to open.
+    #[cfg(feature = "wasm-harness")]
+    pub(crate) async fn key_digests_before_full(
+        &self,
+        table: DataTable<'_>,
+    ) -> Result<(), BackendError> {
+        self.exec(&sql_builders::key_digests_before_full(table), Vec::new())
+            .await
+    }
+
+    /// The `(pk, hash_prefix)` of every item of a data table. For the harness
+    /// check of the digests an open wrote.
+    #[cfg(feature = "wasm-harness")]
+    pub(crate) async fn key_digests(
+        &self,
+        table: DataTable<'_>,
+    ) -> Result<Vec<(String, String)>, BackendError> {
+        let rows = self
+            .query(
+                &format!("SELECT pk, hash_prefix FROM \"{}\"", table.escaped()),
+                Vec::new(),
+            )
+            .await?;
+        let mut digests = Vec::with_capacity(rows.length() as usize);
+        for i in 0..rows.length() {
+            let row: js_sys::Array = rows.get(i).unchecked_into();
+            digests.push((
+                col_text(&row, 0).unwrap_or_default(),
+                col_text(&row, 1).unwrap_or_default(),
+            ));
+        }
+        Ok(digests)
+    }
+
+    /// The name of every table and index in the database. For the harness
+    /// check of what an open left behind.
+    #[cfg(feature = "wasm-harness")]
+    pub(crate) async fn schema_object_names(&self) -> Result<Vec<String>, BackendError> {
+        let rows = self
+            .query(sql_builders::SCHEMA_OBJECT_NAMES, Vec::new())
+            .await?;
+        let mut names = Vec::with_capacity(rows.length() as usize);
+        for i in 0..rows.length() {
+            let row: js_sys::Array = rows.get(i).unchecked_into();
+            names.push(col_text(&row, 0).unwrap_or_default());
+        }
+        Ok(names)
     }
 
     /// Close the underlying SQLite connection. The wasm engine calls this
@@ -219,7 +357,11 @@ impl WasmBridgeBackend {
     }
 
     /// Run a statement that returns no rows.
-    async fn exec(&self, sql: &str, params: Vec<SqlParam<'_>>) -> Result<(), BackendError> {
+    pub(crate) async fn exec(
+        &self,
+        sql: &str,
+        params: Vec<SqlParam<'_>>,
+    ) -> Result<(), BackendError> {
         bridge_exec(&self.handle, sql, params_to_js(&params))
             .await
             .map_err(js_err)?;
@@ -300,19 +442,219 @@ impl WasmBridgeBackend {
         Ok((rows.length() as i64, bytes))
     }
 
+    /// Run a stream history read, as the native backend's `read_streams`
+    /// does.
+    async fn read_streams(
+        &self,
+        sql: &str,
+        params: Vec<SqlParam<'_>>,
+    ) -> Result<Vec<TableStream>, BackendError> {
+        let rows = self.query(sql, params).await?;
+        let mut streams = Vec::with_capacity(rows.length() as usize);
+        for i in 0..rows.length() {
+            let row: js_sys::Array = rows.get(i).unchecked_into();
+            let ends_at = row.get(5);
+            let tags = match col_text(&row, 7) {
+                Some(json) => serde_json::from_str(&json)
+                    .map_err(|e| BackendError::Other(format!("Bad tags JSON: {e}")))?,
+                None => Vec::new(),
+            };
+            streams.push(TableStream {
+                table_name: col_text(&row, 0).unwrap_or_default(),
+                label: col_text(&row, 1).unwrap_or_default(),
+                view_type: col_text(&row, 2).unwrap_or_default(),
+                key_schema: col_text(&row, 3).unwrap_or_default(),
+                starts_after: col_i64(&row, 4),
+                ends_at: (!ends_at.is_null() && !ends_at.is_undefined()).then(|| col_i64(&row, 5)),
+                created_at: col_i64(&row, 6),
+                tags,
+            });
+        }
+        Ok(streams)
+    }
+
+    /// Begin a change to a stream: a savepoint inside the open transaction,
+    /// or a transaction of its own. True when it began its own.
+    async fn begin_stream_change(&self) -> Result<bool, BackendError> {
+        if self.transaction_open.get() {
+            self.exec(sql_builders::STREAM_CHANGE_BEGIN, Vec::new())
+                .await?;
+            Ok(false)
+        } else {
+            self.begin_transaction().await?;
+            Ok(true)
+        }
+    }
+
+    /// End a change to a stream [`begin_stream_change`](Self::begin_stream_change)
+    /// began: keep what it did when `result` is `Ok`, and undo it otherwise.
+    async fn end_stream_change<T>(
+        &self,
+        own_transaction: bool,
+        result: Result<T, BackendError>,
+    ) -> Result<T, BackendError> {
+        match (own_transaction, result) {
+            (true, Ok(value)) => match self.commit().await {
+                Ok(()) => Ok(value),
+                Err(e) => {
+                    let _ = self.rollback().await;
+                    Err(e)
+                }
+            },
+            (true, Err(e)) => {
+                let _ = self.rollback().await;
+                Err(e)
+            }
+            (false, Ok(value)) => {
+                self.exec(sql_builders::STREAM_CHANGE_KEEP, Vec::new())
+                    .await?;
+                Ok(value)
+            }
+            (false, Err(e)) => {
+                // Best effort: when the transaction around the savepoint has
+                // gone, so has everything the change did.
+                let _ = self
+                    .exec(sql_builders::STREAM_CHANGE_UNDO, Vec::new())
+                    .await;
+                Err(e)
+            }
+        }
+    }
+
+    /// The steps of [`StorageBackend::enable_stream`], as the native backend
+    /// takes them.
+    async fn enable_stream_steps(
+        &self,
+        table_name: &str,
+        view_type: &str,
+        label: &str,
+    ) -> Result<(), BackendError> {
+        // Ending the open stream comes first: it is a write, so the reads
+        // below are made under the write lock.
+        let (sql, params) = sql_builders::close_open_stream(table_name);
+        self.exec(&sql, params).await?;
+        let (sql, params) = sql_builders::table_key_schema(table_name);
+        let rows = self.query(&sql, params).await?;
+        let key_schema = if rows.length() == 0 {
+            None
+        } else {
+            col_text(&rows.get(0).unchecked_into(), 0)
+        };
+        let Some(key_schema) = key_schema else {
+            return Ok(());
+        };
+        let mut label = label.to_string();
+        while self.stream_label_taken(table_name, &label).await? {
+            label = crate::streams::next_stream_label(&label);
+        }
+        let created_at = self.clock().now_unix_secs() as i64;
+        let (sql, params) =
+            sql_builders::open_stream(table_name, &label, view_type, &key_schema, created_at);
+        self.exec(&sql, params).await?;
+        let (sql, params) = sql_builders::enable_table_stream(table_name, view_type, &label);
+        self.exec(&sql, params).await
+    }
+
+    /// Whether a table name has had a stream with `label`.
+    async fn stream_label_taken(
+        &self,
+        table_name: &str,
+        label: &str,
+    ) -> Result<bool, BackendError> {
+        let (sql, params) = sql_builders::stream_label_taken(table_name, label);
+        let rows = self.query(&sql, params).await?;
+        Ok(rows.length() > 0 && col_i64(&rows.get(0).unchecked_into(), 0) != 0)
+    }
+
+    /// Change one stream's tags with `change`, as the native backend does.
+    /// `false`, changing nothing, when the table name has had no stream with
+    /// that label.
+    async fn change_stream_tags(
+        &self,
+        table_name: &str,
+        label: &str,
+        change: impl FnOnce(Vec<Tag>) -> Result<Vec<Tag>, BackendError>,
+    ) -> Result<bool, BackendError> {
+        let own = self.begin_stream_change().await?;
+        let result = async {
+            let (sql, params) = sql_builders::stream_tags(table_name, label);
+            let rows = self.query(&sql, params).await?;
+            if rows.length() == 0 {
+                return Ok(false);
+            }
+            let existing = match col_text(&rows.get(0).unchecked_into(), 0) {
+                Some(json) => serde_json::from_str(&json)
+                    .map_err(|e| BackendError::Other(format!("Bad tags JSON: {e}")))?,
+                None => Vec::new(),
+            };
+            let tags = change(existing)?;
+            let json = if tags.is_empty() {
+                None
+            } else {
+                Some(serde_json::to_string(&tags).map_err(|e| BackendError::Other(e.to_string()))?)
+            };
+            let (sql, params) = sql_builders::set_stream_tags(table_name, label, json.as_deref());
+            self.exec(&sql, params).await?;
+            Ok(true)
+        }
+        .await;
+        self.end_stream_change(own, result).await
+    }
+
+    /// Insert one stream record, with an event id of its own.
+    #[allow(clippy::too_many_arguments)]
+    async fn insert_stream_record_row(
+        &self,
+        table_name: &str,
+        event_name: &str,
+        keys_json: &str,
+        new_image: Option<&str>,
+        old_image: Option<&str>,
+        sequence_number: &str,
+        shard_id: &str,
+        created_at: i64,
+        created_at_ms: Option<i64>,
+        user_identity: Option<&str>,
+    ) -> Result<(), BackendError> {
+        // Globally unique, as DynamoDB's eventID is: 32 lowercase hex digits.
+        let event_id = uuid::Uuid::new_v4().simple().to_string();
+        let (sql, params) = sql_builders::insert_stream_record(
+            table_name,
+            event_name,
+            keys_json,
+            new_image,
+            old_image,
+            sequence_number,
+            shard_id,
+            created_at,
+            created_at_ms,
+            user_identity,
+            &event_id,
+        );
+        self.exec(sql, params).await
+    }
+
+    /// Read `_tables` rows in the column order the metadata reads select.
+    async fn read_metadata_rows(&self, sql: &str) -> Result<Vec<TableMetadata>, BackendError> {
+        let rows = self.query(sql, Vec::new()).await?;
+        let mut tables = Vec::with_capacity(rows.length() as usize);
+        for i in 0..rows.length() {
+            tables.push(row_to_metadata(&rows.get(i).unchecked_into()));
+        }
+        Ok(tables)
+    }
+
     /// Shared put path: capture the prior value, then insert-or-replace.
     async fn put(
         &self,
-        table_name: &str,
+        table: DataTable<'_>,
         pk: &str,
         sk: &str,
         item_json: &str,
         item_size: usize,
-        hash_prefix: &str,
     ) -> Result<Option<String>, BackendError> {
-        let old_item = self.get_item(table_name, pk, sk).await?;
-        let (sql, params) =
-            sql_builders::put_item_with_hash(table_name, pk, sk, item_json, item_size, hash_prefix);
+        let old_item = self.get_item(table, pk, sk).await?;
+        let (sql, params) = sql_builders::put_item(table, pk, sk, item_json, item_size);
         self.exec(&sql, params).await?;
         Ok(old_item)
     }
@@ -376,53 +718,64 @@ fn params_rows_to_js(rows: &[Vec<SqlParam<'_>>]) -> js_sys::Array {
 fn index_write_op_sql(op: &IndexWriteOp) -> (String, Vec<SqlParam<'_>>) {
     match op {
         IndexWriteOp::DeleteGsi {
-            table_name,
-            index_name,
+            index,
             table_pk,
             table_sk,
-        } => sql_builders::delete_gsi_item(table_name, index_name, table_pk, table_sk),
+        } => sql_builders::delete_gsi_item(index, table_pk, table_sk),
         IndexWriteOp::InsertGsi {
-            table_name,
-            index_name,
+            index,
             gsi_pk,
             gsi_sk,
+            tie_hash,
             table_pk,
             table_sk,
             item_json,
+            partition_hash,
         } => (
-            sql_builders::gsi_insert_sql(table_name, index_name),
-            sql_builders::gsi_insert_params(gsi_pk, gsi_sk, table_pk, table_sk, item_json),
+            sql_builders::gsi_insert_sql(index),
+            sql_builders::gsi_insert_params(
+                gsi_pk,
+                gsi_sk,
+                tie_hash,
+                table_pk,
+                table_sk,
+                item_json,
+                partition_hash,
+            ),
         ),
         IndexWriteOp::DeleteLsi {
-            table_name,
-            index_name,
+            index,
             base_pk,
             base_sk,
-        } => sql_builders::delete_lsi_item(table_name, index_name, base_pk, base_sk),
+        } => sql_builders::delete_lsi_item(index, base_pk, base_sk),
         IndexWriteOp::InsertLsi {
-            table_name,
-            index_name,
+            index,
             pk,
             sk,
+            tie_hash,
             base_pk,
             base_sk,
             item_json,
+            partition_hash,
         } => (
-            sql_builders::lsi_insert_sql(table_name, index_name),
-            sql_builders::lsi_insert_params(pk, sk, base_pk, base_sk, item_json),
+            sql_builders::lsi_insert_sql(index),
+            sql_builders::lsi_insert_params(
+                pk,
+                sk,
+                tie_hash,
+                base_pk,
+                base_sk,
+                item_json,
+                partition_hash,
+            ),
         ),
         IndexWriteOp::DeleteVector {
-            table_name,
-            index_name,
+            index,
             table_pk,
             table_sk,
-        } => sql_builders::delete_vector_item(table_name, index_name, table_pk, table_sk),
-        IndexWriteOp::InsertVector {
-            table_name,
-            index_name,
-            row,
-        } => (
-            sql_builders::vector_insert_sql(table_name, index_name),
+        } => sql_builders::delete_vector_item(index, table_pk, table_sk),
+        IndexWriteOp::InsertVector { index, row } => (
+            sql_builders::vector_insert_sql(index),
             sql_builders::vector_insert_params(
                 &row.table_pk,
                 &row.table_sk,
@@ -502,7 +855,38 @@ fn col_i64(row: &js_sys::Array, i: u32) -> i64 {
     0
 }
 
+/// Read column `i` as an integer, treating SQL NULL/undefined as `None`.
+fn col_opt_i64(row: &js_sys::Array, i: u32) -> Option<i64> {
+    let v = row.get(i);
+    (!v.is_null() && !v.is_undefined()).then(|| col_i64(row, i))
+}
+
+/// A [`DynoxideError`](crate::errors::DynoxideError) from code both backends
+/// share, as a backend error, keeping a validation failure's words.
+fn shared_err(e: crate::errors::DynoxideError) -> BackendError {
+    match e {
+        crate::errors::DynoxideError::ValidationException(msg) => BackendError::Validation(msg),
+        other => BackendError::Other(other.to_string()),
+    }
+}
+
 /// Map query/scan result rows (each `[c0, c1, c2]`) to `(String, String, String)`.
+/// Map scan rows, `(key, sort key, item_json, digest)` each, to
+/// [`ScannedRow`]s.
+fn rows_to_scanned(rows: &js_sys::Array) -> Vec<ScannedRow> {
+    let mut out = Vec::with_capacity(rows.length() as usize);
+    for i in 0..rows.length() {
+        let row: js_sys::Array = rows.get(i).unchecked_into();
+        out.push((
+            col_text(&row, 0).unwrap_or_default(),
+            col_text(&row, 1).unwrap_or_default(),
+            col_text(&row, 2).unwrap_or_default(),
+            col_text(&row, 3).unwrap_or_default(),
+        ));
+    }
+    out
+}
+
 fn rows_to_triples(rows: &js_sys::Array) -> Vec<(String, String, String)> {
     let mut out = Vec::with_capacity(rows.length() as usize);
     for i in 0..rows.length() {
@@ -539,6 +923,8 @@ fn row_to_metadata(row: &js_sys::Array) -> TableMetadata {
         on_demand_throughput: col_text(row, 17),
         table_id: col_text(row, 18),
         vector_index_definitions: col_text(row, 19),
+        physical_name: col_text(row, 20),
+        index_tables: col_text(row, 21),
     }
 }
 
@@ -575,13 +961,14 @@ fn js_err(e: JsValue) -> BackendError {
                 .and_then(|v| v.as_string())
         })
         .unwrap_or_else(|| format!("{e:?}"));
-    BackendError::Other(format!("sqlite-wasm: {msg}"))
+    // A data or index table that isn't there, as the native backend reports
+    // it, so the request is answered as for a table that isn't there.
+    super::error::missing_table(&msg)
+        .unwrap_or_else(|| BackendError::Other(format!("sqlite-wasm: {msg}")))
 }
 
-/// A capability this backend does not provide. Some are simply not
-/// implemented yet (streams, pending a delivery design; the metadata-mutation,
-/// stats, and bulk paths); TTL needs a background expiry sweep the browser
-/// runtime does not drive. All surface as the typed
+/// A capability this backend does not provide: the database stats, `vacuum`
+/// and the cache-tracking calls. Each surfaces as the typed
 /// `BackendError::Unsupported { capability }`, so a caller can feature-detect on
 /// the capability tag rather than parse a message.
 fn unsupported(capability: &'static str) -> BackendError {
@@ -591,18 +978,6 @@ fn unsupported(capability: &'static str) -> BackendError {
 impl StorageBackend for WasmBridgeBackend {
     fn clock(&self) -> &dyn Clock {
         self.clock.as_ref()
-    }
-
-    // Streams await a delivery design and tags are not stored, so the actions
-    // refuse requests needing either before they mutate anything. The
-    // `unsupported(..)` returns on the methods below then only guard paths no
-    // action should reach.
-    fn supports_streams(&self) -> bool {
-        false
-    }
-
-    fn supports_tags(&self) -> bool {
-        false
     }
 
     // --- Table metadata --------------------------------------------------
@@ -616,7 +991,8 @@ impl StorageBackend for WasmBridgeBackend {
         &self,
         table_name: &str,
     ) -> Result<Option<TableMetadata>, BackendError> {
-        let (sql, params) = sql_builders::get_table_metadata(table_name);
+        let (sql, params) =
+            sql_builders::get_table_metadata(table_name, self.physical_name_columns.get());
         let rows = self.query(&sql, params).await?;
         if rows.length() == 0 {
             return Ok(None);
@@ -686,6 +1062,45 @@ impl StorageBackend for WasmBridgeBackend {
         self.exec(&sql, params).await
     }
 
+    async fn get_record(&self, key: &str) -> Result<Option<String>, BackendError> {
+        let (sql, params) = sql_builders::get_record(key);
+        let rows = self.query(&sql, params).await?;
+        if rows.length() == 0 {
+            return Ok(None);
+        }
+        let row: js_sys::Array = rows.get(0).unchecked_into();
+        Ok(col_text(&row, 0))
+    }
+
+    async fn set_record(&self, key: &str, value: Option<&str>) -> Result<(), BackendError> {
+        let (sql, params) = match value {
+            Some(value) => sql_builders::set_record(key, value),
+            None => sql_builders::delete_records(&[key.to_string()]),
+        };
+        self.exec(&sql, params).await
+    }
+
+    async fn delete_records(&self, keys: &[String]) -> Result<(), BackendError> {
+        if keys.is_empty() {
+            return Ok(());
+        }
+        let (sql, params) = sql_builders::delete_records(keys);
+        self.exec(&sql, params).await
+    }
+
+    async fn list_records(&self, kind: &str) -> Result<Vec<(String, String)>, BackendError> {
+        let (sql, params) = sql_builders::list_records(kind);
+        let rows = self.query(&sql, params).await?;
+        let mut records = Vec::with_capacity(rows.length() as usize);
+        for i in 0..rows.length() {
+            let row: js_sys::Array = rows.get(i).unchecked_into();
+            if let (Some(key), Some(value)) = (col_text(&row, 0), col_text(&row, 1)) {
+                records.push((key, value));
+            }
+        }
+        Ok(records)
+    }
+
     async fn update_on_demand_throughput(
         &self,
         table_name: &str,
@@ -701,12 +1116,28 @@ impl StorageBackend for WasmBridgeBackend {
         self.exec(&sql, params).await
     }
 
-    async fn get_tags(&self, _table_name: &str) -> Result<Vec<Tag>, BackendError> {
-        Err(unsupported("get_tags"))
+    async fn get_tags(&self, table_name: &str) -> Result<Vec<Tag>, BackendError> {
+        let (sql, params) = sql_builders::table_tags(table_name);
+        let rows = self.query(&sql, params).await?;
+        let json = if rows.length() == 0 {
+            None
+        } else {
+            col_text(&rows.get(0).unchecked_into(), 0)
+        };
+        match json {
+            Some(json) => serde_json::from_str(&json)
+                .map_err(|e| BackendError::Other(format!("Bad tags JSON: {e}"))),
+            None => Ok(Vec::new()),
+        }
     }
 
-    async fn set_tags(&self, _table_name: &str, _new_tags: &[Tag]) -> Result<(), BackendError> {
-        Err(unsupported("set_tags"))
+    async fn set_tags(&self, table_name: &str, new_tags: &[Tag]) -> Result<(), BackendError> {
+        let merged = crate::storage::merge_tags(self.get_tags(table_name).await?, new_tags)
+            .map_err(shared_err)?;
+        let json =
+            serde_json::to_string(&merged).map_err(|e| BackendError::Other(e.to_string()))?;
+        let (sql, params) = sql_builders::set_table_tags(table_name, Some(&json));
+        self.exec(&sql, params).await
     }
 
     async fn update_deletion_protection(
@@ -718,8 +1149,16 @@ impl StorageBackend for WasmBridgeBackend {
         self.exec(&sql, params).await
     }
 
-    async fn remove_tags(&self, _table_name: &str, _keys: &[String]) -> Result<(), BackendError> {
-        Err(unsupported("remove_tags"))
+    async fn remove_tags(&self, table_name: &str, keys: &[String]) -> Result<(), BackendError> {
+        let mut tags = self.get_tags(table_name).await?;
+        tags.retain(|t| !keys.contains(&t.key));
+        let json = if tags.is_empty() {
+            None
+        } else {
+            Some(serde_json::to_string(&tags).map_err(|e| BackendError::Other(e.to_string()))?)
+        };
+        let (sql, params) = sql_builders::set_table_tags(table_name, json.as_deref());
+        self.exec(&sql, params).await
     }
 
     async fn list_table_names(&self) -> Result<Vec<String>, BackendError> {
@@ -745,22 +1184,15 @@ impl StorageBackend for WasmBridgeBackend {
         Ok(col_i64(&row, 0) > 0)
     }
 
-    async fn data_table_exists(&self, table_name: &str) -> Result<bool, BackendError> {
-        let rows = self
-            .query(sql_builders::TABLE_EXISTS, vec![SqlParam::text(table_name)])
-            .await?;
-        if rows.length() == 0 {
-            return Ok(false);
-        }
-        let row: js_sys::Array = rows.get(0).unchecked_into();
-        Ok(col_i64(&row, 0) == 1)
-    }
-
-    async fn table_name_taken(&self, table_name: &str) -> Result<bool, BackendError> {
+    async fn table_has_column(
+        &self,
+        index: &IndexTable<'_>,
+        column: &str,
+    ) -> Result<bool, BackendError> {
         let rows = self
             .query(
-                sql_builders::TABLE_NAME_TAKEN,
-                vec![SqlParam::text(table_name)],
+                sql_builders::TABLE_HAS_COLUMN,
+                vec![SqlParam::text(index.name()), SqlParam::text(column)],
             )
             .await?;
         if rows.length() == 0 {
@@ -770,68 +1202,283 @@ impl StorageBackend for WasmBridgeBackend {
         Ok(col_i64(&row, 0) == 1)
     }
 
+    async fn data_table_exists(&self, table: DataTable<'_>) -> Result<bool, BackendError> {
+        let rows = self
+            .query(
+                sql_builders::TABLE_EXISTS,
+                vec![SqlParam::text(table.name())],
+            )
+            .await?;
+        if rows.length() == 0 {
+            return Ok(false);
+        }
+        let row: js_sys::Array = rows.get(0).unchecked_into();
+        Ok(col_i64(&row, 0) == 1)
+    }
+
+    async fn sqlite_table_names(&self) -> Result<Vec<String>, BackendError> {
+        let rows = self
+            .query(sql_builders::SQLITE_TABLE_NAMES, Vec::new())
+            .await?;
+        let mut names = Vec::with_capacity(rows.length() as usize);
+        for i in 0..rows.length() {
+            let row: js_sys::Array = rows.get(i).unchecked_into();
+            if let Some(name) = col_text(&row, 0) {
+                names.push(name);
+            }
+        }
+        Ok(names)
+    }
+
+    async fn add_physical_name_columns(&self) -> Result<(), BackendError> {
+        // A database this open created already has both columns, from
+        // `INIT_SCHEMA`, so the ALTERs are run only when they are missing
+        // rather than left to fail as duplicates on every new database.
+        if self.physical_name_columns_exist().await? {
+            return Ok(());
+        }
+        for sql in [
+            sql_builders::ADD_PHYSICAL_NAME_COLUMN,
+            sql_builders::ADD_INDEX_TABLES_COLUMN,
+        ] {
+            match self.exec(sql, Vec::new()).await {
+                Err(e) if sql_builders::is_duplicate_column_error(&e.to_string()) => {}
+                result => result?,
+            }
+        }
+        Ok(())
+    }
+
+    async fn set_physical_names(
+        &self,
+        table_name: &str,
+        physical_name: Option<&str>,
+        index_tables: Option<&str>,
+    ) -> Result<(), BackendError> {
+        let (sql, params) =
+            sql_builders::set_physical_names(table_name, physical_name, index_tables);
+        self.exec(&sql, params).await
+    }
+
+    async fn set_index_tables(
+        &self,
+        table_name: &str,
+        table_id: Option<&str>,
+        index_tables: Option<&str>,
+    ) -> Result<bool, BackendError> {
+        let (sql, params) = sql_builders::set_index_tables(table_name, table_id, index_tables);
+        self.exec(&sql, params).await?;
+        let rows = self.query("SELECT changes()", Vec::new()).await?;
+        let row: js_sys::Array = rows.get(0).unchecked_into();
+        Ok(col_i64(&row, 0) > 0)
+    }
+
+    async fn reload_metadata_columns(&self) -> Result<(), BackendError> {
+        let present = self.physical_name_columns_exist().await?;
+        self.physical_name_columns.set(present);
+        Ok(())
+    }
+
     // --- Data tables -----------------------------------------------------
 
-    async fn create_data_table(&self, table_name: &str) -> Result<(), BackendError> {
-        let (sql, params) = sql_builders::create_data_table(table_name);
+    async fn create_data_table(&self, table: DataTable<'_>) -> Result<(), BackendError> {
+        let (sql, params) = sql_builders::create_data_table(table);
         self.exec(&sql, params).await
     }
 
-    async fn drop_data_table(&self, table_name: &str) -> Result<(), BackendError> {
-        let (sql, params) = sql_builders::drop_data_table(table_name);
-        self.exec(&sql, params).await
-    }
-
-    async fn create_gsi_table(
+    async fn copy_into_backup(
         &self,
-        table_name: &str,
-        index_name: &str,
-    ) -> Result<(), BackendError> {
-        let (sql, params) = sql_builders::create_gsi_table(table_name, index_name);
-        self.exec(&sql, params).await
+        backup: &BackupTable,
+        from: DataTable<'_>,
+    ) -> Result<(i64, i64), BackendError> {
+        let (sql, params) = sql_builders::copy_into_backup(backup, from);
+        self.exec(&sql, params).await?;
+        let (sql, params) = sql_builders::backup_count_and_size(backup);
+        self.count_and_size(&sql, params).await
     }
 
-    async fn drop_gsi_table(&self, table_name: &str, index_name: &str) -> Result<(), BackendError> {
-        let (sql, params) = sql_builders::drop_gsi_table(table_name, index_name);
-        self.exec(&sql, params).await
-    }
-
-    async fn create_lsi_table(
+    async fn backup_items_page(
         &self,
-        table_name: &str,
-        index_name: &str,
-    ) -> Result<(), BackendError> {
-        let (sql, params) = sql_builders::create_lsi_table(table_name, index_name);
+        backup: &BackupTable,
+        after: i64,
+        limit: usize,
+    ) -> Result<Vec<BackupItemRow>, BackendError> {
+        let (sql, params) = sql_builders::backup_items_page(backup, after, limit);
+        let rows = self.query(&sql, params).await?;
+        let mut page = Vec::with_capacity(rows.length() as usize);
+        for i in 0..rows.length() {
+            let row: js_sys::Array = rows.get(i).unchecked_into();
+            page.push(BackupItemRow {
+                rowid: col_i64(&row, 0),
+                pk: col_text(&row, 1).unwrap_or_default(),
+                sk: col_text(&row, 2).unwrap_or_default(),
+                item_json: col_text(&row, 3).unwrap_or_default(),
+                item_size: col_i64(&row, 4),
+            });
+        }
+        Ok(page)
+    }
+
+    async fn drop_backup_table(&self, backup: &BackupTable) -> Result<(), BackendError> {
+        let (sql, params) = sql_builders::drop_backup_table(backup);
         self.exec(&sql, params).await
     }
 
-    async fn drop_lsi_table(&self, table_name: &str, index_name: &str) -> Result<(), BackendError> {
-        let (sql, params) = sql_builders::drop_lsi_table(table_name, index_name);
-        self.exec(&sql, params).await
-    }
-
-    async fn create_vector_table(
+    async fn data_items_page(
         &self,
-        table_name: &str,
-        index_name: &str,
+        table: DataTable<'_>,
+        after: i64,
+        limit: usize,
+    ) -> Result<Vec<BackupItemRow>, BackendError> {
+        let (sql, params) = sql_builders::data_items_page(table, after, limit);
+        let rows = self.query(&sql, params).await?;
+        let mut page = Vec::with_capacity(rows.length() as usize);
+        for i in 0..rows.length() {
+            let row: js_sys::Array = rows.get(i).unchecked_into();
+            page.push(BackupItemRow {
+                rowid: col_i64(&row, 0),
+                pk: col_text(&row, 1).unwrap_or_default(),
+                sk: col_text(&row, 2).unwrap_or_default(),
+                item_json: col_text(&row, 3).unwrap_or_default(),
+                item_size: col_i64(&row, 4),
+            });
+        }
+        Ok(page)
+    }
+
+    // The same statements as the native backend, so a file either opens
+    // reads alike. The triggers call `dynoxide_journal_ms()`, which the
+    // bridge registers on every connection it opens.
+
+    async fn create_journal_triggers(
+        &self,
+        table: DataTable<'_>,
+        table_id: &str,
     ) -> Result<(), BackendError> {
-        let (sql, params) = sql_builders::create_vector_table(table_name, index_name);
+        let (sql, params) = sql_builders::create_journal_triggers(table, table_id);
         self.exec(&sql, params).await
     }
 
-    async fn drop_vector_table(
+    async fn stop_journal(
         &self,
-        table_name: &str,
-        index_name: &str,
+        table: Option<DataTable<'_>>,
+        table_id: &str,
     ) -> Result<(), BackendError> {
-        let (sql, params) = sql_builders::drop_vector_table(table_name, index_name);
+        let (sql, params) = sql_builders::stop_journal(table, table_id);
+        self.exec(&sql, params).await
+    }
+
+    async fn journal_triggers_on(&self, table: DataTable<'_>) -> Result<u32, BackendError> {
+        let (sql, params) = sql_builders::journal_triggers_on(table);
+        let rows = self.query(&sql, params).await?;
+        if rows.length() == 0 {
+            return Ok(0);
+        }
+        let row: js_sys::Array = rows.get(0).unchecked_into();
+        Ok(col_i64(&row, 0) as u32)
+    }
+
+    async fn drop_every_journal_trigger(&self) -> Result<usize, BackendError> {
+        let rows = self
+            .query(sql_builders::JOURNAL_TRIGGER_NAMES, Vec::new())
+            .await?;
+        let mut names = Vec::with_capacity(rows.length() as usize);
+        for i in 0..rows.length() {
+            let row: js_sys::Array = rows.get(i).unchecked_into();
+            names.extend(col_text(&row, 0));
+        }
+        for name in &names {
+            let (sql, params) = sql_builders::drop_trigger(name);
+            self.exec(&sql, params).await?;
+        }
+        Ok(names.len())
+    }
+
+    async fn journal_cut(&self, table_id: &str, at_ms: i64) -> Result<i64, BackendError> {
+        let (sql, params) = sql_builders::journal_cut(table_id, at_ms);
+        let rows = self.query(&sql, params).await?;
+        if rows.length() == 0 {
+            return Ok(0);
+        }
+        let row: js_sys::Array = rows.get(0).unchecked_into();
+        Ok(col_i64(&row, 0))
+    }
+
+    async fn trim_journal(&self, table_id: &str, cut: i64) -> Result<Option<i64>, BackendError> {
+        let (sql, params) = sql_builders::journal_latest_up_to(table_id, cut);
+        let rows = self.query(&sql, params).await?;
+        let latest = if rows.length() == 0 {
+            None
+        } else {
+            let row: js_sys::Array = rows.get(0).unchecked_into();
+            let value = row.get(0);
+            (!value.is_null() && !value.is_undefined()).then(|| col_i64(&row, 0))
+        };
+        let (sql, params) = sql_builders::trim_journal(table_id, cut);
+        self.exec(&sql, params).await?;
+        Ok(latest)
+    }
+
+    async fn journal_rows_page(
+        &self,
+        table_id: &str,
+        after: i64,
+        limit: usize,
+    ) -> Result<Vec<JournalChange>, BackendError> {
+        let (sql, params) = sql_builders::journal_rows_page(table_id, after, limit);
+        let rows = self.query(&sql, params).await?;
+        let mut page = Vec::with_capacity(rows.length() as usize);
+        for i in 0..rows.length() {
+            let row: js_sys::Array = rows.get(i).unchecked_into();
+            page.push(JournalChange {
+                seq: col_i64(&row, 0),
+                pk: col_text(&row, 1).unwrap_or_default(),
+                sk: col_text(&row, 2).unwrap_or_default(),
+                previous: col_text(&row, 3),
+                previous_size: col_i64(&row, 4),
+            });
+        }
+        Ok(page)
+    }
+
+    async fn drop_data_table(&self, table: DataTable<'_>) -> Result<(), BackendError> {
+        let (sql, params) = sql_builders::drop_data_table(table);
+        self.exec(&sql, params).await
+    }
+
+    async fn create_gsi_table(&self, index: &IndexTable<'_>) -> Result<(), BackendError> {
+        let (sql, params) = sql_builders::create_gsi_table(index);
+        self.exec(&sql, params).await
+    }
+
+    async fn drop_gsi_table(&self, index: &IndexTable<'_>) -> Result<(), BackendError> {
+        let (sql, params) = sql_builders::drop_gsi_table(index);
+        self.exec(&sql, params).await
+    }
+
+    async fn create_lsi_table(&self, index: &IndexTable<'_>) -> Result<(), BackendError> {
+        let (sql, params) = sql_builders::create_lsi_table(index);
+        self.exec(&sql, params).await
+    }
+
+    async fn drop_lsi_table(&self, index: &IndexTable<'_>) -> Result<(), BackendError> {
+        let (sql, params) = sql_builders::drop_lsi_table(index);
+        self.exec(&sql, params).await
+    }
+
+    async fn create_vector_table(&self, index: &IndexTable<'_>) -> Result<(), BackendError> {
+        let (sql, params) = sql_builders::create_vector_table(index);
+        self.exec(&sql, params).await
+    }
+
+    async fn drop_vector_table(&self, index: &IndexTable<'_>) -> Result<(), BackendError> {
+        let (sql, params) = sql_builders::drop_vector_table(index);
         self.exec(&sql, params).await
     }
 
     async fn insert_vector_items(
         &self,
-        table_name: &str,
-        index_name: &str,
+        index: &IndexTable<'_>,
         rows: &[VectorItemRow],
     ) -> Result<(), BackendError> {
         // Mirrors insert_gsi_items: build the SQL once, assemble every row's
@@ -840,7 +1487,7 @@ impl StorageBackend for WasmBridgeBackend {
         if rows.is_empty() {
             return Ok(());
         }
-        let sql = sql_builders::vector_insert_sql(table_name, index_name);
+        let sql = sql_builders::vector_insert_sql(index);
         let param_rows = rows
             .iter()
             .map(|row| {
@@ -860,23 +1507,20 @@ impl StorageBackend for WasmBridgeBackend {
 
     async fn delete_vector_item(
         &self,
-        table_name: &str,
-        index_name: &str,
+        index: &IndexTable<'_>,
         table_pk: &str,
         table_sk: &str,
     ) -> Result<(), BackendError> {
-        let (sql, params) =
-            sql_builders::delete_vector_item(table_name, index_name, table_pk, table_sk);
+        let (sql, params) = sql_builders::delete_vector_item(index, table_pk, table_sk);
         self.exec(&sql, params).await
     }
 
     async fn query_vector_candidates(
         &self,
-        table_name: &str,
-        index_name: &str,
+        index: &IndexTable<'_>,
         hash_value: Option<&str>,
     ) -> Result<Vec<VectorCandidateRow>, BackendError> {
-        let (sql, p) = sql_builders::query_vector_candidates(table_name, index_name, hash_value);
+        let (sql, p) = sql_builders::query_vector_candidates(index, hash_value);
         let rows = self.query(&sql, p).await?;
         let mut out = Vec::with_capacity(rows.length() as usize);
         for i in 0..rows.length() {
@@ -894,14 +1538,13 @@ impl StorageBackend for WasmBridgeBackend {
 
     async fn vector_items_for_keys(
         &self,
-        table_name: &str,
-        index_name: &str,
+        index: &IndexTable<'_>,
         keys: &[(String, String)],
     ) -> Result<Vec<(String, String, String)>, BackendError> {
         if keys.is_empty() {
             return Ok(Vec::new());
         }
-        let (sql, p) = sql_builders::vector_items_for_keys(table_name, index_name, keys);
+        let (sql, p) = sql_builders::vector_items_for_keys(index, keys);
         let rows = self.query(&sql, p).await?;
         let mut out = Vec::with_capacity(rows.length() as usize);
         for i in 0..rows.length() {
@@ -919,23 +1562,31 @@ impl StorageBackend for WasmBridgeBackend {
 
     async fn insert_gsi_item(
         &self,
-        table_name: &str,
-        index_name: &str,
+        index: &IndexTable<'_>,
         gsi_pk: &str,
         gsi_sk: &str,
+        tie_hash: &str,
         table_pk: &str,
         table_sk: &str,
         item_json: &str,
+        partition_hash: &str,
     ) -> Result<(), BackendError> {
-        let sql = sql_builders::gsi_insert_sql(table_name, index_name);
-        let params = sql_builders::gsi_insert_params(gsi_pk, gsi_sk, table_pk, table_sk, item_json);
+        let sql = sql_builders::gsi_insert_sql(index);
+        let params = sql_builders::gsi_insert_params(
+            gsi_pk,
+            gsi_sk,
+            tie_hash,
+            table_pk,
+            table_sk,
+            item_json,
+            partition_hash,
+        );
         self.exec(&sql, params).await
     }
 
     async fn insert_gsi_items(
         &self,
-        table_name: &str,
-        index_name: &str,
+        index: &IndexTable<'_>,
         rows: &[GsiItemRow],
     ) -> Result<(), BackendError> {
         // Empty backfill window: cross zero times, exactly as the per-row loop
@@ -947,16 +1598,18 @@ impl StorageBackend for WasmBridgeBackend {
         // single bridge crossing instead of one per row. Atomicity is unchanged:
         // the caller's open transaction (UpdateTable's backfill runs inside one)
         // still commits or rolls back the whole batch.
-        let sql = sql_builders::gsi_insert_sql(table_name, index_name);
+        let sql = sql_builders::gsi_insert_sql(index);
         let param_rows = rows
             .iter()
             .map(|row| {
                 sql_builders::gsi_insert_params(
                     &row.gsi_pk,
                     &row.gsi_sk,
+                    &row.tie_hash,
                     &row.table_pk,
                     &row.table_sk,
                     &row.item_json,
+                    &row.partition_hash,
                 )
             })
             .collect();
@@ -965,88 +1618,130 @@ impl StorageBackend for WasmBridgeBackend {
 
     async fn delete_gsi_item(
         &self,
-        table_name: &str,
-        index_name: &str,
+        index: &IndexTable<'_>,
         table_pk: &str,
         table_sk: &str,
     ) -> Result<(), BackendError> {
-        let (sql, params) =
-            sql_builders::delete_gsi_item(table_name, index_name, table_pk, table_sk);
+        let (sql, params) = sql_builders::delete_gsi_item(index, table_pk, table_sk);
         self.exec(&sql, params).await
     }
 
     async fn query_gsi_items(
         &self,
-        table_name: &str,
-        index_name: &str,
+        index: &IndexTable<'_>,
         gsi_pk: &str,
         params: &QueryParams<'_>,
     ) -> Result<Vec<(String, String, String)>, BackendError> {
-        let (sql, p) = sql_builders::query_gsi_items(table_name, index_name, gsi_pk, params);
+        sql_builders::check_index_cursor(
+            params.exclusive_start_tie_hash,
+            params.exclusive_start_base_pk,
+            params.exclusive_start_base_sk,
+        )
+        .map_err(BackendError::Other)?;
+        let (sql, p) = sql_builders::query_gsi_items(index, gsi_pk, params);
         let rows = self.query(&sql, p).await?;
         Ok(rows_to_triples(&rows))
     }
 
     async fn scan_gsi_items(
         &self,
-        table_name: &str,
-        index_name: &str,
+        index: &IndexTable<'_>,
         params: &ScanParams<'_>,
     ) -> Result<Vec<(String, String, String)>, BackendError> {
-        let (sql, p) = sql_builders::scan_gsi_items(table_name, index_name, params);
+        sql_builders::check_scan_cursor(params, ScanOrder::Key, true)
+            .map_err(BackendError::Other)?;
+        let (sql, p) = sql_builders::scan_gsi_items(index, params);
         let rows = self.query(&sql, p).await?;
         Ok(rows_to_triples(&rows))
+    }
+
+    async fn scan_gsi_items_by_digest(
+        &self,
+        index: &IndexTable<'_>,
+        params: &ScanParams<'_>,
+    ) -> Result<Vec<ScannedRow>, BackendError> {
+        sql_builders::check_scan_cursor(params, ScanOrder::Digest, true)
+            .map_err(BackendError::Other)?;
+        let (sql, p) = sql_builders::scan_gsi_items_in(index, params, ScanOrder::Digest);
+        let rows = self.query(&sql, p).await?;
+        Ok(rows_to_scanned(&rows))
     }
 
     // --- LSI items -------------------------------------------------------
 
     async fn insert_lsi_item(
         &self,
-        table_name: &str,
-        index_name: &str,
+        index: &IndexTable<'_>,
         pk: &str,
         sk: &str,
+        tie_hash: &str,
         base_pk: &str,
         base_sk: &str,
         item_json: &str,
+        partition_hash: &str,
     ) -> Result<(), BackendError> {
-        let sql = sql_builders::lsi_insert_sql(table_name, index_name);
-        let params = sql_builders::lsi_insert_params(pk, sk, base_pk, base_sk, item_json);
+        let sql = sql_builders::lsi_insert_sql(index);
+        let params = sql_builders::lsi_insert_params(
+            pk,
+            sk,
+            tie_hash,
+            base_pk,
+            base_sk,
+            item_json,
+            partition_hash,
+        );
         self.exec(&sql, params).await
     }
 
     async fn delete_lsi_item(
         &self,
-        table_name: &str,
-        index_name: &str,
+        index: &IndexTable<'_>,
         base_pk: &str,
         base_sk: &str,
     ) -> Result<(), BackendError> {
-        let (sql, params) = sql_builders::delete_lsi_item(table_name, index_name, base_pk, base_sk);
+        let (sql, params) = sql_builders::delete_lsi_item(index, base_pk, base_sk);
         self.exec(&sql, params).await
     }
 
     async fn query_lsi_items(
         &self,
-        table_name: &str,
-        index_name: &str,
+        index: &IndexTable<'_>,
         pk: &str,
         params: &QueryParams<'_>,
     ) -> Result<Vec<(String, String, String)>, BackendError> {
-        let (sql, p) = sql_builders::query_lsi_items(table_name, index_name, pk, params);
+        sql_builders::check_index_cursor(
+            params.exclusive_start_tie_hash,
+            params.exclusive_start_base_pk,
+            params.exclusive_start_base_sk,
+        )
+        .map_err(BackendError::Other)?;
+        let (sql, p) = sql_builders::query_lsi_items(index, pk, params);
         let rows = self.query(&sql, p).await?;
         Ok(rows_to_triples(&rows))
     }
 
     async fn scan_lsi_items(
         &self,
-        table_name: &str,
-        index_name: &str,
+        index: &IndexTable<'_>,
         params: &ScanParams<'_>,
     ) -> Result<Vec<(String, String, String)>, BackendError> {
-        let (sql, p) = sql_builders::scan_lsi_items(table_name, index_name, params);
+        sql_builders::check_scan_cursor(params, ScanOrder::Key, true)
+            .map_err(BackendError::Other)?;
+        let (sql, p) = sql_builders::scan_lsi_items(index, params);
         let rows = self.query(&sql, p).await?;
         Ok(rows_to_triples(&rows))
+    }
+
+    async fn scan_lsi_items_by_digest(
+        &self,
+        index: &IndexTable<'_>,
+        params: &ScanParams<'_>,
+    ) -> Result<Vec<ScannedRow>, BackendError> {
+        sql_builders::check_scan_cursor(params, ScanOrder::Digest, true)
+            .map_err(BackendError::Other)?;
+        let (sql, p) = sql_builders::scan_lsi_items_in(index, params, ScanOrder::Digest);
+        let rows = self.query(&sql, p).await?;
+        Ok(rows_to_scanned(&rows))
     }
 
     // --- Index write fan-out --------------------------------------------
@@ -1065,15 +1760,24 @@ impl StorageBackend for WasmBridgeBackend {
 
     // --- Transactions ----------------------------------------------------
 
+    // The journal's time is fixed for a transaction only once it has begun,
+    // and freed before it ends, in the order the native backend keeps.
     async fn begin_transaction(&self) -> Result<(), BackendError> {
-        self.exec(sql_builders::BEGIN, Vec::new()).await
+        self.exec(sql_builders::BEGIN, Vec::new()).await?;
+        self.transaction_open.set(true);
+        self.journal_time.begin();
+        Ok(())
     }
 
     async fn commit(&self) -> Result<(), BackendError> {
+        self.journal_time.end();
+        self.transaction_open.set(false);
         self.exec(sql_builders::COMMIT, Vec::new()).await
     }
 
     async fn rollback(&self) -> Result<(), BackendError> {
+        self.journal_time.end();
+        self.transaction_open.set(false);
         self.exec(sql_builders::ROLLBACK, Vec::new()).await
     }
 
@@ -1113,43 +1817,37 @@ impl StorageBackend for WasmBridgeBackend {
 
     async fn put_item(
         &self,
-        table_name: &str,
+        table: DataTable<'_>,
         pk: &str,
         sk: &str,
         item_json: &str,
         item_size: usize,
     ) -> Result<Option<String>, BackendError> {
-        self.put(table_name, pk, sk, item_json, item_size, "").await
+        self.put(table, pk, sk, item_json, item_size).await
     }
 
-    async fn put_item_with_hash(
-        &self,
-        table_name: &str,
-        pk: &str,
-        sk: &str,
-        item_json: &str,
-        item_size: usize,
-        hash_prefix: &str,
-    ) -> Result<Option<String>, BackendError> {
-        self.put(table_name, pk, sk, item_json, item_size, hash_prefix)
-            .await
-    }
-
+    // One bridge crossing for the page of rows, inside the caller's
+    // transaction, as a restore writes them.
     async fn put_base_items(
         &self,
-        _table_name: &str,
-        _rows: &[BaseItemRow],
+        table: DataTable<'_>,
+        rows: &[BaseItemRow],
     ) -> Result<(), BackendError> {
-        Err(unsupported("put_base_items"))
+        let params = rows
+            .iter()
+            .map(sql_builders::put_base_item_params)
+            .collect();
+        self.exec_batch(&sql_builders::put_base_item(table), params)
+            .await
     }
 
     async fn get_item(
         &self,
-        table_name: &str,
+        table: DataTable<'_>,
         pk: &str,
         sk: &str,
     ) -> Result<Option<String>, BackendError> {
-        let (sql, params) = sql_builders::get_item(table_name, pk, sk);
+        let (sql, params) = sql_builders::get_item(table, pk, sk);
         let rows = self.query(&sql, params).await?;
         if rows.length() == 0 {
             return Ok(None);
@@ -1158,8 +1856,12 @@ impl StorageBackend for WasmBridgeBackend {
         Ok(col_text(&row, 0))
     }
 
-    async fn get_partition_size(&self, table_name: &str, pk: &str) -> Result<i64, BackendError> {
-        let (sql, params) = sql_builders::get_partition_size(table_name, pk);
+    async fn get_partition_size(
+        &self,
+        table: DataTable<'_>,
+        pk: &str,
+    ) -> Result<i64, BackendError> {
+        let (sql, params) = sql_builders::get_partition_size(table, pk);
         let rows = self.query(&sql, params).await?;
         if rows.length() == 0 {
             return Ok(0);
@@ -1170,11 +1872,10 @@ impl StorageBackend for WasmBridgeBackend {
 
     async fn get_lsi_partition_size(
         &self,
-        table_name: &str,
-        index_name: &str,
+        index: &IndexTable<'_>,
         pk: &str,
     ) -> Result<i64, BackendError> {
-        let (sql, params) = sql_builders::get_lsi_partition_size(table_name, index_name, pk);
+        let (sql, params) = sql_builders::get_lsi_partition_size(index, pk);
         let rows = self.query(&sql, params).await?;
         if rows.length() == 0 {
             return Ok(0);
@@ -1185,39 +1886,49 @@ impl StorageBackend for WasmBridgeBackend {
 
     async fn delete_item(
         &self,
-        table_name: &str,
+        table: DataTable<'_>,
         pk: &str,
         sk: &str,
     ) -> Result<Option<String>, BackendError> {
-        let old_item = self.get_item(table_name, pk, sk).await?;
-        let (sql, params) = sql_builders::delete_item(table_name, pk, sk);
+        let old_item = self.get_item(table, pk, sk).await?;
+        let (sql, params) = sql_builders::delete_item(table, pk, sk);
         self.exec(&sql, params).await?;
         Ok(old_item)
     }
 
     async fn query_items(
         &self,
-        table_name: &str,
+        table: DataTable<'_>,
         pk: &str,
         params: &QueryParams<'_>,
     ) -> Result<Vec<(String, String, String)>, BackendError> {
-        let (sql, p) = sql_builders::query_items(table_name, pk, params);
+        let (sql, p) = sql_builders::query_items(table, pk, params);
         let rows = self.query(&sql, p).await?;
         Ok(rows_to_triples(&rows))
     }
 
     async fn scan_items(
         &self,
-        table_name: &str,
+        table: DataTable<'_>,
         params: &ScanParams<'_>,
     ) -> Result<Vec<(String, String, String)>, BackendError> {
-        let (sql, p) = sql_builders::scan_items(table_name, params);
+        let (sql, p) = sql_builders::scan_items(table, params);
         let rows = self.query(&sql, p).await?;
         Ok(rows_to_triples(&rows))
     }
 
-    async fn count_items(&self, table_name: &str) -> Result<i64, BackendError> {
-        let (sql, params) = sql_builders::count_items(table_name);
+    async fn scan_items_by_digest(
+        &self,
+        table: DataTable<'_>,
+        params: &ScanParams<'_>,
+    ) -> Result<Vec<ScannedRow>, BackendError> {
+        let (sql, p) = sql_builders::scan_items_in(table, params, ScanOrder::Digest);
+        let rows = self.query(&sql, p).await?;
+        Ok(rows_to_scanned(&rows))
+    }
+
+    async fn count_index_rows(&self, index: &IndexTable<'_>) -> Result<i64, BackendError> {
+        let (sql, params) = sql_builders::count_index_rows(index);
         let rows = self.query(&sql, params).await?;
         if rows.length() == 0 {
             return Ok(0);
@@ -1226,65 +1937,117 @@ impl StorageBackend for WasmBridgeBackend {
         Ok(col_i64(&row, 0))
     }
 
-    async fn item_count_and_size(&self, table_name: &str) -> Result<(i64, i64), BackendError> {
-        let (sql, params) = sql_builders::item_count_and_size(table_name);
+    async fn count_items(&self, table: DataTable<'_>) -> Result<i64, BackendError> {
+        let (sql, params) = sql_builders::count_items(table);
+        let rows = self.query(&sql, params).await?;
+        if rows.length() == 0 {
+            return Ok(0);
+        }
+        let row: js_sys::Array = rows.get(0).unchecked_into();
+        Ok(col_i64(&row, 0))
+    }
+
+    async fn item_count_and_size(&self, table: DataTable<'_>) -> Result<(i64, i64), BackendError> {
+        let (sql, params) = sql_builders::item_count_and_size(table);
         self.count_and_size(&sql, params).await
     }
 
     async fn gsi_item_count_and_size(
         &self,
-        table_name: &str,
-        index_name: &str,
+        table: DataTable<'_>,
+        index: &IndexTable<'_>,
         whole_items: bool,
     ) -> Result<(i64, i64), BackendError> {
         if whole_items {
-            let (sql, params) = sql_builders::gsi_count_and_size_from_base(table_name, index_name);
+            let (sql, params) = sql_builders::gsi_count_and_size_from_base(table, index);
             self.count_and_size(&sql, params).await
         } else {
-            let (sql, params) = sql_builders::gsi_entries_item_json(table_name, index_name);
+            let (sql, params) = sql_builders::gsi_entries_item_json(index);
             self.count_and_size_entries(&sql, params).await
         }
     }
 
     async fn lsi_item_count_and_size(
         &self,
-        table_name: &str,
-        index_name: &str,
+        table: DataTable<'_>,
+        index: &IndexTable<'_>,
         whole_items: bool,
     ) -> Result<(i64, i64), BackendError> {
         if whole_items {
-            let (sql, params) = sql_builders::lsi_count_and_size_from_base(table_name, index_name);
+            let (sql, params) = sql_builders::lsi_count_and_size_from_base(table, index);
             self.count_and_size(&sql, params).await
         } else {
-            let (sql, params) = sql_builders::lsi_entries_item_json(table_name, index_name);
+            let (sql, params) = sql_builders::lsi_entries_item_json(index);
             self.count_and_size_entries(&sql, params).await
         }
     }
 
     async fn vector_item_count_and_size(
         &self,
-        table_name: &str,
-        index_name: &str,
+        index: &IndexTable<'_>,
     ) -> Result<(i64, i64), BackendError> {
-        let (sql, params) = sql_builders::vector_count_and_size(table_name, index_name);
+        let (sql, params) = sql_builders::vector_count_and_size(index);
         self.count_and_size(&sql, params).await
     }
 
     async fn set_item_sizes(
         &self,
-        table_name: &str,
+        table: DataTable<'_>,
         sizes: &[(String, String, usize)],
     ) -> Result<(), BackendError> {
         for (pk, sk, size) in sizes {
-            let (sql, params) = sql_builders::set_item_size(table_name, pk, sk, *size);
+            let (sql, params) = sql_builders::set_item_size(table, pk, sk, *size);
             self.exec(&sql, params).await?;
         }
         Ok(())
     }
 
+    async fn create_scan_order_index(&self, table: DataTable<'_>) -> Result<(), BackendError> {
+        let [_, scan_order] = sql_builders::data_table_ddl(table);
+        self.exec(&scan_order, Vec::new()).await
+    }
+
+    async fn rewrite_key_digests(
+        &self,
+        table: DataTable<'_>,
+        digests: &[(i64, String)],
+        after: Option<i64>,
+        limit: usize,
+    ) -> Result<Vec<(i64, String, String)>, BackendError> {
+        if !digests.is_empty() {
+            // One crossing for the page, as the hash prefix fill makes.
+            let rows = digests
+                .iter()
+                .map(|(rowid, digest)| {
+                    vec![SqlParam::text(digest.as_str()), SqlParam::Integer(*rowid)]
+                })
+                .collect();
+            self.exec_batch(&sql_builders::set_key_digest(table), rows)
+                .await?;
+        }
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let sql = sql_builders::keys_without_full_digest(table, after.is_some(), limit);
+        let params = after
+            .map(|rowid| vec![SqlParam::Integer(rowid)])
+            .unwrap_or_default();
+        let rows = self.query(&sql, params).await?;
+        let mut keys = Vec::with_capacity(rows.length() as usize);
+        for i in 0..rows.length() {
+            let row: js_sys::Array = rows.get(i).unchecked_into();
+            keys.push((
+                col_i64(&row, 0),
+                col_text(&row, 1).unwrap_or_default(),
+                col_text(&row, 2).unwrap_or_default(),
+            ));
+        }
+        Ok(keys)
+    }
+
     async fn fill_hash_prefixes(
         &self,
-        table_name: &str,
+        table: DataTable<'_>,
         fill: &[(String, String, String)],
         after: Option<i64>,
         limit: usize,
@@ -1300,13 +2063,13 @@ impl StorageBackend for WasmBridgeBackend {
                     ]
                 })
                 .collect();
-            self.exec_batch(&sql_builders::fill_hash_prefix(table_name), rows)
+            self.exec_batch(&sql_builders::fill_hash_prefix(table), rows)
                 .await?;
         }
         if limit == 0 {
             return Ok(Vec::new());
         }
-        let sql = sql_builders::keys_without_hash_prefix(table_name, after.is_some(), limit);
+        let sql = sql_builders::keys_without_hash_prefix(table, after.is_some(), limit);
         let params = after
             .map(|rowid| vec![SqlParam::Integer(rowid)])
             .unwrap_or_default();
@@ -1321,6 +2084,106 @@ impl StorageBackend for WasmBridgeBackend {
             ));
         }
         Ok(keys)
+    }
+
+    async fn begin_index_rekey(
+        &self,
+        index: &IndexTable<'_>,
+        kind: IndexKind,
+    ) -> Result<(), BackendError> {
+        for sql in sql_builders::set_index_table_aside(index) {
+            self.exec(&sql, Vec::new()).await?;
+        }
+        let [table, _] = sql_builders::index_table_ddl(index, kind);
+        self.exec(&table, Vec::new()).await?;
+        for sql in sql_builders::MAKE_TIE_DIGESTS {
+            self.exec(sql, Vec::new()).await?;
+        }
+        Ok(())
+    }
+
+    async fn rekey_index_rows(
+        &self,
+        index: &IndexTable<'_>,
+        kind: IndexKind,
+        digests: &[(i64, String, String)],
+        after: Option<i64>,
+        limit: usize,
+    ) -> Result<Vec<crate::storage_backend::IndexRowKeys>, BackendError> {
+        if !digests.is_empty() {
+            // One crossing for the page, as the hash prefix fill makes.
+            let rows = digests
+                .iter()
+                .map(|(rowid, tie_hash, partition_hash)| {
+                    vec![
+                        SqlParam::Integer(*rowid),
+                        SqlParam::text(tie_hash.as_str()),
+                        SqlParam::text(partition_hash.as_str()),
+                    ]
+                })
+                .collect();
+            self.exec_batch(sql_builders::STORE_TIE_DIGEST, rows)
+                .await?;
+        }
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let sql = sql_builders::index_rows_set_aside(index, kind, after.is_some(), limit);
+        let params = after
+            .map(|rowid| vec![SqlParam::Integer(rowid)])
+            .unwrap_or_default();
+        let rows = self.query(&sql, params).await?;
+        let mut keys = Vec::with_capacity(rows.length() as usize);
+        for i in 0..rows.length() {
+            let row: js_sys::Array = rows.get(i).unchecked_into();
+            keys.push((
+                col_i64(&row, 0),
+                col_text(&row, 1).unwrap_or_default(),
+                col_text(&row, 2).unwrap_or_default(),
+                col_text(&row, 3).unwrap_or_default(),
+            ));
+        }
+        Ok(keys)
+    }
+
+    async fn finish_index_rekey(
+        &self,
+        index: &IndexTable<'_>,
+        kind: IndexKind,
+    ) -> Result<(), BackendError> {
+        self.exec(
+            &sql_builders::copy_index_rows_with_tie_hash(index, kind),
+            Vec::new(),
+        )
+        .await?;
+        let [_, base_key_index] = sql_builders::index_table_ddl(index, kind);
+        self.exec(&base_key_index, Vec::new()).await?;
+        self.exec(sql_builders::DROP_TIE_DIGESTS, Vec::new())
+            .await?;
+        self.exec(&sql_builders::drop_index_table_set_aside(index), Vec::new())
+            .await
+    }
+
+    async fn page_cache_size(&self) -> Result<i64, BackendError> {
+        let rows = self.query(sql_builders::CACHE_SIZE, Vec::new()).await?;
+        if rows.length() == 0 {
+            return Err(BackendError::Other(
+                "PRAGMA cache_size returned no row".to_string(),
+            ));
+        }
+        let row: js_sys::Array = rows.get(0).unchecked_into();
+        Ok(col_i64(&row, 0))
+    }
+
+    async fn set_page_cache_size(&self, size: i64) -> Result<(), BackendError> {
+        self.exec(&sql_builders::set_cache_size(size), Vec::new())
+            .await
+    }
+
+    // This backend never switches a database to WAL mode, so there is no log
+    // to cut back.
+    async fn truncate_log(&self) -> Result<(), BackendError> {
+        Ok(())
     }
 
     // --- Introspection ---------------------------------------------------
@@ -1345,106 +2208,379 @@ impl StorageBackend for WasmBridgeBackend {
         Err(unsupported("vacuum"))
     }
 
-    // --- Streams (planned; delivery mechanism to be designed) ------------
+    // --- Streams -----------------------------------------------------------
+    //
+    // The same SQL as the native backend, read from the file every time: this
+    // backend keeps no metadata cache, and the Worker holds the OPFS file
+    // alone while it is open.
 
     async fn enable_stream(
         &self,
-        _table_name: &str,
-        _view_type: &str,
-        _label: &str,
+        table_name: &str,
+        view_type: &str,
+        label: &str,
     ) -> Result<(), BackendError> {
-        Err(unsupported("streams"))
+        let own = self.begin_stream_change().await?;
+        let result = self.enable_stream_steps(table_name, view_type, label).await;
+        self.end_stream_change(own, result).await
     }
 
-    async fn disable_stream(&self, _table_name: &str) -> Result<(), BackendError> {
-        Err(unsupported("streams"))
+    async fn disable_stream(&self, table_name: &str) -> Result<(), BackendError> {
+        let own = self.begin_stream_change().await?;
+        let result = async {
+            let (sql, params) = sql_builders::close_open_stream(table_name);
+            self.exec(&sql, params).await?;
+            let (sql, params) = sql_builders::disable_table_stream(table_name);
+            self.exec(&sql, params).await
+        }
+        .await;
+        self.end_stream_change(own, result).await
+    }
+
+    async fn close_stream(&self, table_name: &str) -> Result<(), BackendError> {
+        let own = self.begin_stream_change().await?;
+        let (sql, params) = sql_builders::close_open_stream(table_name);
+        let result = self.exec(&sql, params).await;
+        self.end_stream_change(own, result).await
     }
 
     async fn insert_stream_record(
         &self,
-        _table_name: &str,
-        _event_name: &str,
-        _keys_json: &str,
-        _new_image: Option<&str>,
-        _old_image: Option<&str>,
-        _sequence_number: &str,
-        _shard_id: &str,
-        _created_at: i64,
+        table_name: &str,
+        event_name: &str,
+        keys_json: &str,
+        new_image: Option<&str>,
+        old_image: Option<&str>,
+        sequence_number: &str,
+        shard_id: &str,
+        created_at: i64,
     ) -> Result<(), BackendError> {
-        Err(unsupported("streams"))
+        self.insert_stream_record_row(
+            table_name,
+            event_name,
+            keys_json,
+            new_image,
+            old_image,
+            sequence_number,
+            shard_id,
+            created_at,
+            None,
+            None,
+        )
+        .await
     }
 
     async fn insert_stream_record_with_identity(
         &self,
-        _table_name: &str,
-        _event_name: &str,
-        _keys_json: &str,
-        _new_image: Option<&str>,
-        _old_image: Option<&str>,
-        _sequence_number: &str,
-        _shard_id: &str,
-        _created_at: i64,
-        _user_identity: Option<&str>,
+        table_name: &str,
+        event_name: &str,
+        keys_json: &str,
+        new_image: Option<&str>,
+        old_image: Option<&str>,
+        sequence_number: &str,
+        shard_id: &str,
+        created_at: i64,
+        user_identity: Option<&str>,
     ) -> Result<(), BackendError> {
-        Err(unsupported("streams"))
+        self.insert_stream_record_row(
+            table_name,
+            event_name,
+            keys_json,
+            new_image,
+            old_image,
+            sequence_number,
+            shard_id,
+            created_at,
+            None,
+            user_identity,
+        )
+        .await
     }
 
-    async fn next_stream_sequence_number(&self, _table_name: &str) -> Result<i64, BackendError> {
-        Err(unsupported("streams"))
+    async fn insert_stream_record_at_ms(
+        &self,
+        table_name: &str,
+        event_name: &str,
+        keys_json: &str,
+        new_image: Option<&str>,
+        old_image: Option<&str>,
+        sequence_number: &str,
+        shard_id: &str,
+        created_at_ms: i64,
+        user_identity: Option<&str>,
+    ) -> Result<(), BackendError> {
+        self.insert_stream_record_row(
+            table_name,
+            event_name,
+            keys_json,
+            new_image,
+            old_image,
+            sequence_number,
+            shard_id,
+            created_at_ms.div_euclid(1000),
+            Some(created_at_ms),
+            user_identity,
+        )
+        .await
+    }
+
+    async fn next_stream_sequence_number(&self, table_name: &str) -> Result<i64, BackendError> {
+        let (sql, params) = sql_builders::next_stream_sequence_number(table_name);
+        let rows = self.query(&sql, params).await?;
+        let next = if rows.length() == 0 {
+            1
+        } else {
+            col_i64(&rows.get(0).unchecked_into(), 0)
+        };
+        Ok(next.max(crate::streams::sequence_number_floor(self.clock())))
+    }
+
+    // A table without a stream needs no query. `meta` was read in the same
+    // dispatch, which holds the backend lock throughout, and the Worker holds
+    // the OPFS file alone, so nothing can have turned a stream on since. A
+    // table with one reads the stream history inside the write's transaction,
+    // which is what the native backend falls back to when its cache may be
+    // stale.
+    async fn stream_for_write(
+        &self,
+        meta: &TableMetadata,
+    ) -> Result<Option<(String, i64)>, BackendError> {
+        if !meta.stream_enabled {
+            return Ok(None);
+        }
+        let rows = self
+            .query(
+                sql_builders::STREAM_FOR_WRITE,
+                vec![SqlParam::text(&meta.table_name)],
+            )
+            .await?;
+        if rows.length() == 0 {
+            return Ok(None);
+        }
+        let row: js_sys::Array = rows.get(0).unchecked_into();
+        let floor = crate::streams::sequence_number_floor(self.clock());
+        Ok(Some((
+            col_text(&row, 0).unwrap_or_default(),
+            col_i64(&row, 1).max(floor),
+        )))
     }
 
     async fn get_stream_records(
         &self,
-        _table_name: &str,
-        _shard_id: &str,
-        _after_sequence: i64,
-        _limit: usize,
+        table_name: &str,
+        shard_id: &str,
+        after_sequence: i64,
+        limit: usize,
     ) -> Result<Vec<StreamRecord>, BackendError> {
-        Err(unsupported("streams"))
+        Ok(self
+            .get_stream_records_between(table_name, shard_id, after_sequence, None, limit)
+            .await?
+            .into_iter()
+            .map(|(record, _)| record)
+            .collect())
     }
 
     async fn get_stream_records_with_event_ids(
         &self,
-        _table_name: &str,
-        _shard_id: &str,
-        _after_sequence: i64,
-        _limit: usize,
+        table_name: &str,
+        shard_id: &str,
+        after_sequence: i64,
+        limit: usize,
     ) -> Result<Vec<(StreamRecord, Option<String>)>, BackendError> {
-        Err(unsupported("streams"))
+        self.get_stream_records_between(table_name, shard_id, after_sequence, None, limit)
+            .await
     }
 
     async fn list_stream_enabled_tables(&self) -> Result<Vec<TableMetadata>, BackendError> {
-        Err(unsupported("streams"))
+        self.read_metadata_rows(&sql_builders::stream_enabled_tables(
+            self.physical_name_columns.get(),
+        ))
+        .await
     }
 
+    async fn table_streams(&self, table_name: &str) -> Result<Vec<TableStream>, BackendError> {
+        let (sql, params) = sql_builders::table_streams(table_name);
+        self.read_streams(&sql, params).await
+    }
+
+    async fn all_streams(&self) -> Result<Vec<TableStream>, BackendError> {
+        self.read_streams(&sql_builders::all_streams(), Vec::new())
+            .await
+    }
+
+    async fn get_stream_records_between(
+        &self,
+        table_name: &str,
+        shard_id: &str,
+        after_sequence: i64,
+        up_to: Option<i64>,
+        limit: usize,
+    ) -> Result<Vec<(StreamRecord, Option<String>)>, BackendError> {
+        let (sql, params) =
+            sql_builders::stream_records(table_name, shard_id, after_sequence, up_to, limit);
+        let rows = self.query(&sql, params).await?;
+        let mut records = Vec::with_capacity(rows.length() as usize);
+        for i in 0..rows.length() {
+            let row: js_sys::Array = rows.get(i).unchecked_into();
+            records.push((
+                StreamRecord {
+                    event_name: col_text(&row, 0).unwrap_or_default(),
+                    keys_json: col_text(&row, 1).unwrap_or_default(),
+                    new_image: col_text(&row, 2),
+                    old_image: col_text(&row, 3),
+                    sequence_number: col_text(&row, 4).unwrap_or_default(),
+                    created_at: col_i64(&row, 5),
+                    user_identity: col_text(&row, 6),
+                },
+                col_text(&row, 7),
+            ));
+        }
+        Ok(records)
+    }
+
+    async fn set_stream_tags(
+        &self,
+        table_name: &str,
+        label: &str,
+        new_tags: &[Tag],
+    ) -> Result<bool, BackendError> {
+        self.change_stream_tags(table_name, label, |existing| {
+            crate::storage::merge_tags(existing, new_tags).map_err(shared_err)
+        })
+        .await
+    }
+
+    async fn remove_stream_tags(
+        &self,
+        table_name: &str,
+        label: &str,
+        keys: &[String],
+    ) -> Result<bool, BackendError> {
+        self.change_stream_tags(table_name, label, |mut existing| {
+            existing.retain(|tag| !keys.contains(&tag.key));
+            Ok(existing)
+        })
+        .await
+    }
+
+    // The step to schema version 14 runs on a browser file as on a native one,
+    // so the stream history is created and filled here too, by the same SQL.
+
+    async fn streams_to_record(&self) -> Result<usize, BackendError> {
+        let rows = self
+            .query(sql_builders::TABLES_WITH_A_STREAM, Vec::new())
+            .await?;
+        if rows.length() == 0 {
+            return Ok(0);
+        }
+        let row: js_sys::Array = rows.get(0).unchecked_into();
+        Ok(usize::try_from(col_i64(&row, 0)).unwrap_or(0))
+    }
+
+    async fn recreate_restore_journal(&self) -> Result<(), BackendError> {
+        self.exec(sql_builders::RECREATE_RESTORE_JOURNAL, Vec::new())
+            .await
+    }
+
+    // The step to schema version 18 runs on a browser file as on a native
+    // one, by the same SQL, so a file either build opens is laid out alike.
+    async fn index_stream_records(&self) -> Result<(), BackendError> {
+        let rows = self
+            .query(sql_builders::STREAM_RECORDS_HAVE_CREATED_AT_MS, Vec::new())
+            .await?;
+        let has_column = rows.length() > 0 && {
+            let row: js_sys::Array = rows.get(0).unchecked_into();
+            col_i64(&row, 0) != 0
+        };
+        if !has_column {
+            self.exec(sql_builders::ADD_STREAM_RECORD_CREATED_AT_MS, Vec::new())
+                .await?;
+        }
+        self.exec(sql_builders::CREATE_STREAM_RECORDS_INDEX, Vec::new())
+            .await
+    }
+
+    async fn record_stream_history(&self) -> Result<usize, BackendError> {
+        self.exec(sql_builders::RECREATE_STREAM_HISTORY, Vec::new())
+            .await?;
+        let before = self.streams_to_record().await?;
+        self.exec(sql_builders::BACKFILL_STREAM_HISTORY, Vec::new())
+            .await?;
+        Ok(before)
+    }
+
+    // As on native, a failed read is answered as a shard with no records.
     async fn get_shard_sequence_range(
         &self,
-        _table_name: &str,
-        _shard_id: &str,
+        table_name: &str,
+        shard_id: &str,
     ) -> Result<(Option<String>, Option<String>), BackendError> {
-        Err(unsupported("streams"))
+        let (sql, params) = sql_builders::shard_sequence_range(table_name, shard_id);
+        let Ok(rows) = self.query(sql, params).await else {
+            return Ok((None, None));
+        };
+        if rows.length() == 0 {
+            return Ok((None, None));
+        }
+        let row: js_sys::Array = rows.get(0).unchecked_into();
+        Ok((
+            col_opt_i64(&row, 0).map(|n| n.to_string()),
+            col_opt_i64(&row, 1).map(|n| n.to_string()),
+        ))
     }
 
-    // --- TTL (unsupported on wasm) ---------------------------------------
+    async fn stream_position_at(
+        &self,
+        table_name: &str,
+        shard_id: &str,
+        after: i64,
+        up_to: Option<i64>,
+        at_ms: i64,
+        with_ms_column: bool,
+    ) -> Result<(Option<i64>, Option<i64>), BackendError> {
+        let (sql, params) = sql_builders::stream_position_at(
+            table_name,
+            shard_id,
+            after,
+            up_to,
+            at_ms,
+            with_ms_column,
+        );
+        let rows = self.query(&sql, params).await?;
+        if rows.length() == 0 {
+            return Ok((None, None));
+        }
+        let row: js_sys::Array = rows.get(0).unchecked_into();
+        Ok((col_opt_i64(&row, 0), col_opt_i64(&row, 1)))
+    }
+
+    // --- TTL ---------------------------------------------------------------
+    //
+    // The configuration only. Nothing in the Worker sweeps expired items, as
+    // nothing does on the native HTTP server: they stay until a sweep runs.
 
     async fn update_ttl_config(
         &self,
-        _table_name: &str,
-        _attribute_name: Option<&str>,
-        _enabled: bool,
+        table_name: &str,
+        attribute_name: Option<&str>,
+        enabled: bool,
     ) -> Result<(), BackendError> {
-        Err(unsupported("ttl"))
+        let (sql, params) = sql_builders::update_ttl_config(table_name, attribute_name, enabled);
+        self.exec(sql, params).await
     }
 
     async fn list_ttl_enabled_tables(&self) -> Result<Vec<TableMetadata>, BackendError> {
-        Err(unsupported("ttl"))
+        self.read_metadata_rows(&sql_builders::ttl_enabled_tables(
+            self.physical_name_columns.get(),
+        ))
+        .await
     }
 
-    // --- Cache (deferred to the follow-up commit) ------------------------
+    // --- Cache tracking (not provided) ----------------------------------
 
     async fn touch_cached_at(
         &self,
-        _table_name: &str,
+        _table: DataTable<'_>,
         _pk: &str,
         _sk: &str,
         _timestamp: f64,
@@ -1454,7 +2590,7 @@ impl StorageBackend for WasmBridgeBackend {
 
     async fn get_lru_items(
         &self,
-        _table_name: &str,
+        _table: DataTable<'_>,
         _limit: usize,
     ) -> Result<Vec<(String, String, i64)>, BackendError> {
         Err(unsupported("get_lru_items"))

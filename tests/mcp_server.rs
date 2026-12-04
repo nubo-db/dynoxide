@@ -177,9 +177,34 @@ fn test_tools_list() {
     assert!(tool_names.contains(&"sweep_ttl"));
     // Bulk operations
     assert!(tool_names.contains(&"bulk_put_items"));
+    assert!(tool_names.contains(&"start_bulk_put_items"));
+    assert!(tool_names.contains(&"describe_bulk_operation"));
+    assert!(tool_names.contains(&"list_bulk_operations"));
+    assert!(tool_names.contains(&"cancel_bulk_operation"));
     // Vector search
     assert!(tool_names.contains(&"search_vectors"));
-    assert_eq!(tool_names.len(), 35);
+    // Account
+    assert!(tool_names.contains(&"describe_limits"));
+    assert!(tool_names.contains(&"describe_endpoints"));
+    // Contributor insights
+    assert!(tool_names.contains(&"describe_contributor_insights"));
+    assert!(tool_names.contains(&"update_contributor_insights"));
+    assert!(tool_names.contains(&"list_contributor_insights"));
+    // Resource policies
+    assert!(tool_names.contains(&"put_resource_policy"));
+    assert!(tool_names.contains(&"get_resource_policy"));
+    assert!(tool_names.contains(&"delete_resource_policy"));
+    // On-demand backups
+    assert!(tool_names.contains(&"create_backup"));
+    assert!(tool_names.contains(&"describe_backup"));
+    assert!(tool_names.contains(&"list_backups"));
+    assert!(tool_names.contains(&"delete_backup"));
+    assert!(tool_names.contains(&"restore_table_from_backup"));
+    // Point-in-time recovery
+    assert!(tool_names.contains(&"describe_continuous_backups"));
+    assert!(tool_names.contains(&"update_continuous_backups"));
+    assert!(tool_names.contains(&"restore_table_to_point_in_time"));
+    assert_eq!(tool_names.len(), 55);
 
     drop(child.stdin.take());
     let _ = child.wait();
@@ -652,6 +677,174 @@ fn all_old_reaches_the_batch_and_transaction_tools_as_over_http() {
         json!([{"Code": "None"}, failed])
     );
 
+    // An `EXISTS(SELECT ...)` whose condition is false carries no item even
+    // with `ALL_OLD`, where the UPDATE above carries one for the same item
+    // (captured eu-west-2 and us-east-1, 2026-10-10).
+    let resp = call_tool(
+        &mut child,
+        6,
+        "execute_transaction_partiql",
+        json!({"transact_statements": [
+            {
+                "Statement": r#"EXISTS(SELECT * FROM "Guarded" WHERE pk = 'a' AND v = 9)"#,
+                "ReturnValuesOnConditionCheckFailure": "ALL_OLD"
+            },
+            {"Statement": r#"INSERT INTO "Guarded" VALUE {'pk': 'd'}"#}
+        ]}),
+    );
+    assert_eq!(
+        tool_error(&resp),
+        (
+            "TransactionCanceledException".to_string(),
+            "Transaction cancelled, please refer cancellation reasons for specific reasons \
+             [ConditionalCheckFailed, None]"
+                .to_string()
+        )
+    );
+    assert_eq!(
+        tool_content(&resp)["cancellation_reasons"],
+        json!([
+            {"Code": "ConditionalCheckFailed", "Message": "The conditional request failed"},
+            {"Code": "None"}
+        ])
+    );
+
+    drop(child.stdin.take());
+    let _ = child.wait();
+}
+
+/// `return_item_collection_metrics` on `transact_write_items` and
+/// `batch_write_item` is the operation's `ReturnItemCollectionMetrics`. With
+/// `SIZE` the reply carries each item collection the call wrote to on a table
+/// with a local secondary index, as the HTTP API's does for the same request
+/// on this build. Left out, or `NONE`, the reply has none, and any other value
+/// is refused with DynamoDB's validation error. Only these two tools take it.
+#[test]
+fn the_multi_item_write_tools_take_return_item_collection_metrics() {
+    let mut child = spawn_mcp();
+    init_mcp(&mut child);
+
+    let resp = send(
+        &mut child,
+        &json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}),
+    );
+    let tools = resp["result"]["tools"].as_array().unwrap();
+    let mut taking: Vec<&str> = tools
+        .iter()
+        .filter(|t| !t["inputSchema"]["properties"]["return_item_collection_metrics"].is_null())
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    taking.sort_unstable();
+    assert_eq!(
+        taking,
+        ["batch_write_item", "transact_write_items"],
+        "out of {} tools",
+        tools.len()
+    );
+    for name in taking {
+        let tool = tools.iter().find(|t| t["name"] == name).unwrap();
+        let property = &tool["inputSchema"]["properties"]["return_item_collection_metrics"];
+        assert_eq!(property["enum"], json!(["SIZE", "NONE", null]), "{name}");
+        assert_eq!(property["type"], json!(["string", "null"]), "{name}");
+    }
+
+    let resp = call_tool(
+        &mut child,
+        2,
+        "create_table",
+        json!({
+            "table_name": "Collections",
+            "billing_mode": "PAY_PER_REQUEST",
+            "key_schema": [
+                {"attribute_name": "pk", "key_type": "HASH"},
+                {"attribute_name": "sk", "key_type": "RANGE"}
+            ],
+            "attribute_definitions": [
+                {"attribute_name": "pk", "attribute_type": "S"},
+                {"attribute_name": "sk", "attribute_type": "S"},
+                {"attribute_name": "alt", "attribute_type": "S"}
+            ],
+            "local_secondary_indexes": [{
+                "index_name": "by-alt",
+                "key_schema": [
+                    {"attribute_name": "pk", "key_type": "HASH"},
+                    {"attribute_name": "alt", "key_type": "RANGE"}
+                ],
+                "projection": {"projection_type": "ALL"}
+            }]
+        }),
+    );
+    assert!(!is_tool_error(&resp), "{resp}");
+    let collection = |pk: &str| json!({"ItemCollectionKey": {"pk": {"S": pk}}, "SizeEstimateRangeGB": [0.0, 1.0]});
+    let item = |pk: &str| json!({"pk": {"S": pk}, "sk": {"S": "1"}, "alt": {"S": "x"}});
+
+    let mut id = 2;
+    let mut transact = |child: &mut std::process::Child, pk: &str, mode: Option<&str>| {
+        id += 1;
+        let mut args = json!({"transact_items": [
+            {"Put": {"TableName": "Collections", "Item": item(pk)}}
+        ]});
+        if let Some(mode) = mode {
+            args["return_item_collection_metrics"] = json!(mode);
+        }
+        call_tool(child, id, "transact_write_items", args)
+    };
+    let resp = transact(&mut child, "t-size", Some("SIZE"));
+    assert!(!is_tool_error(&resp), "{resp}");
+    assert_eq!(
+        tool_content(&resp),
+        json!({"ItemCollectionMetrics": {"Collections": [collection("t-size")]}})
+    );
+    for (pk, mode) in [("t-none", Some("NONE")), ("t-left-out", None)] {
+        let resp = transact(&mut child, pk, mode);
+        assert!(!is_tool_error(&resp), "{resp}");
+        assert_eq!(tool_content(&resp), json!({}), "{mode:?}");
+    }
+    assert_eq!(
+        tool_error(&transact(&mut child, "t-bogus", Some("BOGUS"))),
+        (
+            "ValidationException".to_string(),
+            "1 validation error detected: Value 'BOGUS' at 'returnItemCollectionMetrics' \
+             failed to satisfy constraint: Member must satisfy enum value set: [SIZE, NONE]"
+                .to_string()
+        )
+    );
+
+    let mut id = 20;
+    let mut batch = |child: &mut std::process::Child, pk: &str, mode: Option<&str>| {
+        id += 1;
+        let mut args = json!({"request_items": {
+            "Collections": [{"PutRequest": {"Item": item(pk)}}]
+        }});
+        if let Some(mode) = mode {
+            args["return_item_collection_metrics"] = json!(mode);
+        }
+        call_tool(child, id, "batch_write_item", args)
+    };
+    let resp = batch(&mut child, "b-size", Some("SIZE"));
+    assert!(!is_tool_error(&resp), "{resp}");
+    assert_eq!(
+        tool_content(&resp)["ItemCollectionMetrics"],
+        json!({"Collections": [collection("b-size")]})
+    );
+    for (pk, mode) in [("b-none", Some("NONE")), ("b-left-out", None)] {
+        let resp = batch(&mut child, pk, mode);
+        assert!(!is_tool_error(&resp), "{resp}");
+        assert!(
+            tool_content(&resp).get("ItemCollectionMetrics").is_none(),
+            "{mode:?}: {resp}"
+        );
+    }
+    assert_eq!(
+        tool_error(&batch(&mut child, "b-bogus", Some("BOGUS"))),
+        (
+            "ValidationException".to_string(),
+            "1 validation error detected: Value 'BOGUS' at 'returnItemCollectionMetrics' \
+             failed to satisfy constraint: Member must satisfy enum value set: [SIZE, NONE]"
+                .to_string()
+        )
+    );
+
     drop(child.stdin.take());
     let _ = child.wait();
 }
@@ -933,6 +1126,208 @@ fn test_update_table_billing_mode_round_trip() {
 }
 
 #[test]
+fn with_strict_timing_put_item_sent_again_gets_through_at_the_eighth_call() {
+    let mut child = spawn_mcp_with_args(&["--strict-timing"]);
+    init_mcp(&mut child);
+
+    call_tool(
+        &mut child,
+        1,
+        "create_table",
+        json!({
+            "table_name": "Polled",
+            "key_schema": [{"attribute_name": "pk", "key_type": "HASH"}],
+            "attribute_definitions": [{"attribute_name": "pk", "attribute_type": "S"}],
+            "billing_mode": "PAY_PER_REQUEST"
+        }),
+    );
+    // No describe_table: the first seven calls are refused and the eighth is
+    // taken, as for a wire client.
+    let item = json!({"table_name": "Polled", "item": {"pk": {"S": "a"}}});
+    for id in 10..17 {
+        let resp = call_tool(&mut child, id, "put_item", item.clone());
+        assert!(is_tool_error(&resp), "call {id}: {resp}");
+    }
+    let resp = call_tool(&mut child, 17, "put_item", item);
+    assert!(!is_tool_error(&resp), "{resp}");
+    let resp = call_tool(
+        &mut child,
+        18,
+        "describe_table",
+        json!({"table_name": "Polled"}),
+    );
+    assert_eq!(tool_content(&resp)["status"], "ACTIVE");
+
+    drop(child.stdin.take());
+    let _ = child.wait();
+}
+
+#[test]
+fn with_strict_timing_a_table_and_a_gsi_are_ready_after_two_describe_tables() {
+    let mut child = spawn_mcp_with_args(&["--strict-timing"]);
+    init_mcp(&mut child);
+
+    call_tool(
+        &mut child,
+        1,
+        "create_table",
+        json!({
+            "table_name": "Late",
+            "key_schema": [{"attribute_name": "pk", "key_type": "HASH"}],
+            "attribute_definitions": [{"attribute_name": "pk", "attribute_type": "S"}],
+            "billing_mode": "PAY_PER_REQUEST"
+        }),
+    );
+    // The new table takes no items until it has been described twice.
+    let item = json!({"table_name": "Late", "item": {"pk": {"S": "a"}, "g": {"S": "x"}}});
+    let resp = call_tool(&mut child, 20, "put_item", item.clone());
+    assert!(is_tool_error(&resp), "{resp}");
+    for (id, status) in [(21, "CREATING"), (22, "ACTIVE")] {
+        let resp = call_tool(
+            &mut child,
+            id,
+            "describe_table",
+            json!({"table_name": "Late"}),
+        );
+        assert!(!is_tool_error(&resp), "{resp}");
+        assert_eq!(tool_content(&resp)["status"], status);
+    }
+    let resp = call_tool(&mut child, 2, "put_item", item);
+    assert!(!is_tool_error(&resp), "{resp}");
+
+    let resp = call_tool(
+        &mut child,
+        3,
+        "update_table",
+        json!({
+            "table_name": "Late",
+            "attribute_definitions": [{"AttributeName": "g", "AttributeType": "S"}],
+            "global_secondary_index_updates": [{"Create": {
+                "IndexName": "byG",
+                "KeySchema": [{"AttributeName": "g", "KeyType": "HASH"}],
+                "Projection": {"ProjectionType": "ALL"}
+            }}]
+        }),
+    );
+    assert!(!is_tool_error(&resp), "{resp}");
+    let announced = tool_content(&resp);
+    assert_eq!(announced["TableDescription"]["TableStatus"], "UPDATING");
+    assert_eq!(
+        announced["TableDescription"]["GlobalSecondaryIndexes"][0]["IndexStatus"],
+        "CREATING"
+    );
+
+    let query = json!({
+        "table_name": "Late",
+        "index_name": "byG",
+        "key_condition_expression": "g = :g",
+        "expression_attribute_values": {":g": {"S": "x"}}
+    });
+    let resp = call_tool(&mut child, 4, "query", query.clone());
+    assert!(is_tool_error(&resp), "{resp}");
+    assert_eq!(
+        tool_content(&resp)["message"],
+        "The table does not have the specified index: byG"
+    );
+
+    // The step the tool description tells a caller to take: describe the
+    // table twice. The first call reports the index still being created.
+    let resp = call_tool(
+        &mut child,
+        5,
+        "describe_table",
+        json!({"table_name": "Late"}),
+    );
+    assert!(!is_tool_error(&resp), "{resp}");
+    assert_eq!(tool_content(&resp)["status"], "UPDATING");
+    assert_eq!(tool_content(&resp)["gsis"][0]["index_status"], "CREATING");
+    let resp = call_tool(&mut child, 7, "query", query.clone());
+    assert!(is_tool_error(&resp), "{resp}");
+    let resp = call_tool(
+        &mut child,
+        8,
+        "describe_table",
+        json!({"table_name": "Late"}),
+    );
+    assert!(!is_tool_error(&resp), "{resp}");
+    assert_eq!(tool_content(&resp)["status"], "ACTIVE");
+    assert_eq!(tool_content(&resp)["gsis"][0]["index_status"], "ACTIVE");
+
+    let resp = call_tool(&mut child, 9, "query", query);
+    assert!(!is_tool_error(&resp), "{resp}");
+    assert_eq!(tool_content(&resp)["Count"], 1);
+
+    drop(child.stdin.take());
+    let _ = child.wait();
+}
+
+// The same calls without the flag: the table and the index are ready as soon
+// as the calls that made them return.
+#[test]
+fn by_default_a_table_and_a_gsi_are_ready_at_once() {
+    let mut child = spawn_mcp();
+    init_mcp(&mut child);
+
+    call_tool(
+        &mut child,
+        1,
+        "create_table",
+        json!({
+            "table_name": "Late",
+            "key_schema": [{"attribute_name": "pk", "key_type": "HASH"}],
+            "attribute_definitions": [{"attribute_name": "pk", "attribute_type": "S"}],
+            "billing_mode": "PAY_PER_REQUEST"
+        }),
+    );
+    let resp = call_tool(
+        &mut child,
+        2,
+        "put_item",
+        json!({"table_name": "Late", "item": {"pk": {"S": "a"}, "g": {"S": "x"}}}),
+    );
+    assert!(!is_tool_error(&resp), "{resp}");
+
+    let resp = call_tool(
+        &mut child,
+        3,
+        "update_table",
+        json!({
+            "table_name": "Late",
+            "attribute_definitions": [{"AttributeName": "g", "AttributeType": "S"}],
+            "global_secondary_index_updates": [{"Create": {
+                "IndexName": "byG",
+                "KeySchema": [{"AttributeName": "g", "KeyType": "HASH"}],
+                "Projection": {"ProjectionType": "ALL"}
+            }}]
+        }),
+    );
+    assert!(!is_tool_error(&resp), "{resp}");
+    let announced = tool_content(&resp);
+    assert_eq!(announced["TableDescription"]["TableStatus"], "ACTIVE");
+    assert_eq!(
+        announced["TableDescription"]["GlobalSecondaryIndexes"][0]["IndexStatus"],
+        "ACTIVE"
+    );
+
+    let resp = call_tool(
+        &mut child,
+        4,
+        "query",
+        json!({
+            "table_name": "Late",
+            "index_name": "byG",
+            "key_condition_expression": "g = :g",
+            "expression_attribute_values": {":g": {"S": "x"}}
+        }),
+    );
+    assert!(!is_tool_error(&resp), "{resp}");
+    assert_eq!(tool_content(&resp)["Count"], 1);
+
+    drop(child.stdin.take());
+    let _ = child.wait();
+}
+
+#[test]
 fn test_update_table_table_class() {
     let mut child = spawn_mcp();
     init_mcp(&mut child);
@@ -1064,6 +1459,185 @@ fn test_on_demand_throughput_create_and_update() {
     let _ = child.wait();
 }
 
+/// DynamoDB refuses a CreateTable with neither a billing mode nor a
+/// throughput. The tool makes such a table on demand instead, so an agent
+/// asking for a plain table gets one; given a throughput alone, it makes the
+/// table provisioned, as DynamoDB does.
+#[test]
+fn test_create_table_tool_defaults_to_on_demand_without_a_throughput() {
+    let mut child = spawn_mcp();
+    init_mcp(&mut child);
+    let key = json!({
+        "key_schema": [{"attribute_name": "pk", "key_type": "HASH"}],
+        "attribute_definitions": [{"attribute_name": "pk", "attribute_type": "S"}]
+    });
+
+    let mut plain = key.clone();
+    plain["table_name"] = json!("Plain");
+    let resp = call_tool(&mut child, 1, "create_table", plain);
+    assert!(!is_tool_error(&resp), "{resp}");
+    let resp = call_tool(
+        &mut child,
+        2,
+        "describe_table",
+        json!({"table_name": "Plain", "raw": true}),
+    );
+    assert_eq!(
+        tool_content(&resp)["Table"]["BillingModeSummary"]["BillingMode"],
+        "PAY_PER_REQUEST"
+    );
+
+    let mut provisioned = key.clone();
+    provisioned["table_name"] = json!("Provisioned");
+    provisioned["provisioned_throughput"] =
+        json!({"read_capacity_units": 2, "write_capacity_units": 3});
+    let resp = call_tool(&mut child, 3, "create_table", provisioned);
+    assert!(!is_tool_error(&resp), "{resp}");
+    let resp = call_tool(
+        &mut child,
+        4,
+        "describe_table",
+        json!({"table_name": "Provisioned", "raw": true}),
+    );
+    let table = &tool_content(&resp)["Table"];
+    assert!(table["BillingModeSummary"].is_null(), "{table}");
+    assert_eq!(table["ProvisionedThroughput"]["ReadCapacityUnits"], 2);
+    assert_eq!(table["ProvisionedThroughput"]["WriteCapacityUnits"], 3);
+
+    // Naming PROVISIONED without a throughput is refused, as DynamoDB does.
+    let mut named = key;
+    named["table_name"] = json!("Named");
+    named["billing_mode"] = json!("PROVISIONED");
+    let resp = call_tool(&mut child, 5, "create_table", named);
+    assert_validation_tool_error(
+        &resp,
+        "One or more parameter values were invalid: ReadCapacityUnits and \
+         WriteCapacityUnits must both be specified when BillingMode is PROVISIONED",
+    );
+}
+
+/// An index with units means a provisioned table was meant, so the tool
+/// doesn't default to on demand: the agent is told the table's own throughput
+/// is missing, not that the index can't have one under a PAY_PER_REQUEST it
+/// never sent. An index with no throughput still gets the default, and so does
+/// one at 0 and 0 or with no units, as a schema file's does, such as a GSI
+/// copied from an on-demand table's describe.
+#[test]
+fn test_create_table_tool_leaves_the_mode_unset_when_an_index_has_units() {
+    let mut child = spawn_mcp();
+    init_mcp(&mut child);
+    let table = |name: &str, index_throughput: Option<serde_json::Value>| {
+        let mut gsi = json!({
+            "IndexName": "byPk",
+            "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
+            "Projection": {"ProjectionType": "ALL"}
+        });
+        if let Some(throughput) = index_throughput {
+            gsi["ProvisionedThroughput"] = throughput;
+        }
+        json!({
+            "table_name": name,
+            "key_schema": [{"attribute_name": "pk", "key_type": "HASH"}],
+            "attribute_definitions": [{"attribute_name": "pk", "attribute_type": "S"}],
+            "global_secondary_indexes": [gsi]
+        })
+    };
+
+    let units = json!({"ReadCapacityUnits": 1, "WriteCapacityUnits": 1});
+    let resp = call_tool(&mut child, 1, "create_table", table("Indexed", Some(units)));
+    assert_validation_tool_error(
+        &resp,
+        "One or more parameter values were invalid: ReadCapacityUnits and \
+         WriteCapacityUnits must both be specified when BillingMode is PROVISIONED",
+    );
+
+    let zeroed = json!({"ReadCapacityUnits": 0, "WriteCapacityUnits": 0});
+    let rows = [
+        ("Plain", None),
+        ("Zeroed", Some(zeroed)),
+        ("Empty", Some(json!({}))),
+    ];
+    for (id, (name, throughput)) in (2..).step_by(2).zip(rows) {
+        let resp = call_tool(&mut child, id, "create_table", table(name, throughput));
+        assert!(!is_tool_error(&resp), "{name}: {resp}");
+        let resp = call_tool(
+            &mut child,
+            id + 1,
+            "describe_table",
+            json!({"table_name": name, "raw": true}),
+        );
+        assert_eq!(
+            tool_content(&resp)["Table"]["BillingModeSummary"]["BillingMode"],
+            "PAY_PER_REQUEST",
+            "{name}"
+        );
+    }
+}
+
+/// An empty `provisioned_throughput` is a throughput with neither unit, so the
+/// tool doesn't default the table to on demand, and the table is refused for
+/// the missing units rather than made provisioned at 0 and 0.
+#[test]
+fn test_create_table_tool_refuses_a_throughput_with_no_units() {
+    let mut child = spawn_mcp();
+    init_mcp(&mut child);
+    let resp = call_tool(
+        &mut child,
+        1,
+        "create_table",
+        json!({
+            "table_name": "Empty",
+            "key_schema": [{"attribute_name": "pk", "key_type": "HASH"}],
+            "attribute_definitions": [{"attribute_name": "pk", "attribute_type": "S"}],
+            "provisioned_throughput": {}
+        }),
+    );
+    assert_validation_tool_error(
+        &resp,
+        "2 validation errors detected: Value null at 'provisionedThroughput.writeCapacityUnits' \
+         failed to satisfy constraint: Member must not be null; Value null at \
+         'provisionedThroughput.readCapacityUnits' failed to satisfy constraint: Member must \
+         not be null",
+    );
+    let resp = call_tool(&mut child, 2, "list_tables", json!({}));
+    assert!(!resp.to_string().contains("Empty"), "{resp}");
+}
+
+/// A GSI's throughput with no units is refused through the tool as over the
+/// wire, rather than making the index at 0 and 0.
+#[test]
+fn test_create_table_tool_refuses_a_gsi_throughput_with_no_units() {
+    let mut child = spawn_mcp();
+    init_mcp(&mut child);
+    let resp = call_tool(
+        &mut child,
+        1,
+        "create_table",
+        json!({
+            "table_name": "GsiEmpty",
+            "key_schema": [{"attribute_name": "pk", "key_type": "HASH"}],
+            "attribute_definitions": [{"attribute_name": "pk", "attribute_type": "S"}],
+            "provisioned_throughput": {"read_capacity_units": 5, "write_capacity_units": 5},
+            "global_secondary_indexes": [{
+                "IndexName": "byPk",
+                "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
+                "Projection": {"ProjectionType": "ALL"},
+                "ProvisionedThroughput": {}
+            }]
+        }),
+    );
+    assert_validation_tool_error(
+        &resp,
+        "2 validation errors detected: Value null at \
+         'globalSecondaryIndexes.1.member.provisionedThroughput.writeCapacityUnits' failed to \
+         satisfy constraint: Member must not be null; Value null at \
+         'globalSecondaryIndexes.1.member.provisionedThroughput.readCapacityUnits' failed to \
+         satisfy constraint: Member must not be null",
+    );
+    let resp = call_tool(&mut child, 2, "list_tables", json!({}));
+    assert!(!resp.to_string().contains("GsiEmpty"), "{resp}");
+}
+
 #[test]
 fn test_on_demand_throughput_semantics_over_mcp() {
     // Wire-level pin of the engine semantics captured from real DynamoDB
@@ -1073,18 +1647,17 @@ fn test_on_demand_throughput_semantics_over_mcp() {
     let mut child = spawn_mcp();
     init_mcp(&mut child);
 
-    // Create-side gate, on the default (PROVISIONED) billing mode.
-    let resp = call_tool(
-        &mut child,
-        1,
-        "create_table",
-        json!({
-            "table_name": "Gated",
-            "key_schema": [{"attribute_name": "pk", "key_type": "HASH"}],
-            "attribute_definitions": [{"attribute_name": "pk", "attribute_type": "S"}],
-            "on_demand_throughput": {"max_read_request_units": 10}
-        }),
-    );
+    // Create-side gate, on a PROVISIONED table.
+    let provisioned = json!({
+        "table_name": "Gated",
+        "key_schema": [{"attribute_name": "pk", "key_type": "HASH"}],
+        "attribute_definitions": [{"attribute_name": "pk", "attribute_type": "S"}],
+        "billing_mode": "PROVISIONED",
+        "provisioned_throughput": {"read_capacity_units": 1, "write_capacity_units": 1}
+    });
+    let mut gated = provisioned.clone();
+    gated["on_demand_throughput"] = json!({"max_read_request_units": 10});
+    let resp = call_tool(&mut child, 1, "create_table", gated);
     assert_validation_tool_error(
         &resp,
         "One or more parameter values were invalid: MaxReadRequestUnits for \
@@ -1092,16 +1665,7 @@ fn test_on_demand_throughput_semantics_over_mcp() {
     );
 
     // Update-side gate, with its own wording.
-    call_tool(
-        &mut child,
-        2,
-        "create_table",
-        json!({
-            "table_name": "Gated",
-            "key_schema": [{"attribute_name": "pk", "key_type": "HASH"}],
-            "attribute_definitions": [{"attribute_name": "pk", "attribute_type": "S"}]
-        }),
-    );
+    call_tool(&mut child, 2, "create_table", provisioned);
     let resp = call_tool(
         &mut child,
         3,
@@ -1435,9 +1999,8 @@ fn test_update_table_invalid_table_class_rejected() {
     );
     assert_validation_tool_error(
         &resp,
-        "1 validation error detected: Value 'EXPRESS' at 'tableClass' failed to satisfy \
-         constraint: Member must satisfy enum value set: \
-         [STANDARD, STANDARD_INFREQUENT_ACCESS]",
+        "Invalid table-class parameter provided. Please try again with a valid table-class \
+         value: [STANDARD, STANDARD_INFREQUENT_ACCESS].",
     );
 
     drop(child.stdin.take());
@@ -2564,6 +3127,42 @@ fn the_transaction_write_tool_runs_every_action_and_replays_its_token() {
         stored(&mut child, 15, "check"),
         json!({"pk": {"S": "check"}, "n": {"N": "1"}})
     );
+
+    drop(child.stdin.take());
+    let _ = child.wait();
+}
+
+/// A token reused through the tool with a different request, or with a
+/// different capacity mode, is refused in DynamoDB's words (run on DynamoDB
+/// in eu-west-2, 2026-11-29, through the HTTP API).
+#[test]
+fn the_transaction_write_tool_refuses_a_token_reused_with_a_different_request() {
+    let mut child = spawn_mcp();
+    init_mcp(&mut child);
+    create_parity_table(&mut child);
+
+    let args = |pk: &str, mode: &str| {
+        json!({
+            "transact_items": [{"Put": {"TableName": "Parity", "Item": {"pk": {"S": pk}}}}],
+            "client_request_token": "reused-token",
+            "return_consumed_capacity": mode
+        })
+    };
+    let first = call_tool(&mut child, 2, "transact_write_items", args("a", "TOTAL"));
+    assert!(!is_tool_error(&first), "{first}");
+    let replay = call_tool(&mut child, 3, "transact_write_items", args("a", "TOTAL"));
+    assert!(!is_tool_error(&replay), "{replay}");
+
+    let expected = (
+        "IdempotentParameterMismatchException".to_string(),
+        "Specified idempotent token was used with different request parameters within the \
+         idempotency window"
+            .to_string(),
+    );
+    for (id, changed) in [(4, args("b", "TOTAL")), (5, args("a", "NONE"))] {
+        let resp = call_tool(&mut child, id, "transact_write_items", changed);
+        assert_eq!(tool_error(&resp), expected, "{resp}");
+    }
 
     drop(child.stdin.take());
     let _ = child.wait();
@@ -4730,6 +5329,7 @@ fn test_import_report_with_no_notices_in_instructions() {
         tables: 2,
         items: 40,
         skipped: 0,
+        refused: 0,
         notices: Vec::new(),
         exposures_accepted: false,
     };
@@ -4764,6 +5364,7 @@ fn test_import_report_with_cautions_only_in_instructions() {
         tables: 1,
         items: 3,
         skipped: 1,
+        refused: 0,
         notices: vec![ImportNotice {
             concern: ImportConcern::Caution,
             message: "1 lines skipped".into(),
@@ -4819,6 +5420,7 @@ fn write_exposed_export(
         json!([{
             "Table": {
                 "TableName": "Users",
+                "BillingModeSummary": {"BillingMode": "PAY_PER_REQUEST"},
                 "KeySchema": [
                     {"AttributeName": "pk", "KeyType": "HASH"},
                     {"AttributeName": "sk", "KeyType": "RANGE"}
@@ -4849,6 +5451,7 @@ fn assert_accepted_exposure_report(content: &Value) {
     assert_eq!(import["tables"], 1);
     assert_eq!(import["items"], 1);
     assert_eq!(import["skipped"], 0);
+    assert_eq!(import["refused"], 0);
     assert_eq!(import["notice_count"], 2);
     assert_eq!(import["exposure_count"], 1);
     assert_eq!(import["exposures_accepted"], true);
@@ -4912,6 +5515,76 @@ fn test_import_mcp_reports_accepted_exposure() {
     let _ = child.wait();
 }
 
+/// An item `import --continue-on-error` refuses and leaves out is counted in
+/// the `import` object `get_database_info` returns, beside the items that
+/// landed, as well as being named in a caution notice.
+#[cfg(feature = "import")]
+#[test]
+fn test_import_mcp_counts_the_items_it_refused() {
+    let tmp = tempfile::tempdir().unwrap();
+    let source = tmp.path().join("export");
+    let schema_file = tmp.path().join("schema.json");
+    write_export_dir(
+        &source,
+        "Users",
+        &[
+            r#"{"Item": {"pk": {"S": "USER#1"}, "sk": {"S": "PROFILE"}}}"#,
+            // No key attributes at all: the insert refuses it.
+            r#"{"Item": {"name": {"S": "no keys"}}}"#,
+        ],
+    );
+    std::fs::write(
+        &schema_file,
+        json!([{
+            "Table": {
+                "TableName": "Users",
+                "BillingModeSummary": {"BillingMode": "PAY_PER_REQUEST"},
+                "KeySchema": [
+                    {"AttributeName": "pk", "KeyType": "HASH"},
+                    {"AttributeName": "sk", "KeyType": "RANGE"}
+                ],
+                "AttributeDefinitions": [
+                    {"AttributeName": "pk", "AttributeType": "S"},
+                    {"AttributeName": "sk", "AttributeType": "S"}
+                ]
+            }
+        }])
+        .to_string(),
+    )
+    .unwrap();
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_dynoxide"))
+        .args(["import", "--mcp", "--continue-on-error", "--source"])
+        .arg(&source)
+        .arg("--schema")
+        .arg(&schema_file)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("failed to spawn dynoxide import --mcp");
+
+    init_mcp(&mut child);
+    let resp = call_tool(&mut child, 1, "get_database_info", json!({}));
+    let content = tool_content(&resp);
+    let import = &content["import"];
+    assert_eq!(import["items"], 1, "{content}");
+    assert_eq!(import["refused"], 1, "{content}");
+    assert_eq!(import["exposure_count"], 0, "{content}");
+    let notices = import["notices"].as_array().unwrap();
+    assert!(
+        notices.iter().any(|n| n["concern"] == "caution"
+            && n["message"]
+                .as_str()
+                .unwrap()
+                .contains("skipped an item with no key")),
+        "the refused item is still named: {notices:?}"
+    );
+
+    drop(child.stdin.take());
+    let _ = child.wait();
+}
+
 /// `--mcp-read-only` on `import --mcp` must reach the server: an agent handed
 /// a copy of real data over stdio is refused writes the same way `dynoxide
 /// mcp --read-only` refuses them.
@@ -4931,6 +5604,7 @@ fn test_import_mcp_read_only_rejects_writes() {
         json!([{
             "Table": {
                 "TableName": "Users",
+                "BillingModeSummary": {"BillingMode": "PAY_PER_REQUEST"},
                 "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
                 "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}]
             }
@@ -5275,8 +5949,9 @@ fn http_request_bodies_up_to_16_mib_are_accepted_and_larger_ones_refused() {
 
     let over_limit = mcp_post(port, "", &body_of(LIMIT + 1));
     assert!(
-        over_limit.starts_with("HTTP/1.1 413"),
-        "a body one byte over 16 MiB should be refused with 413, got: {}",
+        over_limit.starts_with("HTTP/1.1 413 Request Entity Too Large\r\n"),
+        "a body one byte over 16 MiB should be refused with 413, in DynamoDB's \
+         reason phrase, got: {}",
         &over_limit[..over_limit.len().min(300)]
     );
 }
@@ -6030,9 +6705,9 @@ fn a_map_argument_that_is_not_dynamodb_json_names_the_argument() {
     let _ = child.wait();
 }
 
-/// The tools without the envelope keep their operation's own layer: GetItem
-/// and TransactWriteItems read values on the current layer, bare, and the
-/// batch, TransactGetItems and PartiQL operations on the older one, which
+/// The tools without the envelope keep their operation's own layer: GetItem,
+/// TransactWriteItems and TransactGetItems read values on the current layer,
+/// bare, and the batch write and PartiQL operations on the older one, which
 /// reads `1e2147483647` as Java's `BigDecimal` does and calls it an underflow
 /// (tests/value_layers.rs).
 #[test]
@@ -6056,21 +6731,32 @@ fn other_tools_read_values_on_their_operations_layer() {
                      supported range";
     let tiny = json!({"N": "1e2147483647"});
     let select = "SELECT * FROM \"Layers\" WHERE pk = ?";
-    // The batch_write_item and transact_get_items cases read on the older
-    // layer only through the tool's entry in the operation map. The three
-    // PartiQL cases get the same answer without it, from the actions
-    // themselves, so they pin the tool's answer whatever the map says.
+    // TransactGetItems reads a key's number on the current layer, where the
+    // same text is an overflow (31 of 33 regions on 2026-11-13, and eu-west-2
+    // on 2026-11-29).
+    let resp = call_tool(
+        &mut child,
+        4,
+        "transact_get_items",
+        json!({"transact_items": [{"Get": {"TableName": "Layers", "Key": {"pk": tiny}}}]}),
+    );
+    assert_eq!(
+        tool_error(&resp),
+        validation_error(
+            "Number overflow. Attempting to store a number with magnitude larger than \
+             supported range"
+        )
+    );
+    // The batch_write_item case reads on the older layer only through the
+    // tool's entry in the operation map. The three PartiQL cases get the same
+    // answer without it, from the actions themselves, so they pin the tool's
+    // answer whatever the map says.
     let older: Vec<(&str, Value, (String, String))> = vec![
         (
             "batch_write_item",
             json!({"request_items": {"Layers": [
                 {"PutRequest": {"Item": {"pk": {"S": "a"}, "v": tiny}}}
             ]}}),
-            validation_error(underflow),
-        ),
-        (
-            "transact_get_items",
-            json!({"transact_items": [{"Get": {"TableName": "Layers", "Key": {"pk": tiny}}}]}),
             validation_error(underflow),
         ),
         (
@@ -8720,4 +9406,804 @@ fn the_shard_id_describe_stream_returns_reads_the_stream_through_mcp() {
 
     drop(child.stdin.take());
     let _ = child.wait();
+}
+
+#[test]
+fn get_shard_iterator_takes_a_timestamp_for_at_timestamp() {
+    let mut child = spawn_mcp();
+    init_mcp(&mut child);
+
+    let resp = call_tool(
+        &mut child,
+        1,
+        "create_table",
+        json!({
+            "table_name": "Evt",
+            "key_schema": [{"attribute_name": "pk", "key_type": "HASH"}],
+            "attribute_definitions": [{"attribute_name": "pk", "attribute_type": "S"}],
+            "stream_specification": {"stream_enabled": true, "stream_view_type": "KEYS_ONLY"}
+        }),
+    );
+    assert!(!is_tool_error(&resp), "{resp}");
+    let now = || {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs_f64()
+    };
+    let resp = call_tool(
+        &mut child,
+        2,
+        "put_item",
+        json!({"table_name": "Evt", "item": {"pk": {"S": "a"}}}),
+    );
+    assert!(!is_tool_error(&resp), "{resp}");
+    // A time after the first write and before the second.
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    let between = now();
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    let resp = call_tool(
+        &mut child,
+        3,
+        "put_item",
+        json!({"table_name": "Evt", "item": {"pk": {"S": "b"}}}),
+    );
+    assert!(!is_tool_error(&resp), "{resp}");
+
+    let streams = tool_content(&call_tool(&mut child, 4, "list_streams", json!({})));
+    let arn = streams["Streams"][0]["StreamArn"].clone();
+    let described = tool_content(&call_tool(
+        &mut child,
+        5,
+        "describe_stream",
+        json!({"stream_arn": arn}),
+    ));
+    let shard_id = described["StreamDescription"]["Shards"][0]["ShardId"].clone();
+
+    let mut id = 6;
+    let mut keys_from = |child: &mut std::process::Child, timestamp: f64| -> Vec<String> {
+        let iterator = tool_content(&call_tool(
+            child,
+            id,
+            "get_shard_iterator",
+            json!({
+                "stream_arn": arn,
+                "shard_id": shard_id,
+                "shard_iterator_type": "AT_TIMESTAMP",
+                "timestamp": timestamp
+            }),
+        ));
+        let records = tool_content(&call_tool(
+            child,
+            id + 1,
+            "get_records",
+            json!({"shard_iterator": iterator["ShardIterator"]}),
+        ));
+        id += 2;
+        records["Records"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{records}"))
+            .iter()
+            .map(|r| {
+                r["dynamodb"]["Keys"]["pk"]["S"]
+                    .as_str()
+                    .unwrap()
+                    .to_string()
+            })
+            .collect()
+    };
+    assert_eq!(keys_from(&mut child, 1.0), ["a", "b"]);
+    assert_eq!(keys_from(&mut child, between), ["b"]);
+
+    let resp = call_tool(
+        &mut child,
+        100,
+        "get_shard_iterator",
+        json!({
+            "stream_arn": arn,
+            "shard_id": shard_id,
+            "shard_iterator_type": "AT_TIMESTAMP"
+        }),
+    );
+    assert!(is_tool_error(&resp), "{resp}");
+    let body = resp["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        body.contains("Valid timestamp must be provided when the iterator type is AT_TIMESTAMP"),
+        "{body}"
+    );
+
+    drop(child.stdin.take());
+    let _ = child.wait();
+}
+
+#[test]
+fn the_tools_reach_the_right_table_of_a_case_only_pair() {
+    let mut child = spawn_mcp();
+    init_mcp(&mut child);
+
+    for (id, table) in [(1, "Users"), (2, "users")] {
+        let resp = call_tool(
+            &mut child,
+            id,
+            "create_table",
+            json!({
+                "table_name": table,
+                "key_schema": [{"attribute_name": "pk", "key_type": "HASH"}],
+                "attribute_definitions": [{"attribute_name": "pk", "attribute_type": "S"}]
+            }),
+        );
+        assert!(!is_tool_error(&resp), "{table}: {resp}");
+    }
+    let resp = call_tool(
+        &mut child,
+        3,
+        "put_item",
+        json!({"table_name": "Users", "item": {"pk": {"S": "k"}, "v": {"S": "upper"}}}),
+    );
+    assert!(!is_tool_error(&resp), "{resp}");
+    let resp = call_tool(
+        &mut child,
+        4,
+        "bulk_put_items",
+        json!({
+            "table_name": "users",
+            "items": [
+                {"pk": {"S": "k"}, "v": {"S": "lower"}},
+                {"pk": {"S": "k2"}, "v": {"S": "lower 2"}}
+            ]
+        }),
+    );
+    assert!(!is_tool_error(&resp), "{resp}");
+
+    for (id, table, v) in [(5, "Users", "upper"), (6, "users", "lower")] {
+        let resp = call_tool(
+            &mut child,
+            id,
+            "get_item",
+            json!({"table_name": table, "key": {"pk": {"S": "k"}}}),
+        );
+        assert_eq!(tool_content(&resp)["Item"]["v"]["S"], v, "{table}");
+    }
+    for (id, table, count) in [(7, "Users", 1), (8, "users", 2)] {
+        let resp = call_tool(&mut child, id, "scan", json!({"table_name": table}));
+        assert_eq!(tool_content(&resp)["Count"], count, "{table}");
+    }
+    let resp = call_tool(&mut child, 9, "get_database_info", json!({}));
+    let counts: Vec<(Value, Value)> = tool_content(&resp)["tables"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| (t["table_name"].clone(), t["item_count"].clone()))
+        .collect();
+    assert_eq!(
+        counts,
+        [(json!("Users"), json!(1)), (json!("users"), json!(2))]
+    );
+
+    drop(child.stdin.take());
+    let _ = child.wait();
+}
+
+#[test]
+fn a_tool_takes_the_arn_of_a_table_where_it_takes_the_name() {
+    // DynamoDB takes a table's ARN wherever a request names its table. A tool
+    // call has no signature, so the ARN names the region `dynoxide`.
+    let mut child = spawn_mcp();
+    init_mcp(&mut child);
+
+    call_tool(
+        &mut child,
+        1,
+        "create_table",
+        json!({
+            "table_name": "ByArn",
+            "key_schema": [{"attribute_name": "pk", "key_type": "HASH"}],
+            "attribute_definitions": [{"attribute_name": "pk", "attribute_type": "S"}]
+        }),
+    );
+    let arn = "arn:aws:dynamodb:dynoxide:000000000000:table/ByArn";
+
+    let resp = call_tool(
+        &mut child,
+        2,
+        "put_item",
+        json!({
+            "table_name": arn,
+            "item": {"pk": {"S": "a"}},
+            "return_consumed_capacity": "TOTAL"
+        }),
+    );
+    assert!(!is_tool_error(&resp), "{resp}");
+    assert_eq!(tool_content(&resp)["ConsumedCapacity"]["TableName"], arn);
+
+    for table in ["ByArn", arn] {
+        let resp = call_tool(
+            &mut child,
+            3,
+            "get_item",
+            json!({"table_name": table, "key": {"pk": {"S": "a"}}}),
+        );
+        assert!(!is_tool_error(&resp), "{resp}");
+        assert_eq!(tool_content(&resp)["Item"], json!({"pk": {"S": "a"}}));
+    }
+
+    // An ARN for another region is refused, naming the part at fault.
+    let resp = call_tool(
+        &mut child,
+        4,
+        "get_item",
+        json!({
+            "table_name": "arn:aws:dynamodb:eu-west-2:000000000000:table/ByArn",
+            "key": {"pk": {"S": "a"}}
+        }),
+    );
+    assert!(is_tool_error(&resp), "{resp}");
+    assert!(resp.to_string().contains("Invalid AWS region"), "{resp}");
+
+    drop(child.stdin.take());
+    let _ = child.wait();
+}
+
+/// The stream tools follow a stream through its life as the HTTP API does:
+/// a disabled stream is still listed, described and read to its end, the
+/// table's flat description says whether a stream is enabled now, and a
+/// stream's ARN takes tags of its own.
+#[test]
+fn the_stream_tools_follow_a_stream_once_it_is_disabled_and_replaced() {
+    let mut child = spawn_mcp();
+    init_mcp(&mut child);
+    let mut id = 0;
+    let mut call = |name: &str, args: Value| {
+        id += 1;
+        let resp = call_tool(&mut child, id, name, args);
+        assert!(!is_tool_error(&resp), "{name}: {resp}");
+        tool_content(&resp)
+    };
+
+    call(
+        "create_table",
+        json!({
+            "table_name": "Evt",
+            "key_schema": [{"attribute_name": "pk", "key_type": "HASH"}],
+            "attribute_definitions": [{"attribute_name": "pk", "attribute_type": "S"}],
+            "stream_specification": {"stream_enabled": true, "stream_view_type": "NEW_IMAGE"}
+        }),
+    );
+    call(
+        "put_item",
+        json!({"table_name": "Evt", "item": {"pk": {"S": "a"}}}),
+    );
+    assert_eq!(
+        call("describe_table", json!({"table_name": "Evt"}))["stream_enabled"],
+        true
+    );
+    let listed = call("list_streams", json!({"table_name": "Evt"}));
+    let first = listed["Streams"][0]["StreamArn"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    call(
+        "update_table",
+        json!({"table_name": "Evt", "stream_specification": {"stream_enabled": false}}),
+    );
+    // The table keeps its latest stream's ARN, and has no stream enabled.
+    assert_eq!(
+        call("describe_table", json!({"table_name": "Evt"}))["stream_enabled"],
+        false
+    );
+    let raw = call("describe_table", json!({"table_name": "Evt", "raw": true}));
+    assert_eq!(raw["Table"]["LatestStreamArn"], first.as_str());
+    assert!(raw["Table"].get("StreamSpecification").is_none(), "{raw}");
+
+    // The tool takes a shard to start after, as DescribeStream does.
+    let described = call(
+        "describe_stream",
+        json!({"stream_arn": first, "exclusive_start_shard_id": "shardId-none"}),
+    );
+    let description = &described["StreamDescription"];
+    assert_eq!(description["StreamStatus"], "DISABLED");
+    let shard = &description["Shards"][0];
+    assert!(shard["SequenceNumberRange"]["EndingSequenceNumber"].is_string());
+
+    let iterator = call(
+        "get_shard_iterator",
+        json!({
+            "stream_arn": first,
+            "shard_id": shard["ShardId"],
+            "shard_iterator_type": "TRIM_HORIZON"
+        }),
+    );
+    let page = call(
+        "get_records",
+        json!({"shard_iterator": iterator["ShardIterator"]}),
+    );
+    assert_eq!(page["Records"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        page["Records"][0]["dynamodb"]["Keys"],
+        json!({"pk": {"S": "a"}})
+    );
+    assert!(page.get("NextShardIterator").is_none(), "{page}");
+
+    // A stream enabled again is a second one, listed first, as the newer, and
+    // the list can be continued from it.
+    call(
+        "update_table",
+        json!({
+            "table_name": "Evt",
+            "stream_specification": {"stream_enabled": true, "stream_view_type": "KEYS_ONLY"}
+        }),
+    );
+    let listed = call("list_streams", json!({"table_name": "Evt"}));
+    assert_eq!(listed["Streams"].as_array().unwrap().len(), 2);
+    assert_eq!(listed["Streams"][1]["StreamArn"], first.as_str());
+    let second = listed["Streams"][0]["StreamArn"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_ne!(second, first);
+    let page = call("list_streams", json!({"table_name": "Evt", "limit": 1}));
+    assert_eq!(page["Streams"].as_array().unwrap().len(), 1);
+    assert_eq!(page["LastEvaluatedStreamArn"], second.as_str());
+    let rest = call(
+        "list_streams",
+        json!({"table_name": "Evt", "exclusive_start_stream_arn": second}),
+    );
+    assert_eq!(rest["Streams"].as_array().unwrap().len(), 1);
+    assert_eq!(rest["Streams"][0]["StreamArn"], first.as_str());
+    assert_eq!(
+        call("describe_stream", json!({"stream_arn": second}))["StreamDescription"]["StreamStatus"],
+        "ENABLED"
+    );
+
+    // A stream's tags are its own.
+    call(
+        "tag_resource",
+        json!({"resource_arn": second, "tags": [{"Key": "scope", "Value": "stream"}]}),
+    );
+    assert_eq!(
+        call("list_tags_of_resource", json!({"resource_arn": second}))["Tags"],
+        json!([{"Key": "scope", "Value": "stream"}])
+    );
+    let table_arn = second.split_once("/stream/").unwrap().0;
+    for other in [table_arn, first.as_str()] {
+        assert_eq!(
+            call("list_tags_of_resource", json!({"resource_arn": other}))["Tags"],
+            json!([])
+        );
+    }
+    call(
+        "untag_resource",
+        json!({"resource_arn": second, "tag_keys": ["scope"]}),
+    );
+    assert_eq!(
+        call("list_tags_of_resource", json!({"resource_arn": second}))["Tags"],
+        json!([])
+    );
+
+    drop(child.stdin.take());
+    let _ = child.wait();
+}
+
+/// The point-in-time recovery tools: turn it on, read the window, restore
+/// to the latest restorable time with an override, and turn it off.
+#[test]
+fn the_point_in_time_tools_turn_recovery_on_and_restore_a_table() {
+    let mut child = spawn_mcp();
+    init_mcp(&mut child);
+    let resp = call_tool(
+        &mut child,
+        1,
+        "create_table",
+        json!({
+            "table_name": "source",
+            "key_schema": [{"attribute_name": "pk", "key_type": "HASH"}],
+            "attribute_definitions": [{"attribute_name": "pk", "attribute_type": "S"}]
+        }),
+    );
+    assert!(!is_tool_error(&resp), "{resp}");
+    let resp = call_tool(
+        &mut child,
+        2,
+        "put_item",
+        json!({"table_name": "source", "item": {"pk": {"S": "a"}}}),
+    );
+    assert!(!is_tool_error(&resp), "{resp}");
+
+    let resp = call_tool(
+        &mut child,
+        3,
+        "update_continuous_backups",
+        json!({"table_name": "source", "point_in_time_recovery_enabled": true, "recovery_period_in_days": 3}),
+    );
+    assert!(!is_tool_error(&resp), "{resp}");
+    let resp = call_tool(
+        &mut child,
+        4,
+        "describe_continuous_backups",
+        json!({"table_name": "source"}),
+    );
+    let pitr =
+        &tool_content(&resp)["ContinuousBackupsDescription"]["PointInTimeRecoveryDescription"];
+    assert_eq!(pitr["PointInTimeRecoveryStatus"], "ENABLED", "{resp}");
+    assert_eq!(pitr["RecoveryPeriodInDays"], 3);
+    assert!(pitr["EarliestRestorableDateTime"].is_number());
+
+    let resp = call_tool(
+        &mut child,
+        5,
+        "restore_table_to_point_in_time",
+        json!({
+            "source_table_name": "source",
+            "target_table_name": "copy",
+            "use_latest_restorable_time": true,
+            "on_demand_throughput_override": {"max_read_request_units": 40}
+        }),
+    );
+    assert!(!is_tool_error(&resp), "{resp}");
+    let table = &tool_content(&resp)["TableDescription"];
+    assert_eq!(
+        table["OnDemandThroughput"]["MaxReadRequestUnits"], 40,
+        "{table}"
+    );
+    assert!(
+        table["RestoreSummary"]["SourceTableArn"].is_string(),
+        "{table}"
+    );
+
+    let resp = call_tool(
+        &mut child,
+        6,
+        "restore_table_to_point_in_time",
+        json!({"source_table_name": "source", "target_table_name": "neither"}),
+    );
+    assert!(is_tool_error(&resp), "{resp}");
+    assert_eq!(
+        tool_content(&resp)["message"],
+        "Invalid Request: Either one of RestoreDateTime or UseLatestRestorableTime must be \
+         specified, but not both"
+    );
+
+    let resp = call_tool(
+        &mut child,
+        7,
+        "update_continuous_backups",
+        json!({"table_name": "source", "point_in_time_recovery_enabled": false}),
+    );
+    assert_eq!(
+        tool_content(&resp)["ContinuousBackupsDescription"]["PointInTimeRecoveryDescription"],
+        json!({"PointInTimeRecoveryStatus": "DISABLED"})
+    );
+
+    drop(child.stdin.take());
+    let _ = child.wait();
+}
+
+/// The restore tool takes the overrides in snake_case, as create_table takes
+/// a table, and applies them as a wire restore does. The overrides follow
+/// DynamoDB's documentation, not a capture.
+#[test]
+fn the_restore_tool_applies_its_overrides() {
+    let mut child = spawn_mcp();
+    init_mcp(&mut child);
+    let gsi = json!({
+        "index_name": "by_g",
+        "key_schema": [{"attribute_name": "g", "key_type": "HASH"}],
+        "projection": {"projection_type": "ALL"}
+    });
+    let resp = call_tool(
+        &mut child,
+        1,
+        "create_table",
+        json!({
+            "table_name": "source",
+            "key_schema": [{"attribute_name": "pk", "key_type": "HASH"}],
+            "attribute_definitions": [
+                {"attribute_name": "pk", "attribute_type": "S"},
+                {"attribute_name": "g", "attribute_type": "S"}
+            ],
+            "global_secondary_indexes": [gsi.clone()]
+        }),
+    );
+    assert!(!is_tool_error(&resp), "{resp}");
+    let resp = call_tool(
+        &mut child,
+        2,
+        "create_backup",
+        json!({"table_name": "source", "backup_name": "nightly"}),
+    );
+    let arn = tool_content(&resp)["BackupDetails"]["BackupArn"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let resp = call_tool(
+        &mut child,
+        3,
+        "restore_table_from_backup",
+        json!({
+            "target_table_name": "plain",
+            "backup_arn": arn,
+            "global_secondary_index_override": [],
+            "on_demand_throughput_override": {"max_read_request_units": 40}
+        }),
+    );
+    assert!(!is_tool_error(&resp), "{resp}");
+    let table = &tool_content(&resp)["TableDescription"];
+    assert_eq!(table["GlobalSecondaryIndexes"], Value::Null, "{table}");
+    assert_eq!(table["OnDemandThroughput"]["MaxReadRequestUnits"], 40);
+
+    let mut warm = gsi;
+    warm["warm_throughput"] = json!({"read_units_per_second": 12000});
+    let resp = call_tool(
+        &mut child,
+        4,
+        "restore_table_from_backup",
+        json!({
+            "target_table_name": "warm",
+            "backup_arn": arn,
+            "global_secondary_index_override": [warm]
+        }),
+    );
+    assert!(is_tool_error(&resp), "{resp}");
+    assert_eq!(
+        tool_content(&resp)["message"],
+        "One or more parameter values were invalid: GlobalSecondaryIndexOverride can't set \
+         WarmThroughput: by_g"
+    );
+
+    drop(child.stdin.take());
+    let _ = child.wait();
+}
+
+// ---------------------------------------------------------------------------
+// Bulk operations
+// ---------------------------------------------------------------------------
+
+#[cfg(feature = "bulk-put")]
+/// A folder for `--s3-root` with the buckets `in` and `out`, and `count`
+/// tiny records in `in/a.json`.
+fn bulk_root(count: usize) -> tempfile::TempDir {
+    let root = tempfile::tempdir().unwrap();
+    for bucket in ["in", "out"] {
+        std::fs::create_dir_all(root.path().join(bucket)).unwrap();
+    }
+    let text: String = (0..count)
+        .map(|i| format!("{{\"Item\": {{\"pk\": {{\"S\": \"p{i}\"}}}}}}\n"))
+        .collect();
+    std::fs::write(root.path().join("in/a.json"), text).unwrap();
+    root
+}
+
+#[cfg(feature = "bulk-put")]
+fn bulk_table(child: &mut std::process::Child, id: u64, name: &str) {
+    let resp = call_tool(
+        child,
+        id,
+        "create_table",
+        json!({
+            "table_name": name,
+            "key_schema": [{"attribute_name": "pk", "key_type": "HASH"}],
+            "attribute_definitions": [{"attribute_name": "pk", "attribute_type": "S"}]
+        }),
+    );
+    assert!(!is_tool_error(&resp), "{resp}");
+}
+
+#[cfg(feature = "bulk-put")]
+fn bulk_start_args(table: &str) -> Value {
+    json!({
+        "table_name": table,
+        "input_s3_configuration": {"S3Bucket": "in", "InputFormat": "DYNAMODB_JSON"},
+        "output_s3_configuration": {"S3Bucket": "out", "OutputType": ["ERROR"]}
+    })
+}
+
+#[cfg(feature = "bulk-put")]
+/// Describe the operation through the tool until it has ended.
+fn bulk_wait(child: &mut std::process::Child, first_id: u64, arn: &str) -> Value {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let mut id = first_id;
+    loop {
+        let resp = call_tool(
+            child,
+            id,
+            "describe_bulk_operation",
+            json!({"bulk_operation_arn": arn}),
+        );
+        id += 1;
+        let description = tool_content(&resp)["BulkOperationDescription"].clone();
+        let status = description["BulkOperationStatus"].as_str().unwrap();
+        if status != "IN_PROGRESS" && status != "CANCELLING" {
+            return description;
+        }
+        assert!(std::time::Instant::now() < deadline, "{description}");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+#[cfg(feature = "bulk-put")]
+#[test]
+fn the_four_bulk_operation_tools_run_an_operation_end_to_end() {
+    let root = bulk_root(3);
+    let root_arg = root.path().to_str().unwrap().to_string();
+    let mut child = spawn_mcp_with_args(&["--s3-root", &root_arg]);
+    init_mcp(&mut child);
+    bulk_table(&mut child, 1, "Loaded");
+
+    let resp = call_tool(
+        &mut child,
+        2,
+        "start_bulk_put_items",
+        bulk_start_args("Loaded"),
+    );
+    assert!(!is_tool_error(&resp), "{resp}");
+    let started = tool_content(&resp)["BulkOperationDescription"].clone();
+    assert_eq!(started["BulkOperationStatus"], "IN_PROGRESS");
+    // A token is made when none is given.
+    assert!(
+        started["ClientToken"]
+            .as_str()
+            .is_some_and(|t| !t.is_empty())
+    );
+    let arn = started["BulkOperationArn"].as_str().unwrap().to_string();
+
+    let ended = bulk_wait(&mut child, 10, &arn);
+    assert_eq!(ended["BulkOperationStatus"], "COMPLETED", "{ended}");
+    assert_eq!(ended["ProcessedItemCount"], 3);
+    let resp = call_tool(&mut child, 100, "scan", json!({"table_name": "Loaded"}));
+    assert_eq!(tool_content(&resp)["Count"], 3);
+
+    let resp = call_tool(
+        &mut child,
+        101,
+        "list_bulk_operations",
+        json!({"max_results": 5}),
+    );
+    assert!(!is_tool_error(&resp), "{resp}");
+    assert_eq!(
+        tool_content(&resp)["BulkOperationsSummaryList"][0]["BulkOperationArn"],
+        arn
+    );
+    let resp = call_tool(
+        &mut child,
+        102,
+        "list_bulk_operations",
+        json!({"max_results": 26}),
+    );
+    assert!(is_tool_error(&resp), "{resp}");
+
+    let resp = call_tool(
+        &mut child,
+        103,
+        "cancel_bulk_operation",
+        json!({"bulk_operation_arn": arn}),
+    );
+    assert!(is_tool_error(&resp), "{resp}");
+    assert!(
+        resp["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Operation already in terminal state: COMPLETED"),
+        "{resp}"
+    );
+
+    drop(child.stdin.take());
+    let _ = child.wait();
+}
+
+#[cfg(feature = "bulk-put")]
+#[test]
+fn read_only_refuses_the_two_bulk_operation_writes_and_answers_the_reads() {
+    let root = bulk_root(1);
+    let root_arg = root.path().to_str().unwrap().to_string();
+    let mut child = spawn_mcp_with_args(&["--read-only", "--s3-root", &root_arg]);
+    init_mcp(&mut child);
+    for (id, tool, args) in [
+        (1, "start_bulk_put_items", bulk_start_args("Any")),
+        (
+            2,
+            "cancel_bulk_operation",
+            json!({"bulk_operation_arn": "arn:aws:dynamodb:dynoxide:000000000000:bulk-operation/01796228296813-0a1b2c3d"}),
+        ),
+    ] {
+        let resp = call_tool(&mut child, id, tool, args);
+        assert!(is_tool_error(&resp), "{tool}: {resp}");
+        assert!(
+            resp["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("read-only"),
+            "{tool}: {resp}"
+        );
+    }
+    let resp = call_tool(&mut child, 3, "list_bulk_operations", json!({}));
+    assert!(!is_tool_error(&resp), "{resp}");
+    drop(child.stdin.take());
+    let _ = child.wait();
+}
+
+#[test]
+fn the_instructions_list_bulk_put_and_the_two_bulk_tools_name_each_other() {
+    let mut child = spawn_mcp();
+    let init = init_mcp(&mut child);
+    let instructions = init["result"]["instructions"].as_str().unwrap();
+    assert!(
+        instructions.contains(
+            "Bulk put: start_bulk_put_items, describe_bulk_operation, list_bulk_operations, \
+             cancel_bulk_operation"
+        ),
+        "{instructions}"
+    );
+    let resp = send(
+        &mut child,
+        &json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}),
+    );
+    let tools = resp["result"]["tools"].as_array().unwrap();
+    let description = |name: &str| {
+        tools.iter().find(|t| t["name"] == name).unwrap()["description"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    assert!(description("bulk_put_items").contains("start_bulk_put_items"));
+    assert!(description("start_bulk_put_items").contains("bulk_put_items"));
+    drop(child.stdin.take());
+    let _ = child.wait();
+}
+
+#[cfg(feature = "bulk-put")]
+#[test]
+fn a_snapshot_restored_through_the_tool_after_a_worker_write_stops_the_operation() {
+    let name = format!("bulk-restore-{}", std::process::id());
+    let root = bulk_root(50_000);
+    let root_arg = root.path().to_str().unwrap().to_string();
+    let mut child = spawn_mcp_with_args(&["--s3-root", &root_arg]);
+    init_mcp(&mut child);
+    bulk_table(&mut child, 1, "Restored");
+    let resp = call_tool(
+        &mut child,
+        2,
+        "start_bulk_put_items",
+        bulk_start_args("Restored"),
+    );
+    let arn = tool_content(&resp)["BulkOperationDescription"]["BulkOperationArn"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let processed = |child: &mut std::process::Child, id: u64| {
+        let resp = call_tool(
+            child,
+            id,
+            "describe_bulk_operation",
+            json!({"bulk_operation_arn": arn}),
+        );
+        tool_content(&resp)["BulkOperationDescription"]["ProcessedItemCount"]
+            .as_u64()
+            .unwrap()
+    };
+    let mut id = 10;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while processed(&mut child, id) == 0 {
+        id += 1;
+        assert!(std::time::Instant::now() < deadline);
+    }
+    let resp = call_tool(&mut child, 1000, "create_snapshot", json!({"name": name}));
+    assert!(!is_tool_error(&resp), "{resp}");
+    // At least one worker write after the snapshot.
+    let at_snapshot = processed(&mut child, 1001);
+    id = 1002;
+    while processed(&mut child, id) == at_snapshot {
+        id += 1;
+        assert!(std::time::Instant::now() < deadline);
+    }
+    let resp = call_tool(&mut child, 5000, "restore_snapshot", json!({"name": name}));
+    assert!(!is_tool_error(&resp), "{resp}");
+    let ended = bulk_wait(&mut child, 5001, &arn);
+    assert_eq!(ended["BulkOperationStatus"], "FAILED", "{ended}");
+    assert_eq!(ended["FailureCode"], "InternalServerError");
+    assert!(ended["ProcessedItemCount"].as_u64().unwrap() < 50_000);
+    drop(child.stdin.take());
+    let _ = child.wait();
+    let _ = std::fs::remove_file(format!(".dynoxide/snapshots/{name}.db"));
 }

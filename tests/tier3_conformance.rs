@@ -3,6 +3,7 @@
 
 use dynoxide::Database;
 use dynoxide::actions::create_table::CreateTableRequest;
+use dynoxide::actions::describe_table::DescribeTableRequest;
 use dynoxide::actions::query::QueryRequest;
 use dynoxide::actions::scan::ScanRequest;
 use dynoxide::errors::DynoxideError;
@@ -70,6 +71,7 @@ fn create_table_with_lsi(db: &Database, name: &str) {
 fn create_table_empty_table_name_returns_constraint_format() {
     let result = serde_json::from_value::<CreateTableRequest>(serde_json::json!({
         "TableName": "",
+        "BillingMode": "PAY_PER_REQUEST",
         "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
         "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}]
     }));
@@ -93,6 +95,7 @@ fn create_table_empty_table_name_returns_constraint_format() {
 fn create_table_invalid_pattern_returns_constraint_format() {
     let result = serde_json::from_value::<CreateTableRequest>(serde_json::json!({
         "TableName": "a!b",
+        "BillingMode": "PAY_PER_REQUEST",
         "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
         "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}]
     }));
@@ -112,6 +115,7 @@ fn create_table_short_name_returns_constraint_format() {
     // Table name "ab" is length 2: should get constraint format, not old flat message
     let result = serde_json::from_value::<CreateTableRequest>(serde_json::json!({
         "TableName": "ab",
+        "BillingMode": "PAY_PER_REQUEST",
         "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
         "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}]
     }));
@@ -834,8 +838,10 @@ fn create_table_stream_enabled_with_view_type_succeeds() {
         .expect("enabled stream with a view type should succeed");
 }
 
+/// DynamoDB refuses an enabled stream with no view type (eu-west-2 and
+/// us-west-2, 30 November 2026), and no table is created.
 #[test]
-fn create_table_stream_enabled_without_view_type_succeeds() {
+fn create_table_stream_enabled_without_view_type_is_refused() {
     let db = make_db();
     let req: CreateTableRequest = serde_json::from_value(serde_json::json!({
         "TableName": "StreamEnabledNoView",
@@ -845,6 +851,19 @@ fn create_table_stream_enabled_without_view_type_succeeds() {
         "StreamSpecification": {"StreamEnabled": true}
     }))
     .unwrap();
-    db.create_table(req)
-        .expect("enabled stream with no view type should default and succeed");
+    let err = db
+        .create_table(req)
+        .expect_err("an enabled stream with no view type should be refused");
+    assert!(
+        matches!(&err, DynoxideError::ValidationException(message) if message
+            == "One or more parameter values were invalid: Table is being created with a \
+                stream enabled, UpdateViewType is required"),
+        "{err:?}"
+    );
+    assert!(
+        db.describe_table(DescribeTableRequest {
+            table_name: "StreamEnabledNoView".to_string(),
+        })
+        .is_err()
+    );
 }

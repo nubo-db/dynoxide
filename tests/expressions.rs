@@ -16,6 +16,7 @@ fn make_db() -> Database {
 fn create_table(db: &Database, name: &str) {
     db.create_table(CreateTableRequest {
         table_name: name.to_string(),
+        billing_mode: Some("PAY_PER_REQUEST".to_string()),
         key_schema: vec![KeySchemaElement {
             attribute_name: "pk".to_string(),
             key_type: KeyType::HASH,
@@ -1163,11 +1164,12 @@ fn test_update_updated_new_remove_omits_attributes() {
     );
 }
 
-/// #36 regression guard: a SET targeting a list index must not mislocate the
-/// element or drop its siblings under UPDATED_NEW. `insert_at_path` rebuilds a
-/// list from index 0, so indexed targets fall back to the whole list attribute.
+/// A SET targeting a list index returns only the element it set under
+/// UPDATED_NEW, as a one-element list, and leaves the untouched siblings out
+/// (captured on DynamoDB in eu-west-2 and us-west-2, 2026-11-29). The item
+/// itself keeps every element in place.
 #[test]
-fn test_update_updated_new_list_index_keeps_siblings() {
+fn test_update_updated_new_list_index_returns_only_the_set_element() {
     let db = make_db();
     create_table(&db, "Tbl");
 
@@ -1200,16 +1202,10 @@ fn test_update_updated_new_list_index_keeps_siblings() {
     let attrs = resp.attributes.unwrap();
     match &attrs["list"] {
         AttributeValue::L(items) => {
-            // The full updated list comes back, element at index 2 replaced, the
-            // preceding elements preserved in place. Never a length-1 list.
             assert_eq!(
                 items,
-                &vec![
-                    AttributeValue::S("a".into()),
-                    AttributeValue::S("b".into()),
-                    AttributeValue::S("z".into()),
-                ],
-                "indexed SET must not collapse the list to its changed element"
+                &vec![AttributeValue::S("z".into())],
+                "an indexed SET returns the element it set and nothing else"
             );
         }
         other => panic!("expected list to be a list, got {other:?}"),
@@ -2056,9 +2052,10 @@ fn test_set_rejects_deep_missing_intermediate() {
 // ---------------------------------------------------------------------------
 // Expression size limit (4096 bytes) - rejected on each expression surface.
 // The message ends at `size;` with no figure, on every surface captured in
-// us-east-1 and eu-west-2 on 2026-10-09, except a Scan FilterExpression and a
-// transaction's ConditionExpression, where us-east-1 still appends
-// `expression size: <n>` and eu-west-2 doesn't.
+// us-east-1 and eu-west-2 on 2026-10-09. A Scan FilterExpression and a
+// transaction's ConditionExpression still appended `expression size: <n>` in
+// us-east-1 that day; eu-west-2 didn't, then or on 2026-11-29, and its newer
+// answer is the one held here.
 // ---------------------------------------------------------------------------
 
 // Each expression surface prefixes the size error with `Invalid <Type>Expression:`,
@@ -2221,8 +2218,8 @@ fn test_expression_size_message_on_the_other_surfaces() {
         "Invalid FilterExpression: Expression size has exceeded the maximum allowed size;"
     );
 
-    // Scan's FilterExpression keeps the figure: us-east-1 sends it, eu-west-2
-    // doesn't, and Dynoxide follows us-east-1.
+    // Scan's FilterExpression reads the same, as eu-west-2 sent it on
+    // 2026-11-29 (us-east-1 still appended the figure on 2026-10-09).
     let err = db
         .scan(
             serde_json::from_value(serde_json::json!({
@@ -2235,8 +2232,7 @@ fn test_expression_size_message_on_the_other_surfaces() {
         .unwrap_err();
     assert_eq!(
         err.to_string(),
-        "Invalid FilterExpression: Expression size has exceeded the maximum allowed size; \
-         expression size: 4097"
+        "Invalid FilterExpression: Expression size has exceeded the maximum allowed size;"
     );
 
     // BatchGetItem and TransactGetItems projections: bare, no figure.
@@ -2529,8 +2525,9 @@ fn test_update_key_null_false_enveloped() {
 
 #[test]
 fn test_update_eav_empty_set_enveloped() {
-    // Empty sets in ExpressionAttributeValues carry the per-key wrapper inside
-    // the envelope, matching PutItem's EAV behaviour.
+    // An empty set in UpdateItem's ExpressionAttributeValues is refused in the
+    // set's own words inside the envelope, with no per-key wrapper (captured
+    // on DynamoDB in eu-west-2, 2026-11-29).
     let db = make_db();
     create_table(&db, "Tbl");
 
@@ -2546,8 +2543,8 @@ fn test_update_eav_empty_set_enveloped() {
 
     assert_eq!(
         err.to_string(),
-        "1 validation error detected: ExpressionAttributeValues contains invalid value: \
-         One or more parameter values were invalid: An string set  may not be empty for key :v"
+        "1 validation error detected: \
+         One or more parameter values were invalid: An string set  may not be empty"
     );
 }
 

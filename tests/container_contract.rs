@@ -134,6 +134,7 @@ async fn a_healthy_answer_means_the_engine_will_serve() {
         .header("x-amz-date", "20260101T000000Z")
         .json(&serde_json::json!({
             "TableName": "ReadyCheck",
+            "BillingMode": "PAY_PER_REQUEST",
             "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
             "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}]
         }))

@@ -29,7 +29,7 @@ use crate::errors::{DynoxideError, Result};
 use crate::expressions;
 use crate::expressions::PathElement;
 use crate::expressions::condition::{CompOp, ConditionExpr, Operand};
-use crate::storage_backend::{StorageBackend, VectorCandidateRow};
+use crate::storage_backend::{IndexKind, StorageBackend, VectorCandidateRow};
 use crate::types::{AttributeValue, Item};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -529,32 +529,106 @@ pub struct SearchVectorsResponse {
     pub consumed_capacity: Option<crate::types::VectorSearchCapacity>,
 }
 
-/// The billable size of a search: the index entries it scanned, held to the
-/// 1KB floor.
-///
-/// Captured against eu-west-2 on 2026-08-18, real DynamoDB bills this on the
-/// data the search read rather than on the request. The figure moved with the
-/// table's contents and not with the query, and it does not repeat: five
-/// identical searches over one unchanged 512-dimension index reported 14214,
-/// 13903, 14214, 14214 and 14518. There is no figure to match, so this reports
-/// the same quantity deterministically instead.
-///
-/// The measure is DynamoDB's own item measure over each entry, the same one the
-/// write axis is captured against, summed over the entries the search scanned.
-/// Each entry's size is computed once at write and stored with the row, so this
-/// reads a column rather than rebuilding what it scanned; an earlier cut sized
-/// on the serialised length instead, to avoid parsing every entry, and this
-/// needs neither compromise.
-///
-/// The quantity still diverges from AWS by construction, because AWS does not
-/// reproduce its own, so it is not evidence in a conformance claim. What has
-/// changed is that the unit is now the captured one rather than a stand-in.
-///
-/// A documented divergence in the same class as the equal-score tie break:
-/// deterministic where AWS is not.
-fn search_scanned_bytes(candidates: &[VectorCandidateRow]) -> f64 {
-    let scanned: i64 = candidates.iter().map(|row| row.entry_bytes).sum();
-    crate::types::vector_request_bytes(scanned.max(0) as usize)
+// VectorSearchRequestBytes, as captured in eu-west-2 and us-west-2 on
+// 2026-11-30 across TopK, item count, projection, item size, attribute type
+// and dimensions:
+//
+//   figure = max(1024, a part that grows with Dimensions + the sum over results)
+//
+// Each result returned costs 66 bytes, plus each attribute its stored index
+// entry holds other than the vector (see `search_value_bytes`), plus
+// `4 x Dimensions + 1` when the result carries the vector. Within one index
+// and one moment that per-result cost was the same in both regions and on
+// every repeat. The attribute's name costs nothing, and a ProjectionExpression
+// that leaves stored attributes out doesn't lower it. TopK beyond the results
+// returned, the search vector's values, the number of items in the index and
+// the entries a filter rejects add nothing.
+
+/// The fixed cost of every search per dimension of the index. DynamoDB's own
+/// varies: between 18 and 32 bytes a dimension, between the two regions,
+/// between rounds twenty minutes apart on an unchanged index, and at times
+/// between identical searches. 28 is the figure eu-west-2 gave once settled
+/// on the 3- and 6-dimension indexes, and sits among the levels the larger
+/// indexes kept returning (26.6 to 30.5).
+const SEARCH_BYTES_PER_DIMENSION: usize = 28;
+
+/// The cost of each result before what its entry holds.
+const SEARCH_BYTES_PER_RESULT: usize = 66;
+
+/// A stored value of at least this many bytes costs 3 bytes beside its
+/// value rather than 2. Captured values were all 20 bytes or less, or at
+/// least 200, so the boundary is only known to sit between the two; 200 is
+/// the smallest value seen costing 3.
+const SEARCH_LONG_VALUE_BYTES: usize = 200;
+
+/// `content` bytes of a value with the 2 (or 3) bytes that go beside them.
+fn search_framed_bytes(content: usize) -> usize {
+    content
+        + if content >= SEARCH_LONG_VALUE_BYTES {
+            3
+        } else {
+            2
+        }
+}
+
+/// What one stored value costs a search result. Captured in eu-west-2 and
+/// us-west-2 on 2026-11-30, one value of each type beside a key: a string,
+/// a number or a binary costs its size plus 2, `BOOL` 2, `NULL` 1,
+/// `SS ["ab", "cd"]` 8, `L [S "ab", N "1"]` 12 and `M {k: S "v"}` 7. A set
+/// counts each member as its size plus 1, a list each element as its own
+/// cost plus 1, and a map each entry as its name's length plus 1 plus the
+/// value's cost; with one sample of each, how deeper nesting and longer
+/// members cost is that reading carried on.
+fn search_value_bytes(value: &AttributeValue) -> usize {
+    match value {
+        AttributeValue::BOOL(_) => 2,
+        AttributeValue::NULL(_) => 1,
+        AttributeValue::SS(ss) => search_framed_bytes(ss.iter().map(|s| s.len() + 1).sum()),
+        AttributeValue::NS(ns) => {
+            search_framed_bytes(ns.iter().map(|n| crate::types::number_size(n) + 1).sum())
+        }
+        AttributeValue::BS(bs) => search_framed_bytes(bs.iter().map(|b| b.len() + 1).sum()),
+        AttributeValue::L(list) => {
+            search_framed_bytes(list.iter().map(|v| search_value_bytes(v) + 1).sum())
+        }
+        AttributeValue::M(map) => search_framed_bytes(
+            map.iter()
+                .map(|(name, v)| name.len() + 1 + search_value_bytes(v))
+                .sum(),
+        ),
+        AttributeValue::S(_) | AttributeValue::N(_) | AttributeValue::B(_) => {
+            search_framed_bytes(value.size())
+        }
+    }
+}
+
+/// What one result adds to VectorSearchRequestBytes for the index entry it
+/// was read from, whatever the projection returns of it. The vector is
+/// counted by [`search_returned_vector_bytes`], and only when returned.
+fn search_result_bytes(entry: &Item, vix: &crate::types::VectorIndex) -> usize {
+    let vector_attr = vix.vector_attribute.attribute_name.as_str();
+    let stored: usize = entry
+        .iter()
+        .filter(|(name, _)| name.as_str() != vector_attr)
+        .map(|(_, value)| search_value_bytes(value))
+        .sum();
+    SEARCH_BYTES_PER_RESULT + stored
+}
+
+/// What a result carrying its vector adds on top: 13 at 3 dimensions, 513 at
+/// 128, 4097 at 1024.
+fn search_returned_vector_bytes(vix: &crate::types::VectorIndex) -> usize {
+    crate::types::vector_billed_bytes(vix.dimensions) + 1
+}
+
+/// VectorSearchRequestBytes for a search of `vix` whose results come to
+/// `results_bytes`, held to the 1KB floor. Exact at the floor and in every
+/// difference between two searches of one index; an absolute figure above
+/// the floor carries the fixed part, which DynamoDB doesn't repeat.
+fn search_request_bytes(vix: &crate::types::VectorIndex, results_bytes: usize) -> f64 {
+    crate::types::vector_request_bytes(
+        SEARCH_BYTES_PER_DIMENSION * vix.dimensions as usize + results_bytes,
+    )
 }
 
 /// One search hit: the projected item and its score as a JSON double.
@@ -580,11 +654,17 @@ fn invalid_search_vector() -> DynoxideError {
     )
 }
 
-/// The captured rejection for a SearchConditionExpression that is not a pure
-/// AND of `=` comparisons. Captured for non-equality comparators on both HASH
-/// and INLINE_FILTER elements; other disallowed shapes (OR, NOT, BETWEEN, IN,
-/// functions, operand pairings without a path and a value) are uncaptured and
-/// adopt the same rejection.
+// "The filter reference" below is the DynamoDB Developer Guide's page on
+// vector search filters,
+// <https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/VectorSearchFilterReference.html>.
+
+/// The rejection DynamoDB gave for any comparator other than `=` when first
+/// captured (eu-west-2, 2026-08-11). The captures since (eu-west-2 and
+/// us-west-2, 30 November and 2 December 2026) give every shape they sent a
+/// message of its own, so this is left for the shapes none of them sent: a
+/// BETWEEN or IN whose first operand is a value, as in `:a BETWEEN :b AND :c`
+/// or `:a IN (:b)`. Those are refused before the table is looked up, as they
+/// always were.
 fn invalid_comparator() -> DynoxideError {
     DynoxideError::ValidationException(
         "Invalid SearchConditionExpression: Invalid comparator used in SearchConditionExpression"
@@ -592,74 +672,764 @@ fn invalid_comparator() -> DynoxideError {
     )
 }
 
-/// One `attribute = :value` conjunct of a SearchConditionExpression.
-struct EqualityPair {
-    /// Resolved top-level attribute name.
-    attr: String,
-    /// Whether the path descends below the top level. A nested path can never
-    /// equal a stored scalar schema value, so such a pair matches nothing
-    /// (uncaptured; the top-level name still counts for schema membership).
-    nested: bool,
-    /// The resolved comparison operand.
-    value: AttributeValue,
+/// A comparison between two values or two attributes (captured eu-west-2
+/// and us-west-2, 2026-11-30).
+fn invalid_condition(reason: &str) -> DynoxideError {
+    DynoxideError::ValidationException(format!(
+        "Invalid SearchConditionExpression: Invalid condition in SearchConditionExpression: \
+         {reason}"
+    ))
 }
 
-/// Restriction pass over the parsed condition AST: only `=` comparisons
-/// joined by AND are legal, each pairing a document path with a value
-/// reference. Collects the equality pairs and every referenced top-level
-/// attribute name.
-fn collect_equalities(
+/// A fault in the expression itself carries the operation's prefix (captured
+/// for each message on 2 December 2026, eu-west-2 and us-west-2).
+fn prefixed(e: String) -> DynoxideError {
+    DynoxideError::ValidationException(format!("Invalid SearchConditionExpression: {e}"))
+}
+
+/// The most conditions one SearchConditionExpression may hold. Each
+/// comparison, BETWEEN, IN and function counts as one, the HASH condition
+/// included, however many values an IN lists and however the conditions are
+/// grouped (captured eu-west-2 and us-west-2, 2 December 2026: 50 run, 51 and
+/// 60 are refused naming their count, on an index with a HASH attribute and
+/// on one without, and a 50-deep nesting of AND groups is refused before the
+/// table is looked up). The filter reference says a function counts as one
+/// too, but every function is refused before the count is checked.
+const MAX_CONDITIONS: usize = 50;
+
+/// The most operators one SearchConditionExpression may hold: AND, OR, NOT,
+/// and each comparison, BETWEEN, IN and existence function. Unlike a FilterExpression the refusal names the full count:
+/// 300 run, 301 `NOT`s before a comparison are `operator count: 302`
+/// (captured eu-west-2 and us-west-2, 2 December 2026).
+const MAX_OPERATORS: usize = 300;
+
+/// The most values an IN may list (captured eu-west-2 and us-west-2, 2
+/// December 2026: 100 run, 101 are refused).
+const MAX_IN_OPERANDS: usize = 100;
+
+/// How a SearchConditionExpression uses one attribute.
+enum UseKind {
+    Eq,
+    Ne,
+    /// `<`, `<=`, `>` or `>=`, as written.
+    Range(&'static str),
+    Between,
+    In,
+    /// `attribute_exists` or `attribute_not_exists`.
+    Exists,
+}
+
+/// One use of an attribute, in the order the expression is written.
+struct AttrUse {
+    attr: String,
+    kind: UseKind,
+    /// Whether it is a comparison joined to the rest by AND alone, rather
+    /// than inside OR or NOT.
+    top: bool,
+    /// The values it is compared with.
+    values: Vec<AttributeValue>,
+}
+
+/// One condition, read for filtering.
+enum Test {
+    /// The attribute compared with a value. A comparison written value first
+    /// (`:lo < price`) is held as the comparison it states (`price > :lo`).
+    Compare(String, CompOp, AttributeValue),
+    Between(String, AttributeValue, AttributeValue),
+    In(String, Vec<AttributeValue>),
+    /// `attribute_exists` (true) or `attribute_not_exists` (false).
+    Exists(String, bool),
+}
+
+/// One step of a condition read in postfix order: a condition's result, or
+/// an operator over the results before it.
+#[derive(Clone, Copy)]
+enum Step {
+    Test(usize),
+    And,
+    Or,
+    Not,
+}
+
+/// A SearchConditionExpression read for the index's rules and for filtering.
+#[derive(Default)]
+struct SearchCondition {
+    /// Every attribute use, in written order.
+    uses: Vec<AttrUse>,
+    /// Every condition, in written order.
+    tests: Vec<Test>,
+    /// The expression in postfix order, each [`Step::Test`] naming one of
+    /// `tests`.
+    program: Vec<Step>,
+}
+
+fn use_kind(op: &CompOp) -> UseKind {
+    match op {
+        CompOp::Eq => UseKind::Eq,
+        CompOp::Ne => UseKind::Ne,
+        CompOp::Lt => UseKind::Range("<"),
+        CompOp::Le => UseKind::Range("<="),
+        CompOp::Gt => UseKind::Range(">"),
+        CompOp::Ge => UseKind::Range(">="),
+    }
+}
+
+/// The comparison `:v op attr` states, written the other way round.
+fn turned_round(op: &CompOp) -> CompOp {
+    match op {
+        CompOp::Lt => CompOp::Gt,
+        CompOp::Le => CompOp::Ge,
+        CompOp::Gt => CompOp::Lt,
+        CompOp::Ge => CompOp::Le,
+        same => same.clone(),
+    }
+}
+
+/// How many `size()` operands a condition holds.
+fn size_operands(term: &ConditionExpr) -> usize {
+    let size = |operand: &Operand| usize::from(matches!(operand, Operand::Size(_)));
+    match term {
+        ConditionExpr::Comparison { left, right, .. } => size(left) + size(right),
+        ConditionExpr::Between { operand, lo, hi } => size(operand) + size(lo) + size(hi),
+        ConditionExpr::In { operand, values } => {
+            size(operand) + values.iter().map(size).sum::<usize>()
+        }
+        ConditionExpr::AttributeType(_, operand) => size(operand),
+        ConditionExpr::BeginsWith(a, b) | ConditionExpr::Contains(a, b) => size(a) + size(b),
+        _ => 0,
+    }
+}
+
+/// The operator and condition limits, each reported with its full count.
+/// They are checked once every condition has been read: a fault in any
+/// condition, before or after the HASH condition, is reported ahead of the
+/// condition limit (captured eu-west-2 and us-west-2, 3 December 2026). The
+/// operator limit is held to the same order, and which of the two a request
+/// breaking both gets is the operator limit; neither was captured.
+fn count_error(expr: &ConditionExpr) -> Option<DynoxideError> {
+    let (mut operators, mut conditions) = (0usize, 0usize);
+    // Without a call per level: until this check has passed, nothing bounds
+    // how deep the expression is.
+    let mut pending = vec![expr];
+    while let Some(term) = pending.pop() {
+        match term {
+            ConditionExpr::And(left, right) | ConditionExpr::Or(left, right) => {
+                operators += 1;
+                pending.push(right);
+                pending.push(left);
+            }
+            ConditionExpr::Not(inner) => {
+                operators += 1;
+                pending.push(inner);
+            }
+            _ => {
+                operators += 1;
+                conditions += 1;
+            }
+        }
+    }
+    if operators > MAX_OPERATORS {
+        return Some(prefixed(format!(
+            "The expression contains too many operators; operator count: {operators}"
+        )));
+    }
+    (conditions > MAX_CONDITIONS).then(|| {
+        prefixed(format!(
+            "The expression contains too many conditions; number of conditions: \
+             {conditions}, maximum: {MAX_CONDITIONS}"
+        ))
+    })
+}
+
+/// The attribute a document path starts with, once each name in it has been
+/// checked in written order: a reserved word, then a `#name` with no
+/// definition.
+fn read_names(
+    path: &[PathElement],
+    tracker: &expressions::TrackedExpressionAttributes,
+) -> Result<String> {
+    let mut top = None;
+    for element in path {
+        if let PathElement::Attribute(name) = element {
+            if !name.starts_with('#') && expressions::reserved::is_reserved_keyword(name) {
+                return Err(prefixed(format!(
+                    "Attribute name is a reserved keyword; reserved keyword: {name}"
+                )));
+            }
+            let resolved = tracker.resolve_name(name).map_err(prefixed)?;
+            top.get_or_insert(resolved);
+        }
+    }
+    // A path always starts with a name, so this is defensive.
+    top.ok_or_else(invalid_comparator)
+}
+
+/// The attribute a document path names, once its names have been checked
+/// ([`read_names`]). A path below the top level is then refused, wherever it
+/// stands (captured eu-west-2 and us-west-2, 2 December 2026, for `a.x` and
+/// `b[0]` beside a HASH equality, and eu-west-2, 2026-08-19, under `=`).
+fn read_path(
+    path: &[PathElement],
+    tracker: &expressions::TrackedExpressionAttributes,
+) -> Result<String> {
+    let top = read_names(path, tracker)?;
+    if path.len() > 1 {
+        return Err(prefixed(
+            "SearchConditionExpression cannot have conditions on nested attributes".to_string(),
+        ));
+    }
+    Ok(top)
+}
+
+/// The `size()` operands of a condition, in the order they are written.
+fn size_paths(term: &ConditionExpr) -> Vec<&[PathElement]> {
+    let operands: Vec<&Operand> = match term {
+        ConditionExpr::Comparison { left, right, .. } => vec![left, right],
+        ConditionExpr::Between { operand, lo, hi } => vec![operand, lo, hi],
+        ConditionExpr::In { operand, values } => {
+            std::iter::once(operand).chain(values.iter()).collect()
+        }
+        ConditionExpr::AttributeType(_, operand) => vec![operand],
+        ConditionExpr::BeginsWith(a, b) | ConditionExpr::Contains(a, b) => vec![a, b],
+        _ => Vec::new(),
+    };
+    operands
+        .into_iter()
+        .filter_map(|operand| match operand {
+            Operand::Size(path) => Some(path.as_slice()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The value a placeholder stands for.
+fn read_value(
+    name: &str,
+    tracker: &expressions::TrackedExpressionAttributes,
+) -> Result<AttributeValue> {
+    Ok(tracker.resolve_value(name).map_err(prefixed)?.clone())
+}
+
+/// The refusal of an attribute name among an IN's values or as a BETWEEN
+/// bound, once the name itself has been checked. The attribute the
+/// condition is about gets the distinct-operand message (captured eu-west-2
+/// and us-west-2, 2 December 2026, for `price IN (:v, price)` and `price
+/// BETWEEN :v AND price`). Any other name gets the filter reference's
+/// message, `other`, which was not captured.
+fn operand_name_error(
+    operator: &str,
+    attr: &str,
+    name: &[PathElement],
+    tracker: &expressions::TrackedExpressionAttributes,
+    other: &str,
+) -> DynoxideError {
+    match read_path(name, tracker) {
+        Err(e) => e,
+        Ok(named) if named == attr => prefixed(format!(
+            "The first operand must be distinct from the remaining operands for this operator \
+             or function; operator: {operator}, first operand: [{attr}]"
+        )),
+        Ok(_) => prefixed(other.to_string()),
+    }
+}
+
+/// Read one condition: check it for every fault the expression checks find,
+/// in the order its parts are written, and add its uses and its test to
+/// `condition`. `top` says whether it is joined to the rest by AND alone.
+///
+/// A function other than the two existence checks is refused by name before
+/// anything inside it, `size` included wherever it stands (captured eu-west-2
+/// and us-west-2, 2 December 2026, for `begins_with`, `contains`,
+/// `attribute_type` and `size(category) > :n`). The one exception is a
+/// reserved word inside `size()`, which comes first (captured eu-west-2 and
+/// us-west-2, 3 December 2026, for `size(name) > :p`); an undefined `#name`
+/// there is held to the same order, which was not captured. A comparison
+/// between two values or two attributes is refused, as it was on 30
+/// November, once its first operand has been checked for a fault of its own:
+/// a reserved word or undefined `#name`, or an undefined value. A nested path
+/// is no fault there (captured eu-west-2 and us-west-2, 3 December 2026, for
+/// `name = category`, `#nope = category`, `:nope = :p` and `category.x =
+/// price`). An IN's length is
+/// checked when the IN is reached, as the shared parser checks it, and
+/// BETWEEN's bounds once they have been read, with the shared check that a
+/// FilterExpression gets: bounds the wrong way round, compared exactly, and
+/// bounds of two types (captured eu-west-2 and us-west-2, 2 December 2026,
+/// `{N:20.000000000000001}` before `{N:20}` included).
+fn read_term(
+    term: &ConditionExpr,
+    top: bool,
+    tracker: &expressions::TrackedExpressionAttributes,
+    values: &Option<HashMap<String, AttributeValue>>,
+    condition: &mut SearchCondition,
+) -> Result<()> {
+    let function = match term {
+        ConditionExpr::BeginsWith(..) => Some("begins_with"),
+        ConditionExpr::Contains(..) => Some("contains"),
+        ConditionExpr::AttributeType(..) => Some("attribute_type"),
+        term if size_operands(term) > 0 => Some("size"),
+        _ => None,
+    };
+    if let Some(function) = function {
+        if function == "size" {
+            for path in size_paths(term) {
+                read_names(path, tracker)?;
+            }
+        }
+        return Err(prefixed(format!(
+            "The function is not allowed in a search condition; function: {function}"
+        )));
+    }
+    match term {
+        ConditionExpr::Comparison { left, op, right } => {
+            let (attr, value, stated) = match (left, right) {
+                (Operand::Path(path), Operand::ValueRef(value)) => {
+                    let attr = read_path(path, tracker)?;
+                    (attr, read_value(value, tracker)?, op.clone())
+                }
+                (Operand::ValueRef(value), Operand::Path(path)) => {
+                    let value = read_value(value, tracker)?;
+                    (read_path(path, tracker)?, value, turned_round(op))
+                }
+                (Operand::ValueRef(first), Operand::ValueRef(_)) => {
+                    read_value(first, tracker)?;
+                    return Err(invalid_condition("No attribute names used in a condition"));
+                }
+                (Operand::Path(first), Operand::Path(_)) => {
+                    read_names(first, tracker)?;
+                    return Err(invalid_condition(
+                        "Multiple attribute names used in one condition",
+                    ));
+                }
+                // A `size()` operand was refused above.
+                _ => return Err(invalid_comparator()),
+            };
+            condition.uses.push(AttrUse {
+                attr: attr.clone(),
+                // A refusal names the operator as written.
+                kind: use_kind(op),
+                top,
+                values: vec![value.clone()],
+            });
+            condition.tests.push(Test::Compare(attr, stated, value));
+        }
+        ConditionExpr::Between {
+            operand: Operand::Path(path),
+            lo,
+            hi,
+        } => {
+            let attr = read_path(path, tracker)?;
+            let mut bounds = Vec::with_capacity(2);
+            for bound in [lo, hi] {
+                match bound {
+                    Operand::ValueRef(value) => bounds.push(read_value(value, tracker)?),
+                    Operand::Path(name) => {
+                        return Err(operand_name_error(
+                            "BETWEEN",
+                            &attr,
+                            name,
+                            tracker,
+                            "The BETWEEN operator bounds must be expression attribute values \
+                             (:value), not attribute names",
+                        ));
+                    }
+                    Operand::Size(_) => return Err(invalid_comparator()),
+                }
+            }
+            expressions::condition::validate_static(term, values).map_err(prefixed)?;
+            let hi = bounds.pop().unwrap_or(AttributeValue::NULL(true));
+            let lo = bounds.pop().unwrap_or(AttributeValue::NULL(true));
+            condition.uses.push(AttrUse {
+                attr: attr.clone(),
+                kind: UseKind::Between,
+                top,
+                values: vec![lo.clone(), hi.clone()],
+            });
+            condition.tests.push(Test::Between(attr, lo, hi));
+        }
+        ConditionExpr::In {
+            operand: Operand::Path(path),
+            values: listed,
+        } => {
+            let attr = read_path(path, tracker)?;
+            if listed.len() > MAX_IN_OPERANDS {
+                return Err(prefixed(format!(
+                    "The IN operator is provided with too many operands; number of operands: {}",
+                    listed.len()
+                )));
+            }
+            let mut values = Vec::with_capacity(listed.len());
+            for operand in listed {
+                match operand {
+                    Operand::ValueRef(value) => values.push(read_value(value, tracker)?),
+                    Operand::Path(name) => {
+                        return Err(operand_name_error(
+                            "IN",
+                            &attr,
+                            name,
+                            tracker,
+                            "The IN operator list must contain only expression attribute values \
+                             (:value), not attribute names",
+                        ));
+                    }
+                    Operand::Size(_) => return Err(invalid_comparator()),
+                }
+            }
+            condition.uses.push(AttrUse {
+                attr: attr.clone(),
+                kind: UseKind::In,
+                top,
+                values: values.clone(),
+            });
+            condition.tests.push(Test::In(attr, values));
+        }
+        ConditionExpr::AttributeExists(path) | ConditionExpr::AttributeNotExists(path) => {
+            let attr = read_path(path, tracker)?;
+            condition.uses.push(AttrUse {
+                attr: attr.clone(),
+                kind: UseKind::Exists,
+                top,
+                values: Vec::new(),
+            });
+            let exists = matches!(term, ConditionExpr::AttributeExists(_));
+            condition.tests.push(Test::Exists(attr, exists));
+        }
+        // A BETWEEN or IN whose first operand is a value.
+        _ => return Err(invalid_comparator()),
+    }
+    Ok(())
+}
+
+/// Read a SearchConditionExpression before the table is looked up, making
+/// every check the filter reference puts in its expression group: each
+/// condition in written order ([`read_term`]), then the operator and
+/// condition limits ([`count_error`]). The first fault in written order is the
+/// one reported, whatever kind of fault comes later (captured eu-west-2 and
+/// us-west-2, 2 December 2026: a reserved word before an undefined value and the
+/// reverse, a nested path before a function and the reverse, and a reversed
+/// BETWEEN before an IN of 101 values). Which conditions the index allows
+/// takes the index, so that is left to [`condition_rule_error`].
+fn read_condition(
     expr: &ConditionExpr,
     tracker: &expressions::TrackedExpressionAttributes,
-    pairs: &mut Vec<EqualityPair>,
-    attrs: &mut Vec<String>,
-) -> Result<()> {
-    match expr {
-        ConditionExpr::And(left, right) => {
-            collect_equalities(left, tracker, pairs, attrs)?;
-            collect_equalities(right, tracker, pairs, attrs)?;
-            Ok(())
-        }
-        ConditionExpr::Comparison { left, op, right } => {
-            if *op != CompOp::Eq {
-                return Err(invalid_comparator());
+    values: &Option<HashMap<String, AttributeValue>>,
+) -> Result<SearchCondition> {
+    // The expression is walked in postfix order through a list rather than
+    // by a call per level, so the conditions are reached in written order and
+    // each operator follows what it joins.
+    enum Visit<'a> {
+        Node(&'a ConditionExpr, bool),
+        Then(Step),
+    }
+    let mut condition = SearchCondition::default();
+    let mut pending = vec![Visit::Node(expr, true)];
+    while let Some(visit) = pending.pop() {
+        match visit {
+            Visit::Then(step) => condition.program.push(step),
+            Visit::Node(ConditionExpr::And(left, right), top) => {
+                pending.push(Visit::Then(Step::And));
+                pending.push(Visit::Node(right, top));
+                pending.push(Visit::Node(left, top));
             }
-            let (path, value_ref) = match (left, right) {
-                (Operand::Path(p), Operand::ValueRef(v))
-                | (Operand::ValueRef(v), Operand::Path(p)) => (p, v),
-                _ => return Err(invalid_comparator()),
-            };
-            let top = match path.first() {
-                Some(PathElement::Attribute(name)) => tracker.resolve_name(name).map_err(|e| {
-                    DynoxideError::ValidationException(format!(
-                        "Invalid SearchConditionExpression: {e}"
-                    ))
-                })?,
-                // A path starting with an index access cannot parse, so this
-                // arm is defensive.
-                _ => return Err(invalid_comparator()),
-            };
-            // An undefined `:value` carries the operation's prefix, matching
-            // the `resolve_name` arm above and the captured prefix
-            // convention (the prefixed form itself is uncaptured for value
-            // references).
-            let value = tracker
-                .resolve_value(value_ref)
-                .map_err(|e| {
-                    DynoxideError::ValidationException(format!(
-                        "Invalid SearchConditionExpression: {e}"
-                    ))
-                })?
-                .clone();
-            attrs.push(top.clone());
-            pairs.push(EqualityPair {
-                attr: top,
-                nested: path.len() > 1,
-                value,
-            });
-            Ok(())
+            Visit::Node(ConditionExpr::Or(left, right), _) => {
+                pending.push(Visit::Then(Step::Or));
+                pending.push(Visit::Node(right, false));
+                pending.push(Visit::Node(left, false));
+            }
+            Visit::Node(ConditionExpr::Not(inner), _) => {
+                pending.push(Visit::Then(Step::Not));
+                pending.push(Visit::Node(inner, false));
+            }
+            Visit::Node(term, top) => {
+                read_term(term, top, tracker, values, &mut condition)?;
+                condition
+                    .program
+                    .push(Step::Test(condition.tests.len() - 1));
+            }
         }
-        _ => Err(invalid_comparator()),
+    }
+    match count_error(expr) {
+        Some(e) => Err(e),
+        None => Ok(condition),
+    }
+}
+
+/// What DynamoDB refuses in a SearchConditionExpression (`None` for no
+/// expression) once it has the index. The filter reference puts these checks
+/// in two groups, the partition key checks before the attribute checks, and the
+/// captures agree (eu-west-2 and us-west-2, 30 November and 2 December 2026,
+/// identical in both and on every repeat):
+///
+/// 1. The partition key checks. With no expression at all on an index with a
+///    HASH attribute, `must be provided` (captured 2026-08-11). The HASH
+///    attribute takes `=` joined to the rest by AND, and nothing else: not
+///    another operator either way round, not beside a valid `=`, not inside
+///    OR or NOT, and not in IN, BETWEEN or either existence function. This
+///    comes before a second `=` on it, whichever is written first. Then a
+///    second `=` on it, with the same value or another. Then a missing `=`
+///    on it, ahead of any attribute check.
+/// 2. The attribute checks, for each use of an attribute in written order,
+///    reporting the first faulty one: the attribute must be in the
+///    SearchSchema; a range (`<`, `<=`, `>`, `>=` or BETWEEN) is allowed on
+///    an INLINE_FILTER attribute only if it is declared N, and the message
+///    names the operator as written; each value's type must match the
+///    attribute's declared type.
+/// 3. The HASH value must not be an empty string (captured 2026-08-13).
+fn condition_rule_error(
+    condition: Option<&SearchCondition>,
+    vix: &crate::types::VectorIndex,
+    attr_defs: &[crate::types::AttributeDefinition],
+) -> Option<DynoxideError> {
+    let refuse = |message: String| Some(DynoxideError::ValidationException(message));
+    let hash = hash_attr(vix);
+    let Some(condition) = condition else {
+        return hash.and_then(|_| {
+            refuse(
+                "SearchConditionExpression must be provided when SearchSchema has a HASH key"
+                    .to_string(),
+            )
+        });
+    };
+    let uses = &condition.uses;
+
+    if let Some(hash) = hash {
+        if uses
+            .iter()
+            .any(|u| u.attr == hash && !(u.top && matches!(u.kind, UseKind::Eq)))
+        {
+            return refuse(format!(
+                "SearchConditionExpression must use = on the HASH attribute, not inside OR or \
+                 NOT; HASH attribute: {hash}"
+            ));
+        }
+        // Every use of it left is an `=` joined by AND.
+        match uses.iter().filter(|u| u.attr == hash).count() {
+            0 => {
+                return refuse(
+                    "SearchConditionExpression must have all HASH attributes in configured \
+                     SearchSchema"
+                        .to_string(),
+                );
+            }
+            1 => {}
+            _ => {
+                return refuse(
+                    "SearchConditionExpression must contain only one condition on the HASH \
+                     attribute; to search more than one HASH value, make one SearchVectors call \
+                     for each value"
+                        .to_string(),
+                );
+            }
+        }
+    }
+
+    let schema = vix.search_schema.as_deref().unwrap_or_default();
+    let declared = |attr: &str| {
+        attr_defs
+            .iter()
+            .find(|def| def.attribute_name == attr)
+            .map(|def| scalar_type_str(&def.attribute_type))
+    };
+    for u in uses {
+        let Some(element) = schema.iter().find(|e| e.attribute_name == u.attr) else {
+            // The message preserves AWS's own grammar exactly as captured.
+            return refuse(format!(
+                "SearchConditionExpression must not contain any attributes that is not in \
+                 SearchSchema. Invalid attribute: {}",
+                u.attr
+            ));
+        };
+        let range = match u.kind {
+            UseKind::Range(op) => Some(op),
+            UseKind::Between => Some("BETWEEN"),
+            _ => None,
+        };
+        if let Some(operator) = range
+            && element.search_schema_element_type == "INLINE_FILTER"
+            && let Some(declared) = declared(&u.attr)
+            && declared != "N"
+        {
+            return refuse(format!(
+                "SearchConditionExpression allows this operator only on Number (N) attributes; \
+                 operator: {operator}, attribute: {attr}, attribute type: {declared}",
+                attr = u.attr
+            ));
+        }
+        // CreateTable guarantees a declaration for every SearchSchema
+        // attribute, so a missing one is defensive only. Two S bounds on an N
+        // attribute get this message too (captured 2 December 2026).
+        if let Some(declared) = declared(&u.attr)
+            && let Some(actual) = u
+                .values
+                .iter()
+                .map(AttributeValue::type_name)
+                .find(|actual| *actual != declared)
+        {
+            return refuse(format!(
+                "Type of '{attr}' attribute in SearchConditionExpression ({actual}) does not \
+                 match type in search schema ({declared})",
+                attr = u.attr
+            ));
+        }
+    }
+
+    // An empty-string operand rejects with a "Key:" suffix, distinct from the
+    // write path's IndexName/IndexKey form (captured from real DynamoDB
+    // (eu-west-2 and us-east-1, 2026-08-13)). An empty binary operand is
+    // uncaptured and falls through: the write path never stores an empty
+    // binary hash value, so it matches nothing.
+    if let Some(hash) = hash
+        && uses.iter().any(|u| {
+            u.attr == hash && matches!(u.values.first(), Some(AttributeValue::S(s)) if s.is_empty())
+        })
+    {
+        return refuse(format!(
+            "One or more parameter values are not valid. The AttributeValue for a key attribute \
+             cannot contain an empty string value. Key: {hash}"
+        ));
+    }
+    None
+}
+
+/// A condition's value, ready to compare: a number is read as a double once
+/// for the whole search.
+enum Constant {
+    Number(f64),
+    Other(AttributeValue),
+}
+
+impl Constant {
+    fn of(value: &AttributeValue) -> Self {
+        match value {
+            AttributeValue::N(n) => n
+                .parse::<f64>()
+                .map_or_else(|_| Constant::Other(value.clone()), Constant::Number),
+            other => Constant::Other(other.clone()),
+        }
+    }
+}
+
+/// Whether a stored filter value passes `stored op constant`.
+///
+/// Numbers on an INLINE_FILTER attribute compare as IEEE 754 doubles, each
+/// side rounded to the nearest double with ties to even, which is what
+/// `str::parse::<f64>` does (the filter reference, "Number precision";
+/// captured eu-west-2 and us-west-2, 2 December 2026: `price = 20` matches a
+/// stored `20.000000000000001`, and `price > 20` doesn't). Strings and binaries
+/// compare as everywhere else. Query, Scan and the item writes keep their
+/// exact comparison, to 38 digits.
+fn compare(stored: &AttributeValue, op: &CompOp, constant: &Constant) -> bool {
+    use std::cmp::Ordering;
+    match constant {
+        Constant::Number(wanted) => match stored {
+            AttributeValue::N(n) => n.parse::<f64>().is_ok_and(|have| {
+                let ordering = have.partial_cmp(wanted);
+                match op {
+                    CompOp::Eq => ordering == Some(Ordering::Equal),
+                    CompOp::Ne => ordering != Some(Ordering::Equal),
+                    CompOp::Lt => ordering == Some(Ordering::Less),
+                    CompOp::Le => matches!(ordering, Some(Ordering::Less | Ordering::Equal)),
+                    CompOp::Gt => ordering == Some(Ordering::Greater),
+                    CompOp::Ge => {
+                        matches!(ordering, Some(Ordering::Greater | Ordering::Equal))
+                    }
+                }
+            }),
+            _ => *op == CompOp::Ne,
+        },
+        Constant::Other(wanted) => expressions::condition::compare_values(stored, op, wanted),
+    }
+}
+
+/// One condition ready to apply to a stored entry's filter attributes.
+enum Check {
+    /// The HASH `=`, which the scoped candidate load has already applied.
+    Settled,
+    Compare(String, CompOp, Constant),
+    Between(String, Constant, Constant),
+    In(String, Vec<Constant>),
+    Exists(String, bool),
+}
+
+/// A SearchConditionExpression's conditions on the INLINE_FILTER attributes,
+/// applied to each candidate as written.
+///
+/// An item that lacks the attribute fails `=`, a range, BETWEEN, IN and
+/// `attribute_exists`, and passes `<>` and `attribute_not_exists`; NOT turns
+/// whatever its group gives round, so `NOT category = :c` keeps the item and
+/// `#b <> :b` and `NOT (#b = :b)` return the same items (the filter
+/// reference, "Missing attributes"; captured eu-west-2 and us-west-2,
+/// 2 December 2026, on S, N and B attributes and around mixed groups).
+struct Filter {
+    checks: Vec<Check>,
+    program: Vec<Step>,
+    /// Whether any condition reads a filter attribute.
+    reads_filters: bool,
+}
+
+impl Filter {
+    fn new(condition: &SearchCondition, hash: Option<&str>) -> Self {
+        let checks: Vec<Check> = condition
+            .tests
+            .iter()
+            .map(|test| match test {
+                // The index's rules leave the HASH attribute only in its one
+                // `=` joined by AND.
+                Test::Compare(attr, ..) if Some(attr.as_str()) == hash => Check::Settled,
+                Test::Compare(attr, op, value) => {
+                    Check::Compare(attr.clone(), op.clone(), Constant::of(value))
+                }
+                Test::Between(attr, lo, hi) => {
+                    Check::Between(attr.clone(), Constant::of(lo), Constant::of(hi))
+                }
+                Test::In(attr, values) => {
+                    Check::In(attr.clone(), values.iter().map(Constant::of).collect())
+                }
+                Test::Exists(attr, exists) => Check::Exists(attr.clone(), *exists),
+            })
+            .collect();
+        Filter {
+            reads_filters: checks.iter().any(|c| !matches!(c, Check::Settled)),
+            checks,
+            program: condition.program.clone(),
+        }
+    }
+
+    fn check(&self, at: usize, filters: &HashMap<String, AttributeValue>) -> bool {
+        match &self.checks[at] {
+            Check::Settled => true,
+            Check::Compare(attr, op, constant) => filters
+                .get(attr)
+                .map_or(*op == CompOp::Ne, |stored| compare(stored, op, constant)),
+            Check::Between(attr, lo, hi) => filters.get(attr).is_some_and(|stored| {
+                compare(stored, &CompOp::Ge, lo) && compare(stored, &CompOp::Le, hi)
+            }),
+            Check::In(attr, constants) => filters
+                .get(attr)
+                .is_some_and(|stored| constants.iter().any(|c| compare(stored, &CompOp::Eq, c))),
+            Check::Exists(attr, exists) => filters.contains_key(attr) == *exists,
+        }
+    }
+
+    /// Whether an entry with these filter attributes passes. `stack` is
+    /// working space, kept by the caller across entries.
+    fn passes(&self, filters: &HashMap<String, AttributeValue>, stack: &mut Vec<bool>) -> bool {
+        stack.clear();
+        for step in &self.program {
+            let result = match *step {
+                Step::Test(at) => self.check(at, filters),
+                Step::Not => !stack.pop().unwrap_or_default(),
+                Step::And => {
+                    let (right, left) = (stack.pop(), stack.pop());
+                    left.unwrap_or_default() && right.unwrap_or_default()
+                }
+                Step::Or => {
+                    let (right, left) = (stack.pop(), stack.pop());
+                    left.unwrap_or_default() || right.unwrap_or_default()
+                }
+            };
+            stack.push(result);
+        }
+        stack.pop().unwrap_or(true)
     }
 }
 
@@ -774,11 +1544,16 @@ fn top_k_ceiling_error(top_k: i64) -> Option<DynoxideError> {
     })
 }
 
+/// The longest value placeholder SearchVectors takes, its colon counted.
+const MAX_PLACEHOLDER_LENGTH: usize = 255;
+
 /// SearchVectors' checks on its expression parameters, before the
 /// expressions are parsed: an empty map, then a malformed key, then a map
 /// with no expression to use it, names ahead of values throughout. Names may
 /// serve either expression; values only SearchConditionExpression. Every
-/// refusal is bare (captured eu-west-2 and us-east-1, 23 October 2026).
+/// refusal is bare (captured eu-west-2 and us-east-1, 23 October 2026). A
+/// value key that is too long is checked after a malformed key and before a
+/// map with no expression; its place among them was not captured.
 fn check_expression_parameters(request: &SearchVectorsRequest) -> Result<()> {
     let refuse = |message: String| Err(DynoxideError::ValidationException(message));
     let names = request.expression_attribute_names.as_ref();
@@ -812,6 +1587,21 @@ fn check_expression_parameters(request: &SearchVectorsRequest) -> Result<()> {
             ));
         }
     }
+    // A value placeholder may be 255 characters long, its colon counted, and
+    // one of 256 is refused (captured eu-west-2 and us-west-2, 2 December
+    // 2026). A long name placeholder was not captured and is still accepted.
+    let mut keys: Vec<&String> = values.map(|v| v.keys().collect()).unwrap_or_default();
+    keys.sort();
+    if let Some(key) = keys
+        .into_iter()
+        .find(|key| key.len() > MAX_PLACEHOLDER_LENGTH)
+    {
+        return refuse(format!(
+            "ExpressionAttributeValues contains invalid key: The expression attribute map \
+             contains a key that is too long; size of key: {}",
+            key.len()
+        ));
+    }
     let condition = request.search_condition_expression.is_some();
     if names.is_some() && !condition && request.projection_expression.is_none() {
         return refuse(
@@ -831,6 +1621,12 @@ pub async fn execute<S: StorageBackend>(
     request: SearchVectorsRequest,
     lifecycle: &VectorIndexLifecycle,
 ) -> Result<SearchVectorsResponse> {
+    // A table named by its ARN is worked on by its bare name from here. The
+    // answer never names the table. SearchVectors was not captured with an
+    // ARN, and refuses another account's ahead of its own checks.
+    let mut request = request;
+    crate::table_arn::refuse_another_account(&request.table_name)?;
+    crate::table_arn::resolve(&mut request.table_name, crate::table_arn::Plane::Data)?;
     // Validate table name format before checking existence, mirroring the
     // Query family.
     // The same table-name answers the request decoder gives: the empty name
@@ -880,17 +1676,20 @@ pub async fn execute<S: StorageBackend>(
 
     check_expression_parameters(&request)?;
 
-    // Expression syntax and the equality-only restriction pass run before the
-    // table existence check, mirroring the Query family's captured
-    // validate-input-first ordering (uncaptured for this operation). Schema
-    // membership needs the index definition and runs after resolution below.
+    // The expression checks run before the table is looked up: a fault in
+    // the expression is reported for a table or an index that doesn't exist
+    // (captured eu-west-2 and us-west-2, 2 December 2026, at every depth of
+    // nesting). Which conditions the index allows is decided once it is
+    // resolved below: a condition the index refuses, sent to a table or an
+    // index that doesn't exist, gets the missing table or index (captured
+    // eu-west-2 and us-west-2, 30 November and 2 December 2026, two `=` on one
+    // attribute included).
     let tracker = expressions::TrackedExpressionAttributes::new(
         &request.expression_attribute_names,
         &request.expression_attribute_values,
     );
 
-    let mut pairs: Vec<EqualityPair> = Vec::new();
-    let mut referenced_attrs: Vec<String> = Vec::new();
+    let mut search_condition = SearchCondition::default();
     let condition = match request.search_condition_expression.as_deref() {
         Some("") => {
             return Err(DynoxideError::ValidationException(
@@ -898,26 +1697,18 @@ pub async fn execute<S: StorageBackend>(
             ));
         }
         Some(expr_str) => {
-            // The parser applies the shared expression size limit; its errors
-            // (and undefined `#name` references) carry the operation's prefix
-            // the way FilterExpression errors do on Query. Only the
-            // non-equality comparator string is captured with the prefix; the
-            // rest of the family adopts it.
-            let parsed = expressions::condition::parse(expr_str).map_err(|e| {
-                DynoxideError::ValidationException(format!(
-                    "Invalid SearchConditionExpression: {e}"
-                ))
-            })?;
-            expressions::condition::validate_name_refs(
-                &parsed,
-                &request.expression_attribute_names,
-            )
-            .map_err(|e| {
-                DynoxideError::ValidationException(format!(
-                    "Invalid SearchConditionExpression: {e}"
-                ))
-            })?;
-            collect_equalities(&parsed, &tracker, &mut pairs, &mut referenced_attrs)?;
+            // The size limit, a syntax error, an unknown function and
+            // redundant parentheses come first, from reading the text.
+            let parsed =
+                expressions::condition::parse_search_condition(expr_str).map_err(prefixed)?;
+            match read_condition(&parsed, &tracker, &request.expression_attribute_values) {
+                Ok(read) => search_condition = read,
+                Err(e) => {
+                    // Nothing has bounded its depth yet.
+                    expressions::condition::dismantle(parsed);
+                    return Err(e);
+                }
+            }
             Some(parsed)
         }
         None => None,
@@ -935,40 +1726,6 @@ pub async fn execute<S: StorageBackend>(
         ),
         None => None,
     };
-
-    // A condition on a nested attribute is refused outright, with one message
-    // covering both element types (captured eu-west-2, 2026-08-19), before an
-    // unused name or value and before the table is looked up, as is a second
-    // condition on one attribute (captured eu-west-2 and us-east-1, 23 October
-    // 2026). Without
-    // this a nested path silently matched nothing, so a malformed search was
-    // indistinguishable from one that found nothing.
-    if pairs.iter().any(|p| p.nested) {
-        return Err(DynoxideError::ValidationException(
-            "Invalid SearchConditionExpression: SearchConditionExpression cannot have \
-             conditions on nested attributes"
-                .to_string(),
-        ));
-    }
-
-    // Exactly one condition per attribute. Two that contradict, two that agree,
-    // and two carrying a type error between them all give this same message,
-    // and the order they appear in does not change it (captured eu-west-2,
-    // 2026-08-19). Reconciling two scope values would be modelling something
-    // the wire never accepts, so the checks below can assume one pair each.
-    {
-        let mut seen: Vec<&str> = Vec::with_capacity(pairs.len());
-        for pair in &pairs {
-            if seen.contains(&pair.attr.as_str()) {
-                return Err(DynoxideError::ValidationException(
-                    "Invalid SearchConditionExpression: SearchConditionExpression must only \
-                     contain one condition per attribute"
-                        .to_string(),
-                ));
-            }
-            seen.push(&pair.attr);
-        }
-    }
 
     // Register what the expressions use, then refuse an unused name or value
     // before the table is looked up, names first (captured eu-west-2 and
@@ -1017,82 +1774,52 @@ pub async fn execute<S: StorageBackend>(
         )));
     }
 
-    // Every referenced attribute must belong to the SearchSchema. The message
-    // preserves AWS's own grammar exactly as captured.
-    for attr in &referenced_attrs {
-        let in_schema = vix
-            .search_schema
-            .as_ref()
-            .is_some_and(|schema| schema.iter().any(|e| e.attribute_name == *attr));
-        if !in_schema {
-            return Err(DynoxideError::ValidationException(format!(
-                "SearchConditionExpression must not contain any attributes that is not in \
-                 SearchSchema. Invalid attribute: {attr}"
-            )));
-        }
+    // The conditions the index allows, now that it is in hand. Captured
+    // behind the dimension check: a range on the HASH attribute with a
+    // vector of the wrong length is answered with the dimension (eu-west-2
+    // and us-west-2, 2026-11-30).
+    let attr_defs = parse_attr_defs(&meta)?;
+    let checked = condition.as_ref().map(|_| &search_condition);
+    if let Some(e) = condition_rule_error(checked, vix, &attr_defs) {
+        return Err(e);
     }
-
-    // A HASH-schema index scopes every search to one partition value, so an
-    // equality on the HASH attribute is mandatory. Captured for the
-    // absent-expression case; an expression that omits the HASH attribute
-    // adopts the same string (uncaptured).
-    let index_hash_attr = hash_attr(vix);
-    if let Some(hash) = index_hash_attr {
-        let provided = pairs.iter().any(|p| p.attr == hash && !p.nested);
-        if !provided {
-            return Err(DynoxideError::ValidationException(
-                "SearchConditionExpression must be provided when SearchSchema has a HASH key"
-                    .to_string(),
-            ));
-        }
+    // A function name written in another case is not that function, as in
+    // every other condition (see `wrongly_cased_function`), and is looked at
+    // once everything else has passed. The four functions a search condition
+    // refuses were refused by name above in any case, so only the two
+    // existence functions can be met here.
+    if let Some(fault) = request
+        .search_condition_expression
+        .as_deref()
+        .and_then(expressions::condition::wrongly_cased_function)
+    {
+        return Err(prefixed(fault));
     }
 
     // Candidate load, scoped through the indexed hash_value column when the
     // schema declares a HASH element. The operand is encoded with the same
     // key-string encoding the write path stores, so the two sides agree by
-    // construction.
+    // construction: an exact match on the number, not a double, so `2E1` and
+    // `20.0` find 20 and `20.000000000000001` doesn't (captured eu-west-2 and
+    // us-west-2, 2 December 2026). The rules above leave exactly one `=` on
+    // the HASH attribute and nothing else on it.
+    let index_hash_attr = hash_attr(vix);
     let mut hash_scope: Option<String> = None;
     let mut unscopable_hash = false;
     if let Some(hash) = index_hash_attr {
-        let attr_defs = parse_attr_defs(&meta)?;
-        // At most one pair survives the duplicate check above, so this settles
-        // a single scope value rather than reconciling several.
-        for pair in pairs.iter().filter(|p| p.attr == hash) {
-            // An operand whose type differs from the attribute's declared
-            // AttributeDefinitions type rejects. Captured for an N operand
-            // against a declared S (eu-west-2 and us-east-1, 2026-08-13);
-            // the format generalises to every other operand type, so the
-            // BOOL, L, and M letters are uncaptured within the captured
-            // format. CreateTable guarantees a declaration exists for every
-            // SearchSchema attribute, so the lookup is defensive only.
-            if let Some(def) = attr_defs.iter().find(|d| d.attribute_name == hash) {
-                let declared = scalar_type_str(&def.attribute_type);
-                let actual = pair.value.type_name();
-                if actual != declared {
-                    return Err(DynoxideError::ValidationException(format!(
-                        "Type of '{hash}' attribute in SearchConditionExpression ({actual}) \
-                         does not match type in search schema ({declared})"
-                    )));
-                }
-            }
-            // An empty-string operand rejects with a "Key:" suffix, distinct
-            // from the write path's IndexName/IndexKey form (captured from
-            // real DynamoDB (eu-west-2 and us-east-1, 2026-08-13)). An empty
-            // binary operand is uncaptured and falls through: the write path
-            // never stores an empty binary hash value, so it matches nothing.
-            if matches!(&pair.value, AttributeValue::S(s) if s.is_empty()) {
-                return Err(DynoxideError::ValidationException(format!(
-                    "One or more parameter values are not valid. The AttributeValue for a key \
-                     attribute cannot contain an empty string value. Key: {hash}"
-                )));
-            }
+        for value in search_condition
+            .uses
+            .iter()
+            .filter(|u| u.attr == hash)
+            .filter_map(|u| u.values.first())
+        {
             // The non-key-able arm of `to_key_string` is unreachable after the
             // type check above, which itself only runs when the attribute has a
             // declaration to check against. It stays as defence in depth, and
             // it fails closed: leaving the scope unset would load every
             // partition rather than none, so a value that cannot be a key
             // matches nothing instead of matching everything.
-            match pair.value.to_key_string() {
+            match value.to_key_string() {
                 Some(key) => hash_scope = Some(key),
                 None => unscopable_hash = true,
             }
@@ -1104,38 +1831,27 @@ pub async fn execute<S: StorageBackend>(
     } else {
         storage
             .query_vector_candidates(
-                &request.table_name,
-                &request.index_name,
+                &meta.index_table(IndexKind::Vector, &request.index_name)?,
                 hash_scope.as_deref(),
             )
             .await?
     };
 
-    // Score the candidates that pass every INLINE_FILTER equality: the pairs
-    // compare wire-shaped values against the stored filter_json entries with
-    // the condition machinery's equality (numeric for N). An item without
-    // the filter attribute is excluded. HASH pairs were fully settled by the
-    // scoped load above.
-    let filter_pairs: Vec<&EqualityPair> = pairs
-        .iter()
-        .filter(|p| Some(p.attr.as_str()) != index_hash_attr)
-        .collect();
+    // Score the candidates that pass every INLINE_FILTER condition (see
+    // [`Filter`]). HASH comparisons were fully settled by the scoped load
+    // above.
+    let filter = Filter::new(&search_condition, index_hash_attr);
+    let mut stack = Vec::with_capacity(filter.program.len());
     let mut scored: Vec<(f64, &VectorCandidateRow)> = Vec::with_capacity(candidates.len());
     for row in &candidates {
-        let filter_map: HashMap<String, AttributeValue> = if filter_pairs.is_empty() {
-            HashMap::new()
-        } else {
-            serde_json::from_str(&row.filter_json).map_err(|e| {
-                DynoxideError::InternalServerError(format!("Bad filter JSON in storage: {e}"))
-            })?
-        };
-        let passes = filter_pairs.iter().all(|pair| {
-            filter_map
-                .get(&pair.attr)
-                .is_some_and(|stored| expressions::condition::values_equal(stored, &pair.value))
-        });
-        if !passes {
-            continue;
+        if filter.reads_filters {
+            let filter_map: HashMap<String, AttributeValue> =
+                serde_json::from_str(&row.filter_json).map_err(|e| {
+                    DynoxideError::InternalServerError(format!("Bad filter JSON in storage: {e}"))
+                })?;
+            if !filter.passes(&filter_map, &mut stack) {
+                continue;
+            }
         }
 
         let stored_vec: Vec<f32> = serde_json::from_str(&row.vector_json).map_err(|e| {
@@ -1158,9 +1874,10 @@ pub async fn execute<S: StorageBackend>(
     scored.truncate(request.top_k as usize);
 
     // Build results from the projected item copies. The vector attribute is
-    // excluded by default and returned only when a ProjectionExpression
-    // requests it AND the index projects it (the copy is then the index's
-    // f32 truncation, captured).
+    // excluded by default and returned when a ProjectionExpression names it,
+    // whatever the index projects: a KEYS_ONLY or INCLUDE index hands it back
+    // too (eu-west-2 and us-west-2, 2026-11-30). The copy returned is the
+    // index's f32 truncation (captured).
     let loop_tracker = expressions::TrackedExpressionAttributes::without_tracking(
         &request.expression_attribute_names,
         &request.expression_attribute_values,
@@ -1175,13 +1892,17 @@ pub async fn execute<S: StorageBackend>(
         .map(|(_, row)| (row.table_pk.clone(), row.table_sk.clone()))
         .collect();
     let items: HashMap<(String, String), String> = storage
-        .vector_items_for_keys(&request.table_name, &request.index_name, &survivor_keys)
+        .vector_items_for_keys(
+            &meta.index_table(IndexKind::Vector, &request.index_name)?,
+            &survivor_keys,
+        )
         .await?
         .into_iter()
         .map(|(pk, sk, item_json)| ((pk, sk), item_json))
         .collect();
 
     let mut search_results = Vec::with_capacity(scored.len());
+    let mut results_bytes: usize = 0;
     for (score, row) in scored {
         let key = (row.table_pk.clone(), row.table_sk.clone());
         // A row that went between the scoring pass and this read is dropped
@@ -1193,10 +1914,27 @@ pub async fn execute<S: StorageBackend>(
         let Some(item_json) = items.get(&key) else {
             continue;
         };
-        let item: Item = serde_json::from_str(item_json).map_err(|e| {
+        let mut item: Item = serde_json::from_str(item_json).map_err(|e| {
             DynoxideError::InternalServerError(format!("Bad item JSON in storage: {e}"))
         })?;
+        results_bytes += search_result_bytes(&item, vix);
         let result_item = if let Some(ref proj) = projection {
+            // An index that doesn't project the vector still holds it to
+            // score against, so a projection naming it gets it from there.
+            if !item.contains_key(&vix.vector_attribute.attribute_name) {
+                let stored_vec: Vec<f32> = serde_json::from_str(&row.vector_json).map_err(|e| {
+                    DynoxideError::InternalServerError(format!("Bad vector JSON in storage: {e}"))
+                })?;
+                item.insert(
+                    vix.vector_attribute.attribute_name.clone(),
+                    AttributeValue::L(
+                        stored_vec
+                            .iter()
+                            .map(|v| AttributeValue::N(crate::types::f32_number_string(*v)))
+                            .collect(),
+                    ),
+                );
+            }
             expressions::projection::apply(&item, proj, &loop_tracker, no_keys)
                 .map_err(DynoxideError::ValidationException)?
         } else {
@@ -1204,6 +1942,9 @@ pub async fn execute<S: StorageBackend>(
             item.remove(&vix.vector_attribute.attribute_name);
             item
         };
+        if result_item.contains_key(&vix.vector_attribute.attribute_name) {
+            results_bytes += search_returned_vector_bytes(vix);
+        }
         search_results.push(SearchResult {
             item: result_item,
             score,
@@ -1214,7 +1955,7 @@ pub async fn execute<S: StorageBackend>(
     let consumed_capacity =
         crate::types::capacity_wanted(request.return_consumed_capacity.as_deref()).then(|| {
             crate::types::VectorSearchCapacity {
-                vector_search_request_bytes: search_scanned_bytes(&candidates),
+                vector_search_request_bytes: search_request_bytes(vix, results_bytes),
             }
         });
 

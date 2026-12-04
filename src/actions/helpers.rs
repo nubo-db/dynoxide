@@ -1,11 +1,11 @@
 use crate::errors::{DynoxideError, Result};
 use crate::storage::TableMetadata;
-use crate::storage_backend::StorageBackend;
+use crate::storage_backend::{IndexKind, StorageBackend};
 use crate::types::{
     AttributeDefinition, AttributeValue, KeySchemaElement, KeyType, ScalarAttributeType,
 };
 use crate::validation::ClassifiedValidationError;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 
 /// Run `body` inside a single backend write transaction.
@@ -82,6 +82,13 @@ pub struct KeySchema {
     pub sort_key_type: Option<ScalarAttributeType>,
 }
 
+impl KeySchema {
+    /// Whether `name` is the table's partition key or its sort key.
+    pub(crate) fn is_key_attribute(&self, name: &str) -> bool {
+        name == self.partition_key || self.sort_key.as_deref() == Some(name)
+    }
+}
+
 /// Require that a table exists, returning its metadata.
 pub async fn require_table<S: StorageBackend>(
     storage: &S,
@@ -97,19 +104,71 @@ pub async fn require_table<S: StorageBackend>(
         })
 }
 
-/// Like `require_table`, but uses the shorter error message format that DynamoDB
-/// uses for item-level operations (PutItem, GetItem, DeleteItem, UpdateItem,
-/// Query, Scan, BatchGetItem, BatchWriteItem).
-pub async fn require_table_for_item_op<S: StorageBackend>(
+/// The row for `table_name`, read from `_tables` rather than from any cache,
+/// for a write that changes the row or drops the tables it names. Run under
+/// the caller's write lock, it is the row as it now is: another process
+/// sharing the file can have deleted the table, created it again under other
+/// names, or added or dropped an index since this process cached it. A table
+/// that has gone is `ResourceNotFoundException`.
+pub async fn require_current_table<S: StorageBackend>(
     storage: &S,
     table_name: &str,
 ) -> Result<TableMetadata> {
     storage
-        .get_table_metadata(table_name)
+        .fresh_table_metadata(table_name)
         .await?
         .ok_or_else(|| {
-            DynoxideError::ResourceNotFoundException("Requested resource not found".to_string())
+            DynoxideError::ResourceNotFoundException(format!(
+                "Requested resource not found: Table: {table_name} not found"
+            ))
         })
+}
+
+/// Whether two reads of a table's row describe the same table, with the same
+/// keys, indexes and stored names.
+pub fn same_table_and_indexes(a: &TableMetadata, b: &TableMetadata) -> bool {
+    a.table_id == b.table_id
+        && a.key_schema == b.key_schema
+        && a.attribute_definitions == b.attribute_definitions
+        && a.gsi_definitions == b.gsi_definitions
+        && a.lsi_definitions == b.lsi_definitions
+        && a.vector_index_definitions == b.vector_index_definitions
+        && a.physical_name == b.physical_name
+        && a.index_tables == b.index_tables
+}
+
+/// Like `require_table`, but uses the shorter error message format that DynamoDB
+/// uses for item-level operations (PutItem, GetItem, DeleteItem, UpdateItem,
+/// Query, Scan, BatchGetItem, BatchWriteItem).
+///
+/// A table ARN for another account, which those operations leave in place
+/// until here, is refused with `AccessDeniedException` instead of being looked
+/// up (see `table_arn::refuse_another_account`).
+///
+/// With strict timing on, a table that is still being created is answered as
+/// one that isn't there. DynamoDB's API reference says reads and writes can be
+/// performed "only on an `ACTIVE` table" (CreateTable) and gives
+/// `ResourceNotFoundException` for a table whose "status might not be
+/// `ACTIVE`" (the Errors list of each item operation). The type is from that
+/// documentation. The message was not captured, and is the one a missing table
+/// gets.
+pub async fn require_table_for_item_op<S: StorageBackend>(
+    storage: &S,
+    table_name: &str,
+) -> Result<TableMetadata> {
+    crate::table_arn::refuse_another_account(table_name)?;
+    let not_found =
+        || DynoxideError::ResourceNotFoundException("Requested resource not found".to_string());
+    // Counted once however many items name the table, whether or not it is
+    // found: this request brings anything pending on the table nearer to
+    // finished.
+    let found = storage.get_table_metadata(table_name).await?;
+    let pending = super::pending_changes::request_about(table_name, found.as_ref());
+    let meta = found.ok_or_else(not_found)?;
+    if pending.creating() {
+        return Err(not_found());
+    }
+    Ok(meta)
 }
 
 /// Parse key schema and attribute definitions from table metadata.
@@ -274,11 +333,15 @@ fn validate_item_keys_inner(
     Ok(())
 }
 
-/// A secondary-index key attribute and its declared scalar type.
+/// A secondary-index key attribute, its declared scalar type and the side of
+/// the index key it sits on.
 struct IndexKeyEntry {
     index_name: String,
     attr: String,
     declared: ScalarAttributeType,
+    /// A sort key attribute, held to 1,024 bytes where a partition key
+    /// attribute is held to 2,048 (see [`refuse_oversized_index_keys`]).
+    sort_key: bool,
 }
 
 /// How a present index key value is invalid for its declared type.
@@ -346,11 +409,14 @@ fn index_key_entries(meta: &TableMetadata) -> Result<Vec<IndexKeyEntry>> {
     // Every attribute of a multi-attribute GSI key is checked, in key-schema
     // order, partition key attributes first.
     for gsi in super::gsi::parse_gsi_defs(meta)? {
-        for attr in gsi.hash_attrs.iter().chain(&gsi.range_attrs) {
+        let hash = gsi.hash_attrs.iter().map(|attr| (attr, false));
+        let range = gsi.range_attrs.iter().map(|attr| (attr, true));
+        for (attr, sort_key) in hash.chain(range) {
             entries.push(IndexKeyEntry {
                 declared: declared(attr)?,
                 attr: attr.clone(),
                 index_name: gsi.index_name.clone(),
+                sort_key,
             });
         }
     }
@@ -362,13 +428,16 @@ fn index_key_entries(meta: &TableMetadata) -> Result<Vec<IndexKeyEntry>> {
                 declared: declared(&sk)?,
                 attr: sk,
                 index_name: lsi.index_name,
+                sort_key: true,
             });
         }
     }
     Ok(entries)
 }
 
-/// Classify a present index key value against its declared type, or `None` if valid.
+/// Classify a present index key value against its declared type, or `None`
+/// if valid. Its size is held to a limit too, by a separate check that runs
+/// last: see [`refuse_oversized_index_keys`].
 fn check_index_key_value(
     val: &AttributeValue,
     declared: &ScalarAttributeType,
@@ -400,20 +469,54 @@ const UPDATE_EMPTY_BINARY_INDEX_KEY_MSG: &str = "One or more parameter values ar
      The update expression attempted to update a secondary index key to a value that is not \
      supported. The AttributeValue for a key attribute cannot contain an empty binary value.";
 
+/// DynamoDB's refusal of an update that would store an item whose index key,
+/// untouched by the update, is not of the type the index declares. Such an
+/// item was written before the index existed and left out of it, and it can't
+/// be updated until the update itself gives the key a value of the right type
+/// or removes it (eu-west-2, 29 November 2026).
+///
+/// What was captured is an UpdateItem `SET` of another attribute on an item
+/// holding a number under a string key. The same answer is given, without a
+/// capture, for a key of any other wrong type (binary, a set, NULL and the
+/// rest), for the legacy `AttributeUpdates` form, for an index with two key
+/// attributes of which the update fixes one and leaves the other mistyped, and
+/// for a transacted Update and a PartiQL `UPDATE`.
+const UPDATE_KEEPS_MISTYPED_INDEX_KEY_MSG: &str =
+    "The update expression attempted to update the secondary index key to unsupported type";
+
 /// Reject the first invalid index key present in `item`, naming the
-/// alphabetically-first offending index as DynamoDB does. With `before` set, only
-/// attributes whose value changed are checked.
+/// alphabetically-first offending index as DynamoDB does. With `before` set, an
+/// attribute the update leaves as it was is refused only for being of the
+/// wrong type, and in the update's own words. `written` names the attributes
+/// the update itself wrote: one of those is judged as a write even when the
+/// value it was given is the value it had, so `SET gk = :n` with a number
+/// under a string key gets the type mismatch a put of it would.
+///
+/// An index that is still being created does not hold a write to its key's
+/// type: the write is accepted and the item is left out of the index (see
+/// [`gsi::IndexDef::key_types`](super::gsi::IndexDef)). That rule is for the
+/// wrong type only. An empty string or empty binary under the new index's key
+/// is refused during the build as it is after it, which DynamoDB was not
+/// asked about.
 fn run_index_key_validation(
     item: &HashMap<String, AttributeValue>,
     meta: &TableMetadata,
     before: Option<&HashMap<String, AttributeValue>>,
+    written: &HashSet<String>,
 ) -> Result<()> {
     let entries = index_key_entries(meta)?;
+    let pending = super::pending_changes::on_table(meta);
     let mut violations: Vec<(String, String, IndexKeyViolation)> = Vec::new();
+    let mut keeps_a_mistyped_key = false;
     for entry in &entries {
         let Some(val) = item.get(&entry.attr) else {
             continue; // absent -> sparse, not an error
         };
+        let violation = check_index_key_value(val, &entry.declared);
+        let mistyped = matches!(violation, Some(IndexKeyViolation::TypeMismatch { .. }));
+        if mistyped && pending.index(&entry.index_name) {
+            continue;
+        }
         if let Some(before) = before
             && before
                 .get(&entry.attr)
@@ -421,13 +524,27 @@ fn run_index_key_validation(
         {
             // Unchanged by this update. Sets compare as sets: a row stored
             // before sets were sorted holds the same set in another order.
-            continue;
+            // A mistyped key the update wrote back as it was is still a write
+            // of that value, and is reported as one below. An empty value
+            // written back as it was is left alone, as it was before this
+            // rule.
+            if !(mistyped && written.contains(&entry.attr)) {
+                keeps_a_mistyped_key |= mistyped;
+                continue;
+            }
         }
-        if let Some(violation) = check_index_key_value(val, &entry.declared) {
+        if let Some(violation) = violation {
             violations.push((entry.index_name.clone(), entry.attr.clone(), violation));
         }
     }
     let Some((index, attr, violation)) = violations.into_iter().min_by(|a, b| a.0.cmp(&b.0)) else {
+        // What the update itself sets is reported first, above. With nothing
+        // wrong there, a key it leaves at the wrong type still refuses it.
+        if keeps_a_mistyped_key {
+            return Err(DynoxideError::ValidationException(
+                UPDATE_KEEPS_MISTYPED_INDEX_KEY_MSG.to_string(),
+            ));
+        }
         return Ok(());
     };
     match violation {
@@ -450,8 +567,9 @@ fn run_index_key_validation(
             };
             Err(DynoxideError::KeyEmptyValueValidation(msg))
         }
-        // TypeMismatch only: a wrong-type index key stays a plain ValidationException
-        // (a ValidationError cancellation reason inside a transaction).
+        // A wrong-type index key is a plain ValidationException (a
+        // ValidationError cancellation reason inside a transaction), in the
+        // same words whether a put or an update set it.
         other => Err(DynoxideError::ValidationException(
             other.message(&attr, &index),
         )),
@@ -464,22 +582,151 @@ pub fn validate_index_key_attributes(
     item: &HashMap<String, AttributeValue>,
     meta: &TableMetadata,
 ) -> Result<()> {
-    run_index_key_validation(item, meta, None)
+    run_index_key_validation(item, meta, None, &HashSet::new())
 }
 
-/// Like [`validate_index_key_attributes`], but only checks index keys this update
+/// Like [`validate_index_key_attributes`], but checks the index keys this update
 /// changed against `before`, so an unrelated update never re-rejects an untouched
-/// value. Used by the update-shaped paths.
+/// empty value. An untouched key of the wrong type does refuse it, and one the
+/// update wrote, named in `written`, is refused as a write of that type. Used by
+/// the update-shaped paths.
 pub fn validate_updated_index_keys(
     before: &HashMap<String, AttributeValue>,
     after: &HashMap<String, AttributeValue>,
+    written: &HashSet<String>,
     meta: &TableMetadata,
 ) -> Result<()> {
-    run_index_key_validation(after, meta, Some(before))?;
+    run_index_key_validation(after, meta, Some(before), written)?;
     // The vector family gets the same changed-values-only treatment, so an
     // unrelated update never re-rejects a pre-existing invalid vector value
     // (for example an item the index backfill sparse-skipped).
     super::vector_index::validate_updated_vector_attributes(before, after, meta)
+}
+
+/// DynamoDB's one refusal of a key that does not fit its table's schema.
+pub(crate) const KEY_SCHEMA_MISMATCH: &str = "The provided key element does not match the schema";
+
+/// Refuse a write that sets a secondary index key attribute to a value longer
+/// than a key of its kind can be: 2,048 bytes for a partition key attribute,
+/// 1,024 for a sort key attribute.
+///
+/// Captured on DynamoDB in eu-west-2, 2026-11-29, for a 2,049-byte partition
+/// key of a global secondary index, on BatchWriteItem and on UpdateItem, with
+/// nothing else wrong in the request. Everything else here is taken from that
+/// and was not captured:
+///
+/// - The sort key limit of 1,024 is the table sort key's, applied to an index.
+/// - A table's own key attribute is left to the table's limits, whatever part
+///   it plays in an index. A table partition key reused as an index sort key
+///   may be 2,048 bytes long, as it always could.
+/// - Each attribute of a multi-attribute index key is held to the limit on
+///   its own.
+/// - The item is refused even when it would not be in the index, because the
+///   index's other key attribute is absent.
+/// - Where this fault sits among the others a request can have. It is checked
+///   last, just before the write, so a request with another fault as well
+///   gets the answer it always got. Every caller places it there.
+///
+/// `written` says which attributes an update names as the target of a clause.
+/// An update is refused for an oversized value it names, even one equal to
+/// what is stored, and is not refused for one it leaves alone: a value an
+/// earlier release stored, or one that was there before the index was
+/// created. `None` is a write of the whole item.
+///
+/// Costs a pass over the item's top-level values comparing lengths on a table
+/// with a secondary index, and nothing on one without. The index definitions
+/// are only read for an item holding a scalar longer than 1,024 bytes.
+pub(crate) fn refuse_oversized_index_keys(
+    item: &HashMap<String, AttributeValue>,
+    meta: &TableMetadata,
+    key_schema: &KeySchema,
+    written: Option<&dyn Fn(&str) -> bool>,
+) -> Result<()> {
+    if meta.gsi_definitions.is_none() && meta.lsi_definitions.is_none() {
+        return Ok(());
+    }
+    if !item
+        .values()
+        .any(|value| key_attribute_size(value) > MAX_SORT_KEY_BYTES)
+    {
+        return Ok(());
+    }
+    // The alphabetically first index is the one named, as for a type mismatch.
+    let mut refusal: Option<(String, String)> = None;
+    for entry in index_key_entries(meta)? {
+        if key_schema.is_key_attribute(&entry.attr) {
+            continue;
+        }
+        let Some(value) = item.get(&entry.attr) else {
+            continue;
+        };
+        let max = if entry.sort_key {
+            MAX_SORT_KEY_BYTES
+        } else {
+            MAX_PARTITION_KEY_BYTES
+        };
+        let actual = key_attribute_size(value);
+        if actual <= max || written.is_some_and(|written| !written(&entry.attr)) {
+            continue;
+        }
+        if refusal
+            .as_ref()
+            .is_none_or(|(index, _)| entry.index_name < *index)
+        {
+            let message = format!(
+                "One or more parameter values were invalid: Size limit exceeded for Index Key \
+                 {} Actual Size: {actual} bytes Max Size: {max} bytes IndexName: {}",
+                entry.attr, entry.index_name
+            );
+            refusal = Some((entry.index_name, message));
+        }
+    }
+    match refusal {
+        Some((_, message)) => Err(DynoxideError::ValidationException(message)),
+        None => Ok(()),
+    }
+}
+
+/// Whether an UpdateExpression names the top-level attribute `attribute` as
+/// the target of a SET or ADD clause, the two that can leave a value there.
+pub(crate) fn update_writes_attribute(
+    expr: &crate::expressions::update::UpdateExpr,
+    expression_attribute_names: &Option<HashMap<String, String>>,
+    attribute: &str,
+) -> bool {
+    expr.set_actions
+        .iter()
+        .map(|action| &action.path)
+        .chain(expr.add_actions.iter().map(|action| &action.path))
+        .any(|path| match path.as_slice() {
+            [crate::expressions::PathElement::Attribute(name)] => {
+                crate::expressions::resolve_name(name, expression_attribute_names)
+                    .is_ok_and(|resolved| resolved == attribute)
+            }
+            _ => false,
+        })
+}
+
+/// The top-level attributes an update expression's actions name, with each
+/// `#name` resolved. A placeholder that does not resolve is left out: the
+/// expression has been refused for it before this is asked.
+pub fn attributes_named_by_update(
+    parsed: &crate::expressions::update::UpdateExpr,
+    names: &Option<HashMap<String, String>>,
+) -> HashSet<String> {
+    let set = parsed.set_actions.iter().map(|action| &action.path);
+    let add = parsed.add_actions.iter().map(|action| &action.path);
+    let delete = parsed.delete_actions.iter().map(|action| &action.path);
+    set.chain(add)
+        .chain(delete)
+        .chain(&parsed.remove_actions)
+        .filter_map(|path| match path.first() {
+            Some(crate::expressions::PathElement::Attribute(name)) => {
+                crate::expressions::resolve_name(name, names).ok()
+            }
+            _ => None,
+        })
+        .collect()
 }
 
 /// Validate that a Key map has exactly the key attributes (for GetItem/DeleteItem/UpdateItem).
@@ -492,16 +739,14 @@ pub fn validate_key_only(key: &HashMap<String, AttributeValue>, schema: &KeySche
     // Wrong number of key attributes
     if key.len() != expected_count {
         return Err(DynoxideError::ValidationException(
-            "The provided key element does not match the schema".to_string(),
+            KEY_SCHEMA_MISMATCH.to_string(),
         ));
     }
 
     // Partition key must be present and have correct type
-    let pk_val = key.get(&schema.partition_key).ok_or_else(|| {
-        DynoxideError::ValidationException(
-            "The provided key element does not match the schema".to_string(),
-        )
-    })?;
+    let pk_val = key
+        .get(&schema.partition_key)
+        .ok_or_else(|| DynoxideError::ValidationException(KEY_SCHEMA_MISMATCH.to_string()))?;
     validate_key_type_for_key_op(pk_val, &schema.partition_key, &schema.partition_key_type)?;
 
     // Validate hash key size (max 2048 bytes)
@@ -514,11 +759,9 @@ pub fn validate_key_only(key: &HashMap<String, AttributeValue>, schema: &KeySche
 
     // Sort key must be present and have correct type (if table has one)
     if let Some(ref sk_name) = schema.sort_key {
-        let sk_val = key.get(sk_name).ok_or_else(|| {
-            DynoxideError::ValidationException(
-                "The provided key element does not match the schema".to_string(),
-            )
-        })?;
+        let sk_val = key
+            .get(sk_name)
+            .ok_or_else(|| DynoxideError::ValidationException(KEY_SCHEMA_MISMATCH.to_string()))?;
         if let Some(ref sk_type) = schema.sort_key_type {
             validate_key_type_for_key_op(sk_val, sk_name, sk_type)?;
         }
@@ -589,9 +832,9 @@ fn validate_key_type(
                      {attr_name} expected: {expected:?} actual: {actual_type}"
                 ))
             }
-            TableKeyTypeError::SchemaMismatch => DynoxideError::ValidationException(
-                "The provided key element does not match the schema".to_string(),
-            ),
+            TableKeyTypeError::SchemaMismatch => {
+                DynoxideError::ValidationException(KEY_SCHEMA_MISMATCH.to_string())
+            }
         });
     }
 
@@ -643,12 +886,18 @@ fn validate_key_type_for_key_op(
 
     if !matches {
         return Err(DynoxideError::ValidationException(
-            "The provided key element does not match the schema".to_string(),
+            KEY_SCHEMA_MISMATCH.to_string(),
         ));
     }
 
     Ok(())
 }
+
+/// The most bytes a partition key value can hold, on a table or an index.
+pub(crate) const MAX_PARTITION_KEY_BYTES: usize = 2048;
+
+/// The most bytes a sort key value can hold, on a table or an index.
+pub(crate) const MAX_SORT_KEY_BYTES: usize = 1024;
 
 /// DynamoDB's refusal of a partition key value over 2,048 bytes, spelled as
 /// it spells it (no space before the figure).
@@ -673,13 +922,98 @@ pub(crate) fn key_attribute_update_refusal(attribute: &str) -> DynoxideError {
     ))
 }
 
+/// Refuse an UpdateExpression with a target path that starts at a key
+/// attribute: a SET, REMOVE, ADD or DELETE of the key itself or of a path into
+/// it. The clauses are read in that order and the first key target is the one
+/// named.
+///
+/// UpdateItem and the Update of a TransactWriteItems both call this once the
+/// condition has been judged and before anything is applied. A transaction
+/// reports it as a `ValidationError` cancellation reason in the same words
+/// (captured on DynamoDB in eu-west-2, 2026-11-29, for `SET pk = :v`).
+pub(crate) fn refuse_key_attribute_targets(
+    expr: &crate::expressions::update::UpdateExpr,
+    key_schema: &KeySchema,
+    expression_attribute_names: &Option<HashMap<String, String>>,
+) -> Result<()> {
+    let targets = expr
+        .set_actions
+        .iter()
+        .map(|action| &action.path)
+        .chain(&expr.remove_actions)
+        .chain(expr.add_actions.iter().map(|action| &action.path))
+        .chain(expr.delete_actions.iter().map(|action| &action.path));
+    for path in targets {
+        let Some(crate::expressions::PathElement::Attribute(name)) = path.first() else {
+            continue;
+        };
+        let resolved = crate::expressions::resolve_name(name, expression_attribute_names)
+            .map_err(DynoxideError::ValidationException)?;
+        if key_schema.is_key_attribute(&resolved) {
+            return Err(key_attribute_update_refusal(&resolved));
+        }
+    }
+    Ok(())
+}
+
+/// Whether `item` goes over the 400KB limit because of its entries in the
+/// table's local secondary indexes: it has an entry, and the item and its
+/// entries together are over the limit. An item with no entry is never over
+/// it here, whatever its size, which is the caller's to check. `size` is
+/// [`crate::types::item_size`] of the item, which every caller has to hand.
+///
+/// DynamoDB documents the limit as the item plus its local secondary index
+/// entries, for the table and not for an operation. It was captured in
+/// eu-west-2, 2026-11-29, on a table with one ALL-projected index: a
+/// 390,000-byte item refused by PutItem, by BatchWriteItem and by an
+/// UpdateItem growing an item to that size, with nothing else wrong in the
+/// request. Applied here on every route that writes an item, each in the
+/// words that route uses for an item over 400KB; the routes other than those
+/// three are an extension of the capture. Where exactly DynamoDB draws the
+/// line, and how it counts a KEYS_ONLY or INCLUDE entry or several indexes,
+/// was not captured: an entry is counted at the size of what the index
+/// stores.
+///
+/// Nor was where this fault sits among the others a request can have. Every
+/// caller checks it last, just before the write, so a request with another
+/// fault as well gets the answer it always got.
+///
+/// Costs a comparison on a table with no local secondary index, and on one
+/// with them while the item is too small for five entries to matter. Only a
+/// larger item pays for the index definitions to be read and its entries
+/// sized, and no entry is built to size it.
+pub(crate) fn over_limit_with_local_index_entries(
+    item: &HashMap<String, AttributeValue>,
+    size: usize,
+    meta: &TableMetadata,
+    key_schema: &KeySchema,
+) -> Result<bool> {
+    use crate::types::MAX_ITEM_SIZE;
+    // An entry is never larger than its item, so an item this small fits
+    // however many of the five indexes hold it.
+    if meta.lsi_definitions.is_none()
+        || size * (super::lsi::MAX_LOCAL_SECONDARY_INDEXES + 1) <= MAX_ITEM_SIZE
+    {
+        return Ok(false);
+    }
+    let lsi_defs = super::lsi::parse_lsi_defs(meta)?;
+    let entries = super::lsi::lsi_entries_size(
+        item,
+        size,
+        &lsi_defs,
+        &key_schema.partition_key,
+        key_schema.sort_key.as_deref(),
+    );
+    Ok(entries > 0 && size + entries > MAX_ITEM_SIZE)
+}
+
 /// The refusal for a key value larger than a key can be, if it is: over
 /// 2,048 bytes for a partition key, over 1,024 for a sort key.
 pub(crate) fn key_size_refusal(value: &AttributeValue, sort_key: bool) -> Option<DynoxideError> {
     let (limit, message) = if sort_key {
-        (1024, RANGE_KEY_TOO_LARGE)
+        (MAX_SORT_KEY_BYTES, RANGE_KEY_TOO_LARGE)
     } else {
-        (2048, HASH_KEY_TOO_LARGE)
+        (MAX_PARTITION_KEY_BYTES, HASH_KEY_TOO_LARGE)
     };
     (key_attribute_size(value) > limit)
         .then(|| DynoxideError::ValidationException(message.to_string()))
@@ -719,24 +1053,111 @@ pub struct ExpressionParamContext<'a> {
     /// The validation layer the operation runs on, which decides how a bad
     /// number or a duplicated set member in a value is worded.
     pub layer: crate::validation::ValueLayer,
+    /// Whether one of the request's expressions is longer than an expression
+    /// may be, which leaves the newer placeholder key checks unmade (see
+    /// [`check_placeholder_key`]). Set it with [`any_oversized`].
+    pub oversized_expression: bool,
 }
 
-/// Refuse a placeholder whose name holds a character outside ASCII before the
-/// expression is read: DynamoDB reports the map's key, not the expression
-/// (`:vé`, `#n€`, an emoji or a no-break space; captured on UpdateItem in
-/// eu-west-2 and us-east-1, 2026-10-09, inside the request-validation
-/// envelope). The family is enveloped like the others here, so operations that
-/// don't wrap it propagate the plain message.
-fn reject_non_ascii_placeholder(
+/// Whether any of `expressions` is longer than an expression may be.
+pub(crate) fn any_oversized<'e>(expressions: impl IntoIterator<Item = Option<&'e str>>) -> bool {
+    expressions
+        .into_iter()
+        .flatten()
+        .any(|expr| crate::expressions::check_expression_size(expr).is_err())
+}
+
+/// The most bytes a placeholder may have, its `#` or `:` included.
+const MAX_PLACEHOLDER_BYTES: usize = 255;
+
+/// Refuse a placeholder that is not its prefix (`#` for a name, `:` for a
+/// value) followed by one or more letters, digits or underscores, or that is
+/// longer than 255 bytes, before the expression is read: DynamoDB reports the
+/// map's key, not the expression.
+///
+/// - A character outside ASCII (`:vé`, `#n€`, an emoji or a no-break space)
+///   was captured on UpdateItem in eu-west-2 and us-east-1, 2026-10-09, inside
+///   the request-validation envelope.
+/// - A key that is only its prefix, one holding `-`, and one of 256 bytes were
+///   captured on DynamoDB in eu-west-2, 2026-11-29: name keys on GetItem and
+///   value keys on Scan, each in a request whose expression didn't use the
+///   key and had a fault of its own that the key came ahead of. The length
+///   comes first: a 258-byte key holding `-` is too long. Dynoxide read these
+///   keys as it found them, so `#` alone surfaced as a syntax error in the
+///   expression and a 256-byte key was accepted.
+/// - A key without its prefix was captured the same day on PutItem, UpdateItem
+///   and DeleteItem inside the envelope, and on GetItem bare. Dynoxide gave it
+///   bare on all four. On the older layer it stays bare (PutItem, eu-west-2
+///   and us-east-1, 2026-11-11), which the operation sees to when it resolves
+///   the envelope for its layer.
+///
+/// The rest is inferred from those and was not captured: the syntax and
+/// length messages on the other operations, and inside the envelope on the
+/// three writes; a key the expression does use; the other characters a key
+/// may not hold (`#a.b`, `#a b`, `##a`, `#a#`); and bytes as the unit of the
+/// length, which matters only to a key outside ASCII. Such a key of more than
+/// 255 bytes is now too long where it was a syntax error.
+///
+/// Nor was the key DynamoDB names when a request has more than one bad key,
+/// or what it reports when a bad key sits beside another fault in either
+/// map. [`validate_expression_params`] takes keys in byte order, and applies
+/// what is new here only once both maps have passed the checks it already
+/// made, so those requests are answered as they were. For the same reason a
+/// request with an expression over 4,096 bytes is left to be refused for that,
+/// as it was, without these checks: a long key the expression uses can make
+/// it so. A key the older checks refuse (no prefix, or a character outside
+/// ASCII) keeps their syntax error at any length.
+///
+/// Only GetItem, PutItem, UpdateItem, DeleteItem, Query and Scan check their
+/// keys here. BatchGetItem and SearchVectors still make the older check alone
+/// (a missing prefix, a character outside ASCII), and TransactWriteItems and
+/// TransactGetItems check nothing about a key.
+///
+/// The family is enveloped like the others here, so operations that don't wrap
+/// it propagate the plain message.
+fn check_placeholder_key(
     map: &str,
+    prefix: char,
     key: &str,
 ) -> std::result::Result<(), ClassifiedValidationError> {
-    if key.is_ascii() {
+    if key.len() > MAX_PLACEHOLDER_BYTES {
+        return Err(ClassifiedValidationError::enveloped(format!(
+            "{map} contains invalid key: The expression attribute map contains a key that is \
+             too long; size of key: {}",
+            key.len()
+        )));
+    }
+    let well_formed = key.strip_prefix(prefix).is_some_and(|name| {
+        !name.is_empty()
+            && name
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+    });
+    if well_formed {
         return Ok(());
     }
-    Err(ClassifiedValidationError::enveloped(format!(
+    Err(placeholder_key_syntax_error(map, key))
+}
+
+fn placeholder_key_syntax_error(map: &str, key: &str) -> ClassifiedValidationError {
+    ClassifiedValidationError::enveloped(format!(
         "{map} contains invalid key: Syntax error; key: \"{key}\""
-    )))
+    ))
+}
+
+/// Refuse a key that breaks the rules Dynoxide has long applied to a
+/// placeholder: it lacks its prefix, or holds a character outside ASCII.
+/// Such a key is a syntax error however long it is, as it was before
+/// [`check_placeholder_key`]'s length rule.
+fn check_long_refused_key(
+    map: &str,
+    prefix: char,
+    key: &str,
+) -> std::result::Result<(), ClassifiedValidationError> {
+    if !key.starts_with(prefix) || !key.is_ascii() {
+        return Err(placeholder_key_syntax_error(map, key));
+    }
+    Ok(())
 }
 
 /// DynamoDB's refusal of a request that holds both expression and
@@ -775,6 +1196,60 @@ pub(crate) fn mixed_parameters_refusal(
 pub fn validate_expression_params(
     ctx: &ExpressionParamContext<'_>,
 ) -> std::result::Result<Option<HashMap<String, AttributeValue>>, ClassifiedValidationError> {
+    validate_expression_params_wording(ctx, ExpressionValueRules::Shared)
+}
+
+/// [`validate_expression_params`] for PutItem and DeleteItem, which let
+/// through a value nested 32 levels, one level deeper than an item may store:
+/// their ConditionExpression is evaluated against it (eu-west-2 and
+/// us-west-2, 30 November 2026). One nested 33 levels is still refused.
+pub fn validate_write_expression_params(
+    ctx: &ExpressionParamContext<'_>,
+) -> std::result::Result<Option<HashMap<String, AttributeValue>>, ClassifiedValidationError> {
+    validate_expression_params_wording(ctx, ExpressionValueRules::SingleItemWrite)
+}
+
+/// [`validate_expression_params`] for UpdateItem, which differs in two ways.
+/// It refuses an empty set among its values in the set's own words on the
+/// current layer, with no `ExpressionAttributeValues contains invalid value`
+/// wrapper and no key (captured eu-west-2, 2026-11-29). And, like PutItem and
+/// DeleteItem, it lets through a value nested 32 levels, whatever uses it
+/// (eu-west-2 and us-west-2, 30 November 2026): a condition compares it, an
+/// `if_not_exists` that keeps the stored value never writes it, and an update
+/// that would store it is refused when the item is built, with the short
+/// nesting message.
+pub fn validate_update_expression_params(
+    ctx: &ExpressionParamContext<'_>,
+) -> std::result::Result<Option<HashMap<String, AttributeValue>>, ClassifiedValidationError> {
+    validate_expression_params_wording(ctx, ExpressionValueRules::UpdateItem)
+}
+
+/// Whose rules a request's `ExpressionAttributeValues` are read by.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ExpressionValueRules {
+    /// An empty set is refused as `ExpressionAttributeValues contains invalid
+    /// value: ... for key :v`, and a value nested 32 levels is too deep.
+    Shared,
+    /// PutItem's and DeleteItem's: as `Shared`, except that a value nested 32
+    /// levels is accepted.
+    SingleItemWrite,
+    /// UpdateItem's: an empty set gets its own refusal and nothing else on
+    /// the current layer, and a value nested 32 levels is accepted.
+    UpdateItem,
+}
+
+impl ExpressionValueRules {
+    /// Whether a value nested exactly 32 levels is let through, to be
+    /// compared by a condition or refused if an update would store it.
+    fn accepts_32_levels(self) -> bool {
+        self != Self::Shared
+    }
+}
+
+fn validate_expression_params_wording(
+    ctx: &ExpressionParamContext<'_>,
+    rules: ExpressionValueRules,
+) -> std::result::Result<Option<HashMap<String, AttributeValue>>, ClassifiedValidationError> {
     let has_expressions = !ctx.expression_params.is_empty();
     let has_names = ctx.expression_attribute_names.is_some();
     // EAV is present if either parsed or raw is Some
@@ -811,6 +1286,17 @@ pub fn validate_expression_params(
         ));
     }
 
+    // Every key is taken in byte order, so a request with more than one fault
+    // gets the same answer each time. Which key DynamoDB names was not
+    // captured.
+    fn in_byte_order<'k>(keys: impl Iterator<Item = &'k String>) -> Vec<&'k String> {
+        let mut keys: Vec<&String> = keys.collect();
+        keys.sort_unstable();
+        keys
+    }
+    let mut name_keys = Vec::new();
+    let mut value_keys = Vec::new();
+
     // Empty ExpressionAttributeNames
     if let Some(names) = ctx.expression_attribute_names {
         if names.is_empty() {
@@ -818,14 +1304,9 @@ pub fn validate_expression_params(
                 "ExpressionAttributeNames must not be empty",
             ));
         }
-        // Validate key format (must start with #)
-        for key in names.keys() {
-            if !key.starts_with('#') {
-                return Err(ClassifiedValidationError::bare(format!(
-                    "ExpressionAttributeNames contains invalid key: Syntax error; key: \"{key}\""
-                )));
-            }
-            reject_non_ascii_placeholder("ExpressionAttributeNames", key)?;
+        name_keys = in_byte_order(names.keys());
+        for key in &name_keys {
+            check_long_refused_key("ExpressionAttributeNames", '#', key)?;
         }
         // An empty name, or one given as null, is refused here on the older
         // layer, which doesn't check it ahead of everything else (see
@@ -838,6 +1319,7 @@ pub fn validate_expression_params(
     }
 
     // ExpressionAttributeValues: prefer raw JSON if available (for key-specific errors)
+    let mut parsed_values = None;
     if let Some(raw_val) = ctx.expression_attribute_values_raw {
         if let Some(obj) = raw_val.as_object() {
             if obj.is_empty() {
@@ -845,14 +1327,9 @@ pub fn validate_expression_params(
                     "ExpressionAttributeValues must not be empty",
                 ));
             }
-            // Validate key format (must start with :)
-            for key in obj.keys() {
-                if !key.starts_with(':') {
-                    return Err(ClassifiedValidationError::bare(format!(
-                        "ExpressionAttributeValues contains invalid key: Syntax error; key: \"{key}\""
-                    )));
-                }
-                reject_non_ascii_placeholder("ExpressionAttributeValues", key)?;
+            value_keys = in_byte_order(obj.keys());
+            for key in &value_keys {
+                check_long_refused_key("ExpressionAttributeValues", ':', key)?;
             }
             // Parse and validate values with key context
             let parsed =
@@ -863,10 +1340,12 @@ pub fn validate_expression_params(
                     other => other.into(),
                 })?;
             // Validate parsed values (NULL:false, empty sets, duplicates, numbers)
-            for (key, value) in &parsed {
-                validate_expression_attribute_value(key, value, ctx.layer)?;
+            for key in &value_keys {
+                if let Some(value) = parsed.get(key.as_str()) {
+                    validate_expression_attribute_value(key, value, ctx.layer, rules)?;
+                }
             }
-            return Ok(Some(parsed));
+            parsed_values = Some(parsed);
         }
     } else if let Some(values) = ctx.expression_attribute_values {
         // Pre-parsed EAV (e.g. from MCP/library usage)
@@ -875,20 +1354,28 @@ pub fn validate_expression_params(
                 "ExpressionAttributeValues must not be empty",
             ));
         }
-        for key in values.keys() {
-            if !key.starts_with(':') {
-                return Err(ClassifiedValidationError::bare(format!(
-                    "ExpressionAttributeValues contains invalid key: Syntax error; key: \"{key}\""
-                )));
-            }
-            reject_non_ascii_placeholder("ExpressionAttributeValues", key)?;
+        value_keys = in_byte_order(values.keys());
+        for key in &value_keys {
+            check_long_refused_key("ExpressionAttributeValues", ':', key)?;
         }
-        for (key, value) in values {
-            validate_expression_attribute_value(key, value, ctx.layer)?;
+        for key in &value_keys {
+            validate_expression_attribute_value(key, &values[key.as_str()], ctx.layer, rules)?;
         }
     }
 
-    Ok(None)
+    // The rest of what a key must be (see `check_placeholder_key`), once both
+    // maps have passed every older check, unless an expression is too long.
+    if ctx.oversized_expression {
+        return Ok(parsed_values);
+    }
+    for key in &name_keys {
+        check_placeholder_key("ExpressionAttributeNames", '#', key)?;
+    }
+    for key in &value_keys {
+        check_placeholder_key("ExpressionAttributeValues", ':', key)?;
+    }
+
+    Ok(parsed_values)
 }
 
 /// Validate a single ExpressionAttributeValues entry.
@@ -902,24 +1389,46 @@ fn validate_expression_attribute_value(
     key: &str,
     value: &AttributeValue,
     layer: crate::validation::ValueLayer,
+    rules: ExpressionValueRules,
 ) -> std::result::Result<(), ClassifiedValidationError> {
     use crate::validation::ValueLayer;
+    // An empty set, in the envelope: named by its key, or in the set's own
+    // words alone where the operation refuses it that way.
+    let empty_set = |refusal: &str| {
+        let refusal = format!("One or more parameter values were invalid: {refusal}");
+        if rules == ExpressionValueRules::UpdateItem && layer == ValueLayer::Current {
+            ClassifiedValidationError::enveloped(refusal)
+        } else {
+            ClassifiedValidationError::enveloped(crate::serde_errors::named_value_refusal(
+                &refusal, key,
+            ))
+        }
+    };
     // Over-deep expression values are rejected up front, before evaluation, with the
     // nesting message real DynamoDB uses (no "contains invalid value" wrapper).
     // PutItem, UpdateItem and DeleteItem wrap it in the envelope (us-east-1 and
     // eu-west-2, 2026-10-09); the reads send it bare.
     // From 63 levels a second check refuses the value naming its key, bare
     // (us-east-1 and eu-west-2, 2026-10-09).
+    // PutItem, DeleteItem and UpdateItem let through a value nested exactly
+    // 32 levels, one more than an item may store, and refuse one nested 33 in
+    // the envelope (eu-west-2 and us-west-2, 30 November 2026). The reads are
+    // unchanged.
     if crate::validation::validate_nesting_depth(value).is_err() {
-        if crate::validation::nesting_depth(value) > crate::validation::SECOND_NESTING_LIMIT {
+        let depth = crate::validation::nesting_depth(value);
+        if depth > crate::validation::SECOND_NESTING_LIMIT {
             return Err(ClassifiedValidationError::bare(format!(
                 "ExpressionAttributeValues contains invalid value: {} for key {key}",
                 crate::validation::NESTING_LIMIT_MESSAGE
             )));
         }
-        return Err(ClassifiedValidationError::enveloped(
-            crate::validation::NESTING_LIMIT_MESSAGE,
-        ));
+        let let_through =
+            depth == crate::validation::MAX_NESTING_DEPTH && rules.accepts_32_levels();
+        if !let_through {
+            return Err(ClassifiedValidationError::enveloped(
+                crate::validation::NESTING_LIMIT_MESSAGE,
+            ));
+        }
     }
     // Check for empty/unsupported datatypes
     match value {
@@ -933,25 +1442,13 @@ fn validate_expression_attribute_value(
             ));
         }
         AttributeValue::SS(set) if set.is_empty() => {
-            return Err(ClassifiedValidationError::enveloped(format!(
-                "ExpressionAttributeValues contains invalid value: \
-                 One or more parameter values were invalid: \
-                 An string set  may not be empty for key {key}"
-            )));
+            return Err(empty_set("An string set  may not be empty"));
         }
         AttributeValue::NS(set) if set.is_empty() => {
-            return Err(ClassifiedValidationError::enveloped(format!(
-                "ExpressionAttributeValues contains invalid value: \
-                 One or more parameter values were invalid: \
-                 An number set  may not be empty for key {key}"
-            )));
+            return Err(empty_set("An number set  may not be empty"));
         }
         AttributeValue::BS(set) if set.is_empty() => {
-            return Err(ClassifiedValidationError::enveloped(format!(
-                "ExpressionAttributeValues contains invalid value: \
-                 One or more parameter values were invalid: \
-                 Binary sets should not be empty for key {key}"
-            )));
+            return Err(empty_set("Binary sets should not be empty"));
         }
         AttributeValue::SS(_) | AttributeValue::BS(_) => {
             if let Some(message) = crate::validation::duplicate_set_message(value, layer) {
@@ -1001,11 +1498,15 @@ fn validate_expression_attribute_value(
 /// through lists and maps.
 ///
 /// Matches the request-deserialisation rejection so the in-process API agrees
-/// with HTTP; confirmed against real DynamoDB (eu-west-2). Only PutItem and
+/// with HTTP; confirmed against real DynamoDB (eu-west-2). PutItem and
 /// UpdateItem call this, for the captured positions (item body, Key,
-/// ExpressionAttributeValues and AttributeUpdates); batch, transact and import
-/// behaviour is unchanged. The error carries the wire-invisible envelope tag,
-/// unwrapped at the operation boundary.
+/// ExpressionAttributeValues and AttributeUpdates), and an import calls it
+/// for each item before its other checks, answering as PutItem does.
+/// TransactWriteItems and BatchWriteItem refuse one in their own walk over
+/// the request, [`crate::validation::first_unreadable_in_map`], which takes
+/// it and a malformed number in the order the reader meets them. The error
+/// carries the wire-invisible envelope tag, unwrapped at the operation
+/// boundary.
 pub fn validate_no_null_false(values: &HashMap<String, AttributeValue>) -> Result<()> {
     for value in values.values() {
         validate_no_null_false_value(value)?;
@@ -1200,7 +1701,6 @@ pub(crate) fn read_expected(
 
 /// Validate that AttributesToGet has no duplicate values.
 pub fn validate_attributes_to_get_no_duplicates(attrs: &[String]) -> Result<()> {
-    use std::collections::HashSet;
     let mut seen = HashSet::new();
     for attr in attrs {
         if !seen.insert(attr) {
@@ -1211,6 +1711,14 @@ pub fn validate_attributes_to_get_no_duplicates(attrs: &[String]) -> Result<()> 
         }
     }
     Ok(())
+}
+
+/// DynamoDB's answer to a tag operation on a stream ARN that names a real
+/// table and no stream of it (eu-west-2, 29 November 2026).
+pub(crate) fn stream_arn_not_found(arn: &str) -> DynoxideError {
+    DynoxideError::ResourceNotFoundException(format!(
+        "Requested resource not found: ResourceArn: {arn} not found"
+    ))
 }
 
 /// Parse a table name from a DynamoDB ARN.
@@ -1279,7 +1787,6 @@ pub fn parse_table_name_from_arn(arn: &str) -> Result<&str> {
 pub async fn build_item_collection_metrics<S: StorageBackend>(
     storage: &S,
     meta: &TableMetadata,
-    table_name: &str,
     pk_str: &str,
     pk_attr: &str,
     pk_value: &AttributeValue,
@@ -1290,7 +1797,9 @@ pub async fn build_item_collection_metrics<S: StorageBackend>(
         return Ok(None);
     }
 
-    let mut partition_bytes = storage.get_partition_size(table_name, pk_str).await?;
+    let mut partition_bytes = storage
+        .get_partition_size(meta.data_table(), pk_str)
+        .await?;
 
     // Include LSI table sizes - DynamoDB's 10GB item collection limit applies
     // to the aggregate across base table and all LSIs.
@@ -1298,9 +1807,8 @@ pub async fn build_item_collection_metrics<S: StorageBackend>(
         && let Ok(lsis) = serde_json::from_str::<Vec<crate::types::LocalSecondaryIndex>>(lsi_json)
     {
         for lsi in &lsis {
-            let lsi_size = storage
-                .get_lsi_partition_size(table_name, &lsi.index_name, pk_str)
-                .await?;
+            let index = meta.index_table(IndexKind::Lsi, &lsi.index_name)?;
+            let lsi_size = storage.get_lsi_partition_size(&index, pk_str).await?;
             partition_bytes += lsi_size;
         }
     }
@@ -1334,6 +1842,33 @@ pub fn attributes_to_get_to_projection(
         .map(|name| vec![crate::expressions::PathElement::Attribute(name.clone())])
         .collect();
     crate::expressions::projection::ProjectionExpr { paths }
+}
+
+/// The top-level attributes a read asks for by name: the attribute each
+/// `ProjectionExpression` path starts at, a `#name` read as the attribute it
+/// stands for, or failing an expression the legacy `AttributesToGet` names as
+/// written. Empty for a read that names none.
+///
+/// An index read is judged on these, since an entry holds an attribute whole
+/// or not at all.
+pub(crate) fn named_attributes(
+    projection: Option<&crate::expressions::projection::ProjectionExpr>,
+    attributes_to_get: Option<&Vec<String>>,
+    names: &Option<HashMap<String, String>>,
+) -> Vec<String> {
+    match projection {
+        Some(projection) => projection
+            .paths
+            .iter()
+            .filter_map(|path| match path.first() {
+                Some(crate::expressions::PathElement::Attribute(name)) => {
+                    crate::expressions::resolve_name(name, names).ok()
+                }
+                _ => None,
+            })
+            .collect(),
+        None => attributes_to_get.cloned().unwrap_or_default(),
+    }
 }
 
 /// Convert legacy `Expected` parameter to a `ConditionExpression` string
@@ -1505,7 +2040,14 @@ pub fn convert_expected_to_condition(
                     if let Some(val) = single_val() {
                         let val_name = format!(":expected_v{val_idx}");
                         val_idx += 1;
-                        parts.push(format!("NOT contains({name_ref}, {val_name})"));
+                        // Not the negation of CONTAINS: it needs an attribute
+                        // to look in, so a missing one fails it, with or
+                        // without an item (captured on PutItem, UpdateItem and
+                        // DeleteItem in eu-west-2 and us-west-2, 2026-11-30).
+                        // Bracketed so an OR between conditions joins it whole.
+                        parts.push(format!(
+                            "(attribute_exists({name_ref}) AND NOT contains({name_ref}, {val_name}))"
+                        ));
                         values.insert(val_name, val);
                     } else {
                         return Err(DynoxideError::ValidationException(format!(
@@ -1554,7 +2096,7 @@ pub fn convert_expected_to_condition(
     }
 
     Ok(ConvertedCondition {
-        expression: parts.join(joiner),
+        expression: join_legacy_conditions(&parts, joiner),
         attribute_values: values,
         attribute_names: names,
     })
@@ -1784,6 +2326,9 @@ pub struct ConvertedCondition {
 #[derive(Default, Clone, Copy)]
 pub(crate) struct ReadExpressions<'a> {
     pub filter: Option<&'a str>,
+    /// The filter is text written from a legacy `ScanFilter`, not the
+    /// caller's expression.
+    pub generated_filter: bool,
     pub key_condition: Option<&'a str>,
     pub projection: Option<&'a str>,
 }
@@ -1815,7 +2360,7 @@ pub(crate) fn validate_read_expressions(
     if let Some(Ok(filter)) = expressions
         .filter
         .filter(|fe| !fe.is_empty())
-        .map(condition::parse)
+        .map(|fe| condition::parse_text(fe, expressions.generated_filter))
     {
         tracker.track_condition_expr(&filter);
         if let Some(err) = undefined_value("FilterExpression") {
@@ -1843,6 +2388,28 @@ pub(crate) fn validate_read_expressions(
     };
     tracker.check_unused()?;
     Ok(projection)
+}
+
+/// The checks a Query or Scan makes on the operands of the caller's own
+/// FilterExpression: BETWEEN's bounds, then the operand rules added with
+/// them. A read makes them once, at the point where it is about to run the
+/// filter over the items, and makes them whether or not there are any.
+///
+/// Both are newer than every check a read makes ahead of that point, the
+/// table's existence, the index and the starting key among them. DynamoDB was
+/// asked about each of these faults alone, so nothing says which it reports
+/// when a request has another fault besides, and the one a read already
+/// reported is still the one it reports.
+pub(crate) fn validate_filter_operands(
+    text: &str,
+    filter: &crate::expressions::condition::ConditionExpr,
+    names: &Option<HashMap<String, String>>,
+    values: &Option<HashMap<String, AttributeValue>>,
+) -> Result<()> {
+    use crate::expressions::condition;
+    condition::validate_static(filter, values)
+        .and_then(|()| condition::validate_operand_rules(text, filter, names, values))
+        .map_err(|e| DynoxideError::ValidationException(format!("Invalid FilterExpression: {e}")))
 }
 
 /// The request's own `ExpressionAttributeNames` and `ExpressionAttributeValues`,
@@ -1920,10 +2487,17 @@ pub fn convert_key_conditions(
         let count = match op {
             "EQ" | "LE" | "LT" | "GE" | "GT" | "BEGINS_WITH" => 1,
             "BETWEEN" => 2,
+            // Captured for NE, CONTAINS and NULL on a table's sort key on
+            // DynamoDB in eu-west-2, 2026-11-29. The other three operators
+            // are refused the same way by inference, and so is any of the
+            // six on a partition key, on an index's keys or on an attribute
+            // that is no key.
             "NE" | "IN" | "NULL" | "NOT_NULL" | "CONTAINS" | "NOT_CONTAINS" => {
-                return Err(DynoxideError::ValidationException(format!(
-                    "Unsupported KeyConditions ComparisonOperator: {op}"
-                )));
+                return Err(DynoxideError::ValidationException(
+                    "One or more parameter values were invalid: Attempted conditional \
+                     constraint is not an indexable operation"
+                        .to_string(),
+                ));
             }
             _ => {
                 return Err(DynoxideError::ValidationException(
@@ -2016,14 +2590,52 @@ pub fn convert_filter_conditions(
             &mut val_idx,
             &mut values,
         )?;
+        // Bounds the wrong way round are refused. Dynoxide ran the filter,
+        // which then matched nothing. Captured for a ScanFilter of one
+        // condition with binary bounds on DynamoDB in eu-west-2, 2026-11-29;
+        // bounds that are strings or numbers, a QueryFilter and a filter of
+        // several conditions joined by AND or OR are inferred from it.
+        if op == "BETWEEN"
+            && let Some([lower, upper]) = cond.attribute_value_list.as_deref()
+            && crate::expressions::condition::compare_values(
+                lower,
+                &crate::expressions::condition::CompOp::Gt,
+                upper,
+            )
+        {
+            return Err(DynoxideError::ValidationException(
+                "One or more parameter values were invalid: The BETWEEN condition was provided \
+                 a range where the lower bound is greater than the upper bound"
+                    .to_string(),
+            ));
+        }
         parts.push(legacy_condition_text(op, &name_ref, &refs));
     }
 
     Ok(ConvertedCondition {
-        expression: parts.join(joiner),
+        expression: join_legacy_conditions(&parts, joiner),
         attribute_values: values,
         attribute_names: names,
     })
+}
+
+/// The conditions of a legacy filter joined into one expression.
+///
+/// A plain `a AND b AND c ...` is read as a chain as deep as it is long, and
+/// a legacy filter may name thousands of attributes, so past a few conditions
+/// the two halves are grouped: the expression is then only as deep as the
+/// logarithm of its length, whatever the request holds.
+fn join_legacy_conditions(parts: &[String], joiner: &str) -> String {
+    const PLAIN: usize = 16;
+    if parts.len() <= PLAIN {
+        return parts.join(joiner);
+    }
+    let (left, right) = parts.split_at(parts.len() / 2);
+    format!(
+        "({}){joiner}({})",
+        join_legacy_conditions(left, joiner),
+        join_legacy_conditions(right, joiner)
+    )
 }
 
 /// Name each value of a legacy condition as an expression value,
@@ -2072,7 +2684,14 @@ fn legacy_condition_text(op: &str, name: &str, refs: &[String]) -> String {
         "BETWEEN" => format!("{name} BETWEEN {} AND {}", refs[0], refs[1]),
         "BEGINS_WITH" => format!("begins_with({name}, {})", refs[0]),
         "CONTAINS" => format!("contains({name}, {})", refs[0]),
-        "NOT_CONTAINS" => format!("NOT contains({name}, {})", refs[0]),
+        // An item without the attribute does not match, unlike
+        // `NOT contains(...)` written as an expression, which holds for it
+        // (captured for a ScanFilter on DynamoDB in eu-west-2, 2026-11-29;
+        // a QueryFilter is read the same way by inference).
+        "NOT_CONTAINS" => format!(
+            "(attribute_exists({name}) AND NOT contains({name}, {}))",
+            refs[0]
+        ),
         // IN, the only operator left.
         _ => format!("{name} IN ({})", refs.join(", ")),
     }
@@ -2366,7 +2985,7 @@ pub fn validate_esk_count_and_index_keys(
                 && !attr_value_matches_scalar_type(val, &def.attribute_type)
             {
                 return Err(DynoxideError::ValidationException(
-                    "The provided key element does not match the schema".to_string(),
+                    KEY_SCHEMA_MISMATCH.to_string(),
                 ));
             }
         }
@@ -3055,5 +3674,141 @@ mod tests {
             ),
             other => panic!("expected a ValidationException, got {other:?}"),
         }
+    }
+
+    /// A database written by a release that did not count local secondary
+    /// index entries can hold an item that is over 400KB with them. Such an
+    /// item can be deleted, taken out of the index or shrunk until it fits,
+    /// and any other write to it is refused. Not captured: DynamoDB has never
+    /// stored such an item.
+    #[cfg(any(feature = "native-sqlite", feature = "_has-encryption"))]
+    #[test]
+    fn an_item_stored_over_the_limit_with_its_index_entry_can_only_shrink_or_go() {
+        use crate::actions::{create_table, delete_item, put_item, update_item};
+        use crate::storage_backend::StorageBackend;
+        use serde_json::{Value, json};
+
+        const PUT_REFUSAL: &str = "Item size has exceeded the maximum allowed size";
+        const UPDATE_REFUSAL: &str = "Item size to update has exceeded the maximum allowed size";
+        fn from<T: serde::de::DeserializeOwned>(value: Value) -> T {
+            serde_json::from_value(value).unwrap()
+        }
+        let item = json!({
+            "pk": {"S": "p"}, "sk": {"N": "1"}, "li": {"S": "idx"},
+            "keep": {"S": "k"}, "data": {"S": "x".repeat(300_000)}
+        });
+        // The table, holding the item as the earlier release stored it: the
+        // row written without the check.
+        let stored_by_an_earlier_release = || {
+            let storage = crate::storage::Storage::memory().unwrap();
+            let create = from(json!({
+                "TableName": "Earlier",
+                "KeySchema": [
+                    {"AttributeName": "pk", "KeyType": "HASH"},
+                    {"AttributeName": "sk", "KeyType": "RANGE"}
+                ],
+                "AttributeDefinitions": [
+                    {"AttributeName": "pk", "AttributeType": "S"},
+                    {"AttributeName": "sk", "AttributeType": "N"},
+                    {"AttributeName": "li", "AttributeType": "S"}
+                ],
+                "LocalSecondaryIndexes": [{
+                    "IndexName": "lsi1",
+                    "KeySchema": [
+                        {"AttributeName": "pk", "KeyType": "HASH"},
+                        {"AttributeName": "li", "KeyType": "RANGE"}
+                    ],
+                    "Projection": {"ProjectionType": "ALL"}
+                }],
+                "BillingMode": "PAY_PER_REQUEST"
+            }));
+            pollster::block_on(create_table::execute(&storage, create)).unwrap();
+            let meta = pollster::block_on(super::require_table(&storage, "Earlier")).unwrap();
+            let key_schema = super::parse_key_schema(&meta).unwrap();
+            let typed: crate::types::Item = from(item.clone());
+            let (pk, sk) = super::extract_key_strings(&typed, &key_schema).unwrap();
+            pollster::block_on(StorageBackend::put_item(
+                &storage,
+                meta.data_table(),
+                &pk,
+                &sk,
+                &item.to_string(),
+                crate::types::item_size(&typed),
+            ))
+            .unwrap();
+            storage
+        };
+        let key = json!({"pk": {"S": "p"}, "sk": {"N": "1"}});
+        let update = |storage: &crate::storage::Storage, rest: Value| {
+            let mut request = json!({"TableName": "Earlier", "Key": key});
+            for (name, value) in rest.as_object().unwrap() {
+                request[name] = value.clone();
+            }
+            pollster::block_on(update_item::execute(storage, from(request)))
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        };
+        let shrink_to = |bytes: usize| {
+            json!({
+                "UpdateExpression": "SET #d = :v",
+                "ExpressionAttributeNames": {"#d": "data"},
+                "ExpressionAttributeValues": {":v": {"S": "y".repeat(bytes)}}
+            })
+        };
+
+        let storage = stored_by_an_earlier_release();
+        let refused = [
+            json!({
+                "UpdateExpression": "SET extra = :v",
+                "ExpressionAttributeValues": {":v": {"S": "e"}}
+            }),
+            json!({"UpdateExpression": "REMOVE keep"}),
+            json!({
+                "UpdateExpression": "ADD hits :one",
+                "ExpressionAttributeValues": {":one": {"N": "1"}}
+            }),
+            // Smaller, and still over the limit with its entry.
+            shrink_to(250_000),
+        ];
+        for request in refused {
+            assert_eq!(
+                update(&storage, request.clone()).unwrap_err(),
+                UPDATE_REFUSAL,
+                "{}",
+                request["UpdateExpression"]
+            );
+        }
+        let put = pollster::block_on(put_item::execute(
+            &storage,
+            from(json!({"TableName": "Earlier", "Item": item})),
+        ));
+        assert_eq!(put.unwrap_err().to_string(), PUT_REFUSAL);
+
+        // Shrunk until it fits beside its entry, it is an item like any other.
+        update(&storage, shrink_to(100_000)).unwrap();
+        update(
+            &storage,
+            json!({
+                "UpdateExpression": "SET extra = :v",
+                "ExpressionAttributeValues": {":v": {"S": "e"}}
+            }),
+        )
+        .unwrap();
+
+        // Taken out of the index, it has no entry to count.
+        let storage = stored_by_an_earlier_release();
+        update(&storage, json!({"UpdateExpression": "REMOVE li"})).unwrap();
+        update(&storage, json!({"UpdateExpression": "REMOVE keep"})).unwrap();
+
+        let storage = stored_by_an_earlier_release();
+        pollster::block_on(delete_item::execute(
+            &storage,
+            from(json!({"TableName": "Earlier", "Key": key})),
+        ))
+        .unwrap();
+        let meta = pollster::block_on(super::require_table(&storage, "Earlier")).unwrap();
+        let left =
+            pollster::block_on(StorageBackend::count_items(&storage, meta.data_table())).unwrap();
+        assert_eq!(left, 0);
     }
 }

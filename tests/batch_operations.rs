@@ -185,6 +185,201 @@ fn test_batch_get_exceeds_100_keys() {
     assert!(msg.contains("RequestItems.Tbl.member.Keys"), "Got: {msg}");
 }
 
+/// The 100-key cap is a total across the request's tables. When no table
+/// holds more than 100 keys by itself the refusal names no table (captured on
+/// DynamoDB in eu-west-2, 2026-11-29, for 60 keys on one table and 41 on
+/// another), and the same request with 100 keys in all is served.
+#[test]
+fn batch_get_over_100_keys_across_tables_names_no_table() {
+    let db = setup_db();
+    for name in ["CapA", "CapB"] {
+        let req: CreateTableRequest = serde_json::from_value(serde_json::json!({
+            "TableName": name,
+            "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
+            "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}],
+            "BillingMode": "PAY_PER_REQUEST"
+        }))
+        .unwrap();
+        db.create_table(req).unwrap();
+    }
+    put(
+        &db,
+        "CapA",
+        serde_json::json!({"pk": {"S": "a0"}, "val": {"S": "canary-a"}}),
+    );
+    put(
+        &db,
+        "CapB",
+        serde_json::json!({"pk": {"S": "b0"}, "val": {"S": "canary-b"}}),
+    );
+    let keys = |prefix: &str, n: usize| -> Vec<serde_json::Value> {
+        (0..n)
+            .map(|i| serde_json::json!({"pk": {"S": format!("{prefix}{i}")}}))
+            .collect()
+    };
+    let request = |b_keys: usize| -> BatchGetItemRequest {
+        serde_json::from_value(serde_json::json!({
+            "RequestItems": {
+                "CapA": {"Keys": keys("a", 60)},
+                "CapB": {"Keys": keys("b", b_keys)}
+            }
+        }))
+        .unwrap()
+    };
+
+    match db.batch_get_item(request(41)).unwrap_err() {
+        DynoxideError::ValidationException(message) => assert_eq!(
+            message,
+            "Too many items requested for the BatchGetItem call"
+        ),
+        other => panic!("expected a ValidationException, got {other:?}"),
+    }
+
+    let resp = db.batch_get_item(request(40)).unwrap();
+    assert!(resp.unprocessed_keys.is_empty());
+    assert_eq!(resp.responses["CapA"].len(), 1);
+    assert_eq!(resp.responses["CapB"].len(), 1);
+}
+
+/// Two hash-keyed tables, `SpreadA` and `SpreadB`, for a request spread across
+/// tables.
+fn setup_two_hash_tables() -> Database {
+    let db = setup_db();
+    for name in ["SpreadA", "SpreadB"] {
+        let req: CreateTableRequest = serde_json::from_value(serde_json::json!({
+            "TableName": name,
+            "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
+            "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}],
+            "BillingMode": "PAY_PER_REQUEST"
+        }))
+        .unwrap();
+        db.create_table(req).unwrap();
+    }
+    db
+}
+
+fn spread_keys(prefix: &str, n: usize) -> Vec<serde_json::Value> {
+    (0..n)
+        .map(|i| serde_json::json!({"pk": {"S": format!("{prefix}{i}")}}))
+        .collect()
+}
+
+fn validation_message(err: DynoxideError) -> String {
+    match err {
+        DynoxideError::ValidationException(message) => message,
+        other => panic!("expected a ValidationException, got {other:?}"),
+    }
+}
+
+/// A request built in code for more than 100 keys across two tables reports a
+/// fault it shows by itself ahead of the count, as one read from a body does
+/// (captured on DynamoDB in eu-west-2 and us-west-2, 2026-11-30): a
+/// ReturnConsumedCapacity outside its enum, a ProjectionExpression that does
+/// not parse, and a key given twice, even in a table that does not exist. A
+/// table that does not exist is still reported after the count.
+#[test]
+fn batch_get_over_100_keys_across_tables_reports_a_fault_the_request_shows_by_itself_first() {
+    let db = setup_two_hash_tables();
+    let mut repeated = spread_keys("a", 50);
+    repeated.push(repeated[0].clone());
+    let cases: [(serde_json::Value, &str); 5] = [
+        (
+            serde_json::json!({
+                "RequestItems": {
+                    "SpreadA": {"Keys": spread_keys("a", 51)},
+                    "SpreadB": {"Keys": spread_keys("b", 50)}
+                },
+                "ReturnConsumedCapacity": "BOGUS"
+            }),
+            "1 validation error detected: Value 'BOGUS' at 'returnConsumedCapacity' failed to \
+             satisfy constraint: Member must satisfy enum value set: [INDEXES, TOTAL, NONE]",
+        ),
+        (
+            serde_json::json!({"RequestItems": {
+                "SpreadA": {"Keys": spread_keys("a", 51), "ProjectionExpression": "a,,b"},
+                "SpreadB": {"Keys": spread_keys("b", 50)}
+            }}),
+            r#"Invalid ProjectionExpression: Syntax error; token: ",", near: ",,b""#,
+        ),
+        (
+            serde_json::json!({"RequestItems": {
+                "SpreadA": {"Keys": repeated.clone()},
+                "SpreadB": {"Keys": spread_keys("b", 50)}
+            }}),
+            "Provided list of item keys contains duplicates",
+        ),
+        (
+            serde_json::json!({"RequestItems": {
+                "Missing": {"Keys": repeated},
+                "SpreadB": {"Keys": spread_keys("b", 50)}
+            }}),
+            "Provided list of item keys contains duplicates",
+        ),
+        (
+            serde_json::json!({"RequestItems": {
+                "SpreadA": {"Keys": spread_keys("a", 51)},
+                "Missing": {"Keys": spread_keys("b", 50)}
+            }}),
+            "Too many items requested for the BatchGetItem call",
+        ),
+    ];
+    for (request, expected) in cases {
+        let req: BatchGetItemRequest = serde_json::from_value(request.clone()).unwrap();
+        assert_eq!(
+            validation_message(db.batch_get_item(req).unwrap_err()),
+            expected,
+            "{request}"
+        );
+    }
+}
+
+/// A request built in code for more than 25 writes across two tables reports a
+/// ReturnConsumedCapacity or ReturnItemCollectionMetrics outside its enum
+/// ahead of the count, and the count ahead of a key written twice (captured on
+/// DynamoDB in eu-west-2 and us-west-2, 2026-11-30).
+#[test]
+fn batch_write_over_25_writes_across_tables_reports_an_unknown_enum_first() {
+    let db = setup_two_hash_tables();
+    let puts = |prefix: &str, n: usize| -> Vec<serde_json::Value> {
+        spread_keys(prefix, n)
+            .into_iter()
+            .map(|item| serde_json::json!({"PutRequest": {"Item": item}}))
+            .collect()
+    };
+    let mut repeated = puts("a", 12);
+    repeated.push(repeated[0].clone());
+    let cases: [(serde_json::Value, &str); 3] = [
+        (
+            serde_json::json!({
+                "RequestItems": {"SpreadA": puts("a", 13), "SpreadB": puts("b", 13)},
+                "ReturnConsumedCapacity": "BOGUS"
+            }),
+            "1 validation error detected: Value 'BOGUS' at 'returnConsumedCapacity' failed to \
+             satisfy constraint: Member must satisfy enum value set: [INDEXES, TOTAL, NONE]",
+        ),
+        (
+            serde_json::json!({
+                "RequestItems": {"SpreadA": puts("a", 13), "SpreadB": puts("b", 13)},
+                "ReturnItemCollectionMetrics": "BOGUS2"
+            }),
+            "1 validation error detected: Value 'BOGUS2' at 'returnItemCollectionMetrics' failed \
+             to satisfy constraint: Member must satisfy enum value set: [SIZE, NONE]",
+        ),
+        (
+            serde_json::json!({"RequestItems": {"SpreadA": repeated, "SpreadB": puts("b", 13)}}),
+            "Too many items requested for the BatchWriteItem call",
+        ),
+    ];
+    for (request, expected) in cases {
+        let req: BatchWriteItemRequest = serde_json::from_value(request.clone()).unwrap();
+        assert_eq!(
+            validation_message(db.batch_write_item(req).unwrap_err()),
+            expected,
+            "{request}"
+        );
+    }
+}
+
 #[test]
 fn test_batch_get_empty_request_items_uses_validation_envelope() {
     let db = setup_db();
@@ -289,14 +484,26 @@ fn test_batch_write_exceeds_25_items() {
     }))
     .unwrap();
 
-    let err = db.batch_write_item(req).unwrap_err();
-    let msg = format!("{err:?}");
+    // One fault for the whole map, with the request echoed (captured for 26
+    // puts to one table on 29 November 2026: in full in us-west-2, and its
+    // end in eu-west-2). On 13 November 2026 eu-west-2 named the table and
+    // echoed nothing.
+    let msg = db.batch_write_item(req).unwrap_err().to_string();
     assert!(
-        msg.contains("Member must have length less than or equal to 25"),
+        msg.starts_with(
+            "1 validation error detected: Value '{Tbl=[WriteRequest(putRequest=PutRequest(item={"
+        ),
         "Got: {msg}"
     );
-    // One fault for the table, with no echo (captured eu-west-2, 2026-11-13).
-    assert!(msg.contains("at 'RequestItems.Tbl.member'"), "Got: {msg}");
+    assert!(
+        msg.ends_with(
+            "deleteRequest=null)]}' at 'requestItems' failed to satisfy constraint: Map value \
+             must satisfy constraint: [Member must have length less than or equal to 25, Member \
+             must have length greater than or equal to 1]"
+        ),
+        "Got: {msg}"
+    );
+    assert_eq!(msg.matches("WriteRequest(").count(), 26, "Got: {msg}");
 }
 
 #[test]
@@ -637,6 +844,7 @@ const BATCH_EMPTY_BINARY_MSG: &str = "One or more parameter values are not valid
 fn create_binary_key_table(db: &Database, name: &str) {
     let req: CreateTableRequest = serde_json::from_value(serde_json::json!({
         "TableName": name,
+        "BillingMode": "PAY_PER_REQUEST",
         "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
         "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "B"}]
     }))
@@ -731,10 +939,12 @@ fn batch_get_allows_uniform_projection_across_tables() {
 }
 
 #[test]
-fn test_batch_write_empty_request_items_is_a_length_error() {
-    // An empty RequestItems is the length error in the validation envelope,
-    // as BatchGetItem answers it. DynamoDB's regions differed on this when
-    // captured (11 and 12 November 2026), and Dynoxide follows eu-west-2.
+fn test_batch_write_empty_request_items_is_refused_as_a_missing_one() {
+    // An empty RequestItems is refused in the words of a missing one, with no
+    // envelope, where BatchGetItem gives a length error (captured eu-west-2,
+    // 29 November 2026). On 11 and 12 November 2026 eu-west-2 gave
+    // BatchGetItem's answer here each time, and us-east-1 gave that answer to
+    // one capture and this one to another.
     let db = setup_db();
 
     let req: BatchWriteItemRequest = serde_json::from_value(serde_json::json!({
@@ -742,13 +952,11 @@ fn test_batch_write_empty_request_items_is_a_length_error() {
     }))
     .unwrap();
 
-    let err = db.batch_write_item(req).unwrap_err();
-    let msg = format!("{err:?}");
-    assert!(
-        msg.contains(
-            "1 validation error detected: Value at 'RequestItems' failed to satisfy \
-             constraint: Member must have length greater than or equal to 1"
+    match db.batch_write_item(req).unwrap_err() {
+        dynoxide::DynoxideError::ValidationException(msg) => assert_eq!(
+            msg,
+            "The requestItems parameter is required for BatchWriteItem"
         ),
-        "Got: {msg}"
-    );
+        other => panic!("expected a ValidationException, got {other:?}"),
+    }
 }

@@ -1,7 +1,8 @@
 # Writing a launcher
 
-**Status: launcher contract 2. Needs Dynoxide 1.7.0 or later. The exit status
-for a taken port needs 1.8.0.**
+**Status: launcher contract 3. Needs Dynoxide 1.7.0 or later. The exit status
+for a taken port needs 1.8.0. Strict timing and the upgrading line need
+1.9.0.**
 
 This is for anyone wrapping Dynoxide for another language: an npm `start()`,
 a Composer package for PHPUnit, a pytest fixture, a JVM test helper. Each of
@@ -212,6 +213,21 @@ Add `--db-path <file>` for a database that survives a restart, and
 `--schema <file>` to create tables at startup. Everything else stays at its
 default.
 
+From Dynoxide 1.9.0 a wrapper can also offer strict timing, passed as
+`--strict-timing` and off unless the caller asks for it. With it, tables and
+indexes pass through DynamoDB's `CREATING`, `UPDATING` and `DELETING` states,
+and code that uses a table straight after creating it is refused until the
+table has been described, as an SDK table waiter does, or asked about a few
+more times. Tables from `--schema`
+are ready when the ready line is printed either way. Never turn it on by
+default: most test code creates a table and uses it at once. An older binary
+exits with a usage error when given the flag, before the ready line. The
+server also reads `DYNOXIDE_STRICT_TIMING` from its environment, so a wrapper
+that passes its own environment through gives callers that route too. The npm
+package offers the option as `strictTiming` and the Python package as
+`strict_timing`. [Strict timing](differences-from-dynamodb.md#strict-timing)
+says what the setting covers.
+
 Give each server its own `--db-path`. Two servers on one file aren't
 supported: if they start together, one can fail with `database is locked`, and
 if both start, a table one of them deletes shows up in the other as an internal
@@ -315,9 +331,44 @@ check that its stdin is a pipe you're still holding open.
 Treat as errors, never warnings:
 
 - no ready line within the timeout, which defaults to 10 seconds and should be
-  configurable
+  configurable, unless the server has said it is upgrading its database
+  (below)
 - the process exiting before the ready line
 - a line that doesn't parse, or has `port` 0
+
+### A database that needs upgrading
+
+A release can change how a database file is stored, and the first open of a
+`--db-path` file an older Dynoxide wrote then rewrites part of it before the
+ready line. That is usually over in well under a second. On a file with
+millions of secondary index rows it can take a minute or more, which is longer
+than the ready timeout.
+
+From Dynoxide 1.9.0, the server says so first, in one line on stderr that
+starts:
+
+```
+Dynoxide is upgrading this database
+```
+
+When a stderr line starts with those words, stop counting the ready timeout,
+and wait for the ready line or for the process to exit, however long either
+takes. Match the start of the line and nothing after it: the rest can change.
+The server prints it before the upgrade steps from schema version 10 on. Two
+waits can come before it: the open first takes the file's write lock, which
+it waits up to 30 seconds for when another process holds it, and a file
+recorded below schema version 10 runs its older steps first. The ready
+timeout still runs through both, so let your users raise it where another
+process may hold the file. A second line, starting `Dynoxide finished upgrading this
+database`, follows when the upgrade is done, with the ready line after it.
+An upgrade that fails exits `1` with the reason on stderr, which is the
+exit-before-the-ready-line error above.
+
+A launcher that gives up at 10 seconds regardless would stop the server part
+way. Nothing is lost when that happens: the upgrade works through the file's
+indexes one at a time and the next start carries on from the one it was
+stopped in. But an index too large to copy inside the timeout would never
+get done, and the file would never open.
 
 If you started the server on a fixed port and it exits `4` before the ready
 line, that port is taken. Report it as its own error and name the port, so
@@ -523,7 +574,9 @@ Fixed, so wrappers behave alike:
 - [ ] The server is spawned with an argument array, no shell, no shim, and no
       `--host`.
 - [ ] stdout and stderr are read for the life of the process, or sent to files.
-- [ ] Readiness comes from the first stdout line, with a timeout that fails.
+- [ ] Readiness comes from the first stdout line, with a timeout that fails,
+      and that stops counting once a stderr line starts `Dynoxide is upgrading
+      this database`.
 - [ ] Start returns the endpoint, region and the `dynoxide` credentials.
 - [ ] Exporting is a separate call, sets both region variables and
       `AWS_IGNORE_CONFIGURED_ENDPOINT_URLS=false`, and never
@@ -539,6 +592,11 @@ version that adds it, and a later pre-release of that version never adds one.
 Wrappers compare only `X.Y.Z`, so a flag that arrived in `rc.2` would crash
 them on `rc.1`.
 
+- **Launcher contract 3** (Dynoxide 1.9.0): a stderr line starting
+  `Dynoxide is upgrading this database` stops the ready timeout. An older
+  binary never writes the line, so a wrapper that looks for it sees no change
+  with one. `--strict-timing` is an option a wrapper can pass through, and a
+  wrapper that doesn't offer it sees no change.
 - **Launcher contract 2** (Dynoxide 1.8.0): exit status `4` for a taken
   `--port`, and a fixed port as an option for dev setups. With `--mcp`, the
   ready line waits for the MCP listener too, and `--mcp-port` can't be the

@@ -580,8 +580,9 @@ async fn batch_and_transaction_member_errors_are_reported_ahead_of_a_deep_value(
     assert_eq!(status, 400, "expected a 400, got {status}: {body}");
     let message = body["message"].as_str().unwrap_or_default();
     assert!(
-        message.starts_with("1 validation error detected: Value '{\"bad!name\":[{\"PutRequest\":")
-            && message.ends_with(
+        message.starts_with(
+            "1 validation error detected: Value '{bad!name=[WriteRequest(putRequest=PutRequest(item={"
+        ) && message.ends_with(
                 "' at 'requestItems' failed to satisfy constraint: Map keys must satisfy constraint: [Member must have length less than or equal to 255, Member must have length greater than or equal to 3, Member must satisfy regular expression pattern: [a-zA-Z0-9_.-]+]"
             ),
         "expected the RequestItems map-key constraint, not the nesting error: {body}"
@@ -1867,4 +1868,313 @@ async fn missing_update_key_joins_older_member_errors() {
         &body,
         "Value 'XOR' at 'conditionalOperator' failed to satisfy constraint: Member must satisfy enum value set: [AND, OR]",
     );
+}
+
+/// One TransactWriteItems request against a table that does not exist, so the
+/// answer comes before the table is looked up.
+async fn transaction_refusal(url: &str, actions: &[String]) -> String {
+    let (status, body) = send(
+        url,
+        "TransactWriteItems",
+        format!(r#"{{"TransactItems":[{}]}}"#, actions.join(",")),
+    )
+    .await;
+    assert_eq!(status, 400, "{body}");
+    assert_eq!(
+        body["__type"], "com.amazon.coral.validate#ValidationException",
+        "{body}"
+    );
+    body["message"].as_str().unwrap_or_default().to_string()
+}
+
+const EMPTY_NAME: &str = "Empty attribute name";
+const SYNTAX: &str = r#"Invalid ConditionExpression: Syntax error; token: "=", near: "= = b""#;
+
+/// A composite key, as the captured requests carried: `pk` and a string `sk`.
+fn composite_key(pk: &str) -> String {
+    format!(r#"{{"pk":{pk},"sk":{{"S":"1"}}}}"#)
+}
+
+fn put_with(pk: &str, rest: &str) -> String {
+    format!(
+        r#"{{"Put":{{"TableName":"Absent","Item":{{"pk":{{"S":"{pk}"}},"sk":{{"S":"1"}}{rest}}}}}}}"#
+    )
+}
+
+fn put_with_empty_name(pk: &str) -> String {
+    put_with(pk, r#","":{"S":"x"}"#)
+}
+
+fn check_with_deep_value(depth: usize) -> String {
+    format!(
+        r#"{{"ConditionCheck":{{"TableName":"Absent","Key":{},"ConditionExpression":"d = :deep","ExpressionAttributeValues":{{":deep":{}}}}}}}"#,
+        composite_key(r#"{"S":"b"}"#),
+        deep_map(depth)
+    )
+}
+
+fn update_with_unused_value() -> String {
+    format!(
+        r#"{{"Update":{{"TableName":"Absent","Key":{},"UpdateExpression":"SET a = :v","ExpressionAttributeValues":{{":v":{{"S":"x"}},":u":{{"S":"y"}}}}}}}}"#,
+        composite_key(r#"{"S":"a"}"#)
+    )
+}
+
+fn check_with_deep_key(depth: usize) -> String {
+    format!(
+        r#"{{"ConditionCheck":{{"TableName":"Absent","Key":{},"ConditionExpression":"attribute_exists(a)"}}}}"#,
+        composite_key(&deep_map(depth))
+    )
+}
+
+/// TransactWriteItems checks its actions one at a time, in request order, and
+/// reports the first problem it meets. Every row below was captured in
+/// eu-west-2 and us-east-1, 2026-10-09, and in eight more regions. Each sets a
+/// value nested too deep against one of five other faults: an empty attribute
+/// name, a condition's syntax error, an unused value, a condition that is too
+/// long and an UpdateExpression that is too long. The answer is the same
+/// whether the deep value is one the parser follows (40 levels) or not (100),
+/// except for a condition that is too long beside its own action's key, which
+/// is answered by the key's depth (captured on 2026-12-01; see
+/// `tests/condition_size_by_key_depth.rs`).
+///
+/// The rows don't show that any two kinds of fault are reported in action
+/// order. A malformed number, a table name outside its pattern or an unknown
+/// `ReturnValuesOnConditionCheckFailure` in a later action is still reported
+/// ahead of any of these in an earlier one.
+#[tokio::test]
+async fn a_transaction_checks_its_actions_one_at_a_time_in_request_order() {
+    let url = start().await;
+    let syntax_put =
+        r#"{"Put":{"TableName":"Absent","Item":{"pk":{"S":"a"},"sk":{"S":"1"}},"ConditionExpression":"a = = b"}}"#
+            .to_string();
+    let delete_with_deep_key = |depth: usize, rest: &str| {
+        format!(
+            r#"{{"Delete":{{"TableName":"Absent","Key":{}{rest}}}}}"#,
+            composite_key(&deep_map(depth))
+        )
+    };
+    let update_with_deep_value = format!(
+        r#"{{"Update":{{"TableName":"Absent","Key":{},"UpdateExpression":"SET d = :deep","ExpressionAttributeValues":{{":deep":{}}}}}}}"#,
+        composite_key(r#"{"S":"a"}"#),
+        deep_map(40)
+    );
+    let long_condition = format!("a = :v{}", " AND a = :v".repeat(373));
+    let long_update = format!(
+        "SET {}",
+        (0..500)
+            .map(|i| format!("a{i} = :v"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    let oversized_update = format!(
+        r#"{{"Update":{{"TableName":"Absent","Key":{},"UpdateExpression":"{long_update}","ExpressionAttributeValues":{{":v":{{"S":"x"}}}}}}}}"#,
+        composite_key(r#"{"S":"a"}"#)
+    );
+    let rows: Vec<(&str, Vec<String>, String)> = vec![
+        (
+            "a Put item nested 40 levels, then an empty name in a later Put",
+            vec![
+                put_with("b", &format!(r#","d":{}"#, deep_map(40))),
+                put_with_empty_name("a"),
+            ],
+            NEST.to_string(),
+        ),
+        (
+            "an empty name, then a Put item nested 100 levels in a later Put",
+            vec![
+                put_with_empty_name("a"),
+                put_with("b", &format!(r#","d":{}"#, deep_map(100))),
+            ],
+            EMPTY_NAME.to_string(),
+        ),
+        (
+            "an empty name written ahead of a value nested 100 levels in the same item",
+            vec![put_with(
+                "a",
+                &format!(r#","":{{"S":"x"}},"d":{}"#, deep_map(100)),
+            )],
+            EMPTY_NAME.to_string(),
+        ),
+        (
+            "an empty name written after a value nested 100 levels in the same item",
+            vec![put_with(
+                "a",
+                &format!(r#","d":{},"":{{"S":"x"}}"#, deep_map(100)),
+            )],
+            EMPTY_NAME.to_string(),
+        ),
+        (
+            "an empty name, then a ConditionCheck value nested 100 levels",
+            vec![put_with_empty_name("a"), check_with_deep_value(100)],
+            EMPTY_NAME.to_string(),
+        ),
+        (
+            "a ConditionCheck value nested 40 levels, then an empty name",
+            vec![check_with_deep_value(40), put_with_empty_name("a")],
+            nest_for_key(":deep"),
+        ),
+        (
+            "an Update value nested 40 levels, then an empty name",
+            vec![update_with_deep_value, put_with_empty_name("b")],
+            nest_for_key(":deep"),
+        ),
+        (
+            "a Delete key nested 40 levels, then a Put condition syntax error",
+            vec![delete_with_deep_key(40, ""), syntax_put.clone()],
+            NEST.to_string(),
+        ),
+        (
+            "a ConditionCheck key nested 40 levels, then an Update unused value",
+            vec![check_with_deep_key(40), update_with_unused_value()],
+            NEST.to_string(),
+        ),
+        (
+            "a Put condition syntax error, then a Delete key nested 100 levels",
+            vec![syntax_put, delete_with_deep_key(100, "")],
+            SYNTAX.to_string(),
+        ),
+        (
+            "a condition syntax error on a Delete whose key nests 100 levels",
+            vec![delete_with_deep_key(
+                100,
+                r#","ConditionExpression":"a = = b""#,
+            )],
+            SYNTAX.to_string(),
+        ),
+        (
+            "an oversized condition on a Delete whose key nests 100 levels",
+            vec![delete_with_deep_key(
+                100,
+                &format!(
+                    r#","ConditionExpression":"{long_condition}","ExpressionAttributeValues":{{":v":{{"S":"x"}}}}"#
+                ),
+            )],
+            // With the figure, as eu-west-2 and us-west-2 sent it for a Delete
+            // whose key nests 100 levels on 2026-12-01. A shallower key gets
+            // no figure, or the key's own refusal: see
+            // `tests/condition_size_by_key_depth.rs`.
+            format!(
+                "Invalid ConditionExpression: Expression size has exceeded the maximum allowed \
+                 size; expression size: {}",
+                long_condition.len()
+            ),
+        ),
+        (
+            "an oversized UpdateExpression, then a ConditionCheck key nested 100 levels",
+            vec![oversized_update, check_with_deep_key(100)],
+            "Invalid UpdateExpression: Expression size has exceeded the maximum allowed size;"
+                .to_string(),
+        ),
+        (
+            "an unused value, then a ConditionCheck key nested 100 levels",
+            vec![update_with_unused_value(), check_with_deep_key(100)],
+            "Value provided in ExpressionAttributeValues unused in expressions: keys: {:u}"
+                .to_string(),
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (what, actions, expected) in &rows {
+        let got = transaction_refusal(&url, actions).await;
+        if &got != expected {
+            wrong.push(format!("{what}: got {got:?}, expected {expected:?}"));
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} of {} rows differ:\n{}",
+        wrong.len(),
+        rows.len(),
+        wrong.join("\n")
+    );
+}
+
+// ---- UpdateItem compares a value nested 32 levels ----------------------------
+
+#[tokio::test]
+async fn update_item_evaluates_a_condition_against_a_value_nested_32_levels() {
+    // eu-west-2 has let this value through to the condition since 2026-11-14,
+    // where it refused it on 2026-10-09: against an item whose `data` is a
+    // string the comparison is false, so the answer is a failed condition. One
+    // level deeper keeps the refusal (eu-west-2 and us-west-2, 30 November
+    // 2026).
+    let url = start().await;
+    create_table(&url, "Deep").await;
+    put_base_item(&url).await;
+    let update = |depth: usize| {
+        format!(
+            r##"{{"TableName":"Deep","Key":{{"pk":{{"S":"base"}}}},"UpdateExpression":"SET touched = :t","ConditionExpression":"#d = :deep","ExpressionAttributeNames":{{"#d":"data"}},"ExpressionAttributeValues":{{":t":{{"S":"y"}},":deep":{}}}}}"##,
+            deep_map(depth)
+        )
+    };
+
+    for depth in [31, 32] {
+        let (status, body) = send(&url, "UpdateItem", update(depth)).await;
+        assert_eq!(status, 400, "{depth} levels: {body}");
+        assert_eq!(
+            body["__type"], "com.amazonaws.dynamodb.v20120810#ConditionalCheckFailedException",
+            "{depth} levels: {body}"
+        );
+    }
+
+    let (status, body) = send(&url, "UpdateItem", update(33)).await;
+    assert_validation(
+        status,
+        &body,
+        &format!("1 validation error detected: {NEST}"),
+    );
+}
+
+#[tokio::test]
+async fn put_delete_and_update_let_a_value_nested_32_levels_through() {
+    // Captured in eu-west-2 and us-west-2 on 30 November 2026. PutItem and
+    // DeleteItem compare the value in their condition and are applied; an
+    // UpdateItem that would store it is refused for the finished item, with
+    // the short message; 33 levels are refused in the envelope on all three.
+    let url = start().await;
+    create_table(&url, "Deep").await;
+    let values = |depth: usize| format!(r#"{{":d":{}}}"#, deep_map(depth));
+    let put = |depth: usize| {
+        format!(
+            r#"{{"TableName":"Deep","Item":{{"pk":{{"S":"base"}},"v":{{"S":"put"}}}},"ConditionExpression":"attribute_exists(pk) OR :d = :d","ExpressionAttributeValues":{}}}"#,
+            values(depth)
+        )
+    };
+    let delete = |depth: usize| {
+        format!(
+            r#"{{"TableName":"Deep","Key":{{"pk":{{"S":"base"}}}},"ConditionExpression":"attribute_exists(pk) OR :d = :d","ExpressionAttributeValues":{}}}"#,
+            values(depth)
+        )
+    };
+    let update = |depth: usize| {
+        format!(
+            r#"{{"TableName":"Deep","Key":{{"pk":{{"S":"base"}}}},"UpdateExpression":"SET deep = :d","ExpressionAttributeValues":{}}}"#,
+            values(depth)
+        )
+    };
+    let enveloped = format!("1 validation error detected: {NEST}");
+
+    put_base_item(&url).await;
+    let (status, body) = send(&url, "PutItem", put(32)).await;
+    assert_eq!(status, 200, "PutItem at 32 levels: {body}");
+    let (status, body) = send(&url, "DeleteItem", delete(32)).await;
+    assert_eq!(status, 200, "DeleteItem at 32 levels: {body}");
+    assert!(!item_exists(&url, "base").await, "the delete was applied");
+
+    put_base_item(&url).await;
+    let (status, body) = send(&url, "UpdateItem", update(32)).await;
+    assert_validation(
+        status,
+        &body,
+        "Nesting Levels have exceeded supported limits",
+    );
+
+    for (operation, request) in [
+        ("PutItem", put(33)),
+        ("DeleteItem", delete(33)),
+        ("UpdateItem", update(33)),
+    ] {
+        let (status, body) = send(&url, operation, request).await;
+        assert_validation(status, &body, &enveloped);
+    }
 }

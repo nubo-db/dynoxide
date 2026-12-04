@@ -59,36 +59,97 @@ fn message(err: DynoxideError) -> String {
     }
 }
 
-/// BatchWriteItem echoes the whole RequestItems map as JSON when a table name
-/// breaks its constraints. One item of 200,000 small attributes is about 3 MB
-/// of request and as much echo.
+/// BatchWriteItem echoes the whole RequestItems map when a table name breaks
+/// its constraints: in the Java model's form when that is the only fault, and
+/// as JSON beside an enum fault. Those are the last answers captured for each
+/// shape. Not captured as a rule: no capture shows the form depending on the
+/// enum. One item of 200,000 small attributes is about 3 MB of request, as
+/// much echo as JSON and about 40 MB in the Java form.
 #[test]
 fn a_batch_write_echo_is_bounded() {
     let db = Database::memory().unwrap();
-    let item: HashMap<String, AttributeValue> = (0..200_000)
-        .map(|i| (format!("a{i}"), AttributeValue::N("1".to_string())))
+    let refusal = |return_consumed_capacity: Option<&str>| {
+        let item: HashMap<String, AttributeValue> = (0..200_000)
+            .map(|i| (format!("a{i}"), AttributeValue::N("1".to_string())))
+            .collect();
+        let mut request_items = HashMap::new();
+        request_items.insert(
+            "a!".to_string(),
+            vec![WriteRequest {
+                put_request: Some(PutRequest { item }),
+                delete_request: None,
+            }],
+        );
+        let err = db
+            .batch_write_item(BatchWriteItemRequest {
+                request_items,
+                return_consumed_capacity: return_consumed_capacity.map(str::to_string),
+                ..Default::default()
+            })
+            .unwrap_err();
+        message(err)
+    };
+    for (return_consumed_capacity, start) in [
+        (
+            None,
+            "1 validation error detected: Value '{a!=[WriteRequest(putRequest=PutRequest(item={",
+        ),
+        (
+            Some("BOGUS"),
+            "2 validation errors detected: Value '{\"a!\":[{\"PutRequest\":{\"Item\":{",
+        ),
+    ] {
+        let message = refusal(return_consumed_capacity);
+        assert!(
+            message.starts_with(start),
+            "unexpected message start: {}",
+            &message[..message.len().min(200)]
+        );
+        assert_cut(&message);
+    }
+}
+
+/// BatchWriteItem echoes the whole RequestItems map in the Java model's form
+/// when one table's list holds more than 25 requests and nothing else is at
+/// fault. Twenty-six puts of 2,000 small attributes each are about 10 MB of
+/// echo.
+#[test]
+fn a_batch_write_echo_for_a_list_too_long_is_bounded() {
+    let db = Database::memory().unwrap();
+    let requests: Vec<WriteRequest> = (0..26)
+        .map(|_| WriteRequest {
+            put_request: Some(PutRequest {
+                item: (0..2_000)
+                    .map(|i| (format!("a{i}"), AttributeValue::N("1".to_string())))
+                    .collect(),
+            }),
+            delete_request: None,
+        })
         .collect();
     let mut request_items = HashMap::new();
-    request_items.insert(
-        "a!".to_string(),
-        vec![WriteRequest {
-            put_request: Some(PutRequest { item }),
-            delete_request: None,
-        }],
-    );
-    let err = db
-        .batch_write_item(BatchWriteItemRequest {
+    request_items.insert("Tbl".to_string(), requests);
+    let message = message(
+        db.batch_write_item(BatchWriteItemRequest {
             request_items,
             ..Default::default()
         })
-        .unwrap_err();
-    let message = message(err);
+        .unwrap_err(),
+    );
     assert!(
         message.starts_with(
-            "1 validation error detected: Value '{\"a!\":[{\"PutRequest\":{\"Item\":{"
+            "1 validation error detected: Value '{Tbl=[WriteRequest(putRequest=PutRequest(item={"
         ),
         "unexpected message start: {}",
         &message[..message.len().min(200)]
+    );
+    assert!(
+        message.ends_with(
+            "...' at 'requestItems' failed to satisfy constraint: Map value must satisfy \
+             constraint: [Member must have length less than or equal to 25, Member must have \
+             length greater than or equal to 1]"
+        ),
+        "unexpected message end: {}",
+        &message[message.len().saturating_sub(300)..]
     );
     assert_cut(&message);
 }

@@ -19,6 +19,18 @@ const MUSIC = {
   BillingMode: "PAY_PER_REQUEST",
 };
 
+// The specs tagged @harness call ops only a --harness build has, so each
+// skips against the shipping bundle, which strips them. CI builds the harness
+// bundle after its shipping run and runs `--grep @harness` over it with
+// DYNOXIDE_EXPECT_HARNESS set; there a missing op is a failure, not a skip, so
+// that run can't pass by skipping everything.
+function skipWithoutHarness(result) {
+  if (result.skipped === true && process.env.DYNOXIDE_EXPECT_HARNESS) {
+    throw new Error("this build has no harness ops, and DYNOXIDE_EXPECT_HARNESS says it should");
+  }
+  test.skip(result.skipped === true, "needs a --harness build (npm run build:wasm:harness)");
+}
+
 test.beforeEach(async ({ page }) => {
   await page.goto("/harness/engine-harness.html");
   await page.waitForFunction(() => globalThis.__HARNESS_READY__ === true);
@@ -477,10 +489,11 @@ const SEGMENTED = {
   BillingMode: "PAY_PER_REQUEST",
 };
 
-test("a segmented parallel scan over a GSI matches a full scan, proving the fnv1a scalar", async ({ page }) => {
-  // GSI scans filter by `fnv1a_hash(table_pk) % totalSegments` in SQL, so this
-  // exercises the bridge's registered scalar end to end. The union of all
-  // segments must equal a full scan exactly, with no item in two segments.
+test("a segmented parallel scan over a GSI returns a full scan's rows in its order", async ({ page }) => {
+  // A segment of a parallel scan is a range of the digest a scan orders an
+  // index by, the digest of each entry's partition key, which the index rows
+  // store. So the segments, one after another, are a full scan exactly: every
+  // item once, and in the same order.
   const result = await page.evaluate(async (table) => {
     const client = globalThis.dynoxide.makeClient({ name: `seg-${crypto.randomUUID()}` });
     await client.ready();
@@ -494,7 +507,8 @@ test("a segmented parallel scan over a GSI matches a full scan, proving the fnv1
     const keyOf = (it) => `${it.pk.S}|${it.sk.S}`;
 
     const full = await client.execute("Scan", { TableName: table.TableName, IndexName: "byG" });
-    const fullKeys = full.Items.map(keyOf).sort();
+    const fullOrder = full.Items.map(keyOf);
+    const fullKeys = fullOrder.slice().sort();
 
     const SEG = 4;
     const segKeys = [];
@@ -511,6 +525,7 @@ test("a segmented parallel scan over a GSI matches a full scan, proving the fnv1
       fullCount: fullKeys.length,
       dupes: segKeys.length !== new Set(segKeys).size,
       unionMatches: JSON.stringify(segKeys.slice().sort()) === JSON.stringify(fullKeys),
+      orderMatches: JSON.stringify(segKeys) === JSON.stringify(fullOrder),
     };
     client.terminate();
     return out;
@@ -519,6 +534,7 @@ test("a segmented parallel scan over a GSI matches a full scan, proving the fnv1
   expect(result.fullCount).toBe(24);
   expect(result.dupes).toBe(false); // no item is assigned to two segments
   expect(result.unionMatches).toBe(true); // the segments partition the full scan exactly
+  expect(result.orderMatches).toBe(true); // and follow one another in its order
 });
 
 test("a heavy multi-table workload stays within the SAH pool without exhausting capacity", async ({ page }) => {
@@ -717,10 +733,10 @@ test("UpdateTable switches billing mode to provisioned with its throughput, refl
     });
     const d = await client.execute("DescribeTable", { TableName: table.TableName });
     const out = {
-      // BillingModeSummary is absent for PROVISIONED tables (matches AWS and the
-      // native conformance suite); the persisted switch shows up as the
-      // provisioned throughput now being present with the values we set.
-      hasBillingModeSummary: !!d.Table.BillingModeSummary,
+      // After a switch to PROVISIONED, DynamoDB describes the table with a
+      // BillingModeSummary of PROVISIONED beside the throughput it was given
+      // (tests/billing_mode_summary.rs has the observation).
+      summaryMode: d.Table.BillingModeSummary && d.Table.BillingModeSummary.BillingMode,
       rcu: d.Table.ProvisionedThroughput && d.Table.ProvisionedThroughput.ReadCapacityUnits,
       wcu: d.Table.ProvisionedThroughput && d.Table.ProvisionedThroughput.WriteCapacityUnits,
     };
@@ -728,46 +744,160 @@ test("UpdateTable switches billing mode to provisioned with its throughput, refl
     return out;
   }, MUSIC);
 
-  expect(result.hasBillingModeSummary).toBe(false); // absent for PROVISIONED, per AWS and conformance
+  expect(result.summaryMode).toBe("PROVISIONED"); // the summary names the mode switched to
   expect(result.rcu).toBe(5); // the switch persisted: provisioned throughput now reflects it
   expect(result.wcu).toBe(5);
 });
 
-test("UpdateTable with a StreamSpecification is refused and leaves the table intact", async ({ page }) => {
-  // Streams are a deeper preview gap on wasm, so a stream-spec change must be
-  // refused with a typed error and roll back rather than half-apply.
-  const result = await page.evaluate(async (table) => {
-    const client = globalThis.dynoxide.makeClient({ name: `stream-${crypto.randomUUID()}` });
-    await client.ready();
-    await client.execute("CreateTable", table);
-    await client.execute("PutItem", {
-      TableName: table.TableName,
-      Item: { artist: { S: "a" }, song: { S: "s1" } },
-    });
-    let err = null;
-    try {
-      await client.execute("UpdateTable", {
-        TableName: table.TableName,
+test("a stream records writes, reads from TRIM_HORIZON and AT_TIMESTAMP, and outlives a disable and a re-open (OPFS)", async ({ page }) => {
+  const name = `streams-${crypto.randomUUID()}`;
+  const result = await page.evaluate(
+    async ({ name, table }) => {
+      const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+      const key = (song) => ({ artist: { S: "a" }, song: { S: song } });
+      const shardOf = async (exec, arn) =>
+        (await exec("DescribeStream", { StreamArn: arn })).StreamDescription;
+      const read = async (exec, arn, from) => {
+        const shard = (await shardOf(exec, arn)).Shards[0].ShardId;
+        const it = await exec("GetShardIterator", { StreamArn: arn, ShardId: shard, ...from });
+        const records = await exec("GetRecords", { ShardIterator: it.ShardIterator });
+        return records.Records.map((r) => `${r.eventName} ${r.dynamodb.Keys.song.S}`);
+      };
+
+      const worker = globalThis.dynoxide.makeRawWorker();
+      const exec = worker.execute;
+      await worker.open(name);
+      await exec("CreateTable", table);
+      // Written before the stream is on, so not recorded.
+      await exec("PutItem", { TableName: "Music", Item: key("s0") });
+      await exec("UpdateTable", {
+        TableName: "Music",
         StreamSpecification: { StreamEnabled: true, StreamViewType: "NEW_AND_OLD_IMAGES" },
       });
-    } catch (e) {
-      err = { type: e.type, message: e.message };
-    }
-    const scan = await client.execute("Scan", { TableName: table.TableName });
-    const d = await client.execute("DescribeTable", { TableName: table.TableName });
-    const out = {
-      err,
-      count: scan.Count,
-      streamEnabled: (d.Table.StreamSpecification && d.Table.StreamSpecification.StreamEnabled) || false,
-    };
+      await exec("PutItem", { TableName: "Music", Item: key("s1") });
+      await exec("UpdateItem", {
+        TableName: "Music",
+        Key: key("s1"),
+        UpdateExpression: "SET plays = :n",
+        ExpressionAttributeValues: { ":n": { N: "1" } },
+      });
+      await sleep(50);
+      const between = Date.now() / 1000;
+      await sleep(50);
+      await exec("PutItem", { TableName: "Music", Item: key("s2") });
+      await exec("DeleteItem", { TableName: "Music", Key: key("s1") });
+
+      const listed = (await exec("ListStreams", { TableName: "Music" })).Streams;
+      const arn = listed[0].StreamArn;
+      const enabledStatus = (await shardOf(exec, arn)).StreamStatus;
+      const fromStart = await read(exec, arn, { ShardIteratorType: "TRIM_HORIZON" });
+      const fromBetween = await read(exec, arn, {
+        ShardIteratorType: "AT_TIMESTAMP",
+        Timestamp: between,
+      });
+
+      await exec("UpdateTable", { TableName: "Music", StreamSpecification: { StreamEnabled: false } });
+      // Written with the stream off, so not recorded.
+      await exec("PutItem", { TableName: "Music", Item: key("s3") });
+      const disabledStatus = (await shardOf(exec, arn)).StreamStatus;
+
+      // A re-open in the same Worker, then a new Worker on the same file.
+      await worker.open(name);
+      const afterReopen = await read(exec, arn, { ShardIteratorType: "TRIM_HORIZON" });
+      worker.terminate();
+      let client = null;
+      for (let attempt = 0; attempt < 10 && !client; attempt += 1) {
+        const c = globalThis.dynoxide.makeClient({ name });
+        try {
+          await c.ready();
+          client = c;
+        } catch {
+          c.terminate();
+          await sleep(50);
+        }
+      }
+      const run = (op, request) => client.execute(op, request);
+      const afterNewWorker = await read(run, arn, { ShardIteratorType: "TRIM_HORIZON" });
+      const statusAfterNewWorker = (await shardOf(run, arn)).StreamStatus;
+      // Turned on again after the re-open, the table gets a new stream that
+      // records from then on.
+      const reenabled = await run("UpdateTable", {
+        TableName: "Music",
+        StreamSpecification: { StreamEnabled: true, StreamViewType: "KEYS_ONLY" },
+      });
+      await run("PutItem", { TableName: "Music", Item: key("s4") });
+      const newArn = reenabled.TableDescription.LatestStreamArn;
+      const newStream = await read(run, newArn, { ShardIteratorType: "TRIM_HORIZON" });
+      const allStreams = (await run("ListStreams", { TableName: "Music" })).Streams.length;
+      const mode = client.persistenceMode;
+      client.terminate();
+      return {
+        mode,
+        streams: listed.length,
+        enabledStatus,
+        fromStart,
+        fromBetween,
+        disabledStatus,
+        afterReopen,
+        afterNewWorker,
+        statusAfterNewWorker,
+        newArnDiffers: newArn !== arn,
+        newStream,
+        allStreams,
+      };
+    },
+    { name, table: MUSIC },
+  );
+
+  expect(result.mode).toBe("opfs");
+  expect(result.streams).toBe(1);
+  expect(result.enabledStatus).toBe("ENABLED");
+  const recorded = ["INSERT s1", "MODIFY s1", "INSERT s2", "REMOVE s1"];
+  expect(result.fromStart).toEqual(recorded);
+  expect(result.fromBetween).toEqual(["INSERT s2", "REMOVE s1"]);
+  expect(result.disabledStatus).toBe("DISABLED");
+  expect(result.afterReopen).toEqual(recorded);
+  expect(result.afterNewWorker).toEqual(recorded);
+  expect(result.statusAfterNewWorker).toBe("DISABLED");
+  expect(result.newArnDiffers).toBe(true);
+  expect(result.newStream).toEqual(["INSERT s4"]);
+  expect(result.allStreams).toBe(2);
+});
+
+test("time to live is configured and described, and expired items stay until something sweeps", async ({ page }) => {
+  const result = await page.evaluate(async (table) => {
+    const client = globalThis.dynoxide.makeClient({ name: `ttl-${crypto.randomUUID()}` });
+    await client.ready();
+    await client.execute("CreateTable", table);
+    const before = await client.execute("DescribeTimeToLive", { TableName: "Music" });
+    const updated = await client.execute("UpdateTimeToLive", {
+      TableName: "Music",
+      TimeToLiveSpecification: { AttributeName: "expires", Enabled: true },
+    });
+    const after = await client.execute("DescribeTimeToLive", { TableName: "Music" });
+    // Expired an hour ago.
+    const expired = String(Math.floor(Date.now() / 1000) - 3600);
+    await client.execute("PutItem", {
+      TableName: "Music",
+      Item: { artist: { S: "a" }, song: { S: "old" }, expires: { N: expired } },
+    });
+    const got = await client.execute("GetItem", {
+      TableName: "Music",
+      Key: { artist: { S: "a" }, song: { S: "old" } },
+    });
     client.terminate();
-    return out;
+    return {
+      before: before.TimeToLiveDescription,
+      updated: updated.TimeToLiveSpecification,
+      after: after.TimeToLiveDescription,
+      stillThere: got.Item?.song?.S ?? null,
+    };
   }, MUSIC);
 
-  expect(result.err).not.toBeNull();
-  expect(result.err.message).toMatch(/not supported|streams/i);
-  expect(result.count).toBe(1); // the table survived the refused update
-  expect(result.streamEnabled).toBe(false); // streams were not enabled
+  expect(result.before).toEqual({ TimeToLiveStatus: "DISABLED" });
+  expect(result.updated).toEqual({ AttributeName: "expires", Enabled: true });
+  expect(result.after).toEqual({ AttributeName: "expires", TimeToLiveStatus: "ENABLED" });
+  expect(result.stillThere).toBe("old");
 });
 
 test("forms DynamoDB reads by position are read, and an array body is refused", async ({ page }) => {
@@ -1104,7 +1234,7 @@ test("a repeated ClientRequestToken does not apply the transaction twice", async
   expect(result.rows).toBe(1);
 });
 
-test("a multi-attribute GSI an earlier version wrote is rebuilt when the database opens (OPFS)", async ({ page }) => {
+test("a multi-attribute GSI an earlier version wrote is rebuilt when the database opens (OPFS)", { tag: "@harness" }, async ({ page }) => {
   // The fixture (a --harness op) writes the index the way versions before
   // schema 10 did: keyed on its first sort key attribute, with the item that has
   // no `b` included, and the database marked as schema 9. Opening it through the
@@ -1112,7 +1242,8 @@ test("a multi-attribute GSI an earlier version wrote is rebuilt when the databas
   // item 3 out. Without the rebuild it returns 1, 2, 3.
   //
   // The shipping bundle strips harness ops, so this runs against a harness build
-  // (npm run build:wasm:harness) and skips against the shipping one CI builds.
+  // (npm run build:wasm:harness) and skips against the shipping one. CI runs it
+  // in a second pass over a harness build.
   // The rebuild itself is shared with the native backend, whose migration test
   // runs everywhere; what this adds is the wasm open path that triggers it.
   const result = await page.evaluate(async () => {
@@ -1139,7 +1270,495 @@ test("a multi-attribute GSI an earlier version wrote is rebuilt when the databas
     return { fixture, pks: query.Items.map((i) => i.pk.S) };
   });
 
-  test.skip(result.skipped === true, "needs a --harness build (npm run build:wasm:harness)");
+  skipWithoutHarness(result);
   expect(result.fixture.legacy_rows).toBe(3);
   expect(result.pks).toEqual(["2", "1"]);
+});
+
+test("a database from before 1.9.0 gives a half-created table names of its own when it opens (OPFS)", { tag: "@harness" }, async ({ page }) => {
+  // The fixture (a --harness op) writes the shape a build before 1.9.0 left
+  // after a CreateTable before 1.8.1 failed half way: `_tables` without the
+  // physical name columns, schema version 12, `Users` with three items and a
+  // GSI, and a `users` row with no SQLite table of its own. SQLite compares
+  // table names ignoring case, so until the open gives `users` tables of its
+  // own, its reads reach `Users`. Opening it through the engine must leave
+  // `Users` as it was and give `users` empty tables.
+  //
+  // Like the GSI rebuild test above, this needs a harness build and skips
+  // against the shipping one.
+  const result = await page.evaluate(async () => {
+    const raw = globalThis.dynoxide.makeRawWorker();
+    let fixture;
+    try {
+      fixture = JSON.parse(await raw.call("pre19Names"));
+    } catch (e) {
+      raw.terminate();
+      if (/UnsupportedOperation/.test(e.message)) return { skipped: true };
+      throw e;
+    }
+    raw.terminate();
+
+    const client = globalThis.dynoxide.makeClient({ name: "dynoxide-pre-19-names.db" });
+    await client.ready();
+    const values = (items) => items.map((i) => i.v.S).sort();
+    const scan = async (table) => values((await client.execute("Scan", { TableName: table })).Items);
+    const byG = async (table) =>
+      values(
+        (
+          await client.execute("Query", {
+            TableName: table,
+            IndexName: "byG",
+            KeyConditionExpression: "g = :g",
+            ExpressionAttributeValues: { ":g": { S: "x" } },
+          })
+        ).Items,
+      );
+    const before = {
+      upper: await scan("Users"),
+      upperByG: await byG("Users"),
+      lower: await scan("users"),
+      lowerByG: await byG("users"),
+    };
+    await client.execute("PutItem", {
+      TableName: "users",
+      Item: { pk: { S: "k0" }, g: { S: "x" }, v: { S: "lower" } },
+    });
+    const after = {
+      upper: await scan("Users"),
+      lower: await scan("users"),
+      lowerByG: await byG("users"),
+    };
+    client.terminate();
+    return { fixture, before, after };
+  });
+
+  skipWithoutHarness(result);
+  const users = ["Users k0", "Users k1", "Users k2"];
+  expect(result.fixture.items).toBe(3);
+  expect(result.before).toEqual({ upper: users, upperByG: users, lower: [], lowerByG: [] });
+  expect(result.after).toEqual({ upper: users, lower: ["lower"], lowerByG: ["lower"] });
+});
+
+test("a listed table whose SQLite table is gone is not found, and the reply names no SQLite table (OPFS)", { tag: "@harness" }, async ({ page }) => {
+  // The fixture (a --harness op) lists `Gone` under an encoded name with no
+  // SQLite table behind it. GetItem must answer as for a table that isn't
+  // there, and the error must not carry the encoded name.
+  const result = await page.evaluate(async () => {
+    const raw = globalThis.dynoxide.makeRawWorker();
+    let fixture;
+    try {
+      fixture = JSON.parse(await raw.call("missingTable"));
+    } catch (e) {
+      raw.terminate();
+      if (/UnsupportedOperation/.test(e.message)) return { skipped: true };
+      throw e;
+    }
+    raw.terminate();
+
+    const client = globalThis.dynoxide.makeClient({ name: "dynoxide-missing-table.db" });
+    await client.ready();
+    let error = null;
+    try {
+      await client.execute("GetItem", { TableName: "Gone", Key: { pk: { S: "k0" } } });
+    } catch (e) {
+      error = { type: e.type, message: e.message };
+    }
+    client.terminate();
+    return { fixture, error };
+  });
+
+  skipWithoutHarness(result);
+  expect(result.fixture.physicalName).toMatch(/^t::/);
+  expect(result.error).not.toBeNull();
+  expect(result.error.type).toContain("ResourceNotFoundException");
+  expect(JSON.stringify(result.error)).not.toContain("t::");
+});
+
+test("a table and its GSI made over the bridge each get the index a scan reads them by (OPFS)", { tag: "@harness" }, async ({ page }) => {
+  // Creating a table or an index table sends two statements over the bridge:
+  // the table, then the index a Scan reads it in order by. A scan works
+  // without that index, only sorting as it reads, so this checks that both
+  // landed. The `index` op (a --harness op) makes the table and a GSI through
+  // the backend and reports what it finds. Skips against the shipping build.
+  const result = await page.evaluate(async () => {
+    const raw = globalThis.dynoxide.makeRawWorker();
+    try {
+      return JSON.parse(await raw.call("index"));
+    } catch (e) {
+      if (/UnsupportedOperation/.test(e.message)) return { skipped: true };
+      throw e;
+    } finally {
+      raw.terminate();
+    }
+  });
+
+  skipWithoutHarness(result);
+  expect(result.seg_union).toBe(result.base_scan);
+  expect(result.scan_order_indexes).toBe(2);
+});
+
+test("index tables an earlier version wrote gain the tie digest when the database opens (OPFS)", { tag: "@harness" }, async ({ page }) => {
+  // The fixture (a --harness op) leaves a table whose local and global index
+  // tables are laid out as versions before the tie digest made them: no
+  // column for the digest that orders rows sharing an index key, and the
+  // schema version of the release before. Each holds 1,106 rows, more than
+  // the copy reads at a time. Opening it through the engine must copy both
+  // into the new layout, so the six `tie` rows come back in the order
+  // DynamoDB returned them (Query in both directions, eu-west-2 and us-east-1,
+  // 5 November 2026) and not in table key order, which is row-a to row-f.
+  //
+  // Like the multi-attribute fixture above, this needs a harness build and
+  // skips against the shipping one.
+  test.setTimeout(120_000);
+  const result = await page.evaluate(async () => {
+    const raw = globalThis.dynoxide.makeRawWorker();
+    let fixture;
+    try {
+      fixture = JSON.parse(await raw.call("legacyTieOrder"));
+    } catch (e) {
+      raw.terminate();
+      if (/UnsupportedOperation/.test(e.message)) return { skipped: true };
+      throw e;
+    }
+    raw.terminate();
+
+    const client = globalThis.dynoxide.makeClient({ name: "dynoxide-legacy-tie.db" });
+    await client.ready();
+    const sortKeys = async (index, condition, values, forward) => {
+      const out = [];
+      let start;
+      do {
+        const page = await client.execute("Query", {
+          TableName: "LegacyTies",
+          IndexName: index,
+          KeyConditionExpression: condition,
+          ExpressionAttributeValues: values,
+          ScanIndexForward: forward,
+          ...(start ? { ExclusiveStartKey: start } : {}),
+        });
+        out.push(...page.Items.map((i) => i.sk.S));
+        start = page.LastEvaluatedKey;
+      } while (start);
+      return out;
+    };
+    const local = (pk) => ["l-all", "pk = :p AND l = :l", { ":p": { S: pk }, ":l": { S: "t" } }];
+    const global = (g) => ["g-all", "g = :g AND l = :l", { ":g": { S: g }, ":l": { S: "t" } }];
+    const read = {
+      local: await sortKeys(...local("tie"), true),
+      localBackwards: await sortKeys(...local("tie"), false),
+      global: await sortKeys(...global("tie"), true),
+      globalBackwards: await sortKeys(...global("tie"), false),
+      localFill: await sortKeys(...local("fill"), true),
+      globalFill: await sortKeys(...global("fill"), true),
+    };
+    // A write to both indexes, which a table left without the column refuses.
+    await client.execute("PutItem", {
+      TableName: "LegacyTies",
+      Item: { pk: { S: "tie" }, sk: { S: "row-g" }, l: { S: "u" }, g: { S: "tie" } },
+    });
+    client.terminate();
+
+    const again = globalThis.dynoxide.makeRawWorker();
+    const check = JSON.parse(await again.call("legacyTieOrderCheck"));
+    again.terminate();
+    return { fixture, read, check };
+  });
+
+  skipWithoutHarness(result);
+  expect(result.fixture).toEqual({
+    rows: 1106,
+    index_tables_without_digest: 2,
+    items_with_short_digest: 1106,
+  });
+  const local = ["row-b", "row-a", "row-c", "row-f", "row-d", "row-e"];
+  const global = ["row-a", "row-f", "row-b", "row-e", "row-d", "row-c"];
+  expect(result.read.local).toEqual(local);
+  expect(result.read.localBackwards).toEqual([...local].reverse());
+  expect(result.read.global).toEqual(global);
+  expect(result.read.globalBackwards).toEqual([...global].reverse());
+  // Every filler row was carried over, in the order the rule gives.
+  expect(result.read.localFill).toHaveLength(1100);
+  expect(new Set(result.read.localFill).size).toBe(1100);
+  expect(result.read.localFill.slice(0, 5)).toEqual(result.check.local_fill_first);
+  expect(result.read.globalFill).toHaveLength(1100);
+  expect(new Set(result.read.globalFill).size).toBe(1100);
+  expect(result.read.globalFill.slice(0, 5)).toEqual(result.check.global_fill_first);
+  expect(result.check.local_fill_first).not.toEqual(["f0000", "f0001", "f0002", "f0003", "f0004"]);
+
+  expect(result.check.version_is_current).toBe(true);
+  expect(result.check.index_tables_with_digest).toBe(2);
+  // Every item holds the whole digest of its key, the one written after the
+  // open included.
+  expect(result.check.items).toBe(1107);
+  expect(result.check.items_with_full_digest).toBe(1107);
+  // The row written after the open is in both.
+  expect(result.check.index_rows).toEqual([1107, 1107]);
+  for (const table of result.check.index_tables) {
+    expect(result.check.names).toContain(`${table}::base_key`);
+  }
+  expect(result.check.names.filter((name) => name.includes("before_tie_order"))).toEqual([]);
+  // The open went on through every later step, the stream records index's
+  // included.
+  expect(result.check.names).toContain("_dynoxide::stream_records::by_table");
+});
+
+// Backups, point-in-time recovery, tags, TransactWriteItems and strict
+// timing, through the shipped Worker against OPFS.
+
+const ITEMS = {
+  TableName: "Items",
+  KeySchema: [{ AttributeName: "pk", KeyType: "HASH" }],
+  AttributeDefinitions: [{ AttributeName: "pk", AttributeType: "S" }],
+  BillingMode: "PAY_PER_REQUEST",
+};
+
+test("a backup restores to a new table holding the items it was made with (OPFS)", async ({ page }) => {
+  const result = await page.evaluate(async (table) => {
+    const client = globalThis.dynoxide.makeClient({ name: `backup-${crypto.randomUUID()}` });
+    await client.ready();
+    await client.execute("CreateTable", table);
+    for (const pk of ["a", "b"]) {
+      await client.execute("PutItem", { TableName: "Items", Item: { pk: { S: pk }, v: { N: "1" } } });
+    }
+    const created = await client.execute("CreateBackup", { TableName: "Items", BackupName: "first" });
+    const arn = created.BackupDetails.BackupArn;
+    // Written after the backup, so the restore must not hold it.
+    await client.execute("PutItem", { TableName: "Items", Item: { pk: { S: "c" }, v: { N: "1" } } });
+    const described = await client.execute("DescribeBackup", { BackupArn: arn });
+    const listed = await client.execute("ListBackups", { TableName: "Items" });
+    await client.execute("RestoreTableFromBackup", { TargetTableName: "Restored", BackupArn: arn });
+    const scan = await client.execute("Scan", { TableName: "Restored" });
+    const deleted = await client.execute("DeleteBackup", { BackupArn: arn });
+    const out = {
+      mode: client.persistenceMode,
+      createdStatus: created.BackupDetails.BackupStatus,
+      describedStatus: described.BackupDescription.BackupDetails.BackupStatus,
+      listed: listed.BackupSummaries.map((s) => s.BackupName),
+      restored: scan.Items.map((i) => i.pk.S).sort(),
+      deletedStatus: deleted.BackupDescription.BackupDetails.BackupStatus,
+    };
+    client.terminate();
+    return out;
+  }, ITEMS);
+
+  expect(result.mode).toBe("opfs");
+  expect(result.createdStatus).toBe("CREATING");
+  expect(result.describedStatus).toBe("AVAILABLE");
+  expect(result.listed).toEqual(["first"]);
+  expect(result.restored).toEqual(["a", "b"]);
+  expect(result.deletedStatus).toBe("DELETED");
+});
+
+// Turn recovery on, write v1, note a time, write v2, and return that time.
+// Recovery's earliest restorable time is the second it was turned on, so the
+// first write waits past it.
+async function writeAroundATime(client) {
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  await client.execute("UpdateContinuousBackups", {
+    TableName: "Items",
+    PointInTimeRecoverySpecification: { PointInTimeRecoveryEnabled: true },
+  });
+  await sleep(1100);
+  await client.execute("PutItem", { TableName: "Items", Item: { pk: { S: "k" }, v: { N: "1" } } });
+  await sleep(600);
+  const between = Date.now() / 1000;
+  await sleep(600);
+  return between;
+}
+
+test("a point-in-time restore to a time between two writes holds the first (OPFS)", async ({ page }) => {
+  const result = await page.evaluate(
+    async ({ table, writeAroundATime }) => {
+      const client = globalThis.dynoxide.makeClient({ name: `pitr-${crypto.randomUUID()}` });
+      await client.ready();
+      await client.execute("CreateTable", table);
+      // eslint-disable-next-line no-new-func
+      const around = new Function(`return (${writeAroundATime})`)();
+      const between = await around(client);
+      await client.execute("PutItem", { TableName: "Items", Item: { pk: { S: "k" }, v: { N: "2" } } });
+      const status = await client.execute("DescribeContinuousBackups", { TableName: "Items" });
+      await client.execute("RestoreTableToPointInTime", {
+        SourceTableName: "Items",
+        TargetTableName: "Then",
+        RestoreDateTime: between,
+      });
+      const then = await client.execute("GetItem", { TableName: "Then", Key: { pk: { S: "k" } } });
+      const now = await client.execute("GetItem", { TableName: "Items", Key: { pk: { S: "k" } } });
+      client.terminate();
+      return {
+        pitr: status.ContinuousBackupsDescription.PointInTimeRecoveryDescription
+          .PointInTimeRecoveryStatus,
+        then: then.Item.v.N,
+        now: now.Item.v.N,
+      };
+    },
+    { table: ITEMS, writeAroundATime: writeAroundATime.toString() },
+  );
+
+  expect(result.pitr).toBe("ENABLED");
+  expect(result.then).toBe("1");
+  expect(result.now).toBe("2");
+});
+
+test("a table with recovery on stays writable and journalled after the database is re-opened (OPFS)", async ({ page }) => {
+  // Every connection the bridge opens registers dynoxide_journal_ms(), which
+  // the journal's triggers call. A connection without it would refuse the
+  // write after each re-open below.
+  const name = `pitr-reopen-${crypto.randomUUID()}`;
+  const result = await page.evaluate(
+    async ({ name, table, writeAroundATime }) => {
+      const worker = globalThis.dynoxide.makeRawWorker();
+      await worker.open(name);
+      await worker.execute("CreateTable", table);
+      // eslint-disable-next-line no-new-func
+      const around = new Function(`return (${writeAroundATime})`)();
+      const between = await around(worker);
+
+      // A re-open in the same Worker.
+      await worker.open(name);
+      await worker.execute("PutItem", { TableName: "Items", Item: { pk: { S: "k" }, v: { N: "2" } } });
+      worker.terminate();
+
+      // A new Worker on the same file, as a reload makes.
+      let client = null;
+      for (let attempt = 0; attempt < 10 && !client; attempt += 1) {
+        const c = globalThis.dynoxide.makeClient({ name });
+        try {
+          await c.ready();
+          client = c;
+        } catch {
+          c.terminate();
+          await new Promise((r) => setTimeout(r, 50));
+        }
+      }
+      await client.execute("PutItem", { TableName: "Items", Item: { pk: { S: "k" }, v: { N: "3" } } });
+      await client.execute("RestoreTableToPointInTime", {
+        SourceTableName: "Items",
+        TargetTableName: "Then",
+        RestoreDateTime: between,
+      });
+      const then = await client.execute("GetItem", { TableName: "Then", Key: { pk: { S: "k" } } });
+      const now = await client.execute("GetItem", { TableName: "Items", Key: { pk: { S: "k" } } });
+      const mode = client.persistenceMode;
+      client.terminate();
+      return { mode, then: then.Item.v.N, now: now.Item.v.N };
+    },
+    { name, table: ITEMS, writeAroundATime: writeAroundATime.toString() },
+  );
+
+  expect(result.mode).toBe("opfs");
+  expect(result.then).toBe("1");
+  expect(result.now).toBe("3");
+});
+
+test("tags set on CreateTable and by TagResource are listed, and UntagResource removes them", async ({ page }) => {
+  const result = await page.evaluate(async (table) => {
+    const client = globalThis.dynoxide.makeClient({ name: `tags-${crypto.randomUUID()}` });
+    await client.ready();
+    const created = await client.execute("CreateTable", {
+      ...table,
+      Tags: [{ Key: "team", Value: "a" }],
+    });
+    const arn = created.TableDescription.TableArn;
+    const first = await client.execute("ListTagsOfResource", { ResourceArn: arn });
+    await client.execute("TagResource", { ResourceArn: arn, Tags: [{ Key: "env", Value: "dev" }] });
+    await client.execute("UntagResource", { ResourceArn: arn, TagKeys: ["team"] });
+    const last = await client.execute("ListTagsOfResource", { ResourceArn: arn });
+    client.terminate();
+    return { first: first.Tags, last: last.Tags };
+  }, ITEMS);
+
+  expect(result.first).toEqual([{ Key: "team", Value: "a" }]);
+  expect(result.last).toEqual([{ Key: "env", Value: "dev" }]);
+});
+
+test("TransactWriteItems cancels whole on a failed condition and replays a ClientRequestToken", async ({ page }) => {
+  const result = await page.evaluate(async (table) => {
+    const client = globalThis.dynoxide.makeClient({ name: `twi-${crypto.randomUUID()}` });
+    await client.ready();
+    await client.execute("CreateTable", table);
+    const put = (pk, condition) => ({
+      Put: {
+        TableName: "Items",
+        Item: { pk: { S: pk } },
+        ...(condition ? { ConditionExpression: condition } : {}),
+      },
+    });
+
+    let cancelled = null;
+    try {
+      await client.execute("TransactWriteItems", {
+        TransactItems: [put("a"), put("b", "attribute_exists(pk)")],
+      });
+    } catch (e) {
+      const reasons = JSON.parse(e.envelope).CancellationReasons;
+      cancelled = { type: e.type, reasons: reasons?.map((r) => r.Code) };
+    }
+    const afterCancel = (await client.execute("Scan", { TableName: "Items" })).Count;
+
+    const tokened = { TransactItems: [put("c")], ClientRequestToken: "once" };
+    const first = await client.execute("TransactWriteItems", tokened);
+    await client.execute("DeleteItem", { TableName: "Items", Key: { pk: { S: "c" } } });
+    const replay = await client.execute("TransactWriteItems", tokened);
+    const afterReplay = (await client.execute("Scan", { TableName: "Items" })).Count;
+
+    let mismatch = null;
+    try {
+      await client.execute("TransactWriteItems", { TransactItems: [put("d")], ClientRequestToken: "once" });
+    } catch (e) {
+      mismatch = e.type;
+    }
+    client.terminate();
+    return { cancelled, afterCancel, first, replay, afterReplay, mismatch };
+  }, ITEMS);
+
+  expect(result.cancelled.type).toMatch(/TransactionCanceledException$/);
+  expect(result.cancelled.reasons).toEqual(["None", "ConditionalCheckFailed"]);
+  expect(result.afterCancel).toBe(0);
+  expect(result.replay).toEqual(result.first);
+  // The replay applied nothing, so the item deleted between the calls stays gone.
+  expect(result.afterReplay).toBe(0);
+  expect(result.mismatch).toMatch(/IdempotentParameterMismatchException$/);
+});
+
+test("strictTiming holds a new table in CREATING until it has been described twice", async ({ page }) => {
+  const result = await page.evaluate(async (table) => {
+    const client = globalThis.dynoxide.makeClient({
+      name: `strict-${crypto.randomUUID()}`,
+      strictTiming: true,
+    });
+    await client.ready();
+    const created = await client.execute("CreateTable", table);
+    let putWhileCreating = null;
+    try {
+      await client.execute("PutItem", { TableName: "Items", Item: { pk: { S: "a" } } });
+    } catch (e) {
+      putWhileCreating = e.type;
+    }
+    const statuses = [];
+    for (let i = 0; i < 3; i += 1) {
+      statuses.push((await client.execute("DescribeTable", { TableName: "Items" })).Table.TableStatus);
+    }
+    await client.execute("PutItem", { TableName: "Items", Item: { pk: { S: "a" } } });
+    client.terminate();
+
+    const relaxed = globalThis.dynoxide.makeClient({ name: `relaxed-${crypto.randomUUID()}` });
+    await relaxed.ready();
+    await relaxed.execute("CreateTable", table);
+    const relaxedStatus = (await relaxed.execute("DescribeTable", { TableName: "Items" })).Table.TableStatus;
+    relaxed.terminate();
+    return {
+      createdStatus: created.TableDescription.TableStatus,
+      putWhileCreating,
+      statuses,
+      relaxedStatus,
+    };
+  }, ITEMS);
+
+  // CreateTable answers CREATING with strict timing off too; what differs is
+  // what the table does next.
+  expect(result.createdStatus).toBe("CREATING");
+  expect(result.putWhileCreating).toMatch(/ResourceNotFoundException$/);
+  expect(result.statuses).toEqual(["CREATING", "ACTIVE", "ACTIVE"]);
+  expect(result.relaxedStatus).toBe("ACTIVE");
 });

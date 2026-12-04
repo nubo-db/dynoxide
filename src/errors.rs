@@ -111,12 +111,44 @@ pub enum DynoxideError {
     #[error("{0}")]
     IdempotentParameterMismatchException(String),
 
+    /// A restore to a table that is still being restored.
+    #[error("{0}")]
+    TableInUseException(String),
+
+    /// A restore to the name of a table that exists.
+    #[error("{0}")]
+    TableAlreadyExistsException(String),
+
+    /// A backup a restore is still being made from.
+    #[error("{0}")]
+    BackupInUseException(String),
+
+    /// A backup ARN that names no backup.
+    #[error("{0}")]
+    BackupNotFoundException(String),
+
+    /// A backup or restore names a table that doesn't exist.
+    #[error("{0}")]
+    TableNotFoundException(String),
+
+    /// A point-in-time restore from a table with point-in-time recovery off.
+    #[error("{0}")]
+    PointInTimeRecoveryUnavailableException(String),
+
+    /// A point-in-time restore to a time outside the restorable window.
+    #[error("{0}")]
+    InvalidRestoreTimeException(String),
+
+    /// No resource-based policy, or not the revision a write expected, on the resource.
+    #[error("{0}")]
+    PolicyNotFoundException(String),
+
     /// Catch-all for internal / unexpected errors (SQLite failures, etc.).
     #[error("{0}")]
     InternalServerError(String),
 
     /// A capability the active storage backend does not implement (for example
-    /// streams or tags on the wasm backend). Serialises with the same
+    /// database stats or `vacuum` on the wasm backend). Serialises with the same
     /// `UnsupportedOperation` type and 501 status as an op the engine does not
     /// serve at all, so a client - and the conformance suite - reads both the
     /// same way: a scope gap, not a server fault. The 501 also keeps AWS SDK
@@ -165,6 +197,9 @@ impl From<crate::storage_backend::BackendError> for DynoxideError {
         use crate::storage_backend::BackendError;
         match err {
             BackendError::Validation(msg) => DynoxideError::ValidationException(msg),
+            BackendError::MissingTable(_) => {
+                DynoxideError::ResourceNotFoundException("Requested resource not found".to_string())
+            }
             BackendError::Unsupported { capability } => {
                 DynoxideError::UnsupportedCapability(capability.to_string())
             }
@@ -225,6 +260,30 @@ impl DynoxideError {
             DynoxideError::IdempotentParameterMismatchException(_) => {
                 "com.amazonaws.dynamodb.v20120810#IdempotentParameterMismatchException"
             }
+            DynoxideError::TableInUseException(_) => {
+                "com.amazonaws.dynamodb.v20120810#TableInUseException"
+            }
+            DynoxideError::TableAlreadyExistsException(_) => {
+                "com.amazonaws.dynamodb.v20120810#TableAlreadyExistsException"
+            }
+            DynoxideError::BackupInUseException(_) => {
+                "com.amazonaws.dynamodb.v20120810#BackupInUseException"
+            }
+            DynoxideError::BackupNotFoundException(_) => {
+                "com.amazonaws.dynamodb.v20120810#BackupNotFoundException"
+            }
+            DynoxideError::TableNotFoundException(_) => {
+                "com.amazonaws.dynamodb.v20120810#TableNotFoundException"
+            }
+            DynoxideError::PointInTimeRecoveryUnavailableException(_) => {
+                "com.amazonaws.dynamodb.v20120810#PointInTimeRecoveryUnavailableException"
+            }
+            DynoxideError::InvalidRestoreTimeException(_) => {
+                "com.amazonaws.dynamodb.v20120810#InvalidRestoreTimeException"
+            }
+            DynoxideError::PolicyNotFoundException(_) => {
+                "com.amazonaws.dynamodb.v20120810#PolicyNotFoundException"
+            }
             DynoxideError::ConversionError(_) => "com.amazon.coral.validate#ValidationException",
             DynoxideError::InternalServerError(_) => {
                 "com.amazonaws.dynamodb.v20120810#InternalServerError"
@@ -263,6 +322,16 @@ impl DynoxideError {
             }
             DynoxideError::AccessDeniedException(_) => "AccessDenied",
             DynoxideError::IdempotentParameterMismatchException(_) => "IdempotentParameterMismatch",
+            DynoxideError::TableInUseException(_) => "TableInUse",
+            DynoxideError::TableAlreadyExistsException(_) => "TableAlreadyExists",
+            DynoxideError::BackupInUseException(_) => "BackupInUse",
+            DynoxideError::BackupNotFoundException(_) => "BackupNotFound",
+            DynoxideError::TableNotFoundException(_) => "TableNotFound",
+            DynoxideError::PointInTimeRecoveryUnavailableException(_) => {
+                "PointInTimeRecoveryUnavailable"
+            }
+            DynoxideError::InvalidRestoreTimeException(_) => "InvalidRestoreTime",
+            DynoxideError::PolicyNotFoundException(_) => "PolicyNotFound",
             DynoxideError::SerializationException(_) => "SerializationError",
             DynoxideError::LimitExceededException(_) => "RequestLimitExceeded",
             DynoxideError::InternalServerError(_) => "InternalServerError",
@@ -544,7 +613,7 @@ mod tests {
             "com.amazon.coral.validate#ValidationException"
         );
 
-        // Unsupported (e.g. streams or tags on wasm) surfaces as the same
+        // Unsupported (e.g. `vacuum` on wasm) surfaces as the same
         // typed 501 the op-level envelope uses, with a message the conformance
         // suite classifies as a scope gap ("is not supported") rather than a
         // server fault. A 500 here would be retried by AWS SDKs, and a retry

@@ -2,7 +2,6 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 
 import { open, exec, query, close, exec_batch, exec_script } from "./sqlite-wasm-bridge.js";
-import { fnv1aHash } from "./fnv1a.js";
 
 // Off-browser proof of the bridge's SQL contract against the official
 // @sqlite.org/sqlite-wasm engine. The official core wasm and `:memory:`
@@ -14,8 +13,13 @@ import { fnv1aHash } from "./fnv1a.js";
 // persistent open would degrade to memory anyway, but the explicit flag keeps
 // the intent clear and the handle's persistenceMode deterministic.
 
+// Stands in for the engine's journal time function, which the bridge
+// registers as dynoxide_journal_ms() on every connection it opens.
+const JOURNAL_MS = 1_733_000_000_123;
+const journalMs = () => JOURNAL_MS;
+
 async function withMemoryDb(fn) {
-  const handle = await open("bridge-test", true);
+  const handle = await open("bridge-test", true, journalMs);
   try {
     return await fn(handle);
   } finally {
@@ -110,22 +114,6 @@ test("a small integer round-trips as a plain JS number", async () => {
     const [[readBack]] = await query(handle, "SELECT id FROM small", []);
     assert.equal(typeof readBack, "number");
     assert.equal(readBack, 42);
-  });
-});
-
-test("fnv1a_hash scalar matches js/fnv1a.js byte-for-byte", async () => {
-  // The scalar drives parallel-scan segment assignment (fnv1a_hash(pk) % total),
-  // so the in-engine function and the JS reference must agree. Reuses the same
-  // inputs the native parity test covers (src/storage.rs / js/fnv1a.test.js).
-  await withMemoryDb(async (handle) => {
-    for (const input of ["", "a", "u#1", "artist#42", "café", "tenant#9007199254740993"]) {
-      const [[hashed]] = await query(handle, "SELECT fnv1a_hash(?)", [input]);
-      assert.equal(
-        Number(hashed),
-        fnv1aHash(input),
-        `fnv1a_hash(${JSON.stringify(input)})`,
-      );
-    }
   });
 });
 
@@ -327,4 +315,44 @@ test("a mid-script failure names the statement and the caller's rollback undoes 
     const [[count]] = await query(handle, "SELECT count(*) FROM t", []);
     assert.equal(Number(count), 0); // statement 0 was rolled back with the outer transaction
   });
+});
+
+test("every open registers the engine's journal time as dynoxide_journal_ms()", async () => {
+  await withMemoryDb(async (handle) => {
+    const [[ms]] = await query(handle, "SELECT dynoxide_journal_ms()", []);
+    assert.equal(Number(ms), JOURNAL_MS);
+  });
+  // A second open, as a re-open makes, gets its own registration.
+  await withMemoryDb(async (handle) => {
+    const [[ms]] = await query(handle, "SELECT dynoxide_journal_ms()", []);
+    assert.equal(Number(ms), JOURNAL_MS);
+  });
+});
+
+test("a trigger can call the journal function with trusted_schema off, and stores an integer", async () => {
+  // The restore journal's triggers call it, so it has to be innocuous.
+  await withMemoryDb(async (handle) => {
+    await exec(handle, "PRAGMA trusted_schema = OFF", []);
+    await exec(
+      handle,
+      "CREATE TABLE d (pk TEXT); CREATE TABLE j (at_ms INTEGER NOT NULL); " +
+        "CREATE TRIGGER d_j BEFORE INSERT ON d BEGIN " +
+        "INSERT INTO j (at_ms) VALUES (dynoxide_journal_ms()); END;",
+      [],
+    );
+    await exec(handle, "INSERT INTO d (pk) VALUES (?)", ["a"]);
+    const [[at, type]] = await query(handle, "SELECT at_ms, typeof(at_ms) FROM j", []);
+    assert.equal(Number(at), JOURNAL_MS);
+    assert.equal(type, "integer");
+  });
+});
+
+test("an open given no journal time function fails, naming the function", async () => {
+  await assert.rejects(
+    () => open("bridge-test", true),
+    (e) => {
+      assert.match(e.message, /dynoxide_journal_ms\(\)/);
+      return true;
+    },
+  );
 });

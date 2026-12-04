@@ -375,6 +375,7 @@ fn tables_from_a_schema_exist_once_the_ready_line_arrives() {
     let tables = serde_json::json!([{
         "Table": {
             "TableName": "Launched",
+            "BillingModeSummary": {"BillingMode": "PAY_PER_REQUEST"},
             "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
             "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}]
         }
@@ -609,13 +610,21 @@ fn a_reserved_port_range_is_not_reported_as_taken() {
 /// client's connection still open at the time of the stop. Unix rebinds past
 /// the old sockets. Windows may refuse while they close, and if it does, the
 /// message says so rather than leaving someone to hunt for a listener.
+///
+/// The first server takes its port from the OS and the restart asks for that
+/// one. A port found free and let go before the first server bound it could
+/// be taken by anything else on the machine in between, and the first server
+/// then refused it.
 #[test]
 fn a_restart_on_the_same_fixed_port_starts_or_explains_why_not() {
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
+    let mut first = Launched::spawn(
+        serve(&["--port", "0", "--ready-json", "--exit-with-parent"]),
+        Stdio::piped(),
+    );
+    let ready = first.ready_line();
+    let endpoint = ready["endpoint"].as_str().unwrap().to_owned();
+    let port = u16::try_from(ready["port"].as_u64().unwrap()).unwrap();
+    assert_eq!(list_tables(&endpoint).0, 200);
     let port_arg = port.to_string();
     let args = [
         "--port",
@@ -623,10 +632,6 @@ fn a_restart_on_the_same_fixed_port_starts_or_explains_why_not() {
         "--ready-json",
         "--exit-with-parent",
     ];
-
-    let mut first = Launched::spawn(serve(&args), Stdio::piped());
-    let endpoint = first.ready_line()["endpoint"].as_str().unwrap().to_owned();
-    assert_eq!(list_tables(&endpoint).0, 200);
     let client = TcpStream::connect(("127.0.0.1", port)).unwrap();
     drop(first.child.stdin.take());
     let status = first
@@ -1304,5 +1309,750 @@ fn the_mcp_http_transport_refuses_the_launcher_flags_and_points_to_serve() {
         &["--http", "--port", "0", "--exit-with-parent"],
         "--exit-with-parent",
         "dynoxide serve --mcp",
+    );
+}
+
+// --- A database an earlier release wrote -----------------------------------
+
+/// The start of the stderr line a server writes before it copies the index
+/// tables of a database an earlier release wrote. `docs/launcher.md` gives it
+/// to launchers as the point to stop counting their ready timeout from, and
+/// the npm and Python launchers match on it.
+const UPGRADING: &str = "Dynoxide is upgrading this database";
+
+/// Put one index table of the file back the way releases up to 1.8.2 made
+/// it, keeping its rows: no column for the digest that orders rows sharing
+/// an index key, and a primary key of the index key and the table key alone.
+/// `columns` are the index key and table key columns, in that order.
+fn index_table_as_an_earlier_release_made_it(
+    conn: &rusqlite::Connection,
+    table: &str,
+    columns: [&str; 4],
+) {
+    let [pk, sk, base_pk, base_sk] = columns;
+    conn.execute_batch(&format!(
+        "ALTER TABLE \"{table}\" RENAME TO \"{table}::new\";
+         DROP INDEX \"{table}::base_key\";
+         CREATE TABLE \"{table}\" (
+             {pk} TEXT NOT NULL,
+             {sk} TEXT NOT NULL DEFAULT '',
+             {base_pk} TEXT NOT NULL,
+             {base_sk} TEXT NOT NULL DEFAULT '',
+             item_json TEXT NOT NULL,
+             PRIMARY KEY ({pk}, {sk}, {base_pk}, {base_sk})
+         );
+         CREATE INDEX \"{table}::base_key\" ON \"{table}\" ({base_pk}, {base_sk});
+         INSERT INTO \"{table}\" ({pk}, {sk}, {base_pk}, {base_sk}, item_json)
+             SELECT {pk}, {sk}, {base_pk}, {base_sk}, item_json FROM \"{table}::new\";
+         DROP TABLE \"{table}::new\";"
+    ))
+    .unwrap();
+}
+
+/// The SQLite table `_tables` records for the index of `Ties` under `key`,
+/// such as `gsi:g-all`.
+fn stored_index_table(conn: &rusqlite::Connection, key: &str) -> String {
+    let stored: String = conn
+        .query_row(
+            "SELECT index_tables FROM _tables WHERE table_name = 'Ties'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let stored: serde_json::Value = serde_json::from_str(&stored).unwrap();
+    stored[key].as_str().unwrap().to_owned()
+}
+
+/// Write a database file with this build: table `Ties`, keyed on
+/// `(pk, sk)`, with a local index `l-all` on `(pk, l)` and a global index
+/// `g-all` on `(g, l)`, and six rows of partition `tie` that share a key in
+/// both.
+fn ties_file(path: &str) {
+    let db = dynoxide::Database::new(path).unwrap();
+    db.create_table(
+        serde_json::from_value(serde_json::json!({
+            "TableName": "Ties",
+            "BillingMode": "PAY_PER_REQUEST",
+            "AttributeDefinitions": [
+                {"AttributeName": "pk", "AttributeType": "S"},
+                {"AttributeName": "sk", "AttributeType": "S"},
+                {"AttributeName": "l", "AttributeType": "S"},
+                {"AttributeName": "g", "AttributeType": "S"}
+            ],
+            "KeySchema": [
+                {"AttributeName": "pk", "KeyType": "HASH"},
+                {"AttributeName": "sk", "KeyType": "RANGE"}
+            ],
+            "LocalSecondaryIndexes": [{
+                "IndexName": "l-all",
+                "KeySchema": [
+                    {"AttributeName": "pk", "KeyType": "HASH"},
+                    {"AttributeName": "l", "KeyType": "RANGE"}
+                ],
+                "Projection": {"ProjectionType": "ALL"}
+            }],
+            "GlobalSecondaryIndexes": [{
+                "IndexName": "g-all",
+                "KeySchema": [
+                    {"AttributeName": "g", "KeyType": "HASH"},
+                    {"AttributeName": "l", "KeyType": "RANGE"}
+                ],
+                "Projection": {"ProjectionType": "ALL"}
+            }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    for sk in ["row-d", "row-f", "row-a", "row-c", "row-e", "row-b"] {
+        db.put_item(
+            serde_json::from_value(serde_json::json!({
+                "TableName": "Ties",
+                "Item": {
+                    "pk": {"S": "tie"}, "sk": {"S": sk},
+                    "l": {"S": "t"}, "g": {"S": "tie"}
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    }
+}
+
+/// The table sort keys of the rows a Query over HTTP returns, every page of
+/// `limit` rows put together.
+fn queried_sort_keys(endpoint: &str, query: &serde_json::Value, limit: Option<u64>) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut query = query.clone();
+    if let Some(limit) = limit {
+        query["Limit"] = limit.into();
+    }
+    loop {
+        let (status, body) = dynamo(endpoint, "Query", &query.to_string());
+        assert_eq!(status, 200, "body: {body}");
+        let page: serde_json::Value = serde_json::from_str(&body).unwrap();
+        for item in page["Items"].as_array().unwrap() {
+            out.push(item["sk"]["S"].as_str().unwrap().to_owned());
+        }
+        match page.get("LastEvaluatedKey") {
+            Some(key) => query["ExclusiveStartKey"] = key.clone(),
+            None => return out,
+        }
+    }
+}
+
+/// A server started the way a launcher starts one, on a file whose index
+/// tables an earlier release made. It says on stderr that it is upgrading the
+/// database and that it has finished, and then answers over HTTP with rows
+/// sharing an index key in the order DynamoDB returned them: six rows of one
+/// partition sharing a key in a local index on `(pk, l)` and in a global
+/// index on `(g, l)`, recorded by Query in both directions in eu-west-2 and
+/// us-east-1 on 5 November 2026. The pages of one row and of four are not
+/// recorded page by page; they follow from the order being one order. A
+/// second start has nothing to upgrade and says nothing.
+#[test]
+fn a_database_an_earlier_release_wrote_is_upgraded_and_says_so_on_stderr() {
+    const LOCAL: [&str; 6] = ["row-b", "row-a", "row-c", "row-f", "row-d", "row-e"];
+    const GLOBAL: [&str; 6] = ["row-a", "row-f", "row-b", "row-e", "row-d", "row-c"];
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("earlier.db");
+    let path = path.to_str().unwrap();
+    ties_file(path);
+    {
+        let conn = rusqlite::Connection::open(path).unwrap();
+        index_table_as_an_earlier_release_made_it(
+            &conn,
+            &stored_index_table(&conn, "lsi:l-all"),
+            ["pk", "sk", "base_pk", "base_sk"],
+        );
+        index_table_as_an_earlier_release_made_it(
+            &conn,
+            &stored_index_table(&conn, "gsi:g-all"),
+            ["gsi_pk", "gsi_sk", "table_pk", "table_sk"],
+        );
+        // Schema version 14, the last without the digest.
+        let changed = conn
+            .execute(
+                "UPDATE _config SET value = '14' WHERE key = 'schema_version'",
+                [],
+            )
+            .unwrap();
+        assert_eq!(changed, 1);
+    }
+
+    let args = [
+        "--port",
+        "0",
+        "--ready-json",
+        "--exit-with-parent",
+        "--db-path",
+        path,
+    ];
+    let mut first = Launched::spawn(serve(&args), Stdio::piped());
+    let endpoint = first.ready_line()["endpoint"].as_str().unwrap().to_owned();
+    let started = first.wait_for_stderr(UPGRADING);
+    assert!(
+        started.starts_with(&format!("{UPGRADING} into the layout")),
+        "{started}"
+    );
+    let finished = first.wait_for_stderr("Dynoxide finished upgrading this database");
+    assert!(
+        finished.starts_with("Dynoxide finished upgrading this database in ")
+            && finished.ends_with(", having copied 2 secondary index tables (12 rows)."),
+        "{finished}"
+    );
+
+    let local = serde_json::json!({
+        "TableName": "Ties",
+        "IndexName": "l-all",
+        "KeyConditionExpression": "pk = :p AND l = :l",
+        "ExpressionAttributeValues": {":p": {"S": "tie"}, ":l": {"S": "t"}}
+    });
+    let global = serde_json::json!({
+        "TableName": "Ties",
+        "IndexName": "g-all",
+        "KeyConditionExpression": "g = :g AND l = :l",
+        "ExpressionAttributeValues": {":g": {"S": "tie"}, ":l": {"S": "t"}}
+    });
+    for (query, recorded) in [(&local, LOCAL), (&global, GLOBAL)] {
+        let index = query["IndexName"].as_str().unwrap();
+        for limit in [None, Some(1), Some(4)] {
+            assert_eq!(
+                queried_sort_keys(&endpoint, query, limit),
+                recorded,
+                "{index}, {limit:?} a page"
+            );
+            let mut backwards = query.clone();
+            backwards["ScanIndexForward"] = false.into();
+            let mut reversed = recorded.to_vec();
+            reversed.reverse();
+            assert_eq!(
+                queried_sort_keys(&endpoint, &backwards, limit),
+                reversed,
+                "{index} descending, {limit:?} a page"
+            );
+        }
+    }
+    // A write to both indexes goes through, which it could not on a table
+    // left without the digest column.
+    let put = r#"{"TableName":"Ties","Item":{"pk":{"S":"tie"},"sk":{"S":"row-g"},"l":{"S":"u"},"g":{"S":"tie"}}}"#;
+    let (status, body) = dynamo(&endpoint, "PutItem", put);
+    assert_eq!(status, 200, "body: {body}");
+
+    drop(first.child.stdin.take());
+    let status = first
+        .wait_exit(STOP_TIMEOUT)
+        .expect("the first server kept running");
+    assert!(status.success());
+    first.finish();
+
+    let mut second = Launched::spawn(serve(&args), Stdio::piped());
+    let endpoint = second.ready_line()["endpoint"].as_str().unwrap().to_owned();
+    assert_eq!(queried_sort_keys(&endpoint, &local, None), LOCAL);
+    drop(second.child.stdin.take());
+    assert!(second.wait_exit(STOP_TIMEOUT).is_some());
+    second.finish();
+    let stderr = second.stderr_text();
+    assert!(
+        !stderr.contains("upgrading"),
+        "a second start upgraded again: {stderr}"
+    );
+}
+
+/// Age `Ties`'s local index to the layout an earlier release made, and
+/// record schema version 14, the last without the digest.
+fn local_index_as_an_earlier_release_left_it(conn: &rusqlite::Connection) {
+    index_table_as_an_earlier_release_made_it(
+        conn,
+        &stored_index_table(conn, "lsi:l-all"),
+        ["pk", "sk", "base_pk", "base_sk"],
+    );
+    let changed = conn
+        .execute(
+            "UPDATE _config SET value = '14' WHERE key = 'schema_version'",
+            [],
+        )
+        .unwrap();
+    assert_eq!(changed, 1);
+}
+
+/// A Query of `Ties`'s local index for the six `tie` rows.
+fn local_tie_query() -> serde_json::Value {
+    serde_json::json!({
+        "TableName": "Ties",
+        "IndexName": "l-all",
+        "KeyConditionExpression": "pk = :p AND l = :l",
+        "ExpressionAttributeValues": {":p": {"S": "tie"}, ":l": {"S": "t"}}
+    })
+}
+
+/// Start a server on the file at `path`, check it answers the local index
+/// Query with `rows` rows when given them, stop it, and return what it wrote
+/// to stderr.
+fn serve_once(path: &str, rows: Option<usize>) -> String {
+    let args = [
+        "--port",
+        "0",
+        "--ready-json",
+        "--exit-with-parent",
+        "--db-path",
+        path,
+    ];
+    let mut server = Launched::spawn(serve(&args), Stdio::piped());
+    let endpoint = server.ready_line()["endpoint"].as_str().unwrap().to_owned();
+    if let Some(rows) = rows {
+        assert_eq!(
+            queried_sort_keys(&endpoint, &local_tie_query(), None).len(),
+            rows
+        );
+    }
+    drop(server.child.stdin.take());
+    assert!(server.wait_exit(STOP_TIMEOUT).is_some());
+    server.finish();
+    server.stderr_text()
+}
+
+/// Run `dynoxide mcp --read-only` on the file at `path` and call each of
+/// `tools` in turn. Returns each call's result, as many as were answered
+/// (none when the open was refused), how the process exited once stdin
+/// closed, and its stderr.
+#[cfg(feature = "mcp-server")]
+fn mcp_read_only(
+    path: &str,
+    tools: &[(&str, serde_json::Value)],
+) -> (Vec<serde_json::Value>, ExitStatus, String) {
+    let mut child = dynoxide()
+        .args(["mcp", "--read-only", "--db-path", path])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let mut ask = |message: serde_json::Value, answered: bool| {
+        // The process may have exited already, refusing the open.
+        if writeln!(stdin, "{message}")
+            .and_then(|()| stdin.flush())
+            .is_err()
+            || !answered
+        {
+            return None;
+        }
+        let mut line = String::new();
+        match stdout.read_line(&mut line) {
+            Ok(n) if n > 0 => Some(serde_json::from_str::<serde_json::Value>(&line).unwrap()),
+            _ => None,
+        }
+    };
+    let mut results = Vec::new();
+    let initialize = serde_json::json!({
+        "jsonrpc": "2.0", "id": 0, "method": "initialize",
+        "params": {
+            "protocolVersion": "2025-03-26",
+            "capabilities": {},
+            "clientInfo": {"name": "test", "version": "1.0"}
+        }
+    });
+    if ask(initialize, true).is_some() {
+        ask(
+            serde_json::json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+            false,
+        );
+        for (id, (name, arguments)) in tools.iter().enumerate() {
+            let call = serde_json::json!({
+                "jsonrpc": "2.0", "id": id + 1, "method": "tools/call",
+                "params": {"name": name, "arguments": arguments}
+            });
+            match ask(call, true) {
+                Some(answer) => results.push(answer["result"].clone()),
+                None => break,
+            }
+        }
+    }
+    drop(ask);
+    drop(stdin);
+    let output = child.wait_with_output().unwrap();
+    (
+        results,
+        output.status,
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+    )
+}
+
+/// The schema version the file at `path` records.
+fn recorded_version(path: &str) -> String {
+    rusqlite::Connection::open(path)
+        .unwrap()
+        .query_row(
+            "SELECT value FROM _config WHERE key = 'schema_version'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap()
+}
+
+/// `dynoxide mcp --read-only` opens its file read-only, so it never runs an
+/// upgrade on it. A file an earlier release wrote that needs nothing changed
+/// before it is read is served as it is, keeping its version.
+#[cfg(feature = "mcp-server")]
+#[test]
+fn mcp_read_only_reads_an_earlier_file_without_upgrading_it() {
+    let dir = tempfile::tempdir().unwrap();
+    // Characters a SQLite URI gives a meaning to, which the path must keep.
+    let name = if cfg!(unix) {
+        "read only %25 ?x=1 #f.db"
+    } else {
+        "read only.db"
+    };
+    let path = dir.path().join(name);
+    let path = path.to_str().unwrap();
+    ties_file(path);
+    rusqlite::Connection::open(path)
+        .unwrap()
+        .execute(
+            "UPDATE _config SET value = '17' WHERE key = 'schema_version'",
+            [],
+        )
+        .unwrap();
+
+    let query = serde_json::json!({
+        "table_name": "Ties",
+        "index_name": "l-all",
+        "key_condition_expression": "pk = :p AND l = :l",
+        "expression_attribute_values": {":p": {"S": "tie"}, ":l": {"S": "t"}}
+    });
+    let put =
+        serde_json::json!({"table_name": "Ties", "item": {"pk": {"S": "x"}, "sk": {"S": "y"}}});
+    let (results, status, stderr) = mcp_read_only(path, &[("query", query), ("put_item", put)]);
+    assert!(status.success(), "{stderr}");
+    assert_eq!(results.len(), 2, "{stderr}");
+    assert_ne!(results[0]["isError"], true, "{}", results[0]);
+    let answer: serde_json::Value =
+        serde_json::from_str(results[0]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(answer["Count"], 6, "{answer}");
+    assert_eq!(results[1]["isError"], true, "{}", results[1]);
+    assert!(!stderr.contains(UPGRADING), "{stderr}");
+    assert_eq!(recorded_version(path), "17");
+
+    // A read-only open can't make a file, so a path with none is refused.
+    let missing = dir.path().join("missing.db");
+    let missing = missing.to_str().unwrap();
+    let (results, status, stderr) = mcp_read_only(missing, &[]);
+    assert!(results.is_empty() && !status.success());
+    assert!(
+        stderr.contains(&format!(
+            "--read-only opens an existing database file, and there is none at {missing}"
+        )),
+        "{stderr}"
+    );
+    assert!(!std::path::Path::new(missing).exists());
+}
+
+/// A snapshot, like any `VACUUM INTO` copy, is in rollback mode rather than
+/// WAL. `dynoxide mcp --read-only` reads it in that mode, since switching it
+/// to WAL would be a write, and leaves the file as it was.
+#[cfg(feature = "mcp-server")]
+#[test]
+fn mcp_read_only_reads_a_snapshot_in_rollback_mode() {
+    let dir = tempfile::tempdir().unwrap();
+    let live = dir.path().join("live.db");
+    let snapshot = dir.path().join("snapshot.db");
+    let snapshot = snapshot.to_str().unwrap();
+    ties_file(live.to_str().unwrap());
+    rusqlite::Connection::open(&live)
+        .unwrap()
+        .execute("VACUUM INTO ?1", [snapshot])
+        .unwrap();
+    let journal_mode = || -> String {
+        rusqlite::Connection::open_with_flags(snapshot, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .unwrap()
+            .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+            .unwrap()
+    };
+    assert_eq!(journal_mode(), "delete");
+
+    let query = serde_json::json!({
+        "table_name": "Ties",
+        "index_name": "l-all",
+        "key_condition_expression": "pk = :p AND l = :l",
+        "expression_attribute_values": {":p": {"S": "tie"}, ":l": {"S": "t"}}
+    });
+    let (results, status, stderr) = mcp_read_only(snapshot, &[("query", query)]);
+    assert!(status.success(), "{stderr}");
+    assert_eq!(results.len(), 1, "{stderr}");
+    assert_ne!(results[0]["isError"], true, "{}", results[0]);
+    let answer: serde_json::Value =
+        serde_json::from_str(results[0]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(answer["Count"], 6, "{answer}");
+    assert_eq!(journal_mode(), "delete");
+}
+
+/// A file that must be upgraded before it can be read is refused as a
+/// read-only file is, and left as it was.
+#[cfg(feature = "mcp-server")]
+#[test]
+fn mcp_read_only_refuses_a_file_that_needs_an_upgrade_and_leaves_it_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("old.db");
+    let path = path.to_str().unwrap();
+    ties_file(path);
+    let local = {
+        let conn = rusqlite::Connection::open(path).unwrap();
+        local_index_as_an_earlier_release_left_it(&conn);
+        stored_index_table(&conn, "lsi:l-all")
+    };
+    let columns = |path: &str| -> i64 {
+        rusqlite::Connection::open(path)
+            .unwrap()
+            .query_row(
+                &format!("SELECT count(*) FROM pragma_table_info('{local}')"),
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+    };
+    let before = columns(path);
+
+    let (results, status, stderr) = mcp_read_only(path, &[]);
+    assert!(results.is_empty() && !status.success(), "{stderr}");
+    assert!(
+        stderr.contains("it is open read-only. To upgrade it, open it writable once"),
+        "{stderr}"
+    );
+    assert_eq!(recorded_version(path), "14");
+    assert_eq!(columns(path), before);
+}
+
+/// The step to schema version 18 indexes the stream records, reading each
+/// one, so a start that runs it on a file where a table has or had a stream
+/// says it is upgrading. On a file with no stream it says nothing.
+#[test]
+fn indexing_the_stream_records_is_said_on_stderr_when_there_are_streams() {
+    let dir = tempfile::tempdir().unwrap();
+    for streamed in [true, false] {
+        let path = dir.path().join(format!("streams-{streamed}.db"));
+        let path = path.to_str().unwrap();
+        {
+            let db = dynoxide::Database::new(path).unwrap();
+            let mut table = serde_json::json!({
+                "TableName": "Streamed",
+                "BillingMode": "PAY_PER_REQUEST",
+                "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}],
+                "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}]
+            });
+            if streamed {
+                table["StreamSpecification"] =
+                    serde_json::json!({"StreamEnabled": true, "StreamViewType": "KEYS_ONLY"});
+            }
+            db.create_table(serde_json::from_value(table).unwrap())
+                .unwrap();
+            db.put_item(
+                serde_json::from_value(serde_json::json!({
+                    "TableName": "Streamed",
+                    "Item": {"pk": {"S": "a"}}
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        }
+        rusqlite::Connection::open(path)
+            .unwrap()
+            .execute(
+                "UPDATE _config SET value = '17' WHERE key = 'schema_version'",
+                [],
+            )
+            .unwrap();
+        let stderr = serve_once(path, None);
+        assert_eq!(stderr.contains(UPGRADING), streamed, "{streamed}: {stderr}");
+        assert_eq!(recorded_version(path), "18");
+    }
+}
+
+/// CreateTable lists an index before it makes the index's table, and
+/// DeleteTable drops the table before it unlists the index, so a file can
+/// list an index that has no table. A start that upgrades the file names
+/// each one on stderr and carries on: the other index is copied and reads.
+/// A start with nothing to upgrade reads no table's metadata, and says
+/// nothing.
+#[test]
+fn an_index_with_no_table_in_the_file_is_named_on_stderr_by_the_upgrade() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("gone.db");
+    let path = path.to_str().unwrap();
+    ties_file(path);
+    let gone = {
+        let conn = rusqlite::Connection::open(path).unwrap();
+        local_index_as_an_earlier_release_left_it(&conn);
+        let gone = stored_index_table(&conn, "gsi:g-all");
+        conn.execute_batch(&format!("DROP TABLE \"{gone}\""))
+            .unwrap();
+        gone
+    };
+
+    let stderr = serve_once(path, Some(6));
+    let line = stderr
+        .lines()
+        .find(|line| line.starts_with("Dynoxide found no table for index"))
+        .unwrap_or_else(|| panic!("no line for the missing index: {stderr}"));
+    assert!(
+        line.starts_with("Dynoxide found no table for index g-all of table Ties in this database")
+            && line.contains(&format!("{gone:?}")),
+        "{line}"
+    );
+    assert!(stderr.contains(UPGRADING), "{stderr}");
+    assert!(
+        !stderr.contains("index l-all"),
+        "the local index is there: {stderr}"
+    );
+
+    let stderr = serve_once(path, Some(6));
+    assert!(
+        !stderr.contains("Dynoxide found") && !stderr.contains(UPGRADING),
+        "nothing to upgrade: {stderr}"
+    );
+}
+
+/// A start that has steps to run before any index copy says it is upgrading
+/// before it runs them, and that it has finished once it has, even with no
+/// index table to copy.
+#[test]
+fn the_steps_before_the_index_copy_are_said_on_stderr_too() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("steps.db");
+    let path = path.to_str().unwrap();
+    ties_file(path);
+    // The stream history step, the one before the index copy, is still to
+    // run; every index table is already in this build's layout.
+    let changed = rusqlite::Connection::open(path)
+        .unwrap()
+        .execute(
+            "UPDATE _config SET value = '13' WHERE key = 'schema_version'",
+            [],
+        )
+        .unwrap();
+    assert_eq!(changed, 1);
+
+    let stderr = serve_once(path, Some(6));
+    let lines: Vec<&str> = stderr.lines().collect();
+    let started = lines.iter().position(|line| line.starts_with(UPGRADING));
+    let finished = lines
+        .iter()
+        .position(|line| line.starts_with("Dynoxide finished upgrading this database in "));
+    assert!(
+        matches!((started, finished), (Some(s), Some(f)) if s < f),
+        "{stderr}"
+    );
+    assert!(
+        lines[finished.unwrap()].ends_with("s."),
+        "nothing was copied: {stderr}"
+    );
+
+    let stderr = serve_once(path, Some(6));
+    assert!(!stderr.contains("upgrading"), "{stderr}");
+}
+
+/// An open that finds the file's write lock held by another process waits for
+/// it before it says it is upgrading, as `docs/launcher.md` tells launchers:
+/// while the lock is held there is neither the upgrading line nor the ready
+/// line, and the server is still running. Once the lock is let go, the
+/// upgrade runs and the ready line follows.
+#[test]
+fn an_upgrade_waits_for_the_write_lock_before_it_says_so() {
+    const HELD: Duration = Duration::from_secs(2);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("locked.db");
+    let path = path.to_str().unwrap();
+    ties_file(path);
+    let holder = rusqlite::Connection::open(path).unwrap();
+    let changed = holder
+        .execute(
+            "UPDATE _config SET value = '13' WHERE key = 'schema_version'",
+            [],
+        )
+        .unwrap();
+    assert_eq!(changed, 1);
+    holder.execute_batch("BEGIN IMMEDIATE").unwrap();
+
+    let args = [
+        "--port",
+        "0",
+        "--ready-json",
+        "--exit-with-parent",
+        "--db-path",
+        path,
+    ];
+    let mut server = Launched::spawn(serve(&args), Stdio::piped());
+    let early = server.stdout_lines.recv_timeout(HELD);
+    assert!(
+        early.is_err(),
+        "a ready line while the lock was held: {early:?}; stderr:\n{}",
+        server.stderr_text()
+    );
+    assert!(
+        server.child.try_wait().unwrap().is_none(),
+        "the server gave up on the lock; stderr:\n{}",
+        server.stderr_text()
+    );
+    assert!(
+        !server.stderr_text().contains(UPGRADING),
+        "it said it was upgrading before it had the lock:\n{}",
+        server.stderr_text()
+    );
+
+    holder.execute_batch("COMMIT").unwrap();
+    let endpoint = server.ready_line()["endpoint"].as_str().unwrap().to_owned();
+    let started = server.wait_for_stderr(UPGRADING);
+    assert!(started.starts_with(UPGRADING), "{started}");
+    assert_eq!(list_tables(&endpoint).0, 200);
+}
+
+/// A start with no index table to copy reads no table's metadata, so one it
+/// couldn't read goes unmentioned and the server still gets to the ready
+/// line.
+#[test]
+fn a_start_with_nothing_to_copy_reads_no_table_metadata() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("current.db");
+    let path = path.to_str().unwrap();
+    ties_file(path);
+    rusqlite::Connection::open(path)
+        .unwrap()
+        .execute(
+            "UPDATE _tables SET key_schema = 'x' WHERE table_name = 'Ties'",
+            [],
+        )
+        .unwrap();
+
+    let stderr = serve_once(path, None);
+    assert!(!stderr.contains("could not read"), "{stderr}");
+    assert!(!stderr.contains(UPGRADING), "{stderr}");
+}
+
+/// A table whose metadata can't be read is named on stderr by a start that
+/// upgrades the file, which leaves that table's indexes as they are and
+/// still gets to the ready line.
+#[test]
+fn a_table_whose_metadata_cannot_be_read_is_named_on_stderr_by_the_upgrade() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("damaged.db");
+    let path = path.to_str().unwrap();
+    ties_file(path);
+    {
+        let conn = rusqlite::Connection::open(path).unwrap();
+        local_index_as_an_earlier_release_left_it(&conn);
+        conn.execute(
+            "UPDATE _tables SET key_schema = 'x' WHERE table_name = 'Ties'",
+            [],
+        )
+        .unwrap();
+    }
+
+    let stderr = serve_once(path, None);
+    assert!(
+        stderr.lines().any(|line| line.starts_with(
+            "Dynoxide could not read the indexes of table Ties in this database (Bad key schema JSON"
+        )),
+        "{stderr}"
     );
 }

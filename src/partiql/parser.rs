@@ -71,6 +71,11 @@ pub enum Statement {
         table_name: String,
         item: HashMap<String, PartiqlValue>,
         if_not_exists: bool,
+        /// DynamoDB's refusal of a statement that is otherwise read as it
+        /// always was: a table name in single quotes, a key that is not a
+        /// string, or a name as a value in a list. See
+        /// `executor::held_refusal`.
+        refusal: Option<ParseError>,
     },
     Update {
         table_name: String,
@@ -95,6 +100,17 @@ pub enum Statement {
         /// clause. DynamoDB allows only `ALL OLD *` on `DELETE`; the executor
         /// rejects the other variants. `None` when there is no clause.
         returning: Option<ReturningVariant>,
+    },
+    /// `EXISTS(SELECT ... FROM table WHERE ...)`: a check of one item, which
+    /// only a transaction's statements are read as (see
+    /// [`parse_transaction_statement`]). It writes nothing, and the
+    /// transaction is cancelled when no item meets the WHERE clause.
+    Exists {
+        table_name: String,
+        /// The index named by a `"table"."index"` qualifier, if any, carried
+        /// for the executor to refuse.
+        index_name: Option<String>,
+        where_clause: Option<WhereClause>,
     },
 }
 
@@ -147,7 +163,8 @@ pub fn table_name(stmt: &Statement) -> Option<&str> {
         Statement::Select { table_name, .. }
         | Statement::Insert { table_name, .. }
         | Statement::Update { table_name, .. }
-        | Statement::Delete { table_name, .. } => Some(table_name),
+        | Statement::Delete { table_name, .. }
+        | Statement::Exists { table_name, .. } => Some(table_name),
     }
 }
 
@@ -162,7 +179,8 @@ pub fn index_name(stmt: &Statement) -> Option<&str> {
     match stmt {
         Statement::Select { index_name, .. }
         | Statement::Update { index_name, .. }
-        | Statement::Delete { index_name, .. } => index_name.as_deref(),
+        | Statement::Delete { index_name, .. }
+        | Statement::Exists { index_name, .. } => index_name.as_deref(),
         // An INSERT never carries one: DynamoDB rejects a qualified name there
         // at parse time, so the statement does not survive to be executed.
         Statement::Insert { .. } => None,
@@ -410,40 +428,123 @@ pub(crate) enum WrittenClause {
 }
 
 impl WrittenClause {
+    /// The clause as written. The terms of an AND or an OR are followed by
+    /// the operator's refusal of the first term that is a value, after them
+    /// all.
+    ///
+    /// The ANDs, ORs and NOTs still open are kept in a list rather than in
+    /// one call each, so the stack this uses doesn't grow with the nesting.
     fn of(expr: &BoolExpr) -> Self {
-        match expr {
-            BoolExpr::Leaf(cond) => WrittenClause::Leaf(Arc::new(cond.clone())),
-            BoolExpr::And(terms) => Self::joined(terms, "AND", WrittenClause::And),
-            BoolExpr::Or(terms) => Self::joined(terms, "OR", WrittenClause::Or),
-            BoolExpr::Not(inner) => match inner.as_ref() {
-                BoolExpr::NonBoolean(kind, operand) => {
-                    Self::non_boolean(vec![Self::Operand(operand.clone())], Some("NOT"), kind)
-                }
-                inner => WrittenClause::Not(Box::new(Self::of(inner))),
+        enum Open<'a> {
+            Not,
+            Joined {
+                terms: std::slice::Iter<'a, BoolExpr>,
+                operator: &'static str,
+                join: fn(Vec<WrittenClause>) -> WrittenClause,
+                written: Vec<WrittenClause>,
+                kind: Option<&'static str>,
             },
-            BoolExpr::NonBoolean(kind, operand) => {
-                Self::non_boolean(vec![Self::Operand(operand.clone())], None, kind)
-            }
         }
-    }
-
-    /// The terms of an AND or an OR, with the operator's refusal of the first
-    /// term that is a value after them all.
-    fn joined(terms: &[BoolExpr], operator: &'static str, join: fn(Vec<Self>) -> Self) -> Self {
-        let mut written = Vec::with_capacity(terms.len());
-        let mut kind = None;
-        for term in terms {
-            match term {
-                BoolExpr::NonBoolean(term_kind, operand) => {
-                    kind.get_or_insert(*term_kind);
-                    written.push(Self::Operand(operand.clone()));
+        let mut open: Vec<Open> = Vec::new();
+        let mut next = Some(expr);
+        loop {
+            // Start on the next term, which finishes it unless it opens an
+            // AND, an OR or a NOT.
+            let mut done = None;
+            if let Some(expr) = next.take() {
+                match expr {
+                    BoolExpr::Leaf(cond) => {
+                        done = Some(WrittenClause::Leaf(Arc::new(cond.clone())))
+                    }
+                    BoolExpr::And(terms) | BoolExpr::Or(terms) => {
+                        let (operator, join): (_, fn(Vec<Self>) -> Self) =
+                            if matches!(expr, BoolExpr::And(_)) {
+                                ("AND", WrittenClause::And)
+                            } else {
+                                ("OR", WrittenClause::Or)
+                            };
+                        open.push(Open::Joined {
+                            terms: terms.iter(),
+                            operator,
+                            join,
+                            written: Vec::with_capacity(terms.len()),
+                            kind: None,
+                        });
+                    }
+                    BoolExpr::Not(inner) => match inner.as_ref() {
+                        BoolExpr::NonBoolean(kind, operand) => {
+                            done = Some(Self::non_boolean(
+                                vec![Self::Operand(operand.clone())],
+                                Some("NOT"),
+                                kind,
+                            ));
+                        }
+                        inner => {
+                            open.push(Open::Not);
+                            next = Some(inner);
+                            continue;
+                        }
+                    },
+                    BoolExpr::NonBoolean(kind, operand) => {
+                        done = Some(Self::non_boolean(
+                            vec![Self::Operand(operand.clone())],
+                            None,
+                            kind,
+                        ));
+                    }
                 }
-                term => written.push(Self::of(term)),
             }
-        }
-        match kind {
-            Some(kind) => Self::non_boolean(written, Some(operator), kind),
-            None => join(written),
+            // Hand what is finished to what is open above it, closing each
+            // one its last term finishes, until one has a term left to start.
+            loop {
+                match open.last_mut() {
+                    None => return done.expect("the clause is finished"),
+                    Some(Open::Not) => {
+                        let inner = done.take().expect("a NOT's term is finished");
+                        open.pop();
+                        done = Some(WrittenClause::Not(Box::new(inner)));
+                    }
+                    Some(Open::Joined {
+                        terms,
+                        written,
+                        kind,
+                        ..
+                    }) => {
+                        if let Some(term) = done.take() {
+                            written.push(term);
+                        }
+                        for term in terms.by_ref() {
+                            match term {
+                                BoolExpr::NonBoolean(term_kind, operand) => {
+                                    kind.get_or_insert(*term_kind);
+                                    written.push(Self::Operand(operand.clone()));
+                                }
+                                term => {
+                                    next = Some(term);
+                                    break;
+                                }
+                            }
+                        }
+                        if next.is_some() {
+                            break;
+                        }
+                        let Some(Open::Joined {
+                            operator,
+                            join,
+                            written,
+                            kind,
+                            ..
+                        }) = open.pop()
+                        else {
+                            unreachable!("the AND or OR just read is open");
+                        };
+                        done = Some(match kind {
+                            Some(kind) => Self::non_boolean(written, Some(operator), kind),
+                            None => join(written),
+                        });
+                    }
+                }
+            }
         }
     }
 
@@ -467,6 +568,41 @@ impl WrittenClause {
     }
 }
 
+/// Dropped from a list rather than one call per level, so a deeply nested
+/// clause doesn't run out of stack as it is freed.
+impl Drop for WrittenClause {
+    fn drop(&mut self) {
+        fn children(clause: &mut WrittenClause, out: &mut Vec<WrittenClause>) {
+            match clause {
+                WrittenClause::And(terms) | WrittenClause::Or(terms) => out.append(terms),
+                WrittenClause::Not(inner) => out.push(std::mem::replace(
+                    &mut **inner,
+                    WrittenClause::And(Vec::new()),
+                )),
+                WrittenClause::Leaf(_) | WrittenClause::Operand(_) => {}
+            }
+        }
+        let nested = |clause: &WrittenClause| match clause {
+            WrittenClause::And(terms) | WrittenClause::Or(terms) => !terms.is_empty(),
+            WrittenClause::Not(_) => true,
+            WrittenClause::Leaf(_) | WrittenClause::Operand(_) => false,
+        };
+        let shallow = match self {
+            WrittenClause::And(terms) | WrittenClause::Or(terms) => !terms.iter().any(nested),
+            WrittenClause::Not(inner) => !nested(inner),
+            WrittenClause::Leaf(_) | WrittenClause::Operand(_) => true,
+        };
+        if shallow {
+            return;
+        }
+        let mut rest = Vec::new();
+        children(self, &mut rest);
+        while let Some(mut clause) = rest.pop() {
+            children(&mut clause, &mut rest);
+        }
+    }
+}
+
 /// A WHERE clause as written, with every `NOT` pushed down to a condition.
 ///
 /// Its leaves are the conditions `groups` shares, so the tree costs the clause
@@ -478,56 +614,130 @@ pub(crate) enum ConditionTree {
     Or(Vec<ConditionTree>),
 }
 
+/// The walks of a condition tree keep the ANDs and ORs they have open in a
+/// list rather than in one call each, so the stack they use doesn't grow with
+/// the nesting.
 impl ConditionTree {
     /// The tree of an expression `push_not_down` has already run over.
     fn of(expr: BoolExpr) -> Self {
-        match expr {
-            BoolExpr::Leaf(cond) => ConditionTree::Leaf(Arc::new(cond)),
-            BoolExpr::And(terms) => ConditionTree::And(terms.into_iter().map(Self::of).collect()),
-            BoolExpr::Or(terms) => ConditionTree::Or(terms.into_iter().map(Self::of).collect()),
-            BoolExpr::Not(_) => {
-                unreachable!("push_not_down removes every Not before the tree is kept")
+        struct Open {
+            and: bool,
+            terms: std::vec::IntoIter<BoolExpr>,
+            built: Vec<ConditionTree>,
+        }
+        let mut open: Vec<Open> = Vec::new();
+        let mut next = Some(expr);
+        loop {
+            let mut done = None;
+            if let Some(mut expr) = next.take() {
+                match &mut expr {
+                    BoolExpr::Leaf(cond) => {
+                        done = Some(ConditionTree::Leaf(Arc::new(std::mem::replace(
+                            cond,
+                            WhereCondition::Exists(String::new()),
+                        ))));
+                    }
+                    BoolExpr::And(terms) | BoolExpr::Or(terms) => {
+                        let terms = std::mem::take(terms);
+                        open.push(Open {
+                            and: matches!(expr, BoolExpr::And(_)),
+                            built: Vec::with_capacity(terms.len()),
+                            terms: terms.into_iter(),
+                        });
+                    }
+                    BoolExpr::Not(_) => {
+                        unreachable!("push_not_down removes every Not before the tree is kept")
+                    }
+                    // A clause holding one is refused before it is flattened.
+                    BoolExpr::NonBoolean(..) => {
+                        unreachable!("a clause with a value for a condition is never flattened")
+                    }
+                }
             }
-            // A clause holding one is refused before it is flattened.
-            BoolExpr::NonBoolean(..) => {
-                unreachable!("a clause with a value for a condition is never flattened")
+            loop {
+                let Some(top) = open.last_mut() else {
+                    return done.expect("the tree is finished");
+                };
+                if let Some(term) = done.take() {
+                    top.built.push(term);
+                }
+                if let Some(term) = top.terms.next() {
+                    next = Some(term);
+                    break;
+                }
+                let Open { and, built, .. } = open.pop().expect("an AND or an OR is open");
+                done = Some(if and {
+                    ConditionTree::And(built)
+                } else {
+                    ConditionTree::Or(built)
+                });
             }
         }
     }
 
     /// Every condition, once, in statement order, without distributing AND.
     pub(crate) fn conditions(&self) -> Vec<&WhereCondition> {
-        fn visit<'a>(tree: &'a ConditionTree, out: &mut Vec<&'a WhereCondition>) {
+        let mut out = Vec::new();
+        // The trees still to be read, the next one last.
+        let mut todo = vec![self];
+        while let Some(tree) = todo.pop() {
             match tree {
-                ConditionTree::Leaf(condition) => out.push(condition),
+                ConditionTree::Leaf(condition) => out.push(&**condition),
                 ConditionTree::And(terms) | ConditionTree::Or(terms) => {
-                    for term in terms {
-                        visit(term, out);
-                    }
+                    todo.extend(terms.iter().rev())
                 }
             }
         }
-        let mut out = Vec::new();
-        visit(self, &mut out);
         out
     }
 
     /// Conditions that hold on every matching row. Used as a conservative
     /// read plan when the exact OR-of-ANDs would exceed the expansion budget.
+    ///
+    /// An AND requires what each of its terms does, and an OR what all of its
+    /// terms do; an OR with no terms requires nothing.
     fn required_conditions(&self) -> Vec<Arc<WhereCondition>> {
-        match self {
-            Self::Leaf(condition) => vec![condition.clone()],
-            Self::And(terms) => terms.iter().flat_map(Self::required_conditions).collect(),
-            Self::Or(terms) => {
-                let Some((first, rest)) = terms.split_first() else {
-                    return Vec::new();
-                };
-                let mut common = first.required_conditions();
-                for term in rest {
-                    let required = term.required_conditions();
-                    common.retain(|condition| required.contains(condition));
+        struct Open<'a> {
+            or: bool,
+            terms: std::slice::Iter<'a, ConditionTree>,
+            first: bool,
+            required: Vec<Arc<WhereCondition>>,
+        }
+        let mut open: Vec<Open> = Vec::new();
+        let mut next = Some(self);
+        loop {
+            let mut done = None;
+            if let Some(tree) = next.take() {
+                match tree {
+                    Self::Leaf(condition) => done = Some(vec![condition.clone()]),
+                    Self::And(terms) | Self::Or(terms) => open.push(Open {
+                        or: matches!(tree, Self::Or(_)),
+                        terms: terms.iter(),
+                        first: true,
+                        required: Vec::new(),
+                    }),
                 }
-                common
+            }
+            loop {
+                let Some(top) = open.last_mut() else {
+                    return done.expect("the tree is finished");
+                };
+                if let Some(required) = done.take() {
+                    if !top.or {
+                        top.required.extend(required);
+                    } else if top.first {
+                        top.required = required;
+                    } else {
+                        top.required
+                            .retain(|condition| required.contains(condition));
+                    }
+                    top.first = false;
+                }
+                if let Some(term) = top.terms.next() {
+                    next = Some(term);
+                    break;
+                }
+                done = Some(open.pop().expect("an AND or an OR is open").required);
             }
         }
     }
@@ -536,11 +746,36 @@ impl ConditionTree {
     /// counted once: every leaf is its own condition, and flattening only
     /// shares them. Saturates rather than overflowing.
     fn bytes(&self) -> usize {
-        match self {
-            ConditionTree::Leaf(cond) => condition_bytes(cond),
-            ConditionTree::And(terms) | ConditionTree::Or(terms) => terms
-                .iter()
-                .fold(0usize, |total, term| total.saturating_add(term.bytes())),
+        let mut total = 0usize;
+        let mut todo = vec![self];
+        while let Some(tree) = todo.pop() {
+            match tree {
+                ConditionTree::Leaf(cond) => total = total.saturating_add(condition_bytes(cond)),
+                ConditionTree::And(terms) | ConditionTree::Or(terms) => todo.extend(terms),
+            }
+        }
+        total
+    }
+}
+
+/// Dropped from a list rather than one call per level, so a deeply nested
+/// tree doesn't run out of stack as it is freed.
+impl Drop for ConditionTree {
+    fn drop(&mut self) {
+        let nested = |tree: &ConditionTree| match tree {
+            ConditionTree::And(terms) | ConditionTree::Or(terms) => !terms.is_empty(),
+            ConditionTree::Leaf(_) => false,
+        };
+        let mut rest = match self {
+            ConditionTree::And(terms) | ConditionTree::Or(terms) if terms.iter().any(nested) => {
+                std::mem::take(terms)
+            }
+            _ => return,
+        };
+        while let Some(mut tree) = rest.pop() {
+            if let ConditionTree::And(terms) | ConditionTree::Or(terms) = &mut tree {
+                rest.append(terms);
+            }
         }
     }
 }
@@ -738,9 +973,15 @@ pub(crate) fn parse(input: &str) -> Result<Statement, ParseError> {
     })?;
     let fault =
         crate::partiql::executor::where_clause_refusal(&parsed.statement).or(parsed.set_refusal);
-    match fault {
-        Some(message) => Err(ParseError::Validation(message)),
-        None => Ok(parsed.statement),
+    if let Some(message) = fault {
+        return Err(ParseError::Validation(message));
+    }
+    match parsed.statement {
+        Statement::Insert {
+            refusal: Some(refusal),
+            ..
+        } => Err(refusal),
+        statement => Ok(statement),
     }
 }
 
@@ -795,13 +1036,24 @@ pub(crate) fn parse_statement(input: &str) -> Result<ParsedStatement, ParseFailu
         }
         "DELETE" => parse_delete(&mut tokenizer),
         "FROM" if next.as_deref().is_some_and(is_name) => parse_from_first(&mut tokenizer),
+        // `DROP TABLE "T"` reads as a statement, and one DynamoDB does not
+        // support (run on DynamoDB in eu-west-2, 2026-11-29).
+        "DROP" if drops_a_table(&tokenizer)? => Err(ParseError::Validation(
+            "Unsupported operation: DropTable".to_string(),
+        )),
         // A statement that does not begin with a DML keyword is not valid
         // PartiQL, and DynamoDB says why by reading it as an expression.
         _ => {
             tokenizer.pos = 0;
             Err(refuse_non_dml(&mut tokenizer)?)
         }
-    }?;
+    };
+    // A bare word as an attribute's value ended the reading where it stood.
+    // DynamoDB refuses it in words of its own, with no syntax envelope.
+    if let Some(message) = tokenizer.bare_word.take() {
+        return Err(ParseFailure::Literal(message));
+    }
+    let statement = statement?;
 
     // Every token has to belong to the statement. Without this check a token
     // left over after the WHERE expression was dropped, so `WHERE pk = 1 foo`
@@ -826,6 +1078,118 @@ pub(crate) fn parse_statement(input: &str) -> Result<ParsedStatement, ParseFailu
         placeholders: tokenizer.param_counter,
         set_refusal: tokenizer.set_refusal,
     })
+}
+
+/// Parse a statement of an ExecuteTransaction request, which may also be
+/// `EXISTS(SELECT ...)`: a check of one item (run on DynamoDB in eu-west-2,
+/// 2026-11-29, where a true one let the UPDATE beside it commit and a false
+/// one cancelled the transaction).
+///
+/// Only that whole form is read as a check. Anything else beginning with
+/// `EXISTS` is read by [`parse_statement`] as it always was, so what a
+/// malformed one is told does not change, and neither does anything outside a
+/// transaction, where DynamoDB refuses the statement (captured eu-west-2 and
+/// us-east-1, 2026-10-09).
+pub(crate) fn parse_transaction_statement(input: &str) -> Result<ParsedStatement, ParseFailure> {
+    match parse_exists(input) {
+        Some(parsed) => parsed,
+        None => parse_statement(input),
+    }
+}
+
+/// Whether the statement's first word may be `EXISTS`, found without
+/// tokenising the statement.
+///
+/// What stands ahead of the word is stepped over by the rules [`tokenize`]
+/// reads whitespace by: ASCII whitespace, `--` to the end of its line, and
+/// `/* ... */` to its first close. A yes for a statement the tokeniser reads
+/// another way (`EXISTSX`, say) costs a second tokenising and nothing more,
+/// because [`parse_exists`] still reads the tokens. A no for a statement whose
+/// first token is `EXISTS` would refuse a statement that should run, and
+/// `the_quick_test_for_exists_never_misses_one` holds it to the tokeniser.
+fn may_begin_with_exists(input: &str) -> bool {
+    let bytes = input.as_bytes();
+    let mut at = 0;
+    loop {
+        match bytes.get(at..) {
+            Some([b, ..]) if b.is_ascii_whitespace() => at += 1,
+            Some([b'-', b'-', rest @ ..]) => {
+                at += 2 + rest.iter().position(|&b| b == b'\n').unwrap_or(rest.len());
+            }
+            Some([b'/', b'*', rest @ ..]) => match rest.windows(2).position(|w| w == b"*/") {
+                Some(close) => at += 2 + close + 2,
+                None => return false,
+            },
+            Some(rest) => {
+                return rest
+                    .get(.."EXISTS".len())
+                    .is_some_and(|word| word.eq_ignore_ascii_case(b"EXISTS"));
+            }
+            None => return false,
+        }
+    }
+}
+
+/// Read `EXISTS ( SELECT ... )` and nothing else, or `None` when the
+/// statement is not that.
+fn parse_exists(input: &str) -> Option<Result<ParsedStatement, ParseFailure>> {
+    // Looked for before the statement is tokenised, so every other statement
+    // is tokenised once, by `parse_statement`.
+    if !may_begin_with_exists(input) {
+        return None;
+    }
+    let mut t = Tokenizer::new(input).ok()?;
+    let opens = |t: &mut Tokenizer, expected: &[&str]| {
+        expected.iter().all(|word| {
+            t.next_token()
+                .ok()
+                .flatten()
+                .is_some_and(|tok| is_keyword(&tok, word))
+        })
+    };
+    if !opens(&mut t, &["EXISTS", "(", "SELECT"]) {
+        return None;
+    }
+    let Ok(Statement::Select {
+        table_name,
+        index_name,
+        where_clause,
+        order_by,
+        ..
+    }) = parse_select(&mut t)
+    else {
+        return None;
+    };
+    // An ORDER BY has nothing to order in a check of one item; what DynamoDB
+    // says of one is not captured, so it keeps the answer it had.
+    if !order_by.is_empty() || !opens(&mut t, &[")"]) || end_of_statement(&mut t).is_err() {
+        return None;
+    }
+    // A term or literal DynamoDB refuses is refused as a SELECT's is.
+    if let Some(failure) = t.first_refusal() {
+        return Some(Err(failure));
+    }
+    Some(Ok(ParsedStatement {
+        statement: Statement::Exists {
+            table_name,
+            index_name,
+            where_clause,
+        },
+        placeholders: t.param_counter,
+        set_refusal: None,
+    }))
+}
+
+/// Whether the tokens after `DROP` are `TABLE`, a name and the end of the
+/// statement.
+fn drops_a_table(t: &Tokenizer) -> Result<bool, String> {
+    Ok(t.peek_token()?.is_some_and(|tok| is_keyword(&tok, "TABLE"))
+        && t.peek_token_at(1)?.as_deref().is_some_and(is_name)
+        && match t.peek_token_at(2)?.as_deref() {
+            None => true,
+            Some(";") => t.peek_token_at(3)?.is_none(),
+            Some(_) => false,
+        })
 }
 
 /// Check that the statement has ended: nothing left, or one semicolon and
@@ -1026,6 +1390,91 @@ fn read_type_name(t: &mut Tokenizer) -> Result<Option<TypeName>, String> {
         }
     }
     Ok(Some(name))
+}
+
+/// A statement's tokens as a `ExecuteTransaction` `ClientRequestToken` match
+/// compares them: a number by its value, a keyword in upper case, and every
+/// other token as written, so spacing and a keyword's case make no difference
+/// and a name's case does. `None` when the text doesn't tokenise.
+///
+/// Only a number standing on its own is matched by value, as captured. One
+/// inside a set, list or map literal, or a path's index, is kept as written,
+/// as a number set among the parameters is; neither is captured.
+///
+/// A word on the keyword lists can also be a name (`SET select = 1` sets an
+/// attribute called `select`), so the keywords are folded only when the
+/// statement with all of them in upper case parses to the same statement as
+/// the one sent. Otherwise every word is kept as written, and a respelt
+/// keyword is another request. Comments are dropped with the spacing, which
+/// is not captured.
+pub(crate) fn token_match_form(input: &str) -> Option<Vec<String>> {
+    let (tokens, spans) = tokenize(input).ok()?;
+    let is_folded = |tok: &str| is_any(tok, KEYWORDS) || is_any(tok, OPERATOR_WORDS);
+    let fold = keywords_fold_safely(input, &tokens, &spans, is_folded);
+    // How deep in a set, list or map literal, or a path's index, each token
+    // stands. A bag's `<<` and `>>` arrive as two tokens each.
+    let mut depth = 0usize;
+    let mut form = Vec::with_capacity(tokens.len());
+    for (i, tok) in tokens.iter().enumerate() {
+        let next = tokens.get(i + 1).map(String::as_str);
+        let previous = i.checked_sub(1).map(|p| tokens[p].as_str());
+        match tok.as_str() {
+            "[" | "{" => depth += 1,
+            "]" | "}" => depth = depth.saturating_sub(1),
+            "<" if next == Some("<") && previous != Some("<") => depth += 1,
+            ">" if next == Some(">") && previous != Some(">") => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        form.push(if depth == 0 && is_number_token(tok) {
+            crate::types::normalize_dynamo_number(tok)
+        } else if fold && is_folded(tok) {
+            tok.to_ascii_uppercase()
+        } else {
+            tok.clone()
+        });
+    }
+    Some(form)
+}
+
+/// Whether upper-casing every word `is_folded` picks out leaves the statement
+/// meaning what it did: the text parses, and parses to the same statement
+/// with those words in upper case.
+fn keywords_fold_safely(
+    input: &str,
+    tokens: &[String],
+    spans: &[Span],
+    is_folded: impl Fn(&str) -> bool,
+) -> bool {
+    let mut chars: Vec<char> = input.chars().collect();
+    let mut changed = false;
+    for (tok, span) in tokens.iter().zip(spans) {
+        if is_folded(tok) && tok.chars().any(|c| c.is_ascii_lowercase()) {
+            // Every folded word is ASCII, so it fills its span char for char.
+            for (offset, c) in tok.to_ascii_uppercase().chars().enumerate() {
+                chars[span.start + offset] = c;
+            }
+            changed = true;
+        }
+    }
+    if !changed {
+        return true;
+    }
+    // The parsed statements are compared by the characters of their debug
+    // text, sorted: an INSERT's item is a map whose order is not fixed, so the
+    // text itself can differ between two parses of one statement. A folded
+    // word read as a name keeps its case in that text, so folding it changes
+    // the characters; a word read as a keyword does not appear there at all.
+    let meaning = |text: &str| {
+        parse_transaction_statement(text).ok().map(|parsed| {
+            let mut chars: Vec<char> = format!("{:?}", parsed.statement).chars().collect();
+            chars.sort_unstable();
+            chars
+        })
+    };
+    match meaning(input) {
+        Some(sent) => meaning(&chars.into_iter().collect::<String>()) == Some(sent),
+        None => false,
+    }
 }
 
 fn is_keyword(tok: &str, word: &str) -> bool {
@@ -1404,75 +1853,519 @@ fn read_tableless_dml(t: &mut Tokenizer) -> ExprResult {
     }
 }
 
-/// An operand after an infix operator: missing when the statement ends there.
-fn read_operand(t: &mut Tokenizer, read: fn(&mut Tokenizer) -> ExprResult) -> ExprResult {
-    if t.peek_token()?.is_none() {
-        return Ok(Err(MISSING_RIGHT_HAND_SIDE));
-    }
-    read(t)
-}
-
-/// Read with one more level of nesting. A statement nested past
-/// [`MAX_EXPR_DEPTH`] (brackets, list or bag openers, CASE, path indexes) is
-/// refused as too deep to parse rather than read any further, so no input can
-/// run the reader out of stack. DynamoDB's own parser answers a 500 for a
-/// statement of 8,192 `(` (captured eu-west-2 and us-east-1, 2026-10-10);
-/// refusing it is a deliberate difference.
-fn nested(t: &mut Tokenizer, read: impl FnOnce(&mut Tokenizer) -> ExprResult) -> ExprResult {
-    if t.depth > MAX_EXPR_DEPTH {
-        return Err(TOO_DEEP.to_string());
-    }
-    t.depth += 1;
-    let result = read(t);
-    t.depth -= 1;
-    result
-}
-
+/// Read a statement with no verb as a PartiQL expression, as DynamoDB reads
+/// it, and say what kind of expression it is.
+///
+/// Brackets, list, bag and struct literals, CASE, calls and path indexes nest
+/// the reader. A statement nested past [`MAX_EXPR_DEPTH`] is refused as too
+/// deep to parse rather than read any further. DynamoDB's own parser answers
+/// a 500 for a statement of 8,192 `(` (captured eu-west-2 and us-east-1,
+/// 2026-10-10); refusing it is a deliberate difference.
+///
+/// What the reader has open is kept in a list rather than in one call per
+/// level, so the stack it uses doesn't grow with how deeply the statement
+/// nests. Tokens are taken in the order a recursive descent takes them.
 fn read_expression(t: &mut Tokenizer) -> ExprResult {
-    nested(t, |t| {
-        let mut kind = term!(read_and(t));
-        while t.peek_token()?.is_some_and(|tok| is_keyword(&tok, "OR")) {
-            t.next_token()?;
-            term!(read_operand(t, read_and));
-            kind = ExprKind::Other;
-        }
-        Ok(Ok(kind))
+    run_expression_reader(t, ExprStep::Start(ExprLevel::Expression))
+}
+
+/// Read any `.name`, `.*`, `[index]` or `[*]` steps after a term; one makes it
+/// a path.
+fn read_path_steps(t: &mut Tokenizer, kind: ExprKind) -> ExprResult {
+    run_expression_reader(t, ExprStep::PathSteps(kind))
+}
+
+/// The levels of an expression, loosest first.
+#[derive(Clone, Copy)]
+enum ExprLevel {
+    Expression,
+    And,
+    Not,
+    Comparison,
+    Additive,
+    Multiplicative,
+    Unary,
+    Primary,
+}
+
+/// What the expression reader does next.
+enum ExprStep {
+    /// Read a term of the level given.
+    Start(ExprLevel),
+    /// A term has been read; hand its kind to what is waiting for it.
+    Give(ExprKind),
+    /// Read any path steps after a term of this kind.
+    PathSteps(ExprKind),
+    /// Read the elements of a list, a bag or a call, after its opening.
+    Elements(Elements),
+    /// Read `(...)` up to its `)`, after its `(`.
+    Bracket(AfterBracket),
+    /// Read a struct's first key, after its `{`.
+    StructKeyStart,
+    /// Read a simple CASE's value, after its CASE.
+    CaseValueStart,
+    /// Read a CASE's WHEN arms, `arms` of them read so far.
+    CaseArms { searched: bool, arms: usize },
+    /// Read a CASE's END.
+    CaseEnd { searched: bool },
+}
+
+/// A list, a bag or a call's operands, and what their close and the kind of
+/// the term they make are.
+#[derive(Clone, Copy)]
+struct Elements {
+    close: &'static [&'static str],
+    missing: ExprError,
+    kind: ExprKind,
+}
+
+/// What a bracketed expression is: a term with path steps after it, or the
+/// operand of an `EXISTS`.
+#[derive(Clone, Copy)]
+enum AfterBracket {
+    Term,
+    Exists,
+}
+
+/// What waits for a term the expression reader is reading.
+enum ExprWait {
+    /// The end of an expression, which was one level of nesting.
+    Expression,
+    /// The term of an OR, AND, `+`/`-` or `*` run: its first, whose kind the
+    /// run takes, or a later one, which makes the run `Other`.
+    Or(Option<ExprKind>),
+    And(Option<ExprKind>),
+    Additive(Option<ExprKind>),
+    Multiplicative(Option<ExprKind>),
+    /// A comparison's left-hand side.
+    Not {
+        negated: bool,
+    },
+    Comparison,
+    /// The first operand after `IN`, `LIKE` or `BETWEEN`.
+    Predicate {
+        operator: &'static str,
+    },
+    /// A term whose kind doesn't matter: the term it ends is this kind.
+    Then(ExprKind),
+    Unary {
+        negated: bool,
+        signed: bool,
+    },
+    /// An element of a list, a bag or a call.
+    Element(Elements),
+    /// A bracket's expression, before its `)`.
+    Bracket(AfterBracket),
+    /// A struct's key, or its value.
+    StructKey,
+    StructValue,
+    /// A CASE's value, a WHEN, a THEN or an ELSE.
+    CaseValue,
+    CaseWhen {
+        searched: bool,
+        arms: usize,
+    },
+    CaseThen {
+        searched: bool,
+        arms: usize,
+    },
+    CaseElse {
+        searched: bool,
+    },
+    /// The index of a path step, before its `]`.
+    PathIndex,
+}
+
+/// An operand after an infix operator: missing when the statement ends there.
+fn operand_follows(t: &mut Tokenizer) -> Result<Result<(), ExprError>, String> {
+    Ok(if t.peek_token()?.is_none() {
+        Err(MISSING_RIGHT_HAND_SIDE)
+    } else {
+        Ok(())
     })
 }
 
-fn read_and(t: &mut Tokenizer) -> ExprResult {
-    let mut kind = term!(read_not(t));
-    while t.peek_token()?.is_some_and(|tok| is_keyword(&tok, "AND")) {
-        t.next_token()?;
-        term!(read_operand(t, read_not));
-        kind = ExprKind::Other;
-    }
-    Ok(Ok(kind))
+fn run_expression_reader(t: &mut Tokenizer, first: ExprStep) -> ExprResult {
+    let depth = t.depth;
+    let mut waiting: Vec<ExprWait> = Vec::new();
+    let read = drive_expression_reader(t, &mut waiting, first);
+    t.depth = depth;
+    read
 }
 
-fn read_not(t: &mut Tokenizer) -> ExprResult {
-    // A run of NOTs is read in a loop: it nests nothing, and a run with no
-    // term after it ends in "Unexpected term", as on DynamoDB.
-    let mut negated = false;
-    while t.peek_token()?.is_some_and(|tok| is_keyword(&tok, "NOT")) {
-        t.next_token()?;
-        negated = true;
-    }
-    let kind = term!(read_comparison(t));
-    Ok(Ok(if negated { ExprKind::Other } else { kind }))
+/// Fail the reading with `e` when an operand is missing.
+macro_rules! operand {
+    ($t:expr) => {
+        if let Err(e) = operand_follows($t)? {
+            return Ok(Err(e));
+        }
+    };
 }
 
-fn read_comparison(t: &mut Tokenizer) -> ExprResult {
-    let kind = term!(read_additive(t));
+fn drive_expression_reader(
+    t: &mut Tokenizer,
+    waiting: &mut Vec<ExprWait>,
+    first: ExprStep,
+) -> ExprResult {
+    let mut step = first;
+    loop {
+        step = match step {
+            ExprStep::Start(level) => match level {
+                ExprLevel::Expression => {
+                    if t.depth > MAX_EXPR_DEPTH {
+                        return Err(TOO_DEEP.to_string());
+                    }
+                    t.depth += 1;
+                    waiting.push(ExprWait::Expression);
+                    waiting.push(ExprWait::Or(None));
+                    ExprStep::Start(ExprLevel::And)
+                }
+                ExprLevel::And => {
+                    waiting.push(ExprWait::And(None));
+                    ExprStep::Start(ExprLevel::Not)
+                }
+                ExprLevel::Not => {
+                    // A run of NOTs is read in a loop: it nests nothing, and a
+                    // run with no term after it ends in "Unexpected term", as
+                    // on DynamoDB.
+                    let mut negated = false;
+                    while t.peek_token()?.is_some_and(|tok| is_keyword(&tok, "NOT")) {
+                        t.next_token()?;
+                        negated = true;
+                    }
+                    waiting.push(ExprWait::Not { negated });
+                    ExprStep::Start(ExprLevel::Comparison)
+                }
+                ExprLevel::Comparison => {
+                    waiting.push(ExprWait::Comparison);
+                    ExprStep::Start(ExprLevel::Additive)
+                }
+                ExprLevel::Additive => {
+                    waiting.push(ExprWait::Additive(None));
+                    ExprStep::Start(ExprLevel::Multiplicative)
+                }
+                ExprLevel::Multiplicative => {
+                    waiting.push(ExprWait::Multiplicative(None));
+                    ExprStep::Start(ExprLevel::Unary)
+                }
+                ExprLevel::Unary => {
+                    // `NOT` can start a term too (`FOO = NOT BAR`), and signs
+                    // stack (`- -1`). Both are read in a loop, so a long run
+                    // of them nests nothing and ends in "Unexpected term" if
+                    // no term follows.
+                    let (mut negated, mut signed) = (false, false);
+                    loop {
+                        match t.peek_token()? {
+                            Some(tok) if is_keyword(&tok, "NOT") => negated = true,
+                            Some(tok) if tok == "-" || tok == "+" => signed = true,
+                            _ => break,
+                        }
+                        t.next_token()?;
+                    }
+                    waiting.push(ExprWait::Unary { negated, signed });
+                    ExprStep::Start(ExprLevel::Primary)
+                }
+                ExprLevel::Primary => match start_primary(t)? {
+                    Ok(step) => step,
+                    Err(e) => return Ok(Err(e)),
+                },
+            },
+
+            ExprStep::PathSteps(kind) => {
+                let mut kind = kind;
+                loop {
+                    match t.peek_token()?.as_deref() {
+                        Some(".") => {
+                            t.next_token()?;
+                            match t.next_token()? {
+                                Some(step)
+                                    if step == "*"
+                                        || step.starts_with('"')
+                                        || step.starts_with(|c: char| {
+                                            c.is_ascii_alphabetic() || c == '_'
+                                        }) => {}
+                                _ => return Ok(Err("Invalid path dot component")),
+                            }
+                        }
+                        Some("[") => {
+                            t.next_token()?;
+                            if t.peek_token()?.as_deref() == Some("*") {
+                                t.next_token()?;
+                                if t.next_token()?.as_deref() != Some("]") {
+                                    return Ok(Err("Expected RIGHT_BRACKET"));
+                                }
+                            } else {
+                                waiting.push(ExprWait::PathIndex);
+                                break ExprStep::Start(ExprLevel::Expression);
+                            }
+                        }
+                        _ => break ExprStep::Give(kind),
+                    }
+                    kind = ExprKind::Path;
+                }
+            }
+
+            ExprStep::Elements(elements) => {
+                if closes(t, elements.close)? {
+                    for _ in elements.close {
+                        t.next_token()?;
+                    }
+                    ExprStep::PathSteps(elements.kind)
+                } else {
+                    waiting.push(ExprWait::Element(elements));
+                    ExprStep::Start(ExprLevel::Expression)
+                }
+            }
+
+            ExprStep::Bracket(after) => {
+                if t.peek_token()?
+                    .is_some_and(|tok| is_keyword(&tok, "SELECT"))
+                {
+                    t.next_token()?;
+                    match read_subquery(t)? {
+                        Ok(kind) => {
+                            waiting.push(ExprWait::Bracket(after));
+                            ExprStep::Give(kind)
+                        }
+                        Err(e) => return Ok(Err(e)),
+                    }
+                } else {
+                    waiting.push(ExprWait::Bracket(after));
+                    ExprStep::Start(ExprLevel::Expression)
+                }
+            }
+
+            ExprStep::StructKeyStart => {
+                waiting.push(ExprWait::StructKey);
+                ExprStep::Start(ExprLevel::Expression)
+            }
+
+            ExprStep::CaseValueStart => {
+                waiting.push(ExprWait::CaseValue);
+                ExprStep::Start(ExprLevel::Expression)
+            }
+
+            ExprStep::CaseArms { searched, arms } => {
+                if t.peek_token()?.is_some_and(|tok| is_keyword(&tok, "WHEN")) {
+                    t.next_token()?;
+                    waiting.push(ExprWait::CaseWhen { searched, arms });
+                    ExprStep::Start(ExprLevel::Expression)
+                } else if arms == 0 {
+                    return Ok(Err("Expected a WHEN clause in CASE"));
+                } else if t.peek_token()?.is_some_and(|tok| is_keyword(&tok, "ELSE")) {
+                    t.next_token()?;
+                    waiting.push(ExprWait::CaseElse { searched });
+                    ExprStep::Start(ExprLevel::Expression)
+                } else {
+                    ExprStep::CaseEnd { searched }
+                }
+            }
+
+            ExprStep::CaseEnd { searched } => {
+                if !t.next_token()?.is_some_and(|tok| is_keyword(&tok, "END")) {
+                    return Ok(Err("Expected END keyword"));
+                }
+                ExprStep::Give(if searched {
+                    ExprKind::SearchedCase
+                } else {
+                    ExprKind::SimpleCase
+                })
+            }
+
+            ExprStep::Give(kind) => {
+                let Some(wait) = waiting.pop() else {
+                    return Ok(Ok(kind));
+                };
+                match wait {
+                    ExprWait::Expression => {
+                        t.depth -= 1;
+                        ExprStep::Give(kind)
+                    }
+                    ExprWait::Or(fixed) => {
+                        let kind = fixed.unwrap_or(kind);
+                        if t.peek_token()?.is_some_and(|tok| is_keyword(&tok, "OR")) {
+                            t.next_token()?;
+                            operand!(t);
+                            waiting.push(ExprWait::Or(Some(ExprKind::Other)));
+                            ExprStep::Start(ExprLevel::And)
+                        } else {
+                            ExprStep::Give(kind)
+                        }
+                    }
+                    ExprWait::And(fixed) => {
+                        let kind = fixed.unwrap_or(kind);
+                        if t.peek_token()?.is_some_and(|tok| is_keyword(&tok, "AND")) {
+                            t.next_token()?;
+                            operand!(t);
+                            waiting.push(ExprWait::And(Some(ExprKind::Other)));
+                            ExprStep::Start(ExprLevel::Not)
+                        } else {
+                            ExprStep::Give(kind)
+                        }
+                    }
+                    ExprWait::Not { negated } => {
+                        ExprStep::Give(if negated { ExprKind::Other } else { kind })
+                    }
+                    ExprWait::Comparison => match comparison_tail(t, kind)? {
+                        Ok(step) => {
+                            if let Some(wait) = step.0 {
+                                waiting.push(wait);
+                            }
+                            step.1
+                        }
+                        Err(e) => return Ok(Err(e)),
+                    },
+                    ExprWait::Predicate { operator } => {
+                        if is_keyword(operator, "LIKE")
+                            && t.peek_token()?
+                                .is_some_and(|tok| is_keyword(&tok, "ESCAPE"))
+                        {
+                            t.next_token()?;
+                            operand!(t);
+                            waiting.push(ExprWait::Then(ExprKind::Other));
+                            ExprStep::Start(ExprLevel::Additive)
+                        } else if is_keyword(operator, "BETWEEN") {
+                            match t.next_token()? {
+                                Some(tok) if is_keyword(&tok, "AND") => {}
+                                _ => return Ok(Err("Expected AND keyword")),
+                            }
+                            if t.peek_token()?.is_none() {
+                                return Ok(Err("Expected expression after AND"));
+                            }
+                            waiting.push(ExprWait::Then(ExprKind::Other));
+                            ExprStep::Start(ExprLevel::Additive)
+                        } else {
+                            ExprStep::Give(ExprKind::Other)
+                        }
+                    }
+                    ExprWait::Then(then) => ExprStep::Give(then),
+                    ExprWait::Additive(fixed) => {
+                        let kind = fixed.unwrap_or(kind);
+                        if t.peek_token()?.is_some_and(|tok| tok == "+" || tok == "-") {
+                            t.next_token()?;
+                            operand!(t);
+                            waiting.push(ExprWait::Additive(Some(ExprKind::Other)));
+                            ExprStep::Start(ExprLevel::Multiplicative)
+                        } else {
+                            ExprStep::Give(kind)
+                        }
+                    }
+                    ExprWait::Multiplicative(fixed) => {
+                        let kind = fixed.unwrap_or(kind);
+                        if t.peek_token()?.is_some_and(|tok| tok == "*") {
+                            t.next_token()?;
+                            operand!(t);
+                            waiting.push(ExprWait::Multiplicative(Some(ExprKind::Other)));
+                            ExprStep::Start(ExprLevel::Unary)
+                        } else {
+                            ExprStep::Give(kind)
+                        }
+                    }
+                    // A sign on a number is part of the number (`-1`, `- -1`);
+                    // on anything else it is an operation (`-'a'`, `-FOO`),
+                    // and so is a NOT.
+                    ExprWait::Unary { negated, signed } => ExprStep::Give(match kind {
+                        _ if negated => ExprKind::Other,
+                        ExprKind::Number => ExprKind::Number,
+                        _ if signed => ExprKind::Other,
+                        kind => kind,
+                    }),
+                    ExprWait::Element(elements) => {
+                        if t.peek_token()?.as_deref() == Some(",") {
+                            t.next_token()?;
+                            waiting.push(ExprWait::Element(elements));
+                            ExprStep::Start(ExprLevel::Expression)
+                        } else if closes(t, elements.close)? {
+                            for _ in elements.close {
+                                t.next_token()?;
+                            }
+                            ExprStep::PathSteps(elements.kind)
+                        } else {
+                            return Ok(Err(elements.missing));
+                        }
+                    }
+                    ExprWait::Bracket(after) => {
+                        if t.next_token()?.as_deref() != Some(")") {
+                            return Ok(Err("Expected RIGHT_PAREN"));
+                        }
+                        match after {
+                            AfterBracket::Term => ExprStep::PathSteps(kind),
+                            AfterBracket::Exists => ExprStep::Give(ExprKind::Other),
+                        }
+                    }
+                    ExprWait::StructKey => {
+                        if t.next_token()?.as_deref() != Some(":") {
+                            return Ok(Err("Expected COLON"));
+                        }
+                        waiting.push(ExprWait::StructValue);
+                        ExprStep::Start(ExprLevel::Expression)
+                    }
+                    ExprWait::StructValue => match t.next_token()?.as_deref() {
+                        Some(",") => {
+                            waiting.push(ExprWait::StructKey);
+                            ExprStep::Start(ExprLevel::Expression)
+                        }
+                        Some("}") => ExprStep::PathSteps(ExprKind::Struct),
+                        _ => return Ok(Err("Expected RIGHT_CURLY")),
+                    },
+                    ExprWait::CaseValue => ExprStep::CaseArms {
+                        searched: false,
+                        arms: 0,
+                    },
+                    ExprWait::CaseWhen { searched, arms } => {
+                        if !t.next_token()?.is_some_and(|tok| is_keyword(&tok, "THEN")) {
+                            return Ok(Err("Expected THEN keyword"));
+                        }
+                        waiting.push(ExprWait::CaseThen { searched, arms });
+                        ExprStep::Start(ExprLevel::Expression)
+                    }
+                    ExprWait::CaseThen { searched, arms } => ExprStep::CaseArms {
+                        searched,
+                        arms: arms + 1,
+                    },
+                    ExprWait::CaseElse { searched } => ExprStep::CaseEnd { searched },
+                    ExprWait::PathIndex => {
+                        if t.next_token()?.as_deref() != Some("]") {
+                            return Ok(Err("Expected RIGHT_BRACKET"));
+                        }
+                        ExprStep::PathSteps(ExprKind::Path)
+                    }
+                }
+            }
+        };
+    }
+}
+
+/// Whether the tokens next are `close`.
+fn closes(t: &Tokenizer, close: &[&str]) -> Result<bool, String> {
+    Ok(close
+        .iter()
+        .enumerate()
+        .all(|(i, c)| t.peek_token_at(i).ok().flatten().as_deref() == Some(*c)))
+}
+
+/// What follows a comparison's left-hand side of `kind`: nothing, a
+/// comparison operator, `IS`, or `[NOT] IN`, `LIKE` or `BETWEEN`. Says what
+/// waits for the next term and the step to take, or how the reading fails.
+#[allow(clippy::type_complexity)]
+fn comparison_tail(
+    t: &mut Tokenizer,
+    kind: ExprKind,
+) -> Result<Result<(Option<ExprWait>, ExprStep), ExprError>, String> {
     let Some(next) = t.peek_token()? else {
-        return Ok(Ok(kind));
+        return Ok(Ok((None, ExprStep::Give(kind))));
     };
     // `>>` closes a bag rather than comparing.
     let closes_bag = next == ">" && t.peek_token_at(1)?.as_deref() == Some(">");
     if !closes_bag && matches!(next.as_str(), "=" | "<>" | "!=" | "<" | "<=" | ">" | ">=") {
         t.next_token()?;
-        term!(read_operand(t, read_additive));
-        return Ok(Ok(ExprKind::Other));
+        if let Err(e) = operand_follows(t)? {
+            return Ok(Err(e));
+        }
+        return Ok(Ok((
+            Some(ExprWait::Then(ExprKind::Other)),
+            ExprStep::Start(ExprLevel::Additive),
+        )));
     }
     if is_keyword(&next, "IS") {
         t.next_token()?;
@@ -1481,11 +2374,14 @@ fn read_comparison(t: &mut Tokenizer) -> ExprResult {
             t.next_token()?;
         }
         return Ok(match read_type_name(t)? {
-            Some(_) => Ok(if negated {
-                ExprKind::Other
-            } else {
-                ExprKind::IsType
-            }),
+            Some(_) => Ok((
+                None,
+                ExprStep::Give(if negated {
+                    ExprKind::Other
+                } else {
+                    ExprKind::IsType
+                }),
+            )),
             None => Err("Expected type name"),
         });
     }
@@ -1496,115 +2392,125 @@ fn read_comparison(t: &mut Tokenizer) -> ExprResult {
         Some(next)
     };
     let Some(operator) = operator else {
-        return Ok(Ok(kind));
+        return Ok(Ok((None, ExprStep::Give(kind))));
     };
-    if !is_any(&operator, &["IN", "LIKE", "BETWEEN"]) {
-        return Ok(Ok(kind));
-    }
+    let Some(operator) = ["IN", "LIKE", "BETWEEN"]
+        .into_iter()
+        .find(|word| is_keyword(&operator, word))
+    else {
+        return Ok(Ok((None, ExprStep::Give(kind))));
+    };
     if negated {
         t.next_token()?;
     }
     t.next_token()?;
-    term!(read_operand(t, read_additive));
-    if is_keyword(&operator, "LIKE")
-        && t.peek_token()?
-            .is_some_and(|tok| is_keyword(&tok, "ESCAPE"))
-    {
-        t.next_token()?;
-        term!(read_operand(t, read_additive));
+    if let Err(e) = operand_follows(t)? {
+        return Ok(Err(e));
     }
-    if is_keyword(&operator, "BETWEEN") {
-        match t.next_token()? {
-            Some(tok) if is_keyword(&tok, "AND") => {}
-            _ => return Ok(Err("Expected AND keyword")),
-        }
-        if t.peek_token()?.is_none() {
-            return Ok(Err("Expected expression after AND"));
-        }
-        term!(read_additive(t));
-    }
-    Ok(Ok(ExprKind::Other))
+    Ok(Ok((
+        Some(ExprWait::Predicate { operator }),
+        ExprStep::Start(ExprLevel::Additive),
+    )))
 }
 
-fn read_additive(t: &mut Tokenizer) -> ExprResult {
-    let mut kind = term!(read_multiplicative(t));
-    while t.peek_token()?.is_some_and(|tok| tok == "+" || tok == "-") {
-        t.next_token()?;
-        term!(read_operand(t, read_multiplicative));
-        kind = ExprKind::Other;
-    }
-    Ok(Ok(kind))
-}
-
-fn read_multiplicative(t: &mut Tokenizer) -> ExprResult {
-    let mut kind = term!(read_unary(t));
-    while t.peek_token()?.is_some_and(|tok| tok == "*") {
-        t.next_token()?;
-        term!(read_operand(t, read_unary));
-        kind = ExprKind::Other;
-    }
-    Ok(Ok(kind))
-}
-
-fn read_unary(t: &mut Tokenizer) -> ExprResult {
-    // `NOT` can start a term too (`FOO = NOT BAR`), and signs stack (`- -1`).
-    // Both are read in a loop rather than by recursion, so a long run of them
-    // nests nothing and ends in "Unexpected term" if no term follows.
-    let (mut negated, mut signed) = (false, false);
-    loop {
-        match t.peek_token()? {
-            Some(tok) if is_keyword(&tok, "NOT") => negated = true,
-            Some(tok) if tok == "-" || tok == "+" => signed = true,
-            _ => break,
-        }
-        t.next_token()?;
-    }
-    let kind = term!(read_primary(t));
-    // A sign on a number is part of the number (`-1`, `- -1`); on anything
-    // else it is an operation (`-'a'`, `-FOO`), and so is a NOT.
-    Ok(Ok(match kind {
-        _ if negated => ExprKind::Other,
-        ExprKind::Number => ExprKind::Number,
-        _ if signed => ExprKind::Other,
-        kind => kind,
-    }))
-}
-
-/// Read the elements of a list, a bag or a call's arguments up to `close`,
-/// refusing anything else after an element with `missing`.
-fn read_elements(
-    t: &mut Tokenizer,
-    close: &[&str],
-    missing: ExprError,
-) -> Result<Result<(), ExprError>, String> {
-    let closes = |t: &Tokenizer| -> Result<bool, String> {
-        Ok(close
-            .iter()
-            .enumerate()
-            .all(|(i, c)| t.peek_token_at(i).ok().flatten().as_deref() == Some(*c)))
+/// Read a term's first token, and say what to read next: the term is whole,
+/// or has path steps, elements or a bracket to come.
+fn start_primary(t: &mut Tokenizer) -> Result<Result<ExprStep, ExprError>, String> {
+    let Some(tok) = t.next_token()? else {
+        return Ok(Err(UNEXPECTED_TERM));
     };
-    let consume = |t: &mut Tokenizer| -> Result<(), String> {
-        for _ in close {
-            t.next_token()?;
+    if is_number_token(&tok) {
+        return Ok(Ok(ExprStep::Give(ExprKind::Number)));
+    }
+    // Path steps can follow any other term: `'a'.b` and `FOO(1).a` are paths.
+    let kind = match tok.as_str() {
+        _ if tok.starts_with('\'') && tok.len() >= 2 => ExprKind::Lit,
+        _ if is_any(&tok, &["TRUE", "FALSE", "NULL"]) => ExprKind::Lit,
+        _ if is_keyword(&tok, "MISSING") => ExprKind::Missing,
+        "?" => ExprKind::Parameter,
+        "[" => {
+            return Ok(Ok(ExprStep::Elements(Elements {
+                close: &["]"],
+                missing: "Expected RIGHT_BRACKET",
+                kind: ExprKind::List,
+            })));
         }
-        Ok(())
+        // An empty bag, which the tokenizer reads as `<`, `<>`, `>`.
+        "<" if t.peek_token()?.as_deref() == Some("<>")
+            && t.peek_token_at(1)?.as_deref() == Some(">") =>
+        {
+            t.next_token()?;
+            t.next_token()?;
+            ExprKind::Bag
+        }
+        "<" if t.peek_token()?.as_deref() == Some("<") => {
+            t.next_token()?;
+            return Ok(Ok(ExprStep::Elements(Elements {
+                close: &[">", ">"],
+                missing: "Expected RIGHT_DOUBLE_ANGLE_BRACKET",
+                kind: ExprKind::Bag,
+            })));
+        }
+        "(" => return Ok(Ok(ExprStep::Bracket(AfterBracket::Term))),
+        "{" => {
+            if t.peek_token()?.as_deref() == Some("}") {
+                t.next_token()?;
+                ExprKind::Struct
+            } else {
+                // The struct's first key is read as an element would be, and
+                // its own wait reads the rest.
+                return Ok(Ok(ExprStep::StructKeyStart));
+            }
+        }
+        _ if is_keyword(&tok, "CASE") => {
+            let Some(next) = t.peek_token()? else {
+                return Ok(Err(UNEXPECTED_TERM));
+            };
+            let searched = is_keyword(&next, "WHEN");
+            return Ok(Ok(if searched {
+                ExprStep::CaseArms {
+                    searched: true,
+                    arms: 0,
+                }
+            } else {
+                ExprStep::CaseValueStart
+            }));
+        }
+        _ if is_keyword(&tok, "SELECT") => {
+            return Ok(read_subquery(t)?.map(ExprStep::Give));
+        }
+        _ if is_keyword(&tok, "EXISTS") => {
+            if t.peek_token()?.as_deref() != Some("(") {
+                return Ok(Err(UNEXPECTED_KEYWORD));
+            }
+            t.next_token()?;
+            return Ok(Ok(ExprStep::Bracket(AfterBracket::Exists)));
+        }
+        _ if is_keyword(&tok, "FROM") => {
+            // A FROM in a term is the start of a statement with no verb.
+            return Ok(Err(if t.peek_token()?.is_some_and(|next| is_name(&next)) {
+                "Expected data manipulation"
+            } else {
+                UNEXPECTED_TERM
+            }));
+        }
+        "=" | "<>" | "!=" | "<" | "<=" | ">" | ">=" => return Ok(Err(UNEXPECTED_OPERATOR)),
+        _ if is_any(&tok, OPERATOR_WORDS) => return Ok(Err(UNEXPECTED_OPERATOR)),
+        _ if is_any(&tok, KEYWORDS) => return Ok(Err(UNEXPECTED_KEYWORD)),
+        _ if is_name(&tok) => {
+            if t.peek_token()?.as_deref() == Some("(") {
+                t.next_token()?;
+                return Ok(Ok(ExprStep::Elements(Elements {
+                    close: &[")"],
+                    missing: "Expected RIGHT_PAREN",
+                    kind: ExprKind::Other,
+                })));
+            }
+            ExprKind::Id
+        }
+        _ => return Ok(Err(UNEXPECTED_TERM)),
     };
-    if closes(t)? {
-        return Ok(Ok(consume(t)?));
-    }
-    loop {
-        if let Err(e) = read_expression(t)? {
-            return Ok(Err(e));
-        }
-        if t.peek_token()?.as_deref() == Some(",") {
-            t.next_token()?;
-            continue;
-        }
-        if closes(t)? {
-            return Ok(Ok(consume(t)?));
-        }
-        return Ok(Err(missing));
-    }
+    Ok(Ok(ExprStep::PathSteps(kind)))
 }
 
 /// Read a subquery after its SELECT, as far as the bracket that closes it.
@@ -1623,183 +2529,6 @@ fn read_subquery(t: &mut Tokenizer) -> ExprResult {
         t.next_token()?;
     }
     Ok(Ok(ExprKind::Other))
-}
-
-/// Read `(...)` after `EXISTS`, or around an expression, up to its `)`.
-fn read_parenthesised(t: &mut Tokenizer) -> ExprResult {
-    let kind = if t
-        .peek_token()?
-        .is_some_and(|tok| is_keyword(&tok, "SELECT"))
-    {
-        t.next_token()?;
-        term!(read_subquery(t))
-    } else {
-        term!(read_expression(t))
-    };
-    if t.next_token()?.as_deref() != Some(")") {
-        return Ok(Err("Expected RIGHT_PAREN"));
-    }
-    Ok(Ok(kind))
-}
-
-/// Read a CASE expression after its CASE.
-fn read_case(t: &mut Tokenizer) -> ExprResult {
-    let Some(next) = t.peek_token()? else {
-        return Ok(Err(UNEXPECTED_TERM));
-    };
-    let searched = is_keyword(&next, "WHEN");
-    if !searched {
-        term!(read_expression(t));
-    }
-    let mut arms = 0;
-    while t.peek_token()?.is_some_and(|tok| is_keyword(&tok, "WHEN")) {
-        t.next_token()?;
-        term!(read_expression(t));
-        if !t.next_token()?.is_some_and(|tok| is_keyword(&tok, "THEN")) {
-            return Ok(Err("Expected THEN keyword"));
-        }
-        term!(read_expression(t));
-        arms += 1;
-    }
-    if arms == 0 {
-        return Ok(Err("Expected a WHEN clause in CASE"));
-    }
-    if t.peek_token()?.is_some_and(|tok| is_keyword(&tok, "ELSE")) {
-        t.next_token()?;
-        term!(read_expression(t));
-    }
-    if !t.next_token()?.is_some_and(|tok| is_keyword(&tok, "END")) {
-        return Ok(Err("Expected END keyword"));
-    }
-    Ok(Ok(if searched {
-        ExprKind::SearchedCase
-    } else {
-        ExprKind::SimpleCase
-    }))
-}
-
-/// Read any `.name`, `.*`, `[index]` or `[*]` steps after a term; one makes it
-/// a path.
-fn read_path_steps(t: &mut Tokenizer, kind: ExprKind) -> ExprResult {
-    let mut kind = kind;
-    loop {
-        match t.peek_token()?.as_deref() {
-            Some(".") => {
-                t.next_token()?;
-                match t.next_token()? {
-                    Some(step)
-                        if step == "*"
-                            || step.starts_with('"')
-                            || step.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') => {}
-                    _ => return Ok(Err("Invalid path dot component")),
-                }
-            }
-            Some("[") => {
-                t.next_token()?;
-                if t.peek_token()?.as_deref() == Some("*") {
-                    t.next_token()?;
-                } else {
-                    term!(read_expression(t));
-                }
-                if t.next_token()?.as_deref() != Some("]") {
-                    return Ok(Err("Expected RIGHT_BRACKET"));
-                }
-            }
-            _ => return Ok(Ok(kind)),
-        }
-        kind = ExprKind::Path;
-    }
-}
-
-fn read_primary(t: &mut Tokenizer) -> ExprResult {
-    let Some(tok) = t.next_token()? else {
-        return Ok(Err(UNEXPECTED_TERM));
-    };
-    if is_number_token(&tok) {
-        return Ok(Ok(ExprKind::Number));
-    }
-    // Path steps can follow any other term: `'a'.b` and `FOO(1).a` are paths.
-    let kind = match tok.as_str() {
-        _ if tok.starts_with('\'') && tok.len() >= 2 => ExprKind::Lit,
-        _ if is_any(&tok, &["TRUE", "FALSE", "NULL"]) => ExprKind::Lit,
-        _ if is_keyword(&tok, "MISSING") => ExprKind::Missing,
-        "?" => ExprKind::Parameter,
-        "[" => {
-            if let Err(e) = read_elements(t, &["]"], "Expected RIGHT_BRACKET")? {
-                return Ok(Err(e));
-            }
-            ExprKind::List
-        }
-        // An empty bag, which the tokenizer reads as `<`, `<>`, `>`.
-        "<" if t.peek_token()?.as_deref() == Some("<>")
-            && t.peek_token_at(1)?.as_deref() == Some(">") =>
-        {
-            t.next_token()?;
-            t.next_token()?;
-            ExprKind::Bag
-        }
-        "<" if t.peek_token()?.as_deref() == Some("<") => {
-            t.next_token()?;
-            if let Err(e) = read_elements(t, &[">", ">"], "Expected RIGHT_DOUBLE_ANGLE_BRACKET")? {
-                return Ok(Err(e));
-            }
-            ExprKind::Bag
-        }
-        "(" => term!(read_parenthesised(t)),
-        "{" => {
-            if t.peek_token()?.as_deref() == Some("}") {
-                t.next_token()?;
-            } else {
-                loop {
-                    term!(read_expression(t));
-                    if t.next_token()?.as_deref() != Some(":") {
-                        return Ok(Err("Expected COLON"));
-                    }
-                    term!(read_expression(t));
-                    match t.next_token()?.as_deref() {
-                        Some(",") => {}
-                        Some("}") => break,
-                        _ => return Ok(Err("Expected RIGHT_CURLY")),
-                    }
-                }
-            }
-            ExprKind::Struct
-        }
-        _ if is_keyword(&tok, "CASE") => return read_case(t),
-        _ if is_keyword(&tok, "SELECT") => return read_subquery(t),
-        _ if is_keyword(&tok, "EXISTS") => {
-            if t.peek_token()?.as_deref() != Some("(") {
-                return Ok(Err(UNEXPECTED_KEYWORD));
-            }
-            t.next_token()?;
-            term!(read_parenthesised(t));
-            return Ok(Ok(ExprKind::Other));
-        }
-        _ if is_keyword(&tok, "FROM") => {
-            // A FROM in a term is the start of a statement with no verb.
-            return Ok(Err(if t.peek_token()?.is_some_and(|next| is_name(&next)) {
-                "Expected data manipulation"
-            } else {
-                UNEXPECTED_TERM
-            }));
-        }
-        "=" | "<>" | "!=" | "<" | "<=" | ">" | ">=" => return Ok(Err(UNEXPECTED_OPERATOR)),
-        _ if is_any(&tok, OPERATOR_WORDS) => return Ok(Err(UNEXPECTED_OPERATOR)),
-        _ if is_any(&tok, KEYWORDS) => return Ok(Err(UNEXPECTED_KEYWORD)),
-        _ if is_name(&tok) => {
-            if t.peek_token()?.as_deref() == Some("(") {
-                t.next_token()?;
-                if let Err(e) = read_elements(t, &[")"], "Expected RIGHT_PAREN")? {
-                    return Ok(Err(e));
-                }
-                ExprKind::Other
-            } else {
-                ExprKind::Id
-            }
-        }
-        _ => return Ok(Err(UNEXPECTED_TERM)),
-    };
-    read_path_steps(t, kind)
 }
 
 /// Read an `ORDER BY path [ASC|DESC] [, ...]` clause. It has to be whole and
@@ -1883,6 +2612,11 @@ fn parse_select(t: &mut Tokenizer) -> Result<Statement, ParseError> {
     // Parse projections
     let projections = parse_projections(t)?;
 
+    // A select list with nothing after it (run on DynamoDB in eu-west-2,
+    // 2026-11-29).
+    if t.peek_token()?.is_none() {
+        return Err("Expected FROM after SELECT list".into());
+    }
     // Expect FROM
     expect_keyword(t, "FROM")?;
     // Nothing or a keyword where the table should be (captured eu-west-2 and
@@ -1910,6 +2644,19 @@ fn parse_select(t: &mut Tokenizer) -> Result<Statement, ParseError> {
         Vec::new()
     };
 
+    // LIMIT is a clause DynamoDB reads and does not support. It places the
+    // refusal at the token after the word: `Unsupported clause: LIMIT at
+    // 1:30:1` for `SELECT * FROM "Things" LIMIT 1` (run on DynamoDB in
+    // eu-west-2, 2026-11-29).
+    if t.peek_token()?.is_some_and(|tok| is_keyword(&tok, "LIMIT"))
+        && t.peek_token_at(1)?.is_some_and(|tok| tok != ";")
+    {
+        let at = t.position(t.span_at(t.pos + 1));
+        t.note_term(format!("Unsupported clause: LIMIT at {at}"));
+        t.next_token()?;
+        t.next_token()?;
+    }
+
     Ok(Statement::Select {
         table_name: target.name,
         index_name: target.index,
@@ -1932,6 +2679,26 @@ fn parse_projections(t: &mut Tokenizer) -> Result<Vec<String>, String> {
 
     if tok == "*" {
         t.next_token()?; // consume *
+        // Captured eu-west-2 and us-west-2, 2026-11-30, for `SELECT *, x`.
+        // A comma followed by anything but a name, such as `SELECT * ,`,
+        // `SELECT *, FROM` or `SELECT *, *`, wasn't captured, so it keeps the
+        // refusal it had before.
+        if t.peek_token()?.as_deref() == Some(",")
+            && t.peek_token_at(1)?.is_some_and(|next| {
+                !is_any(&next, KEYWORDS)
+                    && !is_any(&next, OPERATOR_WORDS)
+                    && next
+                        .chars()
+                        .next()
+                        .is_some_and(|c| c.is_alphabetic() || c == '_' || c == '"')
+            })
+        {
+            return Err(
+                "Other expressions may not be present in the select list when '*' is \
+                        used without dot notation."
+                    .to_string(),
+            );
+        }
         return Ok(Vec::new());
     }
 
@@ -1987,8 +2754,14 @@ fn parse_projections(t: &mut Tokenizer) -> Result<Vec<String>, String> {
 fn parse_insert(t: &mut Tokenizer) -> Result<Statement, ParseError> {
     expect_keyword(t, "INTO")?;
     // Captured eu-west-2 and us-east-1, 2026-10-09.
-    if t.peek_token()?.is_none() {
+    let Some(name) = t.peek_token()? else {
         return Err(EXPECTED_SIMPLE_PATH.into());
+    };
+    // A table name in single quotes is a string, not a name, and refused the
+    // same way (run on DynamoDB in eu-west-2, 2026-11-29, with nothing else
+    // wrong with the statement).
+    if name.starts_with('\'') {
+        t.hold(EXPECTED_SIMPLE_PATH);
     }
     let target = parse_table_name(t)?;
     // Unlike UPDATE and DELETE, which parse a qualifier and reject it in
@@ -2013,6 +2786,11 @@ fn parse_insert(t: &mut Tokenizer) -> Result<Statement, ParseError> {
     {
         return Err("Unexpected token after expression".into());
     }
+    // An INSERT that ends at its table (run on DynamoDB in eu-west-2,
+    // 2026-11-29).
+    if t.peek_token()?.is_none() {
+        return Err(UNEXPECTED_TERM.into());
+    }
     expect_keyword(t, "VALUE")?;
 
     // Parse the item literal as a map of possibly-parameterised values
@@ -2033,20 +2811,37 @@ fn parse_insert(t: &mut Tokenizer) -> Result<Statement, ParseError> {
         false
     };
 
+    // DynamoDB reads a RETURNING clause on an INSERT and refuses it in its
+    // own words (run on DynamoDB in eu-west-2, 2026-11-29, as a member of a
+    // BatchExecuteStatement).
+    if parse_optional_returning(t)?.is_some() {
+        return Err(ParseError::Validation(
+            "RETURNING is not supported in INSERT".to_string(),
+        ));
+    }
+
     Ok(Statement::Insert {
         table_name,
         item,
         if_not_exists,
+        refusal: t.held.take(),
     })
 }
 
 fn parse_update(t: &mut Tokenizer) -> Result<Statement, ParseError> {
     let target = parse_table_name(t)?;
+    // An UPDATE whose table is followed by FROM, or by neither SET nor
+    // REMOVE, does nothing to it (run on DynamoDB in eu-west-2, 2026-11-29:
+    // `UPDATE "T" FROM "T" SET ...` and `UPDATE "T" WHERE pk = 'k'`).
+    const NO_VERB: &str = "Expected data manipulation";
+    if t.peek_token()?.is_some_and(|tok| is_keyword(&tok, "FROM")) {
+        return Err(NO_VERB.into());
+    }
     reject_alias(t)?;
 
     let (set_clauses, remove_paths) = parse_update_clauses(t)?;
     if set_clauses.is_empty() && remove_paths.is_empty() {
-        return Err("UPDATE requires at least one SET or REMOVE clause".into());
+        return Err(NO_VERB.into());
     }
 
     let where_clause = parse_optional_where(t)?;
@@ -2080,7 +2875,8 @@ fn parse_update_clauses(t: &mut Tokenizer) -> Result<(Vec<SetClause>, Vec<String
         t.next_token()?;
         loop {
             let path_tok = t.next_token()?.ok_or(EXPECTED_SIMPLE_PATH)?;
-            let path = parse_dotted_path_from_token(&path_tok, t)?;
+            t.clause = LiteralClause::Set;
+            let path = read_path(&path_tok, t, true)?;
             if remove {
                 remove_paths.push(path);
             } else {
@@ -2155,24 +2951,219 @@ fn parse_set_value(t: &mut Tokenizer, target: &str) -> Result<SetValue, String> 
 
 /// A SET right-hand side, or an operand of `list_append` or `if_not_exists`,
 /// read the same way at every depth: one term, or terms added and subtracted.
-/// A call in it is classified by [`read_set_operand`] wherever it stands, so
+/// A call in it is classified by [`start_set_operand`] wherever it stands, so
 /// `if_not_exists(q, size(s))` refuses `size` as `SET z = size(s)` does, and
 /// `if_not_exists(q, n + 1)` computes (captured eu-west-2, 12 November 2026).
+///
+/// What is open around the term being read (runs of terms, brackets, calls)
+/// is kept in a list rather than in one call each, so the stack this uses
+/// doesn't grow with how deeply the right-hand side nests. Tokens are taken
+/// in the order a recursive descent takes them.
 fn read_set_operands(t: &mut Tokenizer, depth: usize) -> Result<SetTerm, String> {
-    let mut terms = Vec::new();
-    read_set_sum(t, SetSign::Plus, SetSign::Plus, &mut terms, depth)?;
-    Ok(match terms.as_slice() {
-        [
-            SumTerm {
-                sign: SetSign::Plus,
-                term,
-                ..
-            },
-        ] => term.clone(),
-        // Only a refused operand holds no term, and it is never evaluated.
-        [] => refused_set_term(),
-        _ => SetTerm::Sum(terms),
-    })
+    let mut open: Vec<SetFrame> = Vec::new();
+    let mut step = SetStep::StartSum {
+        depth,
+        written: SetSign::Plus,
+        close: SumClose::Operand,
+    };
+    loop {
+        step = match step {
+            SetStep::StartSum {
+                depth,
+                written,
+                close,
+            } => {
+                if depth > MAX_EXPR_DEPTH {
+                    return Err(TOO_DEEP.to_string());
+                }
+                open.push(SetFrame::Sum(SetSum {
+                    sign: SetSign::Plus,
+                    terms: Vec::new(),
+                    unnamed: None,
+                    read_first: false,
+                    operand: (SetSign::Plus, written),
+                    depth,
+                    close,
+                }));
+                start_set_operand(t, &mut open, SetSign::Plus, written)?
+            }
+            SetStep::Term(term) => {
+                let Some(SetFrame::Sum(sum)) = open.last_mut() else {
+                    unreachable!("a term is read in a run of terms")
+                };
+                let (sign, named) = sum.operand;
+                sum.terms.push(SumTerm { sign, named, term });
+                SetStep::OperandRead
+            }
+            SetStep::OperandRead => {
+                let Some(SetFrame::Sum(sum)) = open.last_mut() else {
+                    unreachable!("an operand is read in a run of terms")
+                };
+                // The run's first operand, when it is a single term, is named
+                // by the operator after it.
+                if !sum.read_first {
+                    sum.read_first = true;
+                    sum.unnamed = (sum.terms.len() == 1).then_some(0);
+                }
+                let sign = sum.sign;
+                let next = match t.peek_token()?.as_deref() {
+                    Some("+") => Some((sign, SetSign::Plus)),
+                    Some("-") => Some((flipped(sign), SetSign::Minus)),
+                    Some(op @ ("*" | "/")) => {
+                        t.note_set_refusal(format!("{SET_OPERATOR_REFUSAL}{op}"));
+                        Some((sign, SetSign::Plus))
+                    }
+                    _ => None,
+                };
+                match next {
+                    Some((next, operator)) => {
+                        t.count_set_operator();
+                        let Some(SetFrame::Sum(sum)) = open.last_mut() else {
+                            unreachable!("still in the run")
+                        };
+                        if let Some(index) = sum.unnamed.take() {
+                            sum.terms[index].named = operator;
+                        }
+                        t.next_token()?;
+                        start_set_operand(t, &mut open, next, operator)?
+                    }
+                    None => {
+                        let Some(SetFrame::Sum(sum)) = open.pop() else {
+                            unreachable!("a run of terms is open")
+                        };
+                        match sum.close {
+                            SumClose::Operand => {
+                                let term = match <[SumTerm; 1]>::try_from(sum.terms) {
+                                    Ok(
+                                        [
+                                            SumTerm {
+                                                sign: SetSign::Plus,
+                                                term,
+                                                ..
+                                            },
+                                        ],
+                                    ) => term,
+                                    Ok([only]) => SetTerm::Sum(vec![only]),
+                                    // Only a refused operand holds no term, and
+                                    // it is never evaluated.
+                                    Err(terms) if terms.is_empty() => refused_set_term(),
+                                    Err(terms) => SetTerm::Sum(terms),
+                                };
+                                match open.last_mut() {
+                                    None => return Ok(term),
+                                    Some(SetFrame::Call(call)) => {
+                                        call.operands.push(term);
+                                        match t.next_token()?.as_deref() {
+                                            Some(",") => SetStep::StartSum {
+                                                depth: call.depth + 1,
+                                                written: SetSign::Plus,
+                                                close: SumClose::Operand,
+                                            },
+                                            Some(")") => {
+                                                let Some(SetFrame::Call(call)) = open.pop() else {
+                                                    unreachable!("the call is open")
+                                                };
+                                                SetStep::Term(finish_set_call(t, call))
+                                            }
+                                            Some(other) => {
+                                                return Err(format!(
+                                                    "Expected ')' but got '{other}'"
+                                                ));
+                                            }
+                                            None => return Err("Expected ')'".to_string()),
+                                        }
+                                    }
+                                    Some(SetFrame::Sum(_)) => {
+                                        unreachable!("an operand run ends in a call or the value")
+                                    }
+                                }
+                            }
+                            SumClose::Bracket { sign, written } => {
+                                expect_char(t, ")")?;
+                                let Some(SetFrame::Sum(outer)) = open.last_mut() else {
+                                    unreachable!("a bracket stands in a run of terms")
+                                };
+                                // A bracket of several terms is one term of the
+                                // run it stands in, its sign applied to the
+                                // group's total. A bracket holding one term is
+                                // that term.
+                                match <[SumTerm; 1]>::try_from(sum.terms) {
+                                    Ok([only]) => outer.terms.push(SumTerm {
+                                        sign: if only.sign == SetSign::Plus {
+                                            sign
+                                        } else {
+                                            flipped(sign)
+                                        },
+                                        ..only
+                                    }),
+                                    Err(group) if group.is_empty() => {}
+                                    Err(group) => outer.terms.push(SumTerm {
+                                        sign,
+                                        named: written,
+                                        term: SetTerm::Sum(group),
+                                    }),
+                                }
+                                SetStep::OperandRead
+                            }
+                        }
+                    }
+                }
+            }
+        };
+    }
+}
+
+/// What is open around the SET term being read.
+enum SetFrame {
+    Sum(SetSum),
+    Call(SetCall),
+}
+
+/// A run of terms added and subtracted, in DynamoDB's reading of a SET
+/// right-hand side: see [`start_set_operand`].
+struct SetSum {
+    /// The sign the run's first term takes. A bracket's run starts at plus,
+    /// its own sign applied once the bracket is closed.
+    sign: SetSign,
+    terms: Vec<SumTerm>,
+    /// The first term, while it may still be named by the operator after it.
+    unnamed: Option<usize>,
+    read_first: bool,
+    /// The sign and the operator written before the operand being read.
+    operand: (SetSign, SetSign),
+    depth: usize,
+    close: SumClose,
+}
+
+/// What ends a run of terms.
+enum SumClose {
+    /// The end of the value, or of an operand of a call.
+    Operand,
+    /// A `)`, the run being a bracket written with `sign` and after
+    /// `written` in the run around it.
+    Bracket { sign: SetSign, written: SetSign },
+}
+
+/// `list_append(...)` or `if_not_exists(...)` with its operands so far.
+struct SetCall {
+    name: &'static str,
+    operands: Vec<SetTerm>,
+    /// The depth of the run the call stands in.
+    depth: usize,
+}
+
+/// What the SET reader does next.
+enum SetStep {
+    /// Open a run of terms at `depth`.
+    StartSum {
+        depth: usize,
+        written: SetSign,
+        close: SumClose,
+    },
+    /// A term was read, for the run it stands in.
+    Term(SetTerm),
+    /// The run's operand has been read, or read past.
+    OperandRead,
 }
 
 /// What stands for a SET term that is refused. It is never evaluated.
@@ -2183,56 +3174,6 @@ fn refused_set_term() -> SetTerm {
 /// How DynamoDB refuses an operator SET doesn't compute.
 const SET_OPERATOR_REFUSAL: &str = "Unsupported operator in Update Expression. Operator: ";
 
-/// The terms of a SET right-hand side, or of a bracket in one, added and
-/// subtracted in any mix and chained: `n + 1`, `1 + n`, `n + n`, `3 - 1`,
-/// `1 + 1 + 1` and `(1 + 1)` all compute (captured eu-west-2, 12 November
-/// 2026). `sign` is the sign the first term takes. A bracket of several terms
-/// is pushed as one term, a group read with its own signs; a bracket of one
-/// term is that term, with the sign written before the bracket. `written` is
-/// the operator written before the bracket, which its first term is named by
-/// if the bracket holds nothing else.
-///
-/// A type fault names the operator written beside the faulty operand, not its
-/// sign once the brackets are opened: the one before it, or the one after it
-/// for the first term of a run (captured eu-west-2, 12 November 2026:
-/// `5 - (2 - 'a')` names `-` and `1 - ('a' + 1)` names `+`). `*` and `/` are
-/// refused naming them. Each `+`, `-`, `*` and `/` counts towards the
-/// expression's operator limit, as a WHERE clause's operators do.
-fn read_set_sum(
-    t: &mut Tokenizer,
-    sign: SetSign,
-    written: SetSign,
-    terms: &mut Vec<SumTerm>,
-    depth: usize,
-) -> Result<(), String> {
-    if depth > MAX_EXPR_DEPTH {
-        return Err(TOO_DEEP.to_string());
-    }
-    let first = terms.len();
-    read_set_operand(t, sign, written, terms, depth)?;
-    // The run's first operand, when it is a single term, is named by the
-    // operator after it.
-    let mut unnamed = (terms.len() == first + 1).then_some(first);
-    while let Some(op) = t.peek_token()? {
-        let (next, operator) = match op.as_str() {
-            "+" => (sign, SetSign::Plus),
-            "-" => (flipped(sign), SetSign::Minus),
-            "*" | "/" => {
-                t.note_set_refusal(format!("{SET_OPERATOR_REFUSAL}{op}"));
-                (sign, SetSign::Plus)
-            }
-            _ => break,
-        };
-        t.count_set_operator();
-        if let Some(index) = unnamed.take() {
-            terms[index].named = operator;
-        }
-        t.next_token()?;
-        read_set_operand(t, next, operator, terms, depth)?;
-    }
-    Ok(())
-}
-
 /// The other sign.
 fn flipped(sign: SetSign) -> SetSign {
     match sign {
@@ -2241,8 +3182,24 @@ fn flipped(sign: SetSign) -> SetSign {
     }
 }
 
-/// One operand of a SET right-hand side, pushed with `sign` and named by
-/// `written`, the operator written before it: a term, or a bracket of terms.
+/// Start one operand of the run of terms open last, `sign` being the sign it
+/// is pushed with and `written` the operator written before it: a term, or a
+/// bracket of terms.
+///
+/// The terms of a SET right-hand side, or of a bracket in one, are added and
+/// subtracted in any mix and chained: `n + 1`, `1 + n`, `n + n`, `3 - 1`,
+/// `1 + 1 + 1` and `(1 + 1)` all compute (captured eu-west-2, 12 November
+/// 2026). A bracket of several terms is pushed as one term, a group read with
+/// its own signs; a bracket of one term is that term, with the sign written
+/// before the bracket. The bracket's first term is named by the operator
+/// written before the bracket if the bracket holds nothing else.
+///
+/// A type fault names the operator written beside the faulty operand, not its
+/// sign once the brackets are opened: the one before it, or the one after it
+/// for the first term of a run (captured eu-west-2, 12 November 2026:
+/// `5 - (2 - 'a')` names `-` and `1 - ('a' + 1)` names `+`). `*` and `/` are
+/// refused naming them. Each `+`, `-`, `*` and `/` counts towards the
+/// expression's operator limit, as a WHERE clause's operators do.
 ///
 /// A call to a condition function, or to `size`, is refused naming the
 /// function whatever its operands, ahead of anything wrong with them, and read
@@ -2255,13 +3212,25 @@ fn flipped(sign: SetSign) -> SetSign {
 /// DynamoDB refuses (`- - n` and `-(n)`); before a number it is the number's
 /// sign (`- 5`, `n - -1`). A run of them is read in a loop, so its length
 /// costs no stack.
-fn read_set_operand(
+///
+/// A call to `list_append` or `if_not_exists` is a term, so it can be
+/// bracketed and added to (captured eu-west-2, 12 November 2026:
+/// `if_not_exists(n, 0) + 1` and `(list_append(l, [3]))` run). A name, bare
+/// or quoted, starts an attribute's path, dotted or indexed, so `SET z = s`
+/// copies `s` and `SET z = l[0]` its first element (captured eu-west-2, 12
+/// November 2026); anything else is a value, so `'abc'` is a string and not
+/// the attribute `abc`.
+fn start_set_operand(
     t: &mut Tokenizer,
+    open: &mut Vec<SetFrame>,
     sign: SetSign,
     written: SetSign,
-    terms: &mut Vec<SumTerm>,
-    depth: usize,
-) -> Result<(), String> {
+) -> Result<SetStep, String> {
+    let Some(SetFrame::Sum(sum)) = open.last_mut() else {
+        unreachable!("an operand is read in a run of terms")
+    };
+    sum.operand = (sign, written);
+    let depth = sum.depth;
     let mut tok = t.peek_token()?.ok_or(UNEXPECTED_TERM)?;
     while tok == "-"
         && !t
@@ -2274,30 +3243,11 @@ fn read_set_operand(
     }
     if tok == "(" {
         t.next_token()?;
-        // A bracket of several terms is one term of the run it stands in, its
-        // sign applied to the group's total, so the group is worked out on its
-        // own first. Each term in it is named as it would be in the run, and a
-        // bracket holding one term is that term.
-        let mut group = Vec::new();
-        read_set_sum(t, SetSign::Plus, written, &mut group, depth + 1)?;
-        expect_char(t, ")")?;
-        match <[SumTerm; 1]>::try_from(group) {
-            Ok([only]) => terms.push(SumTerm {
-                sign: if only.sign == SetSign::Plus {
-                    sign
-                } else {
-                    flipped(sign)
-                },
-                ..only
-            }),
-            Err(group) if group.is_empty() => {}
-            Err(group) => terms.push(SumTerm {
-                sign,
-                named: written,
-                term: SetTerm::Sum(group),
-            }),
-        }
-        return Ok(());
+        return Ok(SetStep::StartSum {
+            depth: depth + 1,
+            written,
+            close: SumClose::Bracket { sign, written },
+        });
     }
     let calls = t.peek_token_at(1)?.as_deref() == Some("(");
     if calls && is_any(&tok, WHERE_FUNCTIONS) {
@@ -2305,18 +3255,51 @@ fn read_set_operand(
             "The function is not allowed in an update expression; function: {}",
             tok.to_lowercase()
         ));
-        return skip_call_operands(t);
+        skip_call_operands(t)?;
+        return Ok(SetStep::OperandRead);
     }
     if calls && set_term_function(&tok).is_none() && is_name(&tok) && !tok.starts_with('"') {
         t.note_unrecognized_function(t.pos);
-        return skip_call_operands(t);
+        skip_call_operands(t)?;
+        return Ok(SetStep::OperandRead);
     }
-    terms.push(SumTerm {
-        sign,
-        named: written,
-        term: parse_set_term(t, depth)?,
-    });
-    Ok(())
+    if let Some(name) = set_term_function(&tok)
+        && calls
+    {
+        t.next_token()?; // the name
+        t.next_token()?; // (
+        if t.peek_token()?.as_deref() == Some(")") {
+            t.next_token()?;
+            let call = SetCall {
+                name,
+                operands: Vec::new(),
+                depth,
+            };
+            return Ok(SetStep::Term(finish_set_call(t, call)));
+        }
+        open.push(SetFrame::Call(SetCall {
+            name,
+            operands: Vec::new(),
+            depth,
+        }));
+        return Ok(SetStep::StartSum {
+            depth: depth + 1,
+            written: SetSign::Plus,
+            close: SumClose::Operand,
+        });
+    }
+    let names_attribute = tok.starts_with('"')
+        || (tok.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+            && !is_any(&tok, &["TRUE", "FALSE", "NULL"])
+            && !is_any(&tok, CLAUSE_KEYWORDS)
+            && !is_any(&tok, OPERATOR_WORDS));
+    if names_attribute {
+        let tok = t.next_token()?.unwrap_or_default();
+        return Ok(SetStep::Term(SetTerm::Path(parse_dotted_path_from_token(
+            &tok, t,
+        )?)));
+    }
+    Ok(SetStep::Term(SetTerm::Value(parse_value(t, 0)?)))
 }
 
 /// The functions a SET term can call: `list_append` and `if_not_exists`.
@@ -2326,67 +3309,20 @@ fn set_term_function(tok: &str) -> Option<&'static str> {
         .find(|name| is_keyword(tok, name))
 }
 
-/// A term of a SET right-hand side, or an operand of `list_append` or
-/// `if_not_exists`. A call to either function is a term, so it can be
-/// bracketed and added to (captured eu-west-2, 12 November 2026:
-/// `if_not_exists(n, 0) + 1` and `(list_append(l, [3]))` run). A name, bare
-/// or quoted, starts an attribute's path, dotted or indexed, so `SET z = s`
-/// copies `s` and `SET z = l[0]` its first element (captured eu-west-2, 12
-/// November 2026); anything else is a value, so `'abc'` is a string and not
-/// the attribute `abc`.
-fn parse_set_term(t: &mut Tokenizer, depth: usize) -> Result<SetTerm, String> {
-    if depth > MAX_EXPR_DEPTH {
-        return Err(TOO_DEEP.to_string());
-    }
-    if let Some(tok) = t.peek_token()?
-        && let Some(name) = set_term_function(&tok)
-        && t.peek_token_at(1)?.as_deref() == Some("(")
-    {
-        return parse_set_term_call(t, name, depth);
-    }
-    let names_attribute = t.peek_token()?.is_some_and(|tok| {
-        tok.starts_with('"')
-            || (tok.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
-                && !is_any(&tok, &["TRUE", "FALSE", "NULL"])
-                && !is_any(&tok, CLAUSE_KEYWORDS)
-                && !is_any(&tok, OPERATOR_WORDS))
-    });
-    if names_attribute {
-        let tok = t.next_token()?.unwrap_or_default();
-        return Ok(SetTerm::Path(parse_dotted_path_from_token(&tok, t)?));
-    }
-    Ok(SetTerm::Value(parse_value(t, 0)?))
-}
-
-/// `list_append(a, b)` or `if_not_exists(path, value)`, with its name next.
-/// Anything but two operands is refused for its count, and an
-/// `if_not_exists` whose first operand isn't a path as needing one (captured
-/// eu-west-2, 12 November 2026).
-fn parse_set_term_call(t: &mut Tokenizer, name: &str, depth: usize) -> Result<SetTerm, String> {
-    t.next_token()?; // the name
-    t.next_token()?; // (
-    let mut operands = Vec::new();
-    if t.peek_token()?.as_deref() == Some(")") {
-        t.next_token()?;
-    } else {
-        loop {
-            operands.push(read_set_operands(t, depth + 1)?);
-            match t.next_token()?.as_deref() {
-                Some(",") => continue,
-                Some(")") => break,
-                Some(other) => return Err(format!("Expected ')' but got '{other}'")),
-                None => return Err("Expected ')'".to_string()),
-            }
-        }
-    }
-    let [first, second] = match <[SetTerm; 2]>::try_from(operands) {
+/// The term `list_append(a, b)` or `if_not_exists(path, value)` makes once
+/// its operands are read. Anything but two operands is refused for its
+/// count, and an `if_not_exists` whose first operand isn't a path as needing
+/// one (captured eu-west-2, 12 November 2026).
+fn finish_set_call(t: &mut Tokenizer, call: SetCall) -> SetTerm {
+    let name = call.name;
+    let [first, second] = match <[SetTerm; 2]>::try_from(call.operands) {
         Ok(pair) => pair,
         Err(operands) => {
             t.note_set_refusal(operand_count_refusal(name, operands.len()));
-            return Ok(refused_set_term());
+            return refused_set_term();
         }
     };
-    Ok(match (name, first) {
+    match (name, first) {
         ("if_not_exists", SetTerm::Path(path)) => SetTerm::IfNotExists(path, Box::new(second)),
         ("if_not_exists", _) => {
             t.note_set_refusal(format!(
@@ -2395,7 +3331,7 @@ fn parse_set_term_call(t: &mut Tokenizer, name: &str, depth: usize) -> Result<Se
             refused_set_term()
         }
         (_, first) => SetTerm::ListAppend(Box::new(first), Box::new(second)),
-    })
+    }
 }
 
 /// Whether a name calls `set_add` (false) or `set_delete` (true).
@@ -2762,26 +3698,32 @@ struct ParsedConditions {
 /// `AND` alone. Parentheses leave no node of their own, so a parenthesised
 /// conjunction counts; an `OR` or a `NOT` hides everything under it.
 fn collect_top_level_equalities(expr: &BoolExpr, out: &mut Vec<Condition>) {
-    match expr {
-        BoolExpr::And(terms) => terms
-            .iter()
-            .for_each(|term| collect_top_level_equalities(term, out)),
-        BoolExpr::Leaf(WhereCondition::Comparison(cond)) if cond.op == CompOp::Eq => {
-            out.push(cond.clone())
+    // The expressions still to be read, the next one last.
+    let mut todo = vec![expr];
+    while let Some(expr) = todo.pop() {
+        match expr {
+            BoolExpr::And(terms) => todo.extend(terms.iter().rev()),
+            BoolExpr::Leaf(WhereCondition::Comparison(cond)) if cond.op == CompOp::Eq => {
+                out.push(cond.clone())
+            }
+            _ => {}
         }
-        _ => {}
     }
 }
 
 /// Whether a value stands anywhere in an expression where a condition
 /// should.
 fn holds_non_boolean(expr: &BoolExpr) -> bool {
-    match expr {
-        BoolExpr::NonBoolean(..) => true,
-        BoolExpr::And(terms) | BoolExpr::Or(terms) => terms.iter().any(holds_non_boolean),
-        BoolExpr::Not(inner) => holds_non_boolean(inner),
-        BoolExpr::Leaf(_) => false,
+    let mut todo = vec![expr];
+    while let Some(expr) = todo.pop() {
+        match expr {
+            BoolExpr::NonBoolean(..) => return true,
+            BoolExpr::And(terms) | BoolExpr::Or(terms) => todo.extend(terms),
+            BoolExpr::Not(inner) => todo.push(inner),
+            BoolExpr::Leaf(_) => {}
+        }
     }
+    false
 }
 
 /// A WHERE clause as written, before it is flattened.
@@ -2800,41 +3742,160 @@ enum BoolExpr {
     NonBoolean(&'static str, Operand),
 }
 
-/// `depth` counts the nesting levels above this expression: one per set of
-/// parentheses, the one edge that comes back round to a parser already on the
-/// stack. A run of NOTs and the alternation and conjunction chains are loops
-/// rather than recursion, so a long `a OR b OR c ...` does not spend it.
+/// Dropped from a list rather than one call per level, so a deeply nested
+/// expression doesn't run out of stack as it is freed.
+impl Drop for BoolExpr {
+    fn drop(&mut self) {
+        fn children(expr: &mut BoolExpr, out: &mut Vec<BoolExpr>) {
+            match expr {
+                BoolExpr::And(terms) | BoolExpr::Or(terms) => out.append(terms),
+                BoolExpr::Not(inner) => out.push(inner.take()),
+                BoolExpr::Leaf(_) | BoolExpr::NonBoolean(..) => {}
+            }
+        }
+        let nested = |expr: &BoolExpr| match expr {
+            BoolExpr::And(terms) | BoolExpr::Or(terms) => !terms.is_empty(),
+            BoolExpr::Not(_) => true,
+            BoolExpr::Leaf(_) | BoolExpr::NonBoolean(..) => false,
+        };
+        let shallow = match self {
+            BoolExpr::And(terms) | BoolExpr::Or(terms) => !terms.iter().any(nested),
+            BoolExpr::Not(inner) => !nested(inner),
+            BoolExpr::Leaf(_) | BoolExpr::NonBoolean(..) => true,
+        };
+        if shallow {
+            return;
+        }
+        let mut rest = Vec::new();
+        children(self, &mut rest);
+        while let Some(mut expr) = rest.pop() {
+            children(&mut expr, &mut rest);
+        }
+    }
+}
+
+impl BoolExpr {
+    /// The expression, leaving an empty AND in its place. With `Drop`
+    /// implemented, this is how an expression is taken apart.
+    fn take(&mut self) -> BoolExpr {
+        std::mem::replace(self, BoolExpr::And(Vec::new()))
+    }
+}
+
+/// One bracket level of a WHERE clause as it is read: the terms of its OR so
+/// far, the terms of the AND being read, and the NOTs written in front of the
+/// term being read.
+#[derive(Default)]
+struct BoolLevel {
+    or_terms: Vec<BoolExpr>,
+    and_terms: Vec<BoolExpr>,
+    nots: usize,
+}
+
+/// Read a WHERE clause's conditions: terms joined by AND and OR, each a
+/// condition, negated or in brackets any number of times.
+///
+/// `depth` counts the bracket levels above the expression. The levels open
+/// are kept in a list rather than in one call each, so the stack this uses
+/// doesn't grow with how deeply the brackets nest; a bracket past
+/// `MAX_EXPR_DEPTH` is refused. Tokens are taken in the order a recursive
+/// descent takes them, so a failure leaves the reader on the same token.
 fn parse_or_expr(t: &mut Tokenizer, depth: usize) -> Result<BoolExpr, String> {
     if depth > MAX_EXPR_DEPTH {
         return Err(TOO_DEEP.to_string());
     }
-    let mut terms = vec![parse_and_expr(t, depth)?];
-    while matches!(t.peek_token()?, Some(ref s) if s.eq_ignore_ascii_case("OR")) {
-        t.next_token()?;
-        t.count_operator();
-        require_right_hand_side(t)?;
-        terms.push(parse_and_expr(t, depth)?);
+    let mut levels = vec![BoolLevel::default()];
+    loop {
+        // A term starts with any number of NOTs and opening brackets. A NOT
+        // in front of a condition is the boolean operator, a call to
+        // `begins_with` or `contains` included.
+        loop {
+            let level = levels.last_mut().expect("a level is open");
+            while matches!(t.peek_token()?, Some(ref s) if s.eq_ignore_ascii_case("NOT")) {
+                t.next_token()?;
+                level.nots += 1;
+            }
+            if !matches!(t.peek_token()?, Some(ref s) if s == "(") {
+                break;
+            }
+            t.next_token()?;
+            if depth + levels.len() > MAX_EXPR_DEPTH {
+                return Err(TOO_DEEP.to_string());
+            }
+            levels.push(BoolLevel::default());
+        }
+        let mut expr = parse_condition(t, depth + levels.len() - 1)?;
+
+        // Close everything the term completes, innermost first, until an AND
+        // or an OR asks for another term.
+        loop {
+            let level = levels.last_mut().expect("a level is open");
+            // Only the run's parity changes the meaning, and every NOT has
+            // already been counted against the operator limit, so at most two
+            // are built. Building one per NOT let runs separated by brackets
+            // stack into a chain far deeper than the bracket limit.
+            let wraps = match std::mem::take(&mut level.nots) {
+                0 => 0,
+                n if n % 2 == 1 => 1,
+                _ => 2,
+            };
+            for _ in 0..wraps {
+                expr = BoolExpr::Not(Box::new(expr));
+            }
+            level.and_terms.push(expr);
+            if matches!(t.peek_token()?, Some(ref s) if s.eq_ignore_ascii_case("AND")) {
+                t.next_token()?;
+                t.count_operator();
+                require_right_hand_side(t)?;
+                break;
+            }
+            let and = joined(std::mem::take(&mut level.and_terms), BoolExpr::And);
+            level.or_terms.push(and);
+            if matches!(t.peek_token()?, Some(ref s) if s.eq_ignore_ascii_case("OR")) {
+                t.next_token()?;
+                t.count_operator();
+                require_right_hand_side(t)?;
+                break;
+            }
+            let or = joined(std::mem::take(&mut level.or_terms), BoolExpr::Or);
+            levels.pop();
+            if levels.is_empty() {
+                return Ok(or);
+            }
+            expr = close_bracket(t, depth + levels.len() - 1, or)?;
+        }
     }
-    Ok(if terms.len() == 1 {
-        terms.pop().unwrap()
-    } else {
-        BoolExpr::Or(terms)
-    })
 }
 
-fn parse_and_expr(t: &mut Tokenizer, depth: usize) -> Result<BoolExpr, String> {
-    let mut terms = vec![parse_not_expr(t, depth)?];
-    while matches!(t.peek_token()?, Some(ref s) if s.eq_ignore_ascii_case("AND")) {
-        t.next_token()?;
-        t.count_operator();
-        require_right_hand_side(t)?;
-        terms.push(parse_not_expr(t, depth)?);
-    }
-    Ok(if terms.len() == 1 {
-        terms.pop().unwrap()
+/// The one term, or the terms joined by `join`.
+fn joined(mut terms: Vec<BoolExpr>, join: fn(Vec<BoolExpr>) -> BoolExpr) -> BoolExpr {
+    if terms.len() == 1 {
+        terms.pop().expect("one term")
     } else {
-        BoolExpr::And(terms)
-    })
+        join(terms)
+    }
+}
+
+/// The `)` after a bracketed expression `inner`, read at `depth`, the depth
+/// of the bracket.
+fn close_bracket(t: &mut Tokenizer, depth: usize, inner: BoolExpr) -> Result<BoolExpr, String> {
+    match t.next_token()? {
+        // Bracketed arithmetic is an operand, and is refused as it is
+        // without the bracket (captured eu-west-2, 2026-11-11).
+        Some(ref s) if s == ")" && is_arithmetic(&inner) => {
+            if starts_operator_tail(t)? {
+                let number =
+                    Operand::Value(PartiqlValue::Literal(AttributeValue::N("0".to_string())));
+                finish_operator(t, depth, number)?;
+            }
+            Ok(inner)
+        }
+        Some(ref s) if s == ")" => Ok(inner),
+        other => Err(format!(
+            "Expected ')' but got '{}'",
+            other.unwrap_or_else(|| "end of statement".to_string())
+        )),
+    }
 }
 
 /// Refuse an `AND` or `OR` with nothing after it, in DynamoDB's words
@@ -2844,58 +3905,6 @@ fn require_right_hand_side(t: &mut Tokenizer) -> Result<(), String> {
         None => Err(MISSING_RIGHT_HAND_SIDE.to_string()),
         Some(ref s) if s == ";" => Err(MISSING_RIGHT_HAND_SIDE.to_string()),
         Some(_) => Ok(()),
-    }
-}
-
-/// Only reached from `parse_and_expr`, under a `parse_or_expr` that has
-/// already checked `depth`.
-fn parse_not_expr(t: &mut Tokenizer, depth: usize) -> Result<BoolExpr, String> {
-    // A `NOT` in front of a condition is the boolean operator, a call to
-    // `begins_with` or `contains` included.
-    let mut nots = 0usize;
-    while matches!(t.peek_token()?, Some(ref s) if s.eq_ignore_ascii_case("NOT")) {
-        t.next_token()?;
-        nots += 1;
-    }
-    let mut expr = parse_primary(t, depth)?;
-    // Only the run's parity changes the meaning, and every NOT has already
-    // been counted against the operator limit, so at most two are built.
-    // Building one per NOT let runs separated by brackets stack into a chain
-    // far deeper than the bracket limit.
-    let wraps = match nots {
-        0 => 0,
-        n if n % 2 == 1 => 1,
-        _ => 2,
-    };
-    for _ in 0..wraps {
-        expr = BoolExpr::Not(Box::new(expr));
-    }
-    Ok(expr)
-}
-
-fn parse_primary(t: &mut Tokenizer, depth: usize) -> Result<BoolExpr, String> {
-    if matches!(t.peek_token()?, Some(ref s) if s == "(") {
-        t.next_token()?;
-        let inner = parse_or_expr(t, depth + 1)?;
-        match t.next_token()? {
-            // Bracketed arithmetic is an operand, and is refused as it is
-            // without the bracket (captured eu-west-2, 2026-11-11).
-            Some(ref s) if s == ")" && is_arithmetic(&inner) => {
-                if starts_operator_tail(t)? {
-                    let number =
-                        Operand::Value(PartiqlValue::Literal(AttributeValue::N("0".to_string())));
-                    finish_operator(t, depth, number)?;
-                }
-                Ok(inner)
-            }
-            Some(ref s) if s == ")" => Ok(inner),
-            other => Err(format!(
-                "Expected ')' but got '{}'",
-                other.unwrap_or_else(|| "end of statement".to_string())
-            )),
-        }
-    } else {
-        parse_condition(t, depth)
     }
 }
 
@@ -3772,40 +4781,68 @@ fn skip_comparison(t: &mut Tokenizer, depth: usize) -> Result<(), String> {
 
 /// Drive `NOT` down to the leaves by De Morgan, so the tree that reaches
 /// `to_dnf` is a plain AND/OR of conditions.
+///
+/// The ANDs and ORs still open are kept in a list rather than in one call
+/// each, so the stack this uses doesn't grow with the nesting. Terms are
+/// taken in the order written, so the first refusal is the one a recursive
+/// walk would give.
 fn push_not_down(expr: BoolExpr, negated: bool) -> Result<BoolExpr, String> {
-    match expr {
-        BoolExpr::Not(inner) => push_not_down(*inner, !negated),
-        BoolExpr::And(terms) => {
-            let terms = terms
-                .into_iter()
-                .map(|e| push_not_down(e, negated))
-                .collect::<Result<Vec<_>, _>>()?;
-            Ok(if negated {
-                BoolExpr::Or(terms)
-            } else {
-                BoolExpr::And(terms)
-            })
-        }
-        BoolExpr::Or(terms) => {
-            let terms = terms
-                .into_iter()
-                .map(|e| push_not_down(e, negated))
-                .collect::<Result<Vec<_>, _>>()?;
-            Ok(if negated {
-                BoolExpr::And(terms)
-            } else {
-                BoolExpr::Or(terms)
-            })
-        }
-        BoolExpr::Leaf(cond) => {
-            if negated {
-                negate_condition(cond)
-            } else {
-                Ok(BoolExpr::Leaf(cond))
+    /// An AND or an OR being rebuilt: whether it comes out as an AND, whether
+    /// its terms are negated, the terms still to do and those done.
+    struct Open {
+        and: bool,
+        negated: bool,
+        terms: std::vec::IntoIter<BoolExpr>,
+        built: Vec<BoolExpr>,
+    }
+    let mut open: Vec<Open> = Vec::new();
+    let mut next = Some((expr, negated));
+    loop {
+        let mut done = None;
+        if let Some((mut expr, mut negated)) = next.take() {
+            while let BoolExpr::Not(inner) = &mut expr {
+                let inner = inner.take();
+                expr = inner;
+                negated = !negated;
+            }
+            match &mut expr {
+                BoolExpr::And(terms) | BoolExpr::Or(terms) => {
+                    let terms = std::mem::take(terms);
+                    open.push(Open {
+                        and: matches!(expr, BoolExpr::And(_)) != negated,
+                        negated,
+                        built: Vec::with_capacity(terms.len()),
+                        terms: terms.into_iter(),
+                    });
+                }
+                BoolExpr::Leaf(cond) if negated => {
+                    let cond = std::mem::replace(cond, WhereCondition::Exists(String::new()));
+                    done = Some(negate_condition(cond)?);
+                }
+                BoolExpr::Leaf(_) => done = Some(expr),
+                BoolExpr::Not(_) => unreachable!("every NOT in front has been read"),
+                BoolExpr::NonBoolean(..) => {
+                    unreachable!("a clause with a value for a condition is never flattened")
+                }
             }
         }
-        BoolExpr::NonBoolean(..) => {
-            unreachable!("a clause with a value for a condition is never flattened")
+        loop {
+            let Some(top) = open.last_mut() else {
+                return Ok(done.expect("the expression is finished"));
+            };
+            if let Some(term) = done.take() {
+                top.built.push(term);
+            }
+            if let Some(term) = top.terms.next() {
+                next = Some((term, top.negated));
+                break;
+            }
+            let Open { and, built, .. } = open.pop().expect("an AND or an OR is open");
+            done = Some(if and {
+                BoolExpr::And(built)
+            } else {
+                BoolExpr::Or(built)
+            });
         }
     }
 }
@@ -4005,68 +5042,183 @@ fn slots(groups: &Groups) -> usize {
 /// slots to `MAX_OR_SLOTS` between them, checking each arm before adding it.
 /// The conditions themselves are shared, so a slot costs a pointer however
 /// long the path or literal it names.
+///
+/// The ANDs and ORs still open are kept in a list rather than in one call
+/// each, so the stack this uses doesn't grow with the nesting. Each term is
+/// flattened before it is joined, in the order written, so a budget is
+/// checked at the same point a recursive walk would check it.
 pub(crate) fn to_dnf(tree: &ConditionTree) -> Result<Groups, String> {
-    let too_complex = || Err(TOO_COMPLEX.to_string());
-    match tree {
-        ConditionTree::Leaf(cond) => Ok(vec![vec![Arc::clone(cond)]]),
-        ConditionTree::Or(terms) => {
-            // Each arm has already held its own slots to the per-product
-            // budget, and alternatives side by side are no reason to refuse:
-            // DynamoDB runs far wider alternations (captured eu-west-2,
-            // 2026-10-10). Together they are held to the looser `MAX_OR_SLOTS`,
-            // checked before each arm is added.
-            let mut out: Groups = Vec::new();
-            let mut held = 0usize;
-            for term in terms {
-                let term_groups = to_dnf(term)?;
-                let term_slots = slots(&term_groups);
-                if out.len().saturating_add(term_groups.len()) > MAX_OR_GROUPS
-                    || held.saturating_add(term_slots) > MAX_OR_SLOTS
-                {
-                    return too_complex();
-                }
-                held += term_slots;
-                out.extend(term_groups);
+    /// An AND or an OR being flattened: its terms still to do, the groups so
+    /// far and the slots they hold.
+    struct Open<'a> {
+        or: bool,
+        terms: std::slice::Iter<'a, ConditionTree>,
+        out: Groups,
+        held: usize,
+    }
+    let mut open: Vec<Open> = Vec::new();
+    let mut next = Some(tree);
+    loop {
+        let mut done = None;
+        if let Some(tree) = next.take() {
+            match tree {
+                ConditionTree::Leaf(cond) => done = Some(vec![vec![Arc::clone(cond)]]),
+                ConditionTree::Or(terms) => open.push(Open {
+                    or: true,
+                    terms: terms.iter(),
+                    out: Vec::new(),
+                    held: 0,
+                }),
+                ConditionTree::And(terms) => open.push(Open {
+                    or: false,
+                    terms: terms.iter(),
+                    out: vec![Vec::new()],
+                    held: 0,
+                }),
             }
-            Ok(out)
         }
-        ConditionTree::And(terms) => {
-            let mut out: Groups = vec![Vec::new()];
-            let mut held = 0usize;
-            for term in terms {
-                let term_groups = to_dnf(term)?;
-                let term_slots = slots(&term_groups);
-                // Every group in hand meets every group of the term, so the
-                // product holds each held slot once per term group and each
-                // term slot once per group in hand.
-                let next_groups = out.len().saturating_mul(term_groups.len());
-                let next_slots = held
-                    .saturating_mul(term_groups.len())
-                    .saturating_add(term_slots.saturating_mul(out.len()));
-                if next_groups > MAX_OR_GROUPS || next_slots > MAX_TOTAL_CONDITIONS {
-                    return too_complex();
-                }
-                // The common shape: the term is a single conjunction, so the
-                // cross product is just an append onto every group in hand.
-                if let [only] = term_groups.as_slice() {
-                    for group in out.iter_mut() {
-                        group.extend(only.iter().cloned());
-                    }
+        loop {
+            let Some(top) = open.last_mut() else {
+                return Ok(done.expect("the tree is finished"));
+            };
+            if let Some(term_groups) = done.take() {
+                if top.or {
+                    join_arm(&mut top.out, &mut top.held, term_groups)?;
                 } else {
-                    let mut next = Vec::with_capacity(next_groups);
-                    for existing in &out {
-                        for group in &term_groups {
-                            let mut combined = Vec::with_capacity(existing.len() + group.len());
-                            combined.extend(existing.iter().cloned());
-                            combined.extend(group.iter().cloned());
-                            next.push(combined);
-                        }
-                    }
-                    out = next;
+                    join_term(&mut top.out, &mut top.held, term_groups)?;
                 }
-                held = next_slots;
             }
-            Ok(out)
+            if let Some(term) = top.terms.next() {
+                next = Some(term);
+                break;
+            }
+            done = Some(open.pop().expect("an AND or an OR is open").out);
+        }
+    }
+}
+
+/// Add an OR's next arm, flattened, to the groups `out` holding `held` slots.
+fn join_arm(out: &mut Groups, held: &mut usize, term_groups: Groups) -> Result<(), String> {
+    // Each arm has already held its own slots to the per-product budget, and
+    // alternatives side by side are no reason to refuse: DynamoDB runs far
+    // wider alternations (captured eu-west-2, 2026-10-10). Together they are
+    // held to the looser `MAX_OR_SLOTS`, checked before each arm is added.
+    let term_slots = slots(&term_groups);
+    if out.len().saturating_add(term_groups.len()) > MAX_OR_GROUPS
+        || held.saturating_add(term_slots) > MAX_OR_SLOTS
+    {
+        return Err(TOO_COMPLEX.to_string());
+    }
+    *held += term_slots;
+    out.extend(term_groups);
+    Ok(())
+}
+
+/// Join an AND's next term, flattened, to the groups `out` holding `held`
+/// slots.
+fn join_term(out: &mut Groups, held: &mut usize, term_groups: Groups) -> Result<(), String> {
+    let term_slots = slots(&term_groups);
+    // Every group in hand meets every group of the term, so the product holds
+    // each held slot once per term group and each term slot once per group in
+    // hand.
+    let next_groups = out.len().saturating_mul(term_groups.len());
+    let next_slots = held
+        .saturating_mul(term_groups.len())
+        .saturating_add(term_slots.saturating_mul(out.len()));
+    if next_groups > MAX_OR_GROUPS || next_slots > MAX_TOTAL_CONDITIONS {
+        return Err(TOO_COMPLEX.to_string());
+    }
+    // The common shape: the term is a single conjunction, so the cross
+    // product is just an append onto every group in hand.
+    if let [only] = term_groups.as_slice() {
+        for group in out.iter_mut() {
+            group.extend(only.iter().cloned());
+        }
+    } else {
+        let mut next = Vec::with_capacity(next_groups);
+        for existing in out.iter() {
+            for group in &term_groups {
+                let mut combined = Vec::with_capacity(existing.len() + group.len());
+                combined.extend(existing.iter().cloned());
+                combined.extend(group.iter().cloned());
+                next.push(combined);
+            }
+        }
+        *out = next;
+    }
+    *held = next_slots;
+    Ok(())
+}
+
+/// Look through the groups [`to_dnf`] would give for a tree, in its order,
+/// building one at a time, for the first `visit` answers.
+///
+/// For a clause too wide to flatten whose answer one of its early groups
+/// decides. `None` when no group visited answers: the tree ran out, or
+/// `MAX_OR_GROUPS` of them were visited, which is as many as a flattened
+/// clause may have. The arms taken are capped too, at `MAX_OR_SLOTS`, far
+/// more than that many groups need, so a search through paths that end at an
+/// alternation with no arms, and so make no group, ends as well.
+pub(crate) fn find_in_dnf<T>(
+    tree: &ConditionTree,
+    mut visit: impl FnMut(&[Arc<WhereCondition>]) -> Option<T>,
+) -> Option<T> {
+    /// An alternation reached on the way to a group: the arms not yet taken,
+    /// and what was in hand when it was reached.
+    struct Choice<'a> {
+        arms: &'a [ConditionTree],
+        next: usize,
+        todo: Vec<&'a ConditionTree>,
+        held: usize,
+    }
+    // The terms still to be joined to the group, the next one last.
+    let mut todo = vec![tree];
+    let mut group: Vec<Arc<WhereCondition>> = Vec::new();
+    let mut choices: Vec<Choice> = Vec::new();
+    let mut visited = 0usize;
+    let mut taken = 0usize;
+    loop {
+        let mut whole = true;
+        while let Some(term) = todo.pop() {
+            match term {
+                ConditionTree::Leaf(cond) => group.push(Arc::clone(cond)),
+                ConditionTree::And(terms) => todo.extend(terms.iter().rev()),
+                ConditionTree::Or(arms) => {
+                    choices.push(Choice {
+                        arms,
+                        next: 0,
+                        todo: std::mem::take(&mut todo),
+                        held: group.len(),
+                    });
+                    whole = false;
+                    break;
+                }
+            }
+        }
+        if whole {
+            if let Some(found) = visit(&group) {
+                return Some(found);
+            }
+            visited += 1;
+            if visited == MAX_OR_GROUPS {
+                return None;
+            }
+        }
+        // Take the next arm of the innermost alternation with one left.
+        loop {
+            let choice = choices.last_mut()?;
+            if let Some(arm) = choice.arms.get(choice.next) {
+                taken += 1;
+                if taken > MAX_OR_SLOTS {
+                    return None;
+                }
+                choice.next += 1;
+                group.truncate(choice.held);
+                todo = choice.todo.clone();
+                todo.push(arm);
+                break;
+            }
+            choices.pop();
         }
     }
 }
@@ -4289,6 +5441,15 @@ fn path_end(t: &Tokenizer) -> Result<usize, String> {
 /// Parse a dotted path starting from an already-consumed first token.
 /// Greedily consumes `.segment` continuations.
 fn parse_dotted_path_from_token(first_tok: &str, t: &mut Tokenizer) -> Result<String, String> {
+    read_path(first_tok, t, false)
+}
+
+/// Read a path whose first token is consumed. For the path an UPDATE sets or
+/// removes, `update_target`, a negative list index is refused once the
+/// statement has parsed, placed at its digits: `List index is not within the
+/// allowable range; index: [-1] at 1:27:1` (run on DynamoDB in eu-west-2,
+/// 2026-11-29, for a SET).
+fn read_path(first_tok: &str, t: &mut Tokenizer, update_target: bool) -> Result<String, String> {
     let mut path = path_segment(first_tok);
     while let Some(ref next) = t.peek_token()? {
         if next == "." {
@@ -4299,7 +5460,19 @@ fn parse_dotted_path_from_token(first_tok: &str, t: &mut Tokenizer) -> Result<St
             path.push_str(&path_segment(&seg));
         } else if next == "[" {
             t.next_token()?; // consume [
-            let idx = t.next_token()?.ok_or("Expected index in '[]'")?;
+            let mut idx = t.next_token()?.ok_or("Expected index in '[]'")?;
+            if update_target
+                && idx == "-"
+                && let Some(digits) = t.peek_token()?
+                && is_number_token(&digits)
+            {
+                let at = t.position(t.span_at(t.pos));
+                t.next_token()?;
+                t.note_term(format!(
+                    "List index is not within the allowable range; index: [-{digits}] at {at}"
+                ));
+                idx = format!("-{digits}");
+            }
             let close = t.next_token()?.ok_or("Expected ']'")?;
             if close != "]" {
                 return Err(format!("Expected ']' but got '{close}'"));
@@ -4352,7 +5525,315 @@ fn parse_value(t: &mut Tokenizer, depth: usize) -> Result<PartiqlValue, String> 
     value
 }
 
+/// A list, map or bag literal being read, with what it holds so far.
+///
+/// The collections open around the value being read are kept in a list
+/// rather than in one call each, so the stack a literal uses doesn't grow with
+/// how deeply it nests. `child` says whether a member is being read inside
+/// this one, which has counted itself as a literal being read and, for a list
+/// or a map, added its step to the value's path.
+enum ValueFrame {
+    List {
+        items: Vec<PartiqlValue>,
+        depth: usize,
+        child: bool,
+    },
+    Map {
+        map: HashMap<String, AttributeValue>,
+        key: String,
+        depth: usize,
+        child: bool,
+    },
+    Bag {
+        members: Vec<(BagMember, Span)>,
+        /// Where the member being read starts.
+        start: usize,
+        depth: usize,
+        child: bool,
+    },
+}
+
+/// What a value's first token makes it: the whole value, or a collection
+/// whose members follow.
+enum ValueHead {
+    Value(PartiqlValue),
+    List,
+    Map,
+    Bag,
+}
+
+/// What a collection being read asks for next: a member read at the given
+/// depth, or nothing more, its close having been read.
+enum Advance {
+    Member(usize),
+    Closed,
+}
+
 fn read_value(t: &mut Tokenizer, depth: usize) -> Result<PartiqlValue, String> {
+    read_value_frames(t, Vec::new(), Some(depth))
+}
+
+/// Read a value, `frames` being the collections already open around it.
+/// With `start` the reading begins with a value at that depth; without it,
+/// with the next member of the innermost frame.
+fn read_value_frames(
+    t: &mut Tokenizer,
+    mut frames: Vec<ValueFrame>,
+    start: Option<usize>,
+) -> Result<PartiqlValue, String> {
+    let read = drive_value_frames(t, &mut frames, start);
+    if read.is_err() {
+        // A member being read when the reading failed is closed as reading
+        // it one call deeper would have closed it.
+        for frame in frames.iter().rev() {
+            match frame {
+                ValueFrame::List { child: true, .. } | ValueFrame::Map { child: true, .. } => {
+                    t.reading_literal -= 1;
+                    t.value_path.pop();
+                }
+                ValueFrame::Bag { child: true, .. } => t.reading_literal -= 1,
+                _ => {}
+            }
+        }
+    }
+    read
+}
+
+fn drive_value_frames(
+    t: &mut Tokenizer,
+    frames: &mut Vec<ValueFrame>,
+    mut start: Option<usize>,
+) -> Result<PartiqlValue, String> {
+    loop {
+        let mut value = match start.take() {
+            Some(depth) => match value_head(t, depth)? {
+                ValueHead::Value(value) => Some(value),
+                ValueHead::List => {
+                    frames.push(ValueFrame::List {
+                        items: Vec::new(),
+                        depth,
+                        child: false,
+                    });
+                    None
+                }
+                ValueHead::Map => {
+                    frames.push(ValueFrame::Map {
+                        map: HashMap::new(),
+                        key: String::new(),
+                        depth,
+                        child: false,
+                    });
+                    None
+                }
+                ValueHead::Bag => {
+                    frames.push(ValueFrame::Bag {
+                        members: Vec::new(),
+                        start: 0,
+                        depth,
+                        child: false,
+                    });
+                    None
+                }
+            },
+            None => None,
+        };
+        // Hand each finished value to the collection it is a member of, and
+        // move that collection on, until one asks for another member.
+        loop {
+            if let Some(finished) = value.take() {
+                let Some(frame) = frames.last_mut() else {
+                    return Ok(finished);
+                };
+                accept_member(t, frame, finished)?;
+            }
+            let frame = frames.last_mut().expect("a collection is open");
+            match advance_frame(t, frame)? {
+                Advance::Member(depth) => {
+                    start = Some(depth);
+                    break;
+                }
+                Advance::Closed => {
+                    let frame = frames.pop().expect("a collection is open");
+                    value = Some(finish_frame(t, frame)?);
+                }
+            }
+        }
+    }
+}
+
+/// Take a finished member into the collection it was read in, and read what
+/// separates it from the next.
+fn accept_member(
+    t: &mut Tokenizer,
+    frame: &mut ValueFrame,
+    member: PartiqlValue,
+) -> Result<(), String> {
+    t.reading_literal -= 1;
+    match frame {
+        ValueFrame::List { items, child, .. } => {
+            *child = false;
+            t.value_path.pop();
+            items.push(member);
+            expect_separator(t, "]", "Expected RIGHT_BRACKET")
+        }
+        ValueFrame::Map {
+            map, key, child, ..
+        } => {
+            *child = false;
+            t.value_path.pop();
+            match member {
+                PartiqlValue::Literal(av) => {
+                    map.insert(std::mem::take(key), av);
+                }
+                PartiqlValue::Parameter(_) => {
+                    return Err(
+                        "Parameter placeholders inside map literals are not yet supported"
+                            .to_string(),
+                    );
+                }
+            }
+            expect_separator(t, "}", "Expected RIGHT_CURLY")
+        }
+        ValueFrame::Bag {
+            members,
+            start,
+            child,
+            ..
+        } => {
+            *child = false;
+            let member = match member {
+                PartiqlValue::Literal(AttributeValue::N(n)) => BagMember::Num(n),
+                _ => BagMember::Other,
+            };
+            let span = member_span(t, *start, &member);
+            members.push((member, span));
+            expect_separator(t, ">", "Expected RIGHT_DOUBLE_ANGLE_BRACKET")
+        }
+    }
+}
+
+/// Move a collection on to its next member, or read its close.
+fn advance_frame(t: &mut Tokenizer, frame: &mut ValueFrame) -> Result<Advance, String> {
+    match frame {
+        ValueFrame::List {
+            items,
+            depth,
+            child,
+        } => loop {
+            let peek = t.peek_token()?.ok_or("Unexpected end of list")?;
+            if peek == "]" {
+                t.next_token()?;
+                return Ok(Advance::Closed);
+            }
+            if peek == "," {
+                t.next_token()?;
+                continue;
+            }
+            t.value_path.push(format!("[{}]", items.len()));
+            t.reading_literal += 1;
+            *child = true;
+            return Ok(Advance::Member(*depth + 1));
+        },
+        ValueFrame::Map {
+            key, depth, child, ..
+        } => loop {
+            let peek = t.peek_token()?.ok_or("Unexpected end of map literal")?;
+            if peek == "}" {
+                t.next_token()?;
+                return Ok(Advance::Closed);
+            }
+            if peek == "," {
+                t.next_token()?;
+                continue;
+            }
+            let key_tok = t.next_token()?.ok_or("Expected key in map literal")?;
+            // A map inside a list of an INSERT's item is part of the same
+            // literal, and its keys are held to the same rule. A map written
+            // in a SET or a WHERE clause is left as it was: neither was run.
+            if t.clause == LiteralClause::Value {
+                check_item_key(t, &key_tok);
+            }
+            let name = unquote(&key_tok);
+            t.note_key(&name);
+            let colon = t.next_token()?.ok_or("Expected ':'")?;
+            if colon != ":" {
+                return Err(format!("Expected ':' but got '{colon}'"));
+            }
+            t.value_path.push(format!(".{name}"));
+            t.reading_literal += 1;
+            *key = name;
+            *child = true;
+            return Ok(Advance::Member(*depth + 1));
+        },
+        ValueFrame::Bag {
+            members,
+            start,
+            depth,
+            child,
+        } => loop {
+            let peek = t.peek_token()?.ok_or("Unexpected end of set literal")?;
+            if peek == ">" {
+                t.next_token()?;
+                if t.peek_token()?.as_deref() == Some(">") {
+                    t.next_token()?;
+                }
+                return Ok(Advance::Closed);
+            }
+            if peek == "," {
+                t.next_token()?;
+                continue;
+            }
+            let at = t.pos;
+            match read_bag_member(t)? {
+                Some(member) => {
+                    let span = member_span(t, at, &member);
+                    members.push((member, span));
+                    expect_separator(t, ">", "Expected RIGHT_DOUBLE_ANGLE_BRACKET")?;
+                }
+                // Anything else is a value, read as any other: a number,
+                // which is noted if DynamoDB can't store it, or anything else
+                // the value reader reads or refuses.
+                None => {
+                    *start = at;
+                    t.reading_literal += 1;
+                    *child = true;
+                    return Ok(Advance::Member(*depth + 1));
+                }
+            }
+        },
+    }
+}
+
+/// The value a collection makes once its close has been read.
+fn finish_frame(t: &mut Tokenizer, frame: ValueFrame) -> Result<PartiqlValue, String> {
+    match frame {
+        ValueFrame::List { items, .. } => {
+            // We can only produce a Literal list if all elements are literals
+            let mut avs = Vec::new();
+            for item in items {
+                match item {
+                    PartiqlValue::Literal(av) => avs.push(av),
+                    PartiqlValue::Parameter(_) => {
+                        // Can't build a static list with parameters in it at
+                        // parse time. For now, return an error: a more
+                        // complete solution would defer resolution.
+                        return Err(
+                            "Parameter placeholders inside list literals are not yet supported"
+                                .to_string(),
+                        );
+                    }
+                }
+            }
+            Ok(PartiqlValue::Literal(AttributeValue::L(avs)))
+        }
+        ValueFrame::Map { map, .. } => Ok(PartiqlValue::Literal(AttributeValue::M(map))),
+        ValueFrame::Bag { members, .. } => Ok(PartiqlValue::Literal(finish_bag(t, members))),
+    }
+}
+
+/// Read a value's first token: the whole of a value that is not a
+/// collection, or the opening of one.
+fn value_head(t: &mut Tokenizer, depth: usize) -> Result<ValueHead, String> {
     if depth > MAX_EXPR_DEPTH {
         return Err(TOO_DEEP.to_string());
     }
@@ -4361,7 +5842,7 @@ fn read_value(t: &mut Tokenizer, depth: usize) -> Result<PartiqlValue, String> {
 
     if tok == "?" {
         let idx = t.next_param_index();
-        return Ok(PartiqlValue::Parameter(idx));
+        return Ok(ValueHead::Value(PartiqlValue::Parameter(idx)));
     }
 
     // String literal: 'value'
@@ -4377,7 +5858,9 @@ fn read_value(t: &mut Tokenizer, depth: usize) -> Result<PartiqlValue, String> {
 
     if tok.starts_with('\'') && tok.ends_with('\'') && tok.len() >= 2 {
         let s = tok[1..tok.len() - 1].to_string();
-        return Ok(PartiqlValue::Literal(AttributeValue::S(s)));
+        return Ok(ValueHead::Value(PartiqlValue::Literal(AttributeValue::S(
+            s,
+        ))));
     }
 
     // An empty bag, which the tokenizer reads as `<`, `<>`, `>`.
@@ -4388,94 +5871,31 @@ fn read_value(t: &mut Tokenizer, depth: usize) -> Result<PartiqlValue, String> {
         t.next_token()?;
         t.next_token()?;
         t.note_empty_bag();
-        return Ok(PartiqlValue::Literal(AttributeValue::SS(Vec::new())));
+        return Ok(ValueHead::Value(PartiqlValue::Literal(AttributeValue::SS(
+            Vec::new(),
+        ))));
     }
 
     // Set literal: << val1, val2 >>
     if tok == "<" && t.peek_token()?.as_deref() == Some("<") {
         t.next_token()?; // consume second <
-        return Ok(PartiqlValue::Literal(parse_bag(t, depth)?));
+        return Ok(ValueHead::Bag);
     }
 
     if tok.starts_with('`') {
-        return Ok(PartiqlValue::Literal(ion_literal(t, &tok)?));
+        return Ok(ValueHead::Value(PartiqlValue::Literal(ion_literal(
+            t, &tok,
+        )?)));
     }
 
     // List literal: [val1, val2]
     if tok == "[" {
-        let mut items = Vec::new();
-        loop {
-            let peek = t.peek_token()?.ok_or("Unexpected end of list")?;
-            if peek == "]" {
-                t.next_token()?;
-                break;
-            }
-            if peek == "," {
-                t.next_token()?;
-                continue;
-            }
-            t.value_path.push(format!("[{}]", items.len()));
-            let item = parse_value(t, depth + 1);
-            t.value_path.pop();
-            items.push(item?);
-            expect_separator(t, "]", "Expected RIGHT_BRACKET")?;
-        }
-        // We can only produce a Literal list if all elements are literals
-        let mut avs = Vec::new();
-        for item in items {
-            match item {
-                PartiqlValue::Literal(av) => avs.push(av),
-                PartiqlValue::Parameter(_) => {
-                    // Can't build a static list with parameters in it at parse time.
-                    // For now, return an error: a more complete solution would
-                    // defer resolution.
-                    return Err(
-                        "Parameter placeholders inside list literals are not yet supported"
-                            .to_string(),
-                    );
-                }
-            }
-        }
-        return Ok(PartiqlValue::Literal(AttributeValue::L(avs)));
+        return Ok(ValueHead::List);
     }
 
     // Map literal: { 'key': value, ... }
     if tok == "{" {
-        let mut map = HashMap::new();
-        loop {
-            let peek = t.peek_token()?.ok_or("Unexpected end of map literal")?;
-            if peek == "}" {
-                t.next_token()?;
-                break;
-            }
-            if peek == "," {
-                t.next_token()?;
-                continue;
-            }
-            let key_tok = t.next_token()?.ok_or("Expected key in map literal")?;
-            let key = unquote(&key_tok);
-            t.note_key(&key);
-            let colon = t.next_token()?.ok_or("Expected ':'")?;
-            if colon != ":" {
-                return Err(format!("Expected ':' but got '{colon}'"));
-            }
-            t.value_path.push(format!(".{key}"));
-            let val = parse_value(t, depth + 1);
-            t.value_path.pop();
-            match val? {
-                PartiqlValue::Literal(av) => {
-                    map.insert(key, av);
-                }
-                PartiqlValue::Parameter(_) => {
-                    return Err(
-                        "Parameter placeholders inside map literals are not yet supported"
-                            .to_string(),
-                    );
-                }
-            }
-            expect_separator(t, "}", "Expected RIGHT_CURLY")?;
-        }
-        return Ok(PartiqlValue::Literal(AttributeValue::M(map)));
+        return Ok(ValueHead::Map);
     }
 
     // Negative number: `-` followed by a numeric token
@@ -4486,20 +5906,36 @@ fn read_value(t: &mut Tokenizer, depth: usize) -> Result<PartiqlValue, String> {
         let num = t.next_token()?.unwrap();
         let text = format!("{tok}{num}");
         t.note_number(&text);
-        return Ok(PartiqlValue::Literal(AttributeValue::N(text)));
+        return Ok(ValueHead::Value(PartiqlValue::Literal(AttributeValue::N(
+            text,
+        ))));
     }
 
     // Numeric literal
     if is_number_token(&tok) {
         t.note_number(&tok);
-        return Ok(PartiqlValue::Literal(AttributeValue::N(tok)));
+        return Ok(ValueHead::Value(PartiqlValue::Literal(AttributeValue::N(
+            tok,
+        ))));
     }
 
     // Boolean / null
     match tok.to_uppercase().as_str() {
-        "TRUE" => return Ok(PartiqlValue::Literal(AttributeValue::BOOL(true))),
-        "FALSE" => return Ok(PartiqlValue::Literal(AttributeValue::BOOL(false))),
-        "NULL" => return Ok(PartiqlValue::Literal(AttributeValue::NULL(true))),
+        "TRUE" => {
+            return Ok(ValueHead::Value(PartiqlValue::Literal(
+                AttributeValue::BOOL(true),
+            )));
+        }
+        "FALSE" => {
+            return Ok(ValueHead::Value(PartiqlValue::Literal(
+                AttributeValue::BOOL(false),
+            )));
+        }
+        "NULL" => {
+            return Ok(ValueHead::Value(PartiqlValue::Literal(
+                AttributeValue::NULL(true),
+            )));
+        }
         _ => {}
     }
 
@@ -4510,6 +5946,10 @@ fn read_value(t: &mut Tokenizer, depth: usize) -> Result<PartiqlValue, String> {
         .next()
         .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
     {
+        // Inside an INSERT's item a word is a name, which an item can't hold.
+        if t.clause == LiteralClause::Value {
+            hold_nested_name(t, t.pos - 1);
+        }
         // Consume any dotted path continuation
         let mut path = tok.clone();
         while let Some(ref next) = t.peek_token()? {
@@ -4523,7 +5963,9 @@ fn read_value(t: &mut Tokenizer, depth: usize) -> Result<PartiqlValue, String> {
                 break;
             }
         }
-        return Ok(PartiqlValue::Literal(AttributeValue::S(path)));
+        return Ok(ValueHead::Value(PartiqlValue::Literal(AttributeValue::S(
+            path,
+        ))));
     }
 
     // A point or a sign with no number after it can't start a term (captured
@@ -4598,6 +6040,8 @@ enum BagMember {
     Null,
     Parameter,
     Ion(&'static str),
+    /// A bare name, a path of one step.
+    Name,
     /// Anything else a bag can't hold: a boolean, a list, a map, a bag, a path.
     Other,
 }
@@ -4616,29 +6060,24 @@ const BAG_REFUSAL: &str =
 /// empty string set, which is never used: the statement is refused once it has
 /// parsed.
 fn parse_bag(t: &mut Tokenizer, depth: usize) -> Result<AttributeValue, String> {
-    let mut members: Vec<(BagMember, Span)> = Vec::new();
-    loop {
-        let peek = t.peek_token()?.ok_or("Unexpected end of set literal")?;
-        if peek == ">" {
-            t.next_token()?;
-            if t.peek_token()?.as_deref() == Some(">") {
-                t.next_token()?;
-            }
-            break;
-        }
-        if peek == "," {
-            t.next_token()?;
-            continue;
-        }
-        let start = t.pos;
-        let member = read_bag_member(t, depth)?;
-        let span = member_span(t, start, &member);
-        members.push((member, span));
-        expect_separator(t, ">", "Expected RIGHT_DOUBLE_ANGLE_BRACKET")?;
+    let frames = vec![ValueFrame::Bag {
+        members: Vec::new(),
+        start: 0,
+        depth,
+        child: false,
+    }];
+    match read_value_frames(t, frames, None)? {
+        PartiqlValue::Literal(set) => Ok(set),
+        PartiqlValue::Parameter(_) => unreachable!("a bag is read as a literal"),
     }
+}
+
+/// The set a bag literal's members make, once its close has been read, or
+/// the refusal DynamoDB gives the first member it can't hold.
+fn finish_bag(t: &mut Tokenizer, members: Vec<(BagMember, Span)>) -> AttributeValue {
     let Some((first, first_span)) = members.first() else {
         t.note_empty_bag();
-        return Ok(AttributeValue::SS(Vec::new()));
+        return AttributeValue::SS(Vec::new());
     };
     let strings = matches!(first, BagMember::Str(_));
     let path: String = t.value_path.concat();
@@ -4653,13 +6092,22 @@ fn parse_bag(t: &mut Tokenizer, depth: usize) -> Result<AttributeValue, String> 
         )),
         _ => None,
     };
+    // In an INSERT's item a bare name after a string is refused as a value
+    // under the set's own path, not as a bag's member (captured eu-west-2
+    // and us-west-2, 2026-11-30, for `<<'a', foo>>`).
+    let in_item = t.clause == LiteralClause::Value;
     let refusal = match first {
         BagMember::Str(_) => members[1..]
             .iter()
             .find(|(m, _)| !matches!(m, BagMember::Str(_)))
             .map(|(m, span)| {
-                own_refusal(m, span)
-                    .unwrap_or_else(|| format!("{BAG_REFUSAL} at {}", t.position(*span)))
+                own_refusal(m, span).unwrap_or_else(|| match m {
+                    BagMember::Name if in_item => format!(
+                        "Unsupported data type: Id under key root{path} at {}",
+                        t.position(*span)
+                    ),
+                    _ => format!("{BAG_REFUSAL} at {}", t.position(*span)),
+                })
             }),
         BagMember::Num(_) => members[1..]
             .iter()
@@ -4677,7 +6125,7 @@ fn parse_bag(t: &mut Tokenizer, depth: usize) -> Result<AttributeValue, String> 
     };
     if let Some(message) = refusal {
         t.note_literal(message);
-        return Ok(AttributeValue::SS(Vec::new()));
+        return AttributeValue::SS(Vec::new());
     }
     let set = if strings {
         AttributeValue::SS(
@@ -4701,28 +6149,30 @@ fn parse_bag(t: &mut Tokenizer, depth: usize) -> Result<AttributeValue, String> 
         )
     };
     t.note_set_literal(&set);
-    Ok(set)
+    set
 }
 
 /// Read one member of a bag literal.
-fn read_bag_member(t: &mut Tokenizer, depth: usize) -> Result<BagMember, String> {
+fn read_bag_member(t: &mut Tokenizer) -> Result<Option<BagMember>, String> {
     let tok = t.peek_token()?.ok_or("Unexpected end of set literal")?;
     if tok == "?" {
         t.next_token()?;
         t.next_param_index();
-        return Ok(BagMember::Parameter);
+        return Ok(Some(BagMember::Parameter));
     }
     if tok.starts_with('`') {
         t.next_token()?;
-        return ion_type(&tok).map(BagMember::Ion).ok_or_else(String::new);
+        return ion_type(&tok)
+            .map(|kind| Some(BagMember::Ion(kind)))
+            .ok_or_else(String::new);
     }
     if tok.starts_with('\'') && tok.ends_with('\'') && tok.len() >= 2 {
         t.next_token()?;
-        return Ok(BagMember::Str(tok[1..tok.len() - 1].to_string()));
+        return Ok(Some(BagMember::Str(tok[1..tok.len() - 1].to_string())));
     }
     if is_keyword(&tok, "NULL") {
         t.next_token()?;
-        return Ok(BagMember::Null);
+        return Ok(Some(BagMember::Null));
     }
     // A name is a path, which a bag can't hold. One that runs straight into
     // another term leaves the bag unclosed: `X'616263'` is not a binary
@@ -4731,15 +6181,16 @@ fn read_bag_member(t: &mut Tokenizer, depth: usize) -> Result<BagMember, String>
         && !is_any(&tok, &["TRUE", "FALSE"])
     {
         t.next_token()?;
+        let at = t.pos;
         parse_dotted_path_from_token(&tok, t)?;
-        return Ok(BagMember::Other);
+        return Ok(Some(if t.pos == at {
+            BagMember::Name
+        } else {
+            BagMember::Other
+        }));
     }
-    // A number, which parse_value notes if DynamoDB can't store it, or anything
-    // else parse_value reads or refuses.
-    Ok(match parse_value(t, depth + 1)? {
-        PartiqlValue::Literal(AttributeValue::N(n)) => BagMember::Num(n),
-        _ => BagMember::Other,
-    })
+    // Anything else is read as a value by the caller.
+    Ok(None)
 }
 
 /// Where a bag member stands, as DynamoDB points at it: its first token, a
@@ -4897,88 +6348,291 @@ fn ion_number(text: &str) -> Option<&'static str> {
     })
 }
 
-/// Parse a `{ 'key': 'value', ... }` item literal into a DynamoDB attribute map.
-fn parse_item_literal(
+/// What DynamoDB says of a keyword written bare as a key of an INSERT's item,
+/// or as a value inside one: the message for the clause the word would begin
+/// (captured eu-west-2 and us-west-2, 2026-11-30, for each word named here).
+/// Every other keyword is `Unexpected keyword`, as `size` and `value` are.
+fn keyword_in_item(lower: &str) -> ExprError {
+    match lower {
+        "values" => "Expected LEFT_PAREN for row value constructor",
+        "select" | "from" | "not" | "as" | "by" | "case" | "at" | "pivot" | "asc" | "desc" => {
+            UNEXPECTED_TERM
+        }
+        "update" | "set" | "remove" => EXPECTED_SIMPLE_PATH,
+        "delete" => "Expected FROM after DELETE",
+        "and" | "or" | "in" | "between" | "is" | "like" => UNEXPECTED_OPERATOR,
+        "date" => "Expected date string followed by the keyword DATE, found SYMBOL",
+        "time" => {
+            "Expected time string followed by the keyword TIME OR TIME WITH TIME ZONE, found SYMBOL"
+        }
+        "cast" => "Missing left parenthesis after cast",
+        _ => UNEXPECTED_KEYWORD,
+    }
+}
+
+/// The refusal of `tok` as a bare word inside an INSERT's item, if DynamoDB
+/// reads it as a keyword: one of [`DOT_COMPONENT_KEYWORDS`], the words
+/// DynamoDB showed it reads as keywords by refusing each as a path's dot
+/// component (eu-west-2 and us-east-1, 2026-10-09), other than the literal
+/// words `true`, `false`, `null` and `missing`.
+fn item_keyword(tok: &str) -> Option<ExprError> {
+    let lower = tok.to_ascii_lowercase();
+    (!is_any(tok, &["TRUE", "FALSE", "NULL", "MISSING"])
+        && DOT_COMPONENT_KEYWORDS
+            .binary_search(&lower.as_str())
+            .is_ok())
+    .then(|| keyword_in_item(&lower))
+}
+
+/// Refuse a key of an INSERT's item that is not a single-quoted string, `tok`
+/// being the token just read. DynamoDB refuses (captured eu-west-2 and
+/// us-west-2, 2026-11-30):
+///
+/// - a keyword with the message for the clause it would begin: `{size: 'x'}`
+///   is `Unexpected keyword` (see [`keyword_in_item`]);
+/// - anything else for its type and where it stands: `Tuple keys must be of
+///   type String. Actual type: Id under root at 1:62:3` for a bare or a
+///   double-quoted name, its length counting the quotes; `NULL`, `BOOL` and
+///   `Missing` for those words; `INT` for a whole number. A key of a map
+///   nested in the item is refused `under root` the same way.
+///
+/// A number written another way is given its Ion type, `DECIMAL` or `FLOAT`,
+/// which was not captured. Each of these keys used to be stored as written,
+/// so the refusal is held and the literal read on: see
+/// `executor::held_refusal`.
+fn check_item_key(t: &mut Tokenizer, tok: &str) {
+    if tok.starts_with('\'') {
+        return;
+    }
+    if !tok.starts_with('"')
+        && let Some(detail) = item_keyword(tok)
+    {
+        t.hold(detail);
+        return;
+    }
+    let kind = match tok.to_ascii_uppercase().as_str() {
+        "NULL" => "NULL",
+        "TRUE" | "FALSE" => "BOOL",
+        "MISSING" => "Missing",
+        _ if tok.starts_with('"')
+            || tok.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') =>
+        {
+            "Id"
+        }
+        _ => match ion_number(tok) {
+            Some(kind) => kind,
+            None => return,
+        },
+    };
+    let at = t.position(t.span_at(t.pos - 1));
+    t.hold_message(format!(
+        "Tuple keys must be of type String. Actual type: {kind} under root at {at}"
+    ));
+}
+
+/// Whether a token is a bare word: one that starts with a letter or `_`.
+fn is_word(tok: &str) -> bool {
+    tok.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+}
+
+/// Hold DynamoDB's refusal of the bare word at `index`, read as a value in a
+/// list of an INSERT's item or in a map inside one, which used to be stored
+/// as a string. It is refused where it stands, in the words a name nested in
+/// a map is (captured eu-west-2 and us-west-2, 2026-11-30, for a name in a
+/// list, a list in a list, a list in a map and a map in a list). A keyword
+/// is refused as it is as a key.
+fn hold_nested_name(t: &mut Tokenizer, index: usize) {
+    let tok = t.tokens[index].clone();
+    if let Some(detail) = item_keyword(&tok) {
+        t.hold(detail);
+        return;
+    }
+    let kind = if is_keyword(&tok, "MISSING") {
+        "Missing"
+    } else if t
+        .tokens
+        .get(index + 1)
+        .is_some_and(|next| matches!(next.as_str(), "." | "["))
+    {
+        "Path"
+    } else {
+        "Id"
+    };
+    let path: String = t.value_path.concat();
+    let at = t.position(t.span_at(index));
+    t.hold_message(format!(
+        "Unsupported data type: {kind} under key root{path} at {at}"
+    ));
+}
+
+/// A map of an INSERT's item being read: the item itself, or a map written as
+/// a value directly inside it. A list in the item is read as any other value
+/// (see [`parse_value`]).
+///
+/// The maps open around the value being read are kept in a list rather than
+/// in one call each, so the stack the item uses doesn't grow with how deeply
+/// it nests.
+struct ItemFrame {
+    item: HashMap<String, PartiqlValue>,
+    /// The key whose value is being read.
+    key: String,
+    depth: usize,
+    /// Whether the value being read added its key to the value's path, as a
+    /// key of a map nested in the item does.
+    stepped: bool,
+    /// DynamoDB's refusal of the first `?` written as one of a nested map's
+    /// values.
+    parameter: Option<String>,
+}
+
+impl ItemFrame {
+    fn new(depth: usize) -> Self {
+        Self {
+            item: HashMap::new(),
+            key: String::new(),
+            depth,
+            stepped: false,
+            parameter: None,
+        }
+    }
+}
+
+/// Parse a `{ 'key': value, ... }` item literal where values may be `?`
+/// parameter placeholders. Returns `PartiqlValue` wrappers so parameters can
+/// be resolved at execution time.
+fn parse_item_literal_partiql(
     t: &mut Tokenizer,
     depth: usize,
-) -> Result<HashMap<String, AttributeValue>, String> {
+) -> Result<HashMap<String, PartiqlValue>, String> {
     let open = t.next_token()?.ok_or("Expected '{'")?;
     if open != "{" {
         return Err(format!("Expected '{{' but got '{open}'"));
     }
+    let mut frames = vec![ItemFrame::new(depth)];
+    let read = read_item_frames(t, &mut frames);
+    if read.is_err() {
+        for frame in &frames {
+            if frame.stepped {
+                t.value_path.pop();
+            }
+        }
+    }
+    read
+}
 
-    let mut item = HashMap::new();
-
+fn read_item_frames(
+    t: &mut Tokenizer,
+    frames: &mut Vec<ItemFrame>,
+) -> Result<HashMap<String, PartiqlValue>, String> {
     loop {
-        let tok = t.peek_token()?.ok_or("Unexpected end of item literal")?;
-        if tok == "}" {
-            t.next_token()?; // consume }
+        let frame = frames.last_mut().expect("a map is open");
+        let mut key = None;
+        loop {
+            let tok = t.peek_token()?.ok_or("Unexpected end of item literal")?;
+            if tok == "}" {
+                t.next_token()?; // consume }
+                break;
+            }
+            // Skip commas between entries
+            if tok == "," {
+                t.next_token()?;
+                continue;
+            }
+            let key_tok = t.next_token()?.ok_or("Expected key in item literal")?;
+            check_item_key(t, &key_tok);
+            let name = unquote(&key_tok);
+            t.note_key(&name);
+            let colon = t.next_token()?.ok_or("Expected ':'")?;
+            if colon != ":" {
+                return Err(format!("Expected ':' but got '{colon}'"));
+            }
+            key = Some(name);
             break;
         }
 
-        // Skip commas between entries
-        if tok == "," {
-            t.next_token()?;
-            continue;
+        let value = match key {
+            // The map is closed.
+            None => {
+                let closed = frames.pop().expect("a map is open");
+                // A `?` in a nested map is refused once the map is read.
+                if let Some(message) = closed.parameter {
+                    t.bare_word = Some(message.clone());
+                    return Err(message);
+                }
+                if frames.is_empty() {
+                    return Ok(closed.item);
+                }
+                let map = closed
+                    .item
+                    .into_iter()
+                    .map(|(k, v)| match v {
+                        PartiqlValue::Literal(av) => (k, av),
+                        PartiqlValue::Parameter(_) => unreachable!("refused above"),
+                    })
+                    .collect();
+                PartiqlValue::Literal(AttributeValue::M(map))
+            }
+            Some(name) => {
+                // A top-level attribute's value is its own `root`, so only a
+                // nested entry adds its key to the path: `{'m': {'x': 1e126}}`
+                // fails `under root.x`.
+                let depth = frame.depth;
+                if depth > 0 {
+                    t.value_path.push(format!(".{name}"));
+                    frame.stepped = true;
+                }
+                frame.key = name;
+                if depth > MAX_EXPR_DEPTH {
+                    return Err(TOO_DEEP.to_string());
+                }
+                t.note_depth();
+                let tok = t.peek_token()?.ok_or("Expected value")?;
+                if tok == "{" {
+                    t.next_token()?;
+                    frames.push(ItemFrame::new(depth + 1));
+                    continue;
+                }
+                if tok == "?" {
+                    t.next_token()?; // consume ?
+                    // A parameter is a whole attribute's value. In a map
+                    // nested in the item DynamoDB refuses it, even with a
+                    // value supplied for it (captured eu-west-2 and
+                    // us-west-2, 2026-11-30).
+                    if depth > 0 && frame.parameter.is_none() {
+                        let path: String = t.value_path.concat();
+                        let at = t.position(t.span_at(t.pos - 1));
+                        frame.parameter = Some(format!(
+                            "Unsupported data type: Parameter under key root{path} at {at}"
+                        ));
+                    }
+                    PartiqlValue::Parameter(t.next_param_index())
+                } else if tok == "[" {
+                    // A list is read as any other value, `?` and all.
+                    parse_value(t, depth + 1)?
+                } else {
+                    PartiqlValue::Literal(parse_item_value(t, depth)?)
+                }
+            }
+        };
+
+        // Hand the value to the map it is a value of.
+        let frame = frames.last_mut().expect("a map is open");
+        if std::mem::take(&mut frame.stepped) {
+            t.value_path.pop();
         }
-
-        // Parse key
-        let key_tok = t.next_token()?.ok_or("Expected key in item literal")?;
-        let key = unquote(&key_tok);
-        t.note_key(&key);
-
-        let colon = t.next_token()?.ok_or("Expected ':'")?;
-        if colon != ":" {
-            return Err(format!("Expected ':' but got '{colon}'"));
-        }
-
-        // Parse value, named from the value it is nested in
-        t.value_path.push(format!(".{key}"));
-        let val = parse_item_value(t, depth);
-        t.value_path.pop();
-        item.insert(key, val?);
+        frame.item.insert(std::mem::take(&mut frame.key), value);
         expect_separator(t, "}", "Expected RIGHT_CURLY")?;
     }
-
-    Ok(item)
 }
 
-/// Parse a value inside an item literal (supports nested maps, lists, set literals, etc.).
+/// Parse a value inside an item literal that is not a map or a list: a set
+/// literal or a scalar.
 fn parse_item_value(t: &mut Tokenizer, depth: usize) -> Result<AttributeValue, String> {
     if depth > MAX_EXPR_DEPTH {
         return Err(TOO_DEEP.to_string());
     }
     t.note_depth();
     let tok = t.peek_token()?.ok_or("Expected value")?;
-
-    if tok == "{" {
-        // Nested map
-        let inner = parse_item_literal(t, depth + 1)?;
-        return Ok(AttributeValue::M(inner));
-    }
-
-    if tok == "[" {
-        // List
-        t.next_token()?; // consume [
-        let mut items = Vec::new();
-        loop {
-            let peek = t.peek_token()?.ok_or("Unexpected end of list")?;
-            if peek == "]" {
-                t.next_token()?;
-                break;
-            }
-            if peek == "," {
-                t.next_token()?;
-                continue;
-            }
-            t.value_path.push(format!("[{}]", items.len()));
-            let item = parse_item_value(t, depth + 1);
-            t.value_path.pop();
-            items.push(item?);
-            expect_separator(t, "]", "Expected RIGHT_BRACKET")?;
-        }
-        return Ok(AttributeValue::L(items));
-    }
 
     // An empty bag, which the tokenizer reads as `<`, `<>`, `>`.
     if tok == "<"
@@ -5072,112 +6726,72 @@ fn parse_item_value(t: &mut Tokenizer, depth: usize) -> Result<AttributeValue, S
         {
             Ok(AttributeValue::NULL(true))
         }
+        // A bare word is a name, which DynamoDB can't store. It gives the
+        // word when it is an attribute's whole value, with the path and where
+        // it stands: `Unsupported data type: yes under key root at 1:55:3`
+        // (run on DynamoDB in eu-west-2, 2026-11-29). The statement that was
+        // run held nothing else at fault, so the reading stops at the word,
+        // as it always did, and whatever else the statement holds goes
+        // unreported; `parse_statement` gives the message.
+        _ if depth == 0
+            && is_name(&tok)
+            && !tok.starts_with('"')
+            && DOT_COMPONENT_KEYWORDS
+                .binary_search(&tok.to_ascii_lowercase().as_str())
+                .is_err()
+            && !t
+                .peek_token()?
+                .is_some_and(|next| matches!(next.as_str(), "." | "[")) =>
+        {
+            let path: String = t.value_path.concat();
+            let at = t.position(t.span_at(t.pos - 1));
+            let message = format!("Unsupported data type: {tok} under key root{path} at {at}");
+            t.bare_word = Some(message.clone());
+            Err(message)
+        }
+        // A name anywhere else in the item, or a double-quoted one as an
+        // attribute's whole value, is refused in the same words where it
+        // stands (captured eu-west-2 and us-west-2, 2026-11-30). As a whole
+        // value the message names the word, without its quotes; further in
+        // it names the kind of term: `Id` for a name, bare or quoted,
+        // `Path` for one with a step after it, and `Missing`. The position's
+        // length counts the quotes, and a path's covers its first step. A
+        // keyword further in is refused as it is as a key.
+        _ if (depth > 0 && (tok.starts_with('"') || is_word(&tok)))
+            || (depth == 0
+                && tok.starts_with('"')
+                && !t
+                    .peek_token()?
+                    .is_some_and(|next| matches!(next.as_str(), "." | "["))) =>
+        {
+            if !tok.starts_with('"')
+                && let Some(detail) = item_keyword(&tok)
+            {
+                return Err(detail.to_string());
+            }
+            let kind = if depth == 0 {
+                unquote(&tok)
+            } else if !tok.starts_with('"') && is_keyword(&tok, "MISSING") {
+                "Missing".to_string()
+            } else if t
+                .peek_token()?
+                .is_some_and(|next| matches!(next.as_str(), "." | "["))
+            {
+                "Path".to_string()
+            } else {
+                "Id".to_string()
+            };
+            let path: String = t.value_path.concat();
+            let at = t.position(t.span_at(t.pos - 1));
+            let message = format!("Unsupported data type: {kind} under key root{path} at {at}");
+            t.bare_word = Some(message.clone());
+            Err(message)
+        }
+        // A point or a sign with no number after it can't start a term (run
+        // on DynamoDB in eu-west-2, 2026-11-29, for `.e5`).
+        "." | "-" | "+" => Err(UNEXPECTED_TERM.to_string()),
         _ => Err(format!("Unexpected value in item literal: {tok}")),
     }
-}
-
-/// Parse a `{ 'key': value, ... }` item literal where values may be `?` parameter placeholders.
-/// Returns `PartiqlValue` wrappers so parameters can be resolved at execution time.
-fn parse_item_literal_partiql(
-    t: &mut Tokenizer,
-    depth: usize,
-) -> Result<HashMap<String, PartiqlValue>, String> {
-    let open = t.next_token()?.ok_or("Expected '{'")?;
-    if open != "{" {
-        return Err(format!("Expected '{{' but got '{open}'"));
-    }
-
-    let mut item = HashMap::new();
-
-    loop {
-        let tok = t.peek_token()?.ok_or("Unexpected end of item literal")?;
-        if tok == "}" {
-            t.next_token()?; // consume }
-            break;
-        }
-
-        // Skip commas between entries
-        if tok == "," {
-            t.next_token()?;
-            continue;
-        }
-
-        // Parse key
-        let key_tok = t.next_token()?.ok_or("Expected key in item literal")?;
-        let key = unquote(&key_tok);
-        t.note_key(&key);
-
-        let colon = t.next_token()?.ok_or("Expected ':'")?;
-        if colon != ":" {
-            return Err(format!("Expected ':' but got '{colon}'"));
-        }
-
-        // Parse value (may be a parameter placeholder). A top-level attribute's
-        // value is its own `root`, so only a nested entry adds its key to the
-        // path: `{'m': {'x': 1e126}}` fails `under root.x`.
-        let nested = depth > 0;
-        if nested {
-            t.value_path.push(format!(".{key}"));
-        }
-        let val = parse_item_value_partiql(t, depth);
-        if nested {
-            t.value_path.pop();
-        }
-        item.insert(key, val?);
-        expect_separator(t, "}", "Expected RIGHT_CURLY")?;
-    }
-
-    Ok(item)
-}
-
-/// Parse a value inside an item literal, supporting `?` parameter placeholders
-/// and nested maps/lists (which are stored as `PartiqlValue::Literal`).
-fn parse_item_value_partiql(t: &mut Tokenizer, depth: usize) -> Result<PartiqlValue, String> {
-    if depth > MAX_EXPR_DEPTH {
-        return Err(TOO_DEEP.to_string());
-    }
-    t.note_depth();
-    let tok = t.peek_token()?.ok_or("Expected value")?;
-
-    if tok == "?" {
-        t.next_token()?; // consume ?
-        let idx = t.next_param_index();
-        return Ok(PartiqlValue::Parameter(idx));
-    }
-
-    // For lists, use parse_value which supports `?` inside list elements
-    if tok == "[" {
-        return parse_value(t, depth + 1);
-    }
-
-    // For nested maps, use recursive partiql parsing to support `?`
-    if tok == "{" {
-        // Parse nested map with partiql-aware parser
-        let inner = parse_item_literal_partiql(t, depth + 1)?;
-        // Check if all values are literals: if so, collapse to a single Literal
-        let mut map = HashMap::new();
-        for (k, v) in inner {
-            match v {
-                PartiqlValue::Literal(av) => {
-                    map.insert(k, av);
-                }
-                PartiqlValue::Parameter(_) => {
-                    // Can't represent a map with parameter values as a single Literal.
-                    // For now, return an error.
-                    return Err(
-                        "Parameter placeholders inside nested map literals are not yet fully supported"
-                            .to_string(),
-                    );
-                }
-            }
-        }
-        return Ok(PartiqlValue::Literal(AttributeValue::M(map)));
-    }
-
-    // For set literals << >>, delegate to parse_item_value which handles them
-    // For other scalar values, use parse_item_value and wrap
-    let av = parse_item_value(t, depth)?;
-    Ok(PartiqlValue::Literal(av))
 }
 
 /// Remove surrounding single or double quotes from a string.
@@ -5232,6 +6846,12 @@ struct Tokenizer {
     /// The first refusal of a `set_add` or `set_delete` call in an UPDATE's
     /// SET clause: reported after the WHERE clause's operands are checked.
     set_refusal: Option<String>,
+    /// DynamoDB's refusal of a bare word written as an attribute's value in
+    /// an INSERT's item, which ends the reading of the statement.
+    bare_word: Option<String>,
+    /// The first thing DynamoDB refuses in an INSERT that used to be read:
+    /// see `executor::held_refusal`.
+    held: Option<ParseError>,
     /// How deep the reader for a statement with no verb has nested.
     depth: usize,
     /// How many operators the WHERE clause has held so far.
@@ -5283,6 +6903,8 @@ impl Tokenizer {
             refusals: Vec::new(),
             operand_fault: false,
             set_refusal: None,
+            bare_word: None,
+            held: None,
             depth: 0,
             operators: 0,
             set_operators: 0,
@@ -5301,6 +6923,22 @@ impl Tokenizer {
         let name = self.tokens[index].to_lowercase();
         let at = self.position(self.span_at(index));
         self.note_term(format!("Unrecognized function: {name} at {at}"));
+    }
+
+    /// Keep the first refusal of an INSERT that used to be read, and read on:
+    /// one DynamoDB says is not well formed.
+    fn hold(&mut self, detail: ExprError) {
+        if self.held.is_none() {
+            self.held = Some(ParseError::Syntax(detail.to_string()));
+        }
+    }
+
+    /// Keep the first refusal of an INSERT that used to be read, and read on:
+    /// one DynamoDB makes in its own words.
+    fn hold_message(&mut self, message: String) {
+        if self.held.is_none() {
+            self.held = Some(ParseError::Validation(message));
+        }
     }
 
     /// Note a refusal of a term as it is read: a function, a subquery or an
@@ -5715,14 +7353,9 @@ fn tokenize(input: &str) -> Result<(Vec<String>, Vec<Span>), String> {
                 }
             }
             if i >= len {
-                // DynamoDB returns the envelope with nothing after it here.
-                // The detail is deliberately kept anyway: the exception type and
-                // the accept/reject outcome match, and the wording is the half
-                // that drifts. AWS's own validation prose differed across two of
-                // four regions in the 2026-06 capture, so a caller matching it
-                // exactly is already broken; one branching on the type is not.
-                // Extra detail is additive and cannot break either.
-                return Err("Unterminated string literal".to_string());
+                // A string that never closes is refused with nothing after
+                // the envelope (run on DynamoDB in eu-west-2, 2026-11-29).
+                return Err(String::new());
             }
             s.push('\'');
             i += 1;
@@ -5754,7 +7387,9 @@ fn tokenize(input: &str) -> Result<(Vec<String>, Vec<Span>), String> {
             // character, and sliced s[1..0], which panics. Rejecting it here
             // fixes the crash at its source and leaves `unquote` total.
             if i >= len {
-                // Detail kept, for the reason given on the string-literal case.
+                // What DynamoDB says after the envelope for a quoted name that
+                // never closes is not captured, so this keeps a detail of its
+                // own: the exception type and the refusal match either way.
                 return Err("Unterminated quoted identifier".to_string());
             }
             s.push('"');
@@ -5837,8 +7472,11 @@ fn tokenize(input: &str) -> Result<(Vec<String>, Vec<Span>), String> {
         // Unknown character: report an error rather than silently skipping.
         // DynamoDB says nothing after "can't be processed: " for a character
         // outside ASCII, the no-break space included (captured eu-west-2 and
-        // us-east-1, 2026-10-09); an unexpected ASCII character wasn't captured.
-        if !chars[i].is_ascii() {
+        // us-east-1, 2026-10-09), and for a backslash, which does not escape a
+        // quote: `'rock\'n\'roll'` ends its string at the first backslash's
+        // quote (run on DynamoDB in eu-west-2, 2026-11-29). Any other
+        // unexpected ASCII character wasn't captured.
+        if !chars[i].is_ascii() || chars[i] == '\\' {
             return Err(String::new());
         }
         return Err(format!("Unexpected character: '{}'", chars[i]));
@@ -5850,6 +7488,110 @@ fn tokenize(input: &str) -> Result<(Vec<String>, Vec<Span>), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `token_match_form` treats two statements as one request when they
+    /// differ only in a folded word's case. A word on the keyword lists can
+    /// stand as a name, where case matters, so two statements it matches
+    /// must parse to the same statement: every keyword in every place a name
+    /// can stand, in three spellings. A keyword read as a keyword still
+    /// folds.
+    #[test]
+    fn statements_the_token_match_treats_as_one_parse_the_same() {
+        let templates = [
+            r#"UPDATE "t" SET {w} = 1 WHERE pk = 'a'"#,
+            r#"UPDATE "t" SET m.{w} = 1 WHERE pk = 'a'"#,
+            r#"UPDATE "t" REMOVE {w} WHERE pk = 'a'"#,
+            r#"SELECT {w} FROM "t" WHERE pk = 'a'"#,
+            r#"SELECT * FROM "t" WHERE {w} = 1"#,
+            r#"SELECT * FROM "t" WHERE m.{w} = 1"#,
+            r#"SELECT * FROM "t" WHERE pk = 'a' AND {w}[0] = 1"#,
+            r#"INSERT INTO "t" VALUE {{'pk': 'a', 'n': {w}}}"#,
+            r#"DELETE FROM "t" WHERE pk = 'a' AND m.{w} IS MISSING"#,
+        ];
+        let words = KEYWORDS.iter().chain(OPERATOR_WORDS);
+        let mut checked = 0;
+        for word in words {
+            let spellings = [
+                word.to_ascii_uppercase(),
+                word.to_ascii_lowercase(),
+                format!("{}{}", &word[..1], word[1..].to_ascii_lowercase()),
+            ];
+            for template in templates {
+                let statements: Vec<String> = spellings
+                    .iter()
+                    .map(|w| {
+                        template
+                            .replace("{w}", w)
+                            .replace("{{", "{")
+                            .replace("}}", "}")
+                    })
+                    .collect();
+                for a in &statements {
+                    for b in &statements {
+                        if token_match_form(a) == token_match_form(b) {
+                            let meaning = |s: &str| match parse(s) {
+                                Ok(statement) => {
+                                    let mut chars: Vec<char> =
+                                        format!("{statement:?}").chars().collect();
+                                    chars.sort_unstable();
+                                    chars.into_iter().collect()
+                                }
+                                Err(_) => "refused".to_string(),
+                            };
+                            assert_eq!(meaning(a), meaning(b), "matched as one: {a} / {b}");
+                        }
+                    }
+                }
+                checked += 1;
+            }
+        }
+        assert_eq!(
+            checked,
+            (KEYWORDS.len() + OPERATOR_WORDS.len()) * templates.len()
+        );
+
+        // A keyword read as a keyword folds.
+        assert_eq!(
+            token_match_form(r#"update "t" set n = n + 1 where pk = 'a'"#),
+            token_match_form(r#"UPDATE "t" SET n = n + 1 WHERE pk = 'a'"#),
+        );
+        // A number standing on its own is matched by value, and one in a
+        // set, list or map literal as written.
+        assert_eq!(
+            token_match_form(r#"UPDATE "t" SET n = n + 1.0 WHERE pk = 'a'"#),
+            token_match_form(r#"UPDATE "t" SET n = n + 1 WHERE pk = 'a'"#),
+        );
+        for (first, second) in [
+            (
+                r#"UPDATE "t" SET s = <<1, 2>> WHERE pk = 'a'"#,
+                r#"UPDATE "t" SET s = <<1.0, 2>> WHERE pk = 'a'"#,
+            ),
+            (
+                r#"UPDATE "t" SET l = [1, 2] WHERE pk = 'a'"#,
+                r#"UPDATE "t" SET l = [1.0, 2] WHERE pk = 'a'"#,
+            ),
+            (
+                r#"UPDATE "t" SET m = {'x': 1} WHERE pk = 'a'"#,
+                r#"UPDATE "t" SET m = {'x': 1.0} WHERE pk = 'a'"#,
+            ),
+        ] {
+            assert_ne!(
+                token_match_form(first),
+                token_match_form(second),
+                "{second}"
+            );
+        }
+        // Past a closed set, a number is matched by value again.
+        assert_eq!(
+            token_match_form(r#"UPDATE "t" SET s = <<1>>, n = n + 1 WHERE pk = 'a'"#),
+            token_match_form(r#"UPDATE "t" SET s = <<1>>, n = n + 1e0 WHERE pk = 'a'"#),
+        );
+        // A name spelt as a keyword does not, nor do the keywords beside it.
+        assert_ne!(
+            token_match_form(r#"UPDATE "t" SET select = 1 WHERE pk = 'a'"#),
+            token_match_form(r#"UPDATE "t" SET SELECT = 1 WHERE pk = 'a'"#),
+        );
+    }
 
     /// A long run of NOTs is read in a loop, so it nests nothing: the WHERE
     /// clause's operator limit refuses it, however long the run.
@@ -6165,6 +7907,112 @@ mod tests {
         terms.push(wide);
         terms.push(pair());
         assert_eq!(to_dnf(&ConditionTree::And(terms)).unwrap_err(), TOO_COMPLEX);
+    }
+
+    /// The names of a group's leaves, for comparing groups.
+    fn names(group: &[Arc<WhereCondition>]) -> Vec<String> {
+        group
+            .iter()
+            .map(|cond| match &**cond {
+                WhereCondition::Exists(name) => name.clone(),
+                other => panic!("not a test leaf: {other:?}"),
+            })
+            .collect()
+    }
+
+    /// Every group `find_in_dnf` visits, in the order visited.
+    fn visited(tree: &ConditionTree) -> Vec<Vec<String>> {
+        let mut seen = Vec::new();
+        let found: Option<()> = find_in_dnf(tree, |group| {
+            seen.push(names(group));
+            None
+        });
+        assert!(found.is_none());
+        seen
+    }
+
+    /// Looking through a tree's groups one at a time visits the groups
+    /// flattening gives, in the same order, with the same conditions in each.
+    #[test]
+    fn the_groups_visited_one_at_a_time_are_the_flattened_ones_in_order() {
+        let or = |names: &[&str]| ConditionTree::Or(names.iter().map(|n| leaf(n)).collect());
+        let trees = [
+            leaf("a"),
+            ConditionTree::And(Vec::new()),
+            ConditionTree::Or(Vec::new()),
+            ConditionTree::And(vec![leaf("k"), or(&["a", "b"]), or(&["c", "d", "e"])]),
+            ConditionTree::Or(vec![
+                ConditionTree::And(vec![leaf("k"), or(&["a", "b"])]),
+                leaf("z"),
+                ConditionTree::And(vec![or(&["c", "d"]), leaf("k"), or(&["e", "f"])]),
+            ]),
+            ConditionTree::And(vec![
+                or(&["a", "b"]),
+                ConditionTree::Or(vec![
+                    ConditionTree::And(vec![leaf("c"), or(&["d", "e"])]),
+                    ConditionTree::And(Vec::new()),
+                ]),
+                leaf("k"),
+            ]),
+            // An alternation with no arms has no groups, and neither has
+            // anything it is joined to.
+            ConditionTree::And(vec![or(&["a", "b"]), ConditionTree::Or(Vec::new())]),
+        ];
+        for tree in &trees {
+            let flattened: Vec<Vec<String>> = to_dnf(tree)
+                .unwrap()
+                .iter()
+                .map(|group| names(group))
+                .collect();
+            assert_eq!(visited(tree), flattened);
+        }
+    }
+
+    /// A tree too wide to flatten is looked through as far as the cap on
+    /// groups, and an answer found on the way ends the search there.
+    #[test]
+    fn a_tree_too_wide_to_flatten_is_looked_through_up_to_the_group_cap() {
+        let pair =
+            |n: usize| ConditionTree::Or(vec![leaf(&format!("a{n}")), leaf(&format!("b{n}"))]);
+        let wide = ConditionTree::And((0..9).map(pair).collect());
+        assert_eq!(to_dnf(&wide).unwrap_err(), TOO_COMPLEX);
+
+        let seen = visited(&wide);
+        assert_eq!(seen.len(), MAX_OR_GROUPS);
+        assert_eq!(
+            seen[0],
+            ["a0", "a1", "a2", "a3", "a4", "a5", "a6", "a7", "a8"]
+        );
+        assert_eq!(
+            seen[1],
+            ["a0", "a1", "a2", "a3", "a4", "a5", "a6", "a7", "b8"]
+        );
+
+        let mut count = 0;
+        let third = find_in_dnf(&wide, |group| {
+            count += 1;
+            (count == 3).then(|| names(group))
+        });
+        assert_eq!(
+            third.unwrap(),
+            ["a0", "a1", "a2", "a3", "a4", "a5", "a6", "a7", "a8"]
+                .iter()
+                .enumerate()
+                .map(|(n, name)| if n == 7 { "b7" } else { *name })
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(count, 3);
+    }
+
+    /// A path that ends at an alternation with no arms makes no group, so the
+    /// cap on groups never stops a search through paths that all end at one.
+    /// The cap on arms taken does.
+    #[test]
+    fn a_search_that_reaches_no_group_still_ends() {
+        let pair = || ConditionTree::Or(vec![leaf("a"), leaf("b")]);
+        let mut terms = vec![pair(); 40];
+        terms.push(ConditionTree::Or(Vec::new()));
+        assert!(visited(&ConditionTree::And(terms)).is_empty());
     }
 
     /// An alternation's arms are each held to the per-product slot budget, and
@@ -7255,6 +9103,88 @@ mod tests {
         // Inside a string or a quoted name the characters are data.
         let (tokens, _) = tokenize("'a -- b' \"c /* d */\"").unwrap();
         assert_eq!(tokens, vec!["'a -- b'", "\"c /* d */\""]);
+    }
+
+    /// The quick test ahead of the EXISTS reader agrees with the tokeniser on
+    /// every statement whose first token is `EXISTS`, whatever whitespace or
+    /// comment stands ahead of it. It may also say yes where the tokeniser
+    /// reads something else, which the reader then sorts out.
+    #[test]
+    fn the_quick_test_for_exists_never_misses_one() {
+        let body = "(SELECT * FROM \"T\" WHERE pk = 1 AND v = 2)";
+        let mut first_is_exists = 0;
+        for lead in [
+            "",
+            " ",
+            "\t\r\n\u{c}",
+            "-- c\n",
+            "--\n",
+            "---\n",
+            "-- c\r\n  ",
+            "-- a\n-- b\n",
+            "/* c */",
+            "/* c */ ",
+            "/**/",
+            "/***/",
+            "/* a */ /* b */\n",
+            "/* -- */",
+            "-- /* \n",
+            "/* \u{e9} */ ",
+            "-- \u{e9}\n",
+            // Not whitespace to the tokeniser, so not a lead.
+            "\u{a0}",
+            "\u{2003}",
+            "#\n",
+            "/*/ ",
+            "/* never closed ",
+            "-- never ends ",
+            "- -\n",
+            "/ * c */",
+            "x ",
+            "(",
+        ] {
+            for word in [
+                "EXISTS",
+                "exists",
+                "Exists",
+                "EXIST",
+                "EXISTSX",
+                "\"EXISTS\"",
+            ] {
+                let input = format!("{lead}{word}{body}");
+                let tokenised = tokenize(&input)
+                    .ok()
+                    .and_then(|(tokens, _)| tokens.into_iter().next())
+                    .is_some_and(|first| is_keyword(&first, "EXISTS"));
+                if tokenised {
+                    first_is_exists += 1;
+                    assert!(may_begin_with_exists(&input), "{input:?}");
+                    assert!(
+                        matches!(
+                            parse_transaction_statement(&input),
+                            Ok(ParsedStatement {
+                                statement: Statement::Exists { .. },
+                                ..
+                            })
+                        ),
+                        "{input:?}"
+                    );
+                } else {
+                    assert!(
+                        !matches!(
+                            parse_transaction_statement(&input),
+                            Ok(ParsedStatement {
+                                statement: Statement::Exists { .. },
+                                ..
+                            })
+                        ),
+                        "{input:?}"
+                    );
+                }
+            }
+        }
+        // 17 leads the tokeniser reads as whitespace, 3 spellings of the word.
+        assert_eq!(first_is_exists, 51);
     }
 
     #[test]

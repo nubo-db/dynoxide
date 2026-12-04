@@ -211,9 +211,17 @@ pub async fn serve_http_on(
 
     // Auth runs outside rmcp's Host/Origin checks: unauthenticated callers get
     // 401 regardless of Host; a token holder spoofing Host still hits 403.
-    let router = axum::Router::new().nest_service("/mcp", service).layer(
-        axum::middleware::from_fn_with_state(opts.auth.clone(), auth::enforce),
-    );
+    // rmcp's 413 for a body over MAX_REQUEST_BODY_BYTES keeps its body and
+    // headers, and takes the reason phrase the DynamoDB listener gives one.
+    let router = axum::Router::new()
+        .nest_service("/mcp", service)
+        .layer(axum::middleware::from_fn_with_state(
+            opts.auth.clone(),
+            auth::enforce,
+        ))
+        .layer(axum::middleware::map_response(
+            crate::net::name_413_as_dynamodb_does,
+        ));
     let local_addr = listener.local_addr()?;
 
     if !options.suppresses_informational_messages() {

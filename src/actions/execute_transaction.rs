@@ -117,34 +117,77 @@ pub struct ParameterizedStatement {
 
 /// One statement as a `ClientRequestToken` match compares it.
 #[derive(Serialize)]
-pub(crate) struct TokenStatement<'a> {
+struct TokenStatement {
     #[serde(rename = "Statement")]
-    statement: &'a str,
+    statement: StatementForm,
     #[serde(rename = "Parameters")]
-    parameters: Option<&'a [AttributeValue]>,
+    parameters: Option<Vec<AttributeValue>>,
     #[serde(rename = "ReturnValuesOnConditionCheckFailure")]
-    mode: &'a str,
+    mode: String,
 }
 
-/// The statements as the idempotency hash sees them: each one's text,
-/// parameters and mode, and not `ReturnConsumedCapacity`, so a same-token call
-/// differing only in that replays rather than mismatches. A mode left out is
-/// `NONE`, so a same-token retry that leaves it out replays a call that sent
-/// `NONE`, and one sending `ALL_OLD` mismatches (captured eu-west-2 and
-/// us-east-1, 2026-10-10). The statements' own `Serialize` writes a left-out
-/// mode as left out.
-pub(crate) fn token_statements(statements: &[ParameterizedStatement]) -> Vec<TokenStatement<'_>> {
-    statements
+/// A statement's text as the match compares it: its tokens when it
+/// tokenises, and otherwise as written.
+#[derive(Serialize)]
+#[serde(untagged)]
+enum StatementForm {
+    Tokens(Vec<String>),
+    Written(String),
+}
+
+/// What a `ClientRequestToken` is matched on: each statement's text,
+/// parameters and mode, and `ReturnConsumedCapacity`.
+///
+/// Captured in eu-west-2 and us-west-2, 2026-11-30, for an UPDATE adding to a
+/// counter:
+///
+/// - a replay that changes `ReturnConsumedCapacity` is a mismatch, but left
+///   out and `NONE` replay each other, both ways round;
+/// - a number parameter is matched by value, so `1` then `1.0`, `1.0` then
+///   `1`, `1` then `1e0` and `1` then `1.00` replay, and `1` then `2` does not;
+/// - so is a number written in the statement, and a statement that differs
+///   only in spacing or a keyword's case replays (see
+///   `parser::token_match_form`).
+///
+/// A statement's mode left out is `NONE`, so a same-token retry that leaves it
+/// out replays a call that sent `NONE`, and one sending `ALL_OLD` mismatches
+/// (captured eu-west-2 and us-east-1, 2026-10-10). A parameter that is a set,
+/// a list or a map is matched as sent, which is not captured.
+///
+/// The NextToken of a PartiQL read is matched differently: there a space, a
+/// keyword's case and `1` against `1.0` all count (see `statement_fingerprint`
+/// in the PartiQL executor).
+pub(crate) fn token_material(request: &ExecuteTransactionRequest) -> impl Serialize + use<> {
+    let statements: Vec<TokenStatement> = request
+        .transact_statements
         .iter()
         .map(|s| TokenStatement {
-            statement: &s.statement,
-            parameters: s.parameters.as_deref(),
+            statement: match crate::partiql::parser::token_match_form(&s.statement) {
+                Some(tokens) => StatementForm::Tokens(tokens),
+                None => StatementForm::Written(s.statement.clone()),
+            },
+            parameters: s.parameters.as_ref().map(|parameters| {
+                parameters
+                    .iter()
+                    .map(|parameter| match parameter {
+                        AttributeValue::N(n) => {
+                            AttributeValue::N(crate::types::normalize_dynamo_number(n))
+                        }
+                        other => other.clone(),
+                    })
+                    .collect()
+            }),
             mode: s
                 .return_values_on_condition_check_failure
-                .as_deref()
-                .unwrap_or("NONE"),
+                .clone()
+                .unwrap_or_else(|| "NONE".to_string()),
         })
-        .collect()
+        .collect();
+    let capacity = request
+        .return_consumed_capacity
+        .clone()
+        .unwrap_or_else(|| "NONE".to_string());
+    (statements, capacity)
 }
 
 // `Clone` so the idempotency cache can store the first-call response and clone
@@ -331,9 +374,8 @@ fn statement_violations(statements: &[ParameterizedStatement]) -> Vec<String> {
 
 /// Refuse a request whose members DynamoDB refuses, every violation listed in
 /// one error. The entry points call this ahead of the idempotency cache,
-/// because a same-token replay never reaches [`execute_cached`] and the token
-/// is keyed on the statements alone, so a replay may carry a mode or token
-/// the first call never did.
+/// because a same-token replay never reaches [`execute_cached`], so a request
+/// the cache would answer is still checked here.
 pub(crate) fn check_members(request: &ExecuteTransactionRequest) -> Result<()> {
     match crate::partiql::member_rejection(&member_violations(request)) {
         Some(e) => Err(e),
@@ -430,8 +472,12 @@ pub(crate) async fn execute_cached<S: StorageBackend>(
         // An index-qualified read is rejected outright inside a transaction, so
         // there is no arm for it to be charged to. Rejected up front like the
         // RETURNING case, not as a cancellation. Captured eu-west-2 2026-08-15.
-        if matches!(ast, partiql::parser::Statement::Select { .. })
-            && partiql::parser::index_name(&ast).is_some()
+        // An EXISTS reading an index is taken to be refused the same way; that
+        // is not captured.
+        if matches!(
+            ast,
+            partiql::parser::Statement::Select { .. } | partiql::parser::Statement::Exists { .. }
+        ) && partiql::parser::index_name(&ast).is_some()
         {
             return Err(DynoxideError::ValidationException(format!(
                 "Validation failed in TransactStatements[{index}]: Reads on indices are not supported within transactions."
@@ -442,7 +488,12 @@ pub(crate) async fn execute_cached<S: StorageBackend>(
     }
 
     // A transaction is all-read or all-write, and may not touch one item twice.
-    // AWS rejects both up front, before any statement runs.
+    // AWS rejects both up front, before any statement runs. An EXISTS is a
+    // check among writes, as DynamoDB's own refusal of one elsewhere says
+    // (`EXISTS can only be used in ExecuteTransaction write requests.`), so it
+    // counts as a write here and as an operation on its item below. Neither
+    // is captured: an EXISTS beside a SELECT, and an EXISTS beside a write to
+    // the item it checks, were not sent to DynamoDB.
     let reads = parsed
         .iter()
         .filter(|(stmt, _)| matches!(stmt, partiql::parser::Statement::Select { .. }))
@@ -504,6 +555,17 @@ pub(crate) async fn execute_cached<S: StorageBackend>(
             return Err(DynoxideError::ValidationException(format!(
                 "Validation failed in TransactStatements[{index}]: Select statements within \
                  ExecuteTransaction must specify the primary key in the where clause."
+            )));
+        }
+        // An EXISTS has to be a check of one item: its whole key and a further
+        // condition (captured eu-west-2, us-east-1, eu-west-1 and us-west-2,
+        // October 2026, for one naming the key alone).
+        if matches!(stmt, partiql::parser::Statement::Exists { .. })
+            && !partiql::executor::exists_checks_one_item(stmt, params, resolved)
+        {
+            return Err(DynoxideError::ValidationException(format!(
+                "Validation failed in TransactStatements[{index}]: {}",
+                partiql::executor::EXISTS_NOT_ONE_ITEM
             )));
         }
         if let Some(target) = partiql::executor::statement_target_in(stmt, params, resolved)
@@ -638,11 +700,8 @@ fn replay_sizes(charges: &[StatementCharge]) -> Vec<(String, usize)> {
 }
 
 /// A transaction is a read set only when every statement is a `SELECT`; any
-/// `INSERT`/`UPDATE`/`DELETE` makes it a write set. AWS requires a transaction
-/// to be all-read or all-write and rejects a mixed set before capacity is
-/// computed, but dynoxide does not enforce that, so a mixed set is classified
-/// here as a write set. Revisit the predicate if condition-only checks (which
-/// AWS counts in the write set) are ever parsed.
+/// `INSERT`, `UPDATE`, `DELETE` or `EXISTS` makes it a write set. A mixed set
+/// is refused before anything runs, so it never reaches here.
 fn is_read_set(parsed: &[(partiql::parser::Statement, Vec<AttributeValue>)]) -> bool {
     parsed
         .iter()
@@ -743,10 +802,15 @@ async fn execute_within_transaction<S: StorageBackend>(
     let mut charges: Vec<StatementCharge> = Vec::with_capacity(parsed.len());
     let mut cancellation_reasons: Vec<CancellationReason> = Vec::with_capacity(parsed.len());
     let mut failed = false;
+    // The statements refused for a size limit that is reported only when
+    // nothing else cancelled the transaction, by position: see
+    // `partiql::executor::HeldBack`.
+    let mut held_back: Vec<(usize, DynoxideError)> = Vec::new();
 
     // `parsed` holds each statement of `statements`, in order.
-    for ((stmt, params), written) in parsed.iter().zip(statements) {
+    for (position, ((stmt, params), written)) in parsed.iter().zip(statements).enumerate() {
         let resolved = resolved_for(stmt);
+        let mut over_a_limit = None;
         // Whether the statement asked for the item a failed condition was
         // evaluated against.
         let old_on_failure =
@@ -773,12 +837,17 @@ async fn execute_within_transaction<S: StorageBackend>(
                     capacity_mode,
                     resolved,
                     old_on_failure,
+                    None,
+                    Some(&mut over_a_limit),
                 )
                 .await
             }
         };
         match outcome {
             Ok(page) => {
+                if let Some(refusal) = over_a_limit {
+                    held_back.push((position, refusal));
+                }
                 // A DELETE with a condition, of an item that isn't there, does
                 // nothing when the transaction commits, and is reported as a
                 // failed condition, with no item, when it is cancelled
@@ -823,6 +892,28 @@ async fn execute_within_transaction<S: StorageBackend>(
     }
 
     if failed {
+        return Err(cancelled(cancellation_reasons));
+    }
+    // A refusal of a statement that used to run refuses the request once
+    // every statement has got as far as it used to. It is reported against
+    // its statement, as a refusal made while reading one is, and what the
+    // transaction wrote is rolled back.
+    if let Some((index, message)) = parsed
+        .iter()
+        .enumerate()
+        .find_map(|(index, (stmt, _))| Some((index, partiql::executor::held_refusal(stmt)?)))
+    {
+        return Err(DynoxideError::ValidationException(format!(
+            "Validation failed in TransactStatements[{index}]: {message}"
+        )));
+    }
+    // Every statement has been tried and none cancelled the transaction, so a
+    // size limit held back cancels it now, as an INSERT or UPDATE over 400KB
+    // does. Returning here rolls back whatever the other statements wrote.
+    if !held_back.is_empty() {
+        for (position, refusal) in held_back {
+            cancellation_reasons[position] = failure_reason("ValidationError", refusal);
+        }
         return Err(cancelled(cancellation_reasons));
     }
     Ok((responses, charges))

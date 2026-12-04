@@ -71,6 +71,23 @@ pub(crate) fn bind_exclusive_to(addr: &str) -> Result<std::net::TcpListener, Str
     Err(last_err)
 }
 
+/// The HTTP/1.1 reason phrase DynamoDB gives a 413, where hyper would write
+/// `Payload Too Large`.
+const TOO_LARGE_PHRASE: &[u8] = b"Request Entity Too Large";
+
+/// Give a 413 DynamoDB's reason phrase, `Request Entity Too Large`, and leave
+/// any other response alone. For an `axum::middleware::map_response` layer.
+pub(crate) async fn name_413_as_dynamodb_does(
+    mut response: axum::response::Response,
+) -> axum::response::Response {
+    if response.status() == axum::http::StatusCode::PAYLOAD_TOO_LARGE {
+        response
+            .extensions_mut()
+            .insert(hyper::ext::ReasonPhrase::from_static(TOO_LARGE_PHRASE));
+    }
+    response
+}
+
 /// Set `SO_EXCLUSIVEADDRUSE` on a socket. socket2 does not expose this
 /// option, so it goes through raw `setsockopt`.
 #[cfg(windows)]

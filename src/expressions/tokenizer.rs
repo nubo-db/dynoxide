@@ -226,10 +226,16 @@ pub fn tokenize(input: &str) -> Result<Vec<(Token, TokenSpan)>, TokenizeError> {
             '[' => {
                 i += 1;
                 tokens.push((Token::LBracket, TokenSpan::new(start, 1)));
-                // Try to read a number inside brackets. A number starting with
-                // 0 is the 0 alone, as DynamoDB reads it, so `l[00]` leaves a
-                // second digit the tokenizer then refuses (`token: "0", near:
+                // Try to read a number inside brackets. Whitespace may sit
+                // between the bracket and the number: `l[ 1 ]` is `l[1]`
+                // (captured for an UpdateExpression in eu-west-2 and
+                // us-west-2, 2026-11-29). A number starting with 0 is the 0
+                // alone, as DynamoDB reads it, so `l[00]` leaves a second
+                // digit the tokenizer then refuses (`token: "0", near:
                 // "00]"`, eu-west-2, 2026-10-09).
+                while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                    i += 1;
+                }
                 let num_start = i;
                 if i < bytes.len() && bytes[i] == b'0' {
                     i += 1;
@@ -303,11 +309,51 @@ fn is_name_byte(b: u8) -> bool {
 pub struct TokenStream {
     tokens: Vec<(Token, TokenSpan)>,
     pos: usize,
+    /// Whether a condition's operand may stand in parentheses. See
+    /// [`TokenStream::without_parenthesised_operands`].
+    parenthesised_operands: bool,
+    /// Whether a reserved word is read as a name. See
+    /// [`TokenStream::with_reserved_words_as_names`].
+    reserved_words_as_names: bool,
 }
 
 impl TokenStream {
     pub fn new(tokens: Vec<(Token, TokenSpan)>) -> Self {
-        Self { tokens, pos: 0 }
+        Self {
+            tokens,
+            pos: 0,
+            parenthesised_operands: true,
+            reserved_words_as_names: false,
+        }
+    }
+
+    /// Have the condition grammar read `(` only as the start of a
+    /// parenthesised condition, never as the start of an operand, so that
+    /// `pk = (:v)` stops on its `(`. A KeyConditionExpression is read this
+    /// way: an operand in parentheses was captured in a FilterExpression
+    /// only, and a key condition holding one keeps the syntax error it had.
+    pub fn without_parenthesised_operands(mut self) -> Self {
+        self.parenthesised_operands = false;
+        self
+    }
+
+    /// Whether an operand may stand in parentheses.
+    pub fn takes_parenthesised_operands(&self) -> bool {
+        self.parenthesised_operands
+    }
+
+    /// Have a path read a reserved word as a name, for a caller that reports
+    /// reserved words itself once the expression has been read. SearchVectors
+    /// does: it reports the first fault in the order the expression is
+    /// written, and a reserved word is one of those faults.
+    pub fn with_reserved_words_as_names(mut self) -> Self {
+        self.reserved_words_as_names = true;
+        self
+    }
+
+    /// Whether a path reads a reserved word as a name.
+    pub fn reads_reserved_words_as_names(&self) -> bool {
+        self.reserved_words_as_names
     }
 
     pub fn peek(&self) -> Option<&Token> {
@@ -489,6 +535,17 @@ mod tests {
             .into_iter()
             .map(|(t, _)| t)
             .collect()
+    }
+
+    #[test]
+    fn whitespace_between_a_bracket_and_its_index_is_skipped() {
+        let spaced = just_tokens("l[ 1 ] . a [\t0]");
+        assert_eq!(spaced, just_tokens("l[1].a[0]"));
+        assert_eq!(spaced[2], Token::Number("1".into()));
+        // A leading zero is still the zero alone, with the next numeral left
+        // over as a character that can't be read.
+        let err = tokenize("l[ 01]").unwrap_err();
+        assert_eq!(err.position, 4);
     }
 
     #[test]

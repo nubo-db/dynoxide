@@ -13,6 +13,7 @@ fn make_db() -> Database {
 fn create_table(db: &Database, name: &str) {
     let req = CreateTableRequest {
         table_name: name.to_string(),
+        billing_mode: Some("PAY_PER_REQUEST".to_string()),
         key_schema: vec![KeySchemaElement {
             attribute_name: "PK".to_string(),
             key_type: KeyType::HASH,
@@ -188,10 +189,12 @@ fn test_tag_resource_max_50() {
             tags: vec![tag("key50", "val50")],
         })
         .unwrap_err();
-    assert!(err.to_string().contains("tag limit is 50"));
+    assert_eq!(
+        err.to_string(),
+        "Number of Tags exceed the current limit for the provided ResourceArn"
+    );
     // The tag-limit breach is a client-facing ValidationException (HTTP 400),
-    // not a 500. set_tags raises it inside the backend, so it must survive the
-    // StorageBackend trait boundary rather than collapsing to InternalServerError.
+    // not a 500.
     assert_eq!(err.status_code(), 400);
     assert!(matches!(err, DynoxideError::ValidationException(_)));
 }

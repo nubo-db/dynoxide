@@ -15,8 +15,8 @@ lives in `Cargo.toml`.
 They were one number until 1.1.0. The split happened because a change to a
 public Rust type forced a major on every artefact whose users never touch the
 Rust API. Stranding everyone on `^1.x` and `dynoxide:1` to report a change
-they cannot observe is a poor trade. The current mapping is product **1.8.2**,
-crate **4.2.0**.
+they cannot observe is a poor trade. The current mapping is product **1.9.0**,
+crate **5.0.0**.
 
 This page says what each number promises. It is not a claim that conformance is
 finished.
@@ -54,6 +54,7 @@ additive and ships as a minor; changing or removing one is not.
 | CLI flag removed or renamed | Product | major |
 | HTTP response shape or error string change | Product | major |
 | Worker message protocol or client API change | Product | major |
+| Worker message field or client option added, optional | Product | minor |
 | Container entrypoint or exposed port change | Product | major |
 | `GET /` health status or body change | Product | major |
 | Startup line text, or the stream it goes to | Product | major |
@@ -63,6 +64,7 @@ additive and ships as a minor; changing or removing one is not.
 | Conformance fix, capture-backed | Both | patch |
 | Security fix that changes behaviour | Both | may be a patch; the release notes name what changed |
 | New DynamoDB operation | Both | minor |
+| Database file upgrade that earlier releases then refuse | Both | minor; the release notes say so first |
 | New feature flag | Crate | minor |
 | Feature flag turns on less, with no public item lost | Crate | minor |
 | MSRV raise | Crate | minor |
@@ -108,7 +110,7 @@ reads one line instead of parsing the startup line. Once the listener is
 bound, the server prints a single JSON object to **stdout**:
 
 ```json
-{"event":"ready","schema":1,"version":"1.8.2","endpoint":"http://127.0.0.1:54321","host":"127.0.0.1","port":54321,"pid":4242}
+{"event":"ready","schema":1,"version":"1.9.0","endpoint":"http://127.0.0.1:54321","host":"127.0.0.1","port":54321,"pid":4242}
 ```
 
 With the flag, stdout carries this line and nothing else: tracing goes to
@@ -197,6 +199,12 @@ The condition matters. Without it, "this matches AWS more closely" is just a
 claim Dynoxide makes about its own change, and any behaviour change at all could
 be filed under it.
 
+A capture usually covers one request, and the fix changes every request that
+goes through the same rule. When a release note says which case was captured
+and which follow from it by inference, such as a refusal captured on `Scan` and
+inferred for `Query`, the inferred cases ride on that capture. A change with no
+capture behind it at all, however likely it is to match, takes a major.
+
 Occasionally a conformance fix is disruptive enough that shipping it as a patch
 is indefensible, and it takes a minor or a major instead. When that happens the
 release note names the consumer behaviour that could not be carried across,
@@ -207,7 +215,7 @@ and why listing it as a behaviour change was not enough.
 `^1.0.0` accepts every 1.x release. It does not freeze behaviour.
 
 Behaviour moves inside 1.x, even between patches, because conformance fixes
-ship as patches and a security fix may. A test passing against 1.8.2 can fail against 1.8.3 if 1.8.3
+ship as patches and a security fix may. A test passing against 1.9.0 can fail against 1.9.1 if 1.9.1
 corrected a divergence that test had come to depend on. That is the deliberate
 trade of this policy:
 for an emulator, an answer closer to DynamoDB is usually the one you wanted, and
@@ -215,14 +223,14 @@ the alternative is a new major every few weeks.
 
 If you would rather behaviour held still:
 
-- **npm:** an exact version, `1.8.2`, which
-  `npm install dynoxide@1.8.2 --save-exact` writes.
-- **pip:** `dynoxide==1.8.2.*` accepts that release and its post-releases, which
+- **npm:** an exact version, `1.9.0`, which
+  `npm install dynoxide@1.9.0 --save-exact` writes.
+- **pip:** `dynoxide==1.9.0.*` accepts that release and its post-releases, which
   change only the Python package, never the engine.
-- **Containers:** `dynoxide:1.8.2` is exact. `dynoxide:1.8` floats across
+- **Containers:** `dynoxide:1.9.0` is exact. `dynoxide:1.9` floats across
   patches and `dynoxide:1` across the whole major line, and both receive
   conformance fixes.
-- **Cargo:** `=4.2.0`, or rely on your lockfile. That pins the crate, which is
+- **Cargo:** `=5.0.0`, or rely on your lockfile. That pins the crate, which is
   a different number from the product version the binary reports.
 
 `npm install dynoxide` writes a caret range for you. If you want an exact
@@ -277,9 +285,9 @@ published alongside every other target and aren't quoted here, because a figure
 written into this page is stale by the next release. Two exclusions are
 structural, and worth knowing before you rely on it:
 
-- **Unimplemented operations.** `TransactWriteItems`, streams, tags and TTL are
-  not implemented. The suite skips them rather than failing them, so they do not
-  appear in the pass figure.
+- **Unimplemented operations.** The bulk put operations aren't served, because
+  they read from a local folder. The suite skips them rather than failing them,
+  so they do not appear in the pass figure.
 - **Persistence.** The suite's browser shim opens the engine ephemerally, so the
   OPFS-backed storage path the package actually ships with is not exercised by
   conformance runs.

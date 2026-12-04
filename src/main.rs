@@ -85,6 +85,24 @@ struct Cli {
     #[arg(long)]
     exit_with_parent: bool,
 
+    /// Make tables and indexes pass through DynamoDB's transient states
+    /// (CREATING, UPDATING, DELETING) and refuse what DynamoDB refuses
+    /// meanwhile. A state ends when the table is described, as an SDK waiter
+    /// does. Off by default: a new table or index is ready at once
+    #[arg(long, env = "DYNOXIDE_STRICT_TIMING", value_parser = clap::builder::FalseyValueParser::new())]
+    strict_timing: bool,
+
+    /// Folder that stands in for S3 for StartBulkPutItems: bucket `b` is the
+    /// folder `b` inside it. Bulk put reads its input and writes its reports
+    /// there, and nothing outside it. Must be an existing folder
+    #[arg(
+        long,
+        value_name = "DIR",
+        env = "DYNOXIDE_S3_ROOT",
+        hide_env_values = true
+    )]
+    s3_root: Option<PathBuf>,
+
     /// Schema file (JSON with DescribeTable responses): scaffolds empty tables on startup
     #[cfg(feature = "import")]
     #[arg(long, value_name = "PATH")]
@@ -166,6 +184,24 @@ struct ServeArgs {
     /// process that started it. Don't pass it with stdin closed or at /dev/null
     #[arg(long)]
     exit_with_parent: bool,
+
+    /// Make tables and indexes pass through DynamoDB's transient states
+    /// (CREATING, UPDATING, DELETING) and refuse what DynamoDB refuses
+    /// meanwhile. A state ends when the table is described, as an SDK waiter
+    /// does. Off by default: a new table or index is ready at once
+    #[arg(long, env = "DYNOXIDE_STRICT_TIMING", value_parser = clap::builder::FalseyValueParser::new())]
+    strict_timing: bool,
+
+    /// Folder that stands in for S3 for StartBulkPutItems: bucket `b` is the
+    /// folder `b` inside it. Bulk put reads its input and writes its reports
+    /// there, and nothing outside it. Must be an existing folder
+    #[arg(
+        long,
+        value_name = "DIR",
+        env = "DYNOXIDE_S3_ROOT",
+        hide_env_values = true
+    )]
+    s3_root: Option<PathBuf>,
 
     /// Also start MCP server over Streamable HTTP (for Claude Code integration)
     #[cfg(feature = "mcp-server")]
@@ -288,6 +324,24 @@ struct McpArgs {
     #[arg(long)]
     read_only: bool,
 
+    /// Make tables and indexes pass through DynamoDB's transient states
+    /// (CREATING, UPDATING, DELETING) and refuse what DynamoDB refuses
+    /// meanwhile. A state ends when the table is described, as an SDK waiter
+    /// does. Off by default: a new table or index is ready at once
+    #[arg(long, env = "DYNOXIDE_STRICT_TIMING", value_parser = clap::builder::FalseyValueParser::new())]
+    strict_timing: bool,
+
+    /// Folder that stands in for S3 for StartBulkPutItems: bucket `b` is the
+    /// folder `b` inside it. Bulk put reads its input and writes its reports
+    /// there, and nothing outside it. Must be an existing folder
+    #[arg(
+        long,
+        value_name = "DIR",
+        env = "DYNOXIDE_S3_ROOT",
+        hide_env_values = true
+    )]
+    s3_root: Option<PathBuf>,
+
     /// Maximum items returned by query/scan (caps the limit parameter; at least 1)
     #[arg(
         long,
@@ -365,7 +419,7 @@ struct ImportArgs {
     #[arg(long)]
     force: bool,
 
-    /// Continue importing when a batch fails instead of aborting
+    /// Leave out an item the import refuses, naming it, instead of aborting
     #[arg(long)]
     continue_on_error: bool,
 
@@ -378,6 +432,25 @@ struct ImportArgs {
     #[cfg(any(feature = "http-server", feature = "mcp-server"))]
     #[arg(long, value_enum, value_name = "MODE", conflicts_with = "output")]
     log: Option<LogMode>,
+
+    /// For the servers started by --serve or --mcp: make tables and indexes
+    /// pass through DynamoDB's transient states (CREATING, UPDATING, DELETING)
+    /// and refuse what DynamoDB refuses meanwhile. The imported tables are
+    /// ready at once either way. Off by default
+    #[cfg(any(feature = "http-server", feature = "mcp-server"))]
+    #[arg(long, env = "DYNOXIDE_STRICT_TIMING", value_parser = clap::builder::FalseyValueParser::new())]
+    strict_timing: bool,
+
+    /// For the servers started by --serve or --mcp: the folder that stands in
+    /// for S3 for StartBulkPutItems. Must be an existing folder
+    #[cfg(any(feature = "http-server", feature = "mcp-server"))]
+    #[arg(
+        long,
+        value_name = "DIR",
+        env = "DYNOXIDE_S3_ROOT",
+        hide_env_values = true
+    )]
+    s3_root: Option<PathBuf>,
 
     /// After import, start an HTTP server with the imported data (in-memory)
     #[cfg(feature = "http-server")]
@@ -542,6 +615,19 @@ fn main() {
     }
 }
 
+/// Give `db` the folder that stands in for S3, when one was named. A folder
+/// that doesn't exist stops the server from starting, naming the path.
+#[cfg(any(feature = "http-server", feature = "mcp-server"))]
+fn with_s3_root(
+    db: Database,
+    s3_root: Option<&std::path::Path>,
+) -> Result<Database, Box<dyn std::error::Error>> {
+    match s3_root {
+        Some(path) => Ok(db.with_s3_root(path)?),
+        None => Ok(db),
+    }
+}
+
 /// Whether this run serves MCP over stdin and stdout. Its stdout then carries
 /// only JSON-RPC messages, so log lines have to go to stderr instead.
 #[cfg(any(feature = "http-server", feature = "mcp-server"))]
@@ -589,6 +675,8 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 log: cli.log,
                 ready_json: cli.ready_json,
                 exit_with_parent: cli.exit_with_parent,
+                strict_timing: cli.strict_timing,
+                s3_root: cli.s3_root,
                 #[cfg(feature = "mcp-server")]
                 mcp: false,
                 #[cfg(feature = "mcp-server")]
@@ -690,16 +778,20 @@ async fn run_serve(args: ServeArgs) -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(not(feature = "mcp-server"))]
     let listener = dynoxide::server::bind(&args.host, args.port).await?;
 
-    let db = open_database(&args.db_path, {
-        #[cfg(feature = "encryption")]
+    let db = open_database(
+        &args.db_path,
         {
-            encryption_key.as_deref().map(|s| s.as_str())
-        }
-        #[cfg(not(feature = "encryption"))]
-        {
-            None::<&str>
-        }
-    })?;
+            #[cfg(feature = "encryption")]
+            {
+                encryption_key.as_deref().map(|s| s.as_str())
+            }
+            #[cfg(not(feature = "encryption"))]
+            {
+                None::<&str>
+            }
+        },
+        false,
+    )?;
 
     #[cfg(feature = "import")]
     if let Some(schema_path) = &args.schema {
@@ -709,6 +801,10 @@ async fn run_serve(args: ServeArgs) -> Result<(), Box<dyn std::error::Error>> {
             dynoxide::stderr_line(format_args!("Scaffolded {} table(s) from schema", n));
         }
     }
+    // After the scaffolding, so the tables a schema file makes at startup are
+    // ready when the server is.
+    let db = db.with_strict_timing(args.strict_timing);
+    let db = with_s3_root(db, args.s3_root.as_deref())?;
 
     let mut server_options = dynamodb_server_options(args.log, &args.cors_allow_origin)?;
     if args.ready_json {
@@ -755,8 +851,22 @@ async fn run_serve(args: ServeArgs) -> Result<(), Box<dyn std::error::Error>> {
         .await;
     }
 
-    dynoxide::server::serve_with_options(listener, db, server_options).await?;
+    let workers = db.clone();
+    let served = dynoxide::server::serve_with_options(listener, db, server_options).await;
+    stop_bulk_operations(&workers);
+    served?;
     Ok(())
+}
+
+/// End the bulk operations `db` is running once its server has stopped, so
+/// each reads as shut down at once rather than once its lease runs out.
+#[cfg(any(feature = "http-server", feature = "mcp-server"))]
+fn stop_bulk_operations(db: &Database) {
+    if let Err(e) = db.stop_bulk_operations() {
+        dynoxide::stderr_line(format_args!(
+            "Couldn't end the running bulk operations: {e}"
+        ));
+    }
 }
 
 /// Bind the DynamoDB listener, then the MCP one if `mcp` names its host and
@@ -811,6 +921,7 @@ async fn serve_dynamodb_and_mcp(
     mcp_options: dynoxide::ServerOptions,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let mcp_db = db.clone();
+    let workers = db.clone();
     let mcp_shutdown = tokio_util::sync::CancellationToken::new();
     let mcp_shutdown_clone = mcp_shutdown.clone();
     // Biased, so the DynamoDB side is always polled first and its listening
@@ -832,6 +943,7 @@ async fn serve_dynamodb_and_mcp(
             mcp_options,
         ),
     );
+    stop_bulk_operations(&workers);
     http_result?;
     mcp_result?;
     Ok(())
@@ -954,22 +1066,104 @@ fn load_data_model(
 }
 
 /// Open the database, selecting the right constructor based on path and encryption key.
+///
+/// With `read_only` a file is opened read-only, so the open writes nothing to
+/// it: a file an earlier release wrote is read as it is where it can be, and
+/// refused where an upgrade must change it first, as for a read-only file.
 #[cfg(any(feature = "http-server", feature = "mcp-server"))]
 fn open_database(
     db_path: &Option<String>,
     #[allow(unused_variables)] encryption_key: Option<&str>,
+    read_only: bool,
 ) -> Result<Database, Box<dyn std::error::Error>> {
-    match db_path {
-        #[cfg(feature = "encryption")]
-        Some(path) if encryption_key.is_some() => {
-            let key = encryption_key.unwrap();
-            check_db_not_plaintext(path)?;
-            Ok(Database::new_encrypted(path, key)
-                .map_err(|e| wrap_encrypted_open_error(e, path))?)
-        }
-        Some(path) => Ok(Database::new(path)?),
-        None => Ok(Database::memory()?),
+    let Some(path) = db_path else {
+        return Ok(Database::memory()?);
+    };
+    let target = if read_only {
+        read_only_uri(path)?
+    } else {
+        path.clone()
+    };
+    #[cfg(feature = "encryption")]
+    if let Some(key) = encryption_key {
+        check_db_not_plaintext(path)?;
+        return Database::new_encrypted(&target, key)
+            .map_err(|e| wrap_encrypted_open_error(e, path));
     }
+    Ok(Database::new(&target)?)
+}
+
+/// The SQLite URI that opens the database at `path` read-only. A `path` that
+/// is a `file:` URI already gains `mode=ro`; any other must name a file that
+/// is there, since a read-only open can't create one.
+#[cfg(any(feature = "http-server", feature = "mcp-server"))]
+fn read_only_uri(path: &str) -> Result<String, Box<dyn std::error::Error>> {
+    if path.starts_with("file:") {
+        let (uri, fragment) = path.split_at(path.find('#').unwrap_or(path.len()));
+        let joiner = if uri.contains('?') { '&' } else { '?' };
+        return Ok(format!("{uri}{joiner}mode=ro{fragment}"));
+    }
+    if !std::path::Path::new(path).is_file() {
+        return Err(format!(
+            "--read-only opens an existing database file, and there is none at {path}. \
+             Leave out --read-only to create one."
+        )
+        .into());
+    }
+    Ok(file_uri(path, cfg!(windows))?)
+}
+
+/// The read-only `file:` URI for the file at `path`, a Windows path when
+/// `windows` is set.
+#[cfg(any(feature = "http-server", feature = "mcp-server"))]
+fn file_uri(path: &str, windows: bool) -> Result<String, String> {
+    let given = path;
+    let mut path = path;
+    if windows {
+        // A verbatim path to a drive names the file the rest of it names.
+        if let Some(rest) = path.strip_prefix(r"\\?\")
+            && rest.as_bytes().get(1) == Some(&b':')
+        {
+            path = rest;
+        }
+        // SQLite's URIs have no documented form for a network share or a
+        // device: an authority other than `localhost` is an error, and an
+        // absolute path begins with a drive.
+        if path.starts_with(r"\\") || path.starts_with("//") {
+            return Err(format!(
+                "--read-only can't open a network or device path such as {given}. \
+                 Give the file's path on a drive letter, mapping the share to one if \
+                 need be, or leave out --read-only."
+            ));
+        }
+    }
+    // `%`, `?` and `#` mean something in a URI, so they are escaped, and a
+    // Windows path's backslashes become the slashes a URI separates with.
+    let mut escaped = String::with_capacity(path.len());
+    for c in path.chars() {
+        match c {
+            '%' => escaped.push_str("%25"),
+            '?' => escaped.push_str("%3F"),
+            '#' => escaped.push_str("%23"),
+            '\\' if windows => escaped.push('/'),
+            c => escaped.push(c),
+        }
+    }
+    // A path starting with `/` takes an empty authority, so one starting `//`
+    // isn't read as naming a host. A Windows path starting with a drive
+    // letter takes it too, then the `/` before the drive SQLite expects.
+    let drive = windows && {
+        let bytes = escaped.as_bytes();
+        bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+    };
+    let authority = if escaped.starts_with('/') {
+        "//"
+    } else if drive {
+        "///"
+    } else {
+        ""
+    };
+    Ok(format!("file:{authority}{escaped}?mode=ro"))
 }
 
 /// Check if an existing database file is unencrypted before attempting
@@ -1247,16 +1441,23 @@ async fn run_mcp(args: McpArgs) -> Result<(), Box<dyn std::error::Error>> {
         None
     };
 
-    let db = open_database(&args.db_path, {
-        #[cfg(feature = "encryption")]
+    let db = open_database(
+        &args.db_path,
         {
-            encryption_key.as_deref().map(|s| s.as_str())
-        }
-        #[cfg(not(feature = "encryption"))]
-        {
-            None::<&str>
-        }
-    })?;
+            #[cfg(feature = "encryption")]
+            {
+                encryption_key.as_deref().map(|s| s.as_str())
+            }
+            #[cfg(not(feature = "encryption"))]
+            {
+                None::<&str>
+            }
+        },
+        args.read_only,
+    )?;
+
+    let db = db.with_strict_timing(args.strict_timing);
+    let db = with_s3_root(db, args.s3_root.as_deref())?;
 
     let data_model = load_data_model(args.data_model.as_ref(), is_quiet(args.log))?;
 
@@ -1269,7 +1470,8 @@ async fn run_mcp(args: McpArgs) -> Result<(), Box<dyn std::error::Error>> {
         import: None,
     };
 
-    if let Some(listener) = listener {
+    let workers = db.clone();
+    let served = if let Some(listener) = listener {
         let opts = resolve_mcp_http_options(
             &args.host,
             args.port,
@@ -1288,7 +1490,9 @@ async fn run_mcp(args: McpArgs) -> Result<(), Box<dyn std::error::Error>> {
         .await
     } else {
         dynoxide::mcp::serve_stdio(db, mcp_config).await
-    }
+    };
+    stop_bulk_operations(&workers);
+    served
 }
 
 // ---------------------------------------------------------------------------
@@ -1339,6 +1543,7 @@ fn import_report(
         tables: summary.tables.len(),
         items: summary.total_items,
         skipped: summary.total_skipped,
+        refused: summary.total_refused,
         notices: summary
             .notices
             .iter()
@@ -1362,6 +1567,12 @@ fn print_import_summary(summary: &dynoxide::import::ImportSummary) {
     dynoxide::stderr_line(format_args!("  Items:  {}", summary.total_items));
     if summary.total_skipped > 0 {
         dynoxide::stderr_line(format_args!("  Skipped: {}", summary.total_skipped));
+    }
+    if summary.total_refused > 0 {
+        dynoxide::stderr_line(format_args!(
+            "  Refused: {} (left out under --continue-on-error; each is named below)",
+            summary.total_refused
+        ));
     }
     if let Some(ref path) = summary.output_path {
         dynoxide::stderr_line(format_args!("  Output: {}", path.display()));
@@ -1443,13 +1654,16 @@ async fn run_import(args: ImportArgs) -> Result<(), Box<dyn std::error::Error>> 
         };
 
         // In-memory mode: import then serve
-        let db = Database::memory()?;
+        let db = with_s3_root(Database::memory()?, args.s3_root.as_deref())?;
         let cmd = build_import_command(&args);
         let summary = dynoxide::import::run_into(&db, cmd)?;
         // The gate runs before any server is built. Serving is the one
         // outcome worse than writing a file, because the real values are
         // handed out on request rather than sitting in a file nobody opened.
         finish_import(&summary, args.accept_exposure);
+        // After the import, so the imported tables are ready when the server
+        // is.
+        let db = db.with_strict_timing(args.strict_timing);
         // The import report always prints; this only separates it from the
         // server output that follows, which quiet mode suppresses.
         if !quiet {
@@ -1498,7 +1712,10 @@ async fn run_import(args: ImportArgs) -> Result<(), Box<dyn std::error::Error>> 
         #[cfg(feature = "http-server")]
         if let Some((listener, _)) = served {
             let options = dynamodb_server_options(args.log, &args.cors_allow_origin)?;
-            dynoxide::server::serve_with_options(listener, db, options).await?;
+            let workers = db.clone();
+            let result = dynoxide::server::serve_with_options(listener, db, options).await;
+            stop_bulk_operations(&workers);
+            result?;
             return Ok(());
         }
 
@@ -1514,7 +1731,10 @@ async fn run_import(args: ImportArgs) -> Result<(), Box<dyn std::error::Error>> 
                 import: Some(import_report(&summary, args.accept_exposure)),
                 ..Default::default()
             };
-            dynoxide::mcp::serve_stdio(db, mcp_config).await?;
+            let workers = db.clone();
+            let result = dynoxide::mcp::serve_stdio(db, mcp_config).await;
+            stop_bulk_operations(&workers);
+            result?;
             return Ok(());
         }
     } else if args.output.is_some() {
@@ -1674,6 +1894,52 @@ fn validate_key(key: &str) -> Result<(), Box<dyn std::error::Error>> {
 mod tests {
     #[cfg(feature = "encryption")]
     use super::*;
+
+    /// A Windows path takes the form SQLite's URI documentation gives for
+    /// one, `file:///C:/...`, with forward slashes.
+    #[cfg(any(feature = "http-server", feature = "mcp-server"))]
+    #[test]
+    fn a_read_only_uri_names_a_windows_file_as_sqlite_documents() {
+        let uri = |path, windows| super::file_uri(path, windows).unwrap();
+        assert_eq!(
+            uri(r"C:\Users\a b\data 100%.db", true),
+            "file:///C:/Users/a b/data 100%25.db?mode=ro"
+        );
+        assert_eq!(uri(r"dir\data#1.db", true), "file:dir/data%231.db?mode=ro");
+        assert_eq!(uri("/tmp/a?b.db", false), "file:///tmp/a%3Fb.db?mode=ro");
+        assert_eq!(uri(r"C:\x.db", false), r"file:C:\x.db?mode=ro");
+        // A verbatim path names the same file as the path after its prefix.
+        assert_eq!(
+            uri(r"\\?\C:\Users\a\data.db", true),
+            "file:///C:/Users/a/data.db?mode=ro"
+        );
+        // On Unix a path starting `//` is an ordinary absolute path.
+        assert_eq!(
+            uri("//srv/share/data.db", false),
+            "file:////srv/share/data.db?mode=ro"
+        );
+    }
+
+    /// SQLite's URI documentation gives no form for a network path: an
+    /// authority other than `localhost` is an error, and an absolute path
+    /// begins with a drive. So a UNC path, plain or verbatim, and a device
+    /// path are refused under `--read-only` in words that say what to do.
+    #[cfg(any(feature = "http-server", feature = "mcp-server"))]
+    #[test]
+    fn a_read_only_uri_refuses_a_windows_network_path() {
+        for path in [
+            r"\\server\share\data.db",
+            "//server/share/data.db",
+            r"\\?\UNC\server\share\data.db",
+            r"\\.\C:\data.db",
+        ] {
+            let refused = super::file_uri(path, true).expect_err(path);
+            assert!(
+                refused.contains("network or device path") && refused.contains(path),
+                "{refused}"
+            );
+        }
+    }
 
     /// clap checks the command's definition only when it's built in a debug
     /// build, and refuses one that names a flag this build doesn't have. Every
@@ -1882,6 +2148,113 @@ mod tests {
             }
         }
 
+        /// The flag that makes an import serve its tables in this build:
+        /// `--serve` when it has the HTTP server, `--mcp` when it has only MCP.
+        #[cfg(all(feature = "import", feature = "http-server"))]
+        const IMPORT_SERVER_FLAG: &str = "--serve";
+        #[cfg(all(
+            feature = "import",
+            feature = "mcp-server",
+            not(feature = "http-server")
+        ))]
+        const IMPORT_SERVER_FLAG: &str = "--mcp";
+
+        #[test]
+        fn strict_timing_parses_on_every_command_that_serves() {
+            let cli = Cli::try_parse_from(["dynoxide", "--strict-timing"]).unwrap();
+            assert!(cli.strict_timing);
+            assert!(!Cli::try_parse_from(["dynoxide"]).unwrap().strict_timing);
+
+            let cli = Cli::try_parse_from(["dynoxide", "serve", "--strict-timing"]).unwrap();
+            match cli.command {
+                Some(Commands::Serve(args)) => assert!(args.strict_timing),
+                _ => panic!("expected serve subcommand"),
+            }
+
+            #[cfg(feature = "mcp-server")]
+            {
+                let cli = Cli::try_parse_from(["dynoxide", "mcp", "--strict-timing"]).unwrap();
+                match cli.command {
+                    Some(Commands::Mcp(args)) => assert!(args.strict_timing),
+                    _ => panic!("expected mcp subcommand"),
+                }
+            }
+
+            #[cfg(all(
+                feature = "import",
+                any(feature = "http-server", feature = "mcp-server")
+            ))]
+            {
+                let argv = [
+                    "dynoxide",
+                    "import",
+                    "--source",
+                    "s",
+                    "--schema",
+                    "f.json",
+                    IMPORT_SERVER_FLAG,
+                    "--strict-timing",
+                ];
+                match Cli::try_parse_from(argv).unwrap().command {
+                    Some(Commands::Import(args)) => assert!(args.strict_timing),
+                    _ => panic!("expected import subcommand"),
+                }
+            }
+
+            // The health check serves nothing, so it has no such flag.
+            assert!(Cli::try_parse_from(["dynoxide", "healthcheck", "--strict-timing"]).is_err());
+        }
+
+        #[test]
+        fn s3_root_parses_on_every_command_that_serves() {
+            let folder = std::path::Path::new("/data/s3");
+            let cli = Cli::try_parse_from(["dynoxide", "--s3-root", "/data/s3"]).unwrap();
+            assert_eq!(cli.s3_root.as_deref(), Some(folder));
+
+            let cli = Cli::try_parse_from(["dynoxide", "serve", "--s3-root", "/data/s3"]).unwrap();
+            match cli.command {
+                Some(Commands::Serve(args)) => assert_eq!(args.s3_root.as_deref(), Some(folder)),
+                _ => panic!("expected serve subcommand"),
+            }
+
+            #[cfg(feature = "mcp-server")]
+            {
+                let cli =
+                    Cli::try_parse_from(["dynoxide", "mcp", "--s3-root", "/data/s3"]).unwrap();
+                match cli.command {
+                    Some(Commands::Mcp(args)) => assert_eq!(args.s3_root.as_deref(), Some(folder)),
+                    _ => panic!("expected mcp subcommand"),
+                }
+            }
+
+            #[cfg(all(
+                feature = "import",
+                any(feature = "http-server", feature = "mcp-server")
+            ))]
+            {
+                let argv = [
+                    "dynoxide",
+                    "import",
+                    "--source",
+                    "s",
+                    "--schema",
+                    "f.json",
+                    IMPORT_SERVER_FLAG,
+                    "--s3-root",
+                    "/data/s3",
+                ];
+                match Cli::try_parse_from(argv).unwrap().command {
+                    Some(Commands::Import(args)) => {
+                        assert_eq!(args.s3_root.as_deref(), Some(folder))
+                    }
+                    _ => panic!("expected import subcommand"),
+                }
+            }
+
+            // The health check serves nothing, so it has no such flag.
+            assert!(Cli::try_parse_from(["dynoxide", "healthcheck", "--s3-root", "/x"]).is_err());
+        }
+
         /// `--log` only changes what a started server prints, so on a file
         /// import it would be accepted and then ignored. Refuse it instead.
         #[cfg(all(
@@ -2050,8 +2423,11 @@ mod tests {
         /// Environment variables whose value is safe to show in `--help`.
         /// Every other env-backed flag must hide its value, because clap
         /// prints the current value next to the flag by default.
-        const ENV_VALUES_SHOWN_IN_HELP: &[&str] =
-            &["DYNOXIDE_HEALTHCHECK_HOST", "DYNOXIDE_HEALTHCHECK_PORT"];
+        const ENV_VALUES_SHOWN_IN_HELP: &[&str] = &[
+            "DYNOXIDE_HEALTHCHECK_HOST",
+            "DYNOXIDE_HEALTHCHECK_PORT",
+            "DYNOXIDE_STRICT_TIMING",
+        ];
 
         fn env_backed_args(cmd: &clap::Command, path: &str, out: &mut Vec<(String, String, bool)>) {
             for arg in cmd.get_arguments() {

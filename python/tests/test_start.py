@@ -77,6 +77,18 @@ def test_the_arguments_are_the_contracts(start_fake: StartFake, tmp_path: Path) 
     ]
 
 
+def test_strict_timing_passes_the_flag_and_false_passes_nothing(start_fake: StartFake, tmp_path: Path) -> None:
+    plain = ["serve", "--port", "0", "--ready-json", "--exit-with-parent"]
+    for given, expected in (
+        ({"strict_timing": True}, [*plain, "--strict-timing"]),
+        ({"strict_timing": False}, plain),
+        ({}, plain),
+    ):
+        record = tmp_path / f"record-{len(given)}-{given.get('strict_timing')}.json"
+        start_fake(env={"FAKE_RECORD": str(record)}, **given)
+        assert json.loads(record.read_text())["args"] == expected
+
+
 def test_the_encryption_key_does_not_reach_the_server(start_fake: StartFake, tmp_path: Path) -> None:
     record = tmp_path / "record.json"
     start_fake(env={"FAKE_RECORD": str(record), "DYNOXIDE_ENCRYPTION_KEY": "secret"})
@@ -93,6 +105,38 @@ def test_no_ready_line_times_out_and_stops_the_server(start_fake: StartFake, tmp
     assert "still thinking" in caught.value.stderr_tail
     assert "still thinking" in str(caught.value)
     assert _gone(int(record.read_text()))
+
+
+# What the engine writes to stderr before it upgrades a database an older
+# Dynoxide wrote (src/storage_backend/schema.rs, `upgrading_line`).
+UPGRADING = (
+    "Dynoxide is upgrading this database into the layout this "
+    "version reads. A large database can take a while, and nothing else can use it until this is done."
+)
+
+
+@pytest.mark.parametrize("mode", ["ready", "legacy"])
+def test_a_server_upgrading_its_database_is_waited_for_past_the_timeout(start_fake: StartFake, mode: str) -> None:
+    env = {"FAKE_STDERR": UPGRADING, "FAKE_DELAY": "1.5"}
+    if mode == "legacy":
+        env["FAKE_VERSION"] = "1.6.3"
+    began = time.monotonic()
+    server = start_fake(mode, ready_timeout=0.5, env=env)
+    assert time.monotonic() - began >= 1.5
+    assert server.endpoint.startswith("http://127.0.0.1:")
+
+
+def test_only_a_line_that_starts_that_way_stops_the_timeout(start_fake: StartFake) -> None:
+    with pytest.raises(DynoxideError) as caught:
+        start_fake("ready", ready_timeout=0.5, env={"FAKE_STDERR": f"note: {UPGRADING}", "FAKE_DELAY": "1.5"})
+    assert caught.value.code == "TIMEOUT"
+
+
+def test_a_server_that_exits_while_upgrading_fails_as_one_that_exited(start_fake: StartFake) -> None:
+    with pytest.raises(DynoxideError) as caught:
+        start_fake("exit-3", ready_timeout=0.3, env={"FAKE_STDERR": UPGRADING, "FAKE_DELAY": "0.8"})
+    assert caught.value.code == "EXITED"
+    assert any(line.startswith("Dynoxide is upgrading this database") for line in caught.value.stderr_tail)
 
 
 def test_exit_before_ready(start_fake: StartFake) -> None:
@@ -447,6 +491,34 @@ def test_real_server_persists_to_db_path(real_binary: str, tmp_path: Path) -> No
     with dynoxide.start(binary=real_binary, db_path=db) as server:
         client = boto3.client("dynamodb", **server.client_kwargs())
         assert client.list_tables()["TableNames"] == ["kept"]
+
+
+def test_real_server_holds_a_new_table_as_creating_only_with_strict_timing(real_binary: str) -> None:
+    boto3 = pytest.importorskip("boto3")
+    botocore = pytest.importorskip("botocore.exceptions")
+    table = {
+        "TableName": "made",
+        "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
+        "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}],
+        "BillingMode": "PAY_PER_REQUEST",
+    }
+    item = {"TableName": "made", "Item": {"pk": {"S": "a"}}}
+
+    with dynoxide.start(binary=real_binary, strict_timing=True) as server:
+        client = boto3.client("dynamodb", **server.client_kwargs())
+        client.create_table(**table)
+        with pytest.raises(botocore.ClientError) as refused:
+            client.put_item(**item)
+        assert refused.value.response["Error"]["Code"] == "ResourceNotFoundException"
+        assert client.describe_table(TableName="made")["Table"]["TableStatus"] == "CREATING"
+        assert client.describe_table(TableName="made")["Table"]["TableStatus"] == "ACTIVE"
+        client.put_item(**item)
+
+    with dynoxide.start(binary=real_binary) as server:
+        client = boto3.client("dynamodb", **server.client_kwargs())
+        client.create_table(**table)
+        client.put_item(**item)
+        assert client.describe_table(TableName="made")["Table"]["TableStatus"] == "ACTIVE"
 
 
 def test_real_server_stops_cleanly(real_binary: str) -> None:

@@ -1,5 +1,6 @@
 use aws_sdk_dynamodb::types::{
-    AttributeDefinition, AttributeValue, KeySchemaElement, KeyType, ScalarAttributeType,
+    AttributeDefinition, AttributeValue, BillingMode, KeySchemaElement, KeyType,
+    ScalarAttributeType,
 };
 use dynoxide_benchmarks::containers::{
     ContainerTarget, DYNAMODB_LOCAL, MULTI_SERVICE_EMULATORS, docker_available, image_available,
@@ -315,6 +316,7 @@ async fn measure_warm_start() -> Result<f64, String> {
     let _ = client
         .create_table()
         .table_name("_warmup")
+        .billing_mode(BillingMode::PayPerRequest)
         .key_schema(
             KeySchemaElement::builder()
                 .attribute_name("pk")

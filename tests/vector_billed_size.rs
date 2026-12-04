@@ -16,6 +16,7 @@ use dynoxide::actions::{
     transact_get_items, transact_write_items, update_item, update_table,
 };
 use dynoxide::storage::Storage;
+use dynoxide::storage_backend::IndexKind;
 use dynoxide::types::{ConsumedCapacity, Item, item_size};
 use serde_json::{Value, json};
 
@@ -378,12 +379,16 @@ async fn opening_an_older_database_recomputes_vector_table_sizes() {
         }
         // Put the rows back as an earlier version stored them: the number-rule
         // size, and the schema version from before this change.
+        let cap = storage.get_table_metadata("Cap").unwrap().unwrap();
         for item in captured_items() {
             let parsed: Item = serde_json::from_value(item.clone()).unwrap();
             storage
                 .conn()
                 .execute(
-                    "UPDATE \"Cap\" SET item_size = ?1 WHERE pk = ?2",
+                    &format!(
+                        "UPDATE \"{}\" SET item_size = ?1 WHERE pk = ?2",
+                        cap.data_table().name()
+                    ),
                     rusqlite::params![
                         item_size(&parsed) as i64,
                         format!("S:{}", item["pk"]["S"].as_str().unwrap())
@@ -391,14 +396,28 @@ async fn opening_an_older_database_recomputes_vector_table_sizes() {
                 )
                 .unwrap();
         }
+        assert_eq!(describe(&storage, "Cap").await.table_size_bytes, Some(1075));
+        // An earlier version stored each table and index under its own name,
+        // and recorded no names in `_tables`.
+        let plain = storage.get_table_metadata("Plain").unwrap().unwrap();
+        let cap_vix = cap.index_table(IndexKind::Vector, "vAll").unwrap();
+        for (from, to) in [
+            (cap.data_table().name(), "Cap"),
+            (cap_vix.name(), "Cap::vector::vAll"),
+            (plain.data_table().name(), "Plain"),
+        ] {
+            storage
+                .conn()
+                .execute_batch(&format!("ALTER TABLE \"{from}\" RENAME TO \"{to}\""))
+                .unwrap();
+        }
         storage
             .conn()
-            .execute(
-                "UPDATE _config SET value = '10' WHERE key = 'schema_version'",
-                [],
+            .execute_batch(
+                "UPDATE _tables SET physical_name = NULL, index_tables = NULL;
+                 UPDATE _config SET value = '10' WHERE key = 'schema_version';",
             )
             .unwrap();
-        assert_eq!(describe(&storage, "Cap").await.table_size_bytes, Some(1075));
     }
 
     let storage = Storage::new(path).unwrap();
@@ -596,7 +615,9 @@ async fn read_units(storage: &Storage, table: &str) -> (ReadUnits, ReadUnits, f6
             units_of(&get),
             units_of(&batch_get),
             units_of(&query_resp),
-            units_of(&scan_resp),
+            // A whole Scan also pays a unit for each of the three partitions
+            // the one item isn't in. Taken off, it compares on the item alone.
+            units_of(&scan_resp) - if consistent { 3.0 } else { 1.5 },
             units_of(&statement),
             units_of(&batch_statement),
         ]));
@@ -867,7 +888,10 @@ async fn index_reads_charge_the_number_rule_and_base_reads_the_billed_size() {
     let cc = scan(json!({"TableName": "VidxRead", "IndexName": "lAll",
         "ConsistentRead": true, "ReturnConsumedCapacity": "TOTAL"}))
     .await;
-    assert_eq!(cc["CapacityUnits"].as_f64(), Some(2.0), "LSI scan: {cc}");
+    // A whole Scan of a local index is charged by partition: 2 by the numbers
+    // in the one partition holding entries, 1 if billed, and a unit for each
+    // of the three empty ones.
+    assert_eq!(cc["CapacityUnits"].as_f64(), Some(5.0), "LSI scan: {cc}");
 
     // PartiQL: a GSI read charges the numbers; a KEYS_ONLY LSI read naming an
     // unprojected attribute reaches back, and the reach-back is billed.

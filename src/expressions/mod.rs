@@ -27,27 +27,19 @@ pub(crate) const MAX_EXPRESSION_BYTES: usize = 4096;
 /// parser's entry so every surface (Update/Condition/Filter/KeyCondition/
 /// Projection) is guarded.
 ///
-/// The message ends at `size;`, with no figure: so it read on every surface
-/// captured in us-east-1 and eu-west-2 on 2026-10-09 except the two that
-/// [`check_expression_size_with_figure`] covers.
+/// The message ends at `size;`, with no figure, on every surface. Two of them,
+/// a Scan's FilterExpression and a transaction's ConditionExpression, still
+/// carried one in us-east-1 on 2026-10-09 (`...size; expression size: 4097`)
+/// when eu-west-2 had already dropped it, and Dynoxide sent the figure there
+/// until eu-west-2 answered without it again on 2026-11-29. That capture was
+/// a Scan of a table and a transaction's ConditionCheck, Delete and Put; a
+/// Scan of an index and the condition of a transaction's Update follow it by
+/// inference. A transaction's Delete or ConditionCheck whose key nests 61
+/// levels or more is the one place the figure is still sent (see
+/// `transact_write_items::validate_keyed_condition_size`).
 pub(crate) fn check_expression_size(expr: &str) -> Result<(), String> {
     if expr.len() > MAX_EXPRESSION_BYTES {
         return Err("Expression size has exceeded the maximum allowed size;".to_string());
-    }
-    Ok(())
-}
-
-/// The size check for the two surfaces where the message still carries the
-/// figure in us-east-1, a Scan's FilterExpression and a transaction's
-/// ConditionExpression: `...size; expression size: 4097`. eu-west-2 has
-/// dropped the figure on both (captured 2026-10-09); Dynoxide follows
-/// us-east-1 until the regions agree.
-pub(crate) fn check_expression_size_with_figure(expr: &str) -> Result<(), String> {
-    if expr.len() > MAX_EXPRESSION_BYTES {
-        return Err(format!(
-            "Expression size has exceeded the maximum allowed size; expression size: {}",
-            expr.len()
-        ));
     }
     Ok(())
 }
@@ -88,6 +80,38 @@ pub struct TrackedExpressionAttributes<'a> {
     /// When false, resolve_name/resolve_value skip HashSet insertions.
     /// Used in the per-item hot loop where tracking has already been done pre-loop.
     tracking_enabled: bool,
+    /// The long IN lists met so far, with their values already looked up
+    /// (see [`Self::any_listed_value`]).
+    listed_values: RefCell<Vec<ListedValues<'a>>>,
+}
+
+/// The values an IN lists, looked up once.
+struct ListedValues<'a> {
+    /// The value names the list was made from, end to end, and where each
+    /// one ends.
+    names: Vec<u8>,
+    ends: Vec<usize>,
+    values: Vec<&'a AttributeValue>,
+}
+
+impl ListedValues<'_> {
+    /// Whether these are the values of `candidates`: the same names in the
+    /// same order. The names are compared, not where the list is kept, so
+    /// nothing depends on a tracker being used with one expression only.
+    fn are_of(&self, candidates: &[condition::Operand]) -> bool {
+        if candidates.len() != self.ends.len() {
+            return false;
+        }
+        let mut start = 0;
+        candidates.iter().zip(&self.ends).all(|(candidate, &end)| {
+            let same = matches!(
+                candidate,
+                condition::Operand::ValueRef(name) if name.as_bytes() == &self.names[start..end]
+            );
+            start = end;
+            same
+        })
+    }
 }
 
 impl<'a> TrackedExpressionAttributes<'a> {
@@ -102,6 +126,7 @@ impl<'a> TrackedExpressionAttributes<'a> {
             used_values: RefCell::new(HashSet::new()),
             value_order: RefCell::new(Vec::new()),
             tracking_enabled: true,
+            listed_values: RefCell::new(Vec::new()),
         }
     }
 
@@ -119,7 +144,55 @@ impl<'a> TrackedExpressionAttributes<'a> {
             used_values: RefCell::new(HashSet::new()),
             value_order: RefCell::new(Vec::new()),
             tracking_enabled: false,
+            listed_values: RefCell::new(Vec::new()),
         }
+    }
+
+    /// Whether `test` holds for any value of an IN list made only of value
+    /// references.
+    ///
+    /// A filter is run over every item of a page, and a legacy filter's IN
+    /// may list tens of thousands of values. Looking each name up for each
+    /// item is most of what such a filter costs, so the names are looked up
+    /// the first time a list is met and the values kept for the items after.
+    ///
+    /// `None` when this doesn't keep the list, and the caller then resolves
+    /// each operand as it goes: a list with a path or `size()` in it, a name
+    /// that isn't defined (which the caller reports where it reaches it), and
+    /// a tracker that records each name as it is used.
+    pub(crate) fn any_listed_value(
+        &self,
+        candidates: &[condition::Operand],
+        test: impl FnMut(&AttributeValue) -> bool,
+    ) -> Option<bool> {
+        if self.tracking_enabled {
+            return None;
+        }
+        let mut lists = self.listed_values.borrow_mut();
+        let at = match lists.iter().position(|list| list.are_of(candidates)) {
+            Some(at) => at,
+            None => {
+                let map = self.values.as_ref()?;
+                let mut names = Vec::new();
+                let mut ends = Vec::with_capacity(candidates.len());
+                let mut values = Vec::with_capacity(candidates.len());
+                for candidate in candidates {
+                    let condition::Operand::ValueRef(name) = candidate else {
+                        return None;
+                    };
+                    values.push(map.get(name)?);
+                    names.extend_from_slice(name.as_bytes());
+                    ends.push(names.len());
+                }
+                lists.push(ListedValues {
+                    names,
+                    ends,
+                    values,
+                });
+                lists.len() - 1
+            }
+        };
+        Some(lists[at].values.iter().copied().any(test))
     }
 
     /// Resolve an attribute name, handling `#name` substitution, and track usage.

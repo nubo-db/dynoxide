@@ -206,6 +206,42 @@ test("a body-less op defaults its request to {} rather than sending undefined", 
   client.terminate();
 });
 
+test("open carries strictTiming to the Worker, off unless asked for", async () => {
+  const opened = [];
+  const recordingWorker = () => {
+    const listeners = new Set();
+    return {
+      addEventListener(type, h) {
+        if (type === "message") listeners.add(h);
+      },
+      removeEventListener(type, h) {
+        listeners.delete(h);
+      },
+      postMessage(msg) {
+        if (msg.op !== "open") return;
+        opened.push(msg.payload);
+        const result = JSON.stringify({ contractVersion: 1, capabilities: [], persistenceMode: "memory" });
+        queueMicrotask(() => {
+          for (const l of listeners) l({ data: { id: msg.id, ok: true, result } });
+        });
+      },
+      terminate() {
+        listeners.clear();
+      },
+    };
+  };
+
+  for (const opts of [{}, { strictTiming: true }]) {
+    const client = new EngineClient({ createWorker: recordingWorker, ...opts });
+    await client.ready();
+    client.terminate();
+  }
+  assert.deepEqual(
+    opened.map((p) => p.strictTiming),
+    [false, true],
+  );
+});
+
 test("the public surface declared in engine-client.d.ts exists at runtime", () => {
   // A dependency-free guard that the hand-written .d.ts has not drifted from the
   // exports it describes. It pins export names and kinds, not TypeScript types -

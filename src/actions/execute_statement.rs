@@ -239,6 +239,13 @@ pub async fn execute<S: StorageBackend>(
     })?;
     let stmt = checked.statement;
 
+    // A refusal of a statement that used to run is made once the statement
+    // has got as far as it used to, and what an INSERT wrote goes with the
+    // transaction below. A size limit the statement is also over came after
+    // that refusal, so it is held back and gives way to it.
+    let held = partiql::executor::held_refusal(&stmt);
+    let mut over_a_limit = None;
+
     // The statement's text goes with it, so a continuation token is bound to
     // the statement as written, as DynamoDB binds it.
     let run = partiql::executor::execute_written_page(
@@ -258,7 +265,16 @@ pub async fn execute<S: StorageBackend>(
         // loaded one; otherwise the executor resolves the table itself, once.
         checked.table.as_ref(),
         request.return_values_on_condition_check_failure.as_deref() == Some("ALL_OLD"),
+        None,
+        held.is_some().then_some(&mut over_a_limit),
     );
+    let run = async {
+        let page = run.await?;
+        match held {
+            Some(message) => Err(DynoxideError::ValidationException(message)),
+            None => Ok(page),
+        }
+    };
     // Base write, index fan-out and stream record are one atomic unit, as they
     // are on every other write path. Without it a fan-out that failed part way
     // left the base row committed and the indexes disagreeing with it. A read

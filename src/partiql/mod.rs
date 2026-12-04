@@ -9,6 +9,7 @@ pub mod parser;
 use std::borrow::Cow;
 
 /// One step of a document path: a map key or a list index.
+#[derive(PartialEq)]
 enum PathSegment<'a> {
     Key(Cow<'a, str>),
     Index(usize),

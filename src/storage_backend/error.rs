@@ -45,8 +45,8 @@ pub enum BackendError {
     #[error("{0}")]
     Validation(String),
 
-    /// A capability the active backend does not implement (for example streams,
-    /// TTL, or the cross-item `TransactWriteItems` action on the wasm backend).
+    /// A capability the active backend does not implement (for example
+    /// database stats or `vacuum` on the wasm backend).
     /// Carries a static tag so callers can distinguish which capability was
     /// refused. Surfaces as `DynoxideError::UnsupportedCapability` (HTTP 501
     /// with the `UnsupportedOperation` envelope) through
@@ -64,9 +64,34 @@ pub enum BackendError {
     #[error("{0}")]
     OpfsUnavailable(String),
 
+    /// The SQLite table a data or index method was given isn't there: the
+    /// DynamoDB table it was resolved from has been deleted, or deleted and
+    /// created again under other names, since its metadata was read, as
+    /// another process sharing the file can do. Carries the SQLite table's
+    /// name. Surfaces as `ResourceNotFoundException` through
+    /// `From<BackendError> for DynoxideError`.
+    ///
+    /// A metadata row read before such a change doesn't always miss. A table
+    /// created from 1.9.0 and created again is stored under the same names,
+    /// so a request through the old row reaches the new table, as a request
+    /// through any old row did before 1.9.0.
+    #[error("backend: no such table: {0}")]
+    MissingTable(String),
+
     /// Any other backend failure. Carries the original error's `Display` output.
     #[error("backend: {0}")]
     Other(String),
+}
+
+/// [`BackendError::MissingTable`], when SQLite's error `message` says a data
+/// or index table isn't there. Both backends read SQLite's own wording, which
+/// the wasm bridge passes on after a prefix of its own. Dynoxide's own tables
+/// are always there in an open file, so a missing one is a fault rather than
+/// a deleted table, and is not matched.
+pub(crate) fn missing_table(message: &str) -> Option<BackendError> {
+    let (_, name) = message.split_once("no such table: ")?;
+    (!crate::storage_backend::sql_builders::is_own_table(name))
+        .then(|| BackendError::MissingTable(name.to_string()))
 }
 
 /// Convert a [`rusqlite::Error`] to a [`BackendError`].
@@ -93,8 +118,43 @@ pub fn from_rusqlite(err: rusqlite::Error) -> BackendError {
                 BackendError::Constraint(msg.clone().unwrap_or_default())
             }
             ErrorCode::SystemIoFailure => BackendError::Io(msg.clone().unwrap_or_default()),
-            _ => BackendError::Other(err.to_string()),
+            _ => msg
+                .as_deref()
+                .and_then(missing_table)
+                .unwrap_or_else(|| BackendError::Other(err.to_string())),
         },
         _ => BackendError::Other(err.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_missing_data_or_index_table_is_read_from_either_backends_wording() {
+        for (message, name) in [
+            ("no such table: t::5573657273", "t::5573657273"),
+            (
+                "SQLITE_ERROR: sqlite3 result code 1: no such table: t::476f6e65",
+                "t::476f6e65",
+            ),
+            (
+                "exec_batch row 2: SQLITE_ERROR: sqlite3 result code 1: no such table: Users::gsi::byG",
+                "Users::gsi::byG",
+            ),
+        ] {
+            assert!(
+                matches!(missing_table(message), Some(BackendError::MissingTable(n)) if n == name),
+                "{message}"
+            );
+        }
+        for message in [
+            "no such table: _tables",
+            "SQLITE_ERROR: sqlite3 result code 1: no such table: _config",
+            "no such column: pk",
+        ] {
+            assert!(missing_table(message).is_none(), "{message}");
+        }
     }
 }

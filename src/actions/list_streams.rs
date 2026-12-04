@@ -1,4 +1,4 @@
-use crate::errors::Result;
+use crate::errors::{DynoxideError, Result};
 use crate::storage_backend::StorageBackend;
 use crate::streams;
 use serde::{Deserialize, Serialize};
@@ -34,34 +34,72 @@ pub struct StreamSummary {
     pub stream_label: String,
 }
 
+/// The most streams one page of ListStreams holds.
+const MAX_LIMIT: usize = 100;
+
 pub async fn execute<S: StorageBackend>(
     storage: &S,
     request: ListStreamsRequest,
 ) -> Result<ListStreamsResponse> {
-    let tables = storage.list_stream_enabled_tables().await?;
+    // ListStreams filters on a table name and takes no ARN in its place. A
+    // table's ARN, a stream's ARN, and an ARN for a missing table or another
+    // account are each refused with this one sentence, whether or not the
+    // table has a stream (captured eu-west-2 and us-west-2, 2026-11-30). The
+    // ARN breaks the table-name pattern, and any name that breaks the rules
+    // AWS's API reference gives for this TableName (3 to 255 characters from
+    // `[a-zA-Z0-9_.-]`) gets the same answer; only ARNs were captured.
+    if let Some(ref table_name) = request.table_name
+        && !crate::validation::name_meets_the_table_name_rules(table_name)
+    {
+        return Err(DynoxideError::ValidationException(
+            crate::validation::EMPTY_CONTROL_TABLE_NAME_REJECTION.to_string(),
+        ));
+    }
 
-    let mut summaries: Vec<StreamSummary> = tables
+    // A page holds at most 100 streams, and a larger Limit is refused rather
+    // than capped (eu-west-2, 29 November 2026).
+    if request.limit.is_some_and(|limit| limit > MAX_LIMIT) {
+        return Err(DynoxideError::ValidationException(format!(
+            "One or more parameter values were invalid: Limit cannot be greater than the \
+             maximum allowed size: {MAX_LIMIT}"
+        )));
+    }
+
+    // With strict timing on, a request that names a table counts against
+    // what is pending on it, as one more request about the table, and a
+    // table that has been deleted and is still held as DELETING has its name
+    // let go. The table is looked up only for that.
+    if let Some(ref table_name) = request.table_name
+        && crate::actions::pending_changes::strict_timing()
+    {
+        let table = storage.get_table_metadata(table_name).await?;
+        crate::actions::pending_changes::request_about(table_name, table.as_ref());
+    }
+
+    // Every stream of every table name, a table's disabled streams beside
+    // the one it has enabled, and a deleted table's streams too, newest first
+    // within a table (eu-west-2, 26 and 29 November 2026). The order across
+    // tables, which a single table's listing doesn't show, is Dynoxide's
+    // choice: by table name. ExclusiveStartStreamArn and Limit walk this
+    // order.
+    let found = match request.table_name {
+        Some(ref table_name) => storage.table_streams(table_name).await?,
+        None => storage.all_streams().await?,
+    };
+    let mut summaries: Vec<StreamSummary> = found
         .into_iter()
-        .filter(|meta| {
-            if let Some(ref filter_table) = request.table_name {
-                &meta.table_name == filter_table
-            } else {
-                true
-            }
-        })
-        .map(|meta| {
-            let label = meta.stream_label.unwrap_or_default();
-            StreamSummary {
-                stream_arn: streams::stream_arn(&meta.table_name, &label),
-                table_name: meta.table_name,
-                stream_label: label,
-            }
+        .map(|stream| StreamSummary {
+            stream_arn: streams::stream_arn(&stream.table_name, &stream.label),
+            table_name: stream.table_name,
+            stream_label: stream.label,
         })
         .collect();
 
     // Apply ExclusiveStartStreamArn pagination
     if let Some(ref start_arn) = request.exclusive_start_stream_arn
-        && let Some(pos) = summaries.iter().position(|s| &s.stream_arn == start_arn)
+        && let Some(pos) = summaries
+            .iter()
+            .position(|s| streams::same_stream(&s.stream_arn, start_arn))
     {
         summaries = summaries.split_off(pos + 1);
     }

@@ -2,8 +2,11 @@
 //!
 //! Supports SET, REMOVE, ADD, DELETE clauses.
 
-use crate::expressions::condition::parse_raw_path;
-use crate::expressions::tokenizer::{Token, TokenStream, tokenize, tokenizer_syntax_error};
+use crate::expressions::condition::parse_raw_path_with;
+use crate::expressions::tokenizer::{
+    Token, TokenSpan, TokenStream, check_redundant_parens, syntax_error_at, tokenize,
+    tokenizer_syntax_error,
+};
 use crate::expressions::{
     MISSING_ATTRIBUTE, OPERAND_TYPE, PathElement, TrackedExpressionAttributes, check_update_parent,
     format_path_for_error, remove_path, resolve_path, resolve_path_elements, set_path,
@@ -18,6 +21,44 @@ pub struct UpdateExpr {
     pub remove_actions: Vec<Vec<PathElement>>,
     pub add_actions: Vec<AddAction>,
     pub delete_actions: Vec<DeleteAction>,
+    /// The clauses in the order the expression wrote them.
+    pub clauses: Vec<Clause>,
+}
+
+/// One of the four clauses of an UpdateExpression.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Clause {
+    Set,
+    Remove,
+    Add,
+    Delete,
+}
+
+impl UpdateExpr {
+    /// Every target path, in the order the expression wrote them: clause by
+    /// clause, and within a clause action by action.
+    pub fn target_paths(&self) -> Vec<&Vec<PathElement>> {
+        let mut paths = Vec::new();
+        for clause in &self.clauses {
+            match clause {
+                Clause::Set => paths.extend(self.set_actions.iter().map(|action| &action.path)),
+                Clause::Remove => paths.extend(&self.remove_actions),
+                Clause::Add => paths.extend(self.add_actions.iter().map(|action| &action.path)),
+                Clause::Delete => {
+                    paths.extend(self.delete_actions.iter().map(|action| &action.path))
+                }
+            }
+        }
+        paths
+    }
+
+    /// Whether every clause is a REMOVE or a DELETE, so the update takes
+    /// things away and has no value of its own to store.
+    pub fn only_takes_away(&self) -> bool {
+        self.set_actions.is_empty()
+            && self.add_actions.is_empty()
+            && !(self.remove_actions.is_empty() && self.delete_actions.is_empty())
+    }
 }
 
 /// A SET action: `path = value_expr`
@@ -64,224 +105,214 @@ pub struct DeleteAction {
 }
 
 impl UpdateExpr {
-    /// What DynamoDB charges a standalone `UpdateItem` for this statement when
-    /// it holds the request to the 400KB limit.
+    /// The size `UpdateItem`, and an Update inside `TransactWriteItems`, hold
+    /// this statement to, beside the size of the finished item. Both limits
+    /// are 409,600 bytes and both are refused in the same words. A PartiQL
+    /// UPDATE is held to the finished item alone.
     ///
-    /// The charge comes from the request alone. Nothing the table already
-    /// stores enters it: an attribute the statement leaves alone, the rest of a
-    /// map or list it writes into, the members a set already holds and the value
-    /// a path operand reads are all free. Each clause is charged for its target
-    /// path and for the operands it is written with, never for the value it
-    /// produces:
+    /// The figure is summed over the SET and ADD clauses. Each counts the
+    /// UTF-8 bytes of every attribute name in its target path, with a `#name`
+    /// placeholder counted as the name it stands for and a list index counted
+    /// as nothing, plus the size of every value operand it is given, once for
+    /// each use. A value counts as it is given, not as it lands: the number an
+    /// arithmetic or an ADD is given rather than the result, each list handed
+    /// to `list_append` with its own bytes, and an `if_not_exists` default
+    /// whether or not it is used. REMOVE and DELETE clauses count nothing, and
+    /// neither do the key, a path read as an operand or the value read through
+    /// it, a placeholder's own name or a value only the condition uses. So a
+    /// statement can be refused while the item it would leave stays small.
     ///
-    /// ```text
-    /// statement              3 + every clause
-    /// SET target = expr      19 + target + expr
-    /// ADD target :v          19 + target + size of :v
-    /// REMOVE target          1 + target
-    /// DELETE target :v       1 + target (the members removed are free)
+    /// Measured in eu-west-2 and us-west-2 on 30 November 2026, by bisection
+    /// at a one-byte and at a 100-byte key across every kind of clause, path
+    /// and value type: both regions gave the same answer for every shape, and
+    /// a repeat run agreed with the first. That replaced two earlier
+    /// measurements, of 9 October and 21 November 2026, under which every
+    /// clause carried a fixed charge of its own and the key was left out.
     ///
-    /// target                 first element, plus 4 + element for each later one
-    /// path operand           1, plus 14 + element for every element
-    /// element                UTF-8 bytes of the resolved name, or the digits
-    ///                        of a list index
-    ///
-    /// :v                     the value's size, at every use
-    /// a + b                  34 + a + b
-    /// a - b                  37 + a + b
-    /// if_not_exists(p, v)    39 + path operand p + v
-    /// list_append(a, b)      37 + a + b
-    /// ( x )                  x
-    /// ```
-    ///
-    /// Captured against eu-west-2 on 9 October 2026 by bisecting the update
-    /// gate across 86 statements, with every accepted item read back and the
-    /// next byte refused. The ConditionExpression and ReturnValues add nothing,
-    /// and a `#name` placeholder is charged at the length of the name it stands
-    /// for. Names and values must already be validated; one that does not
-    /// resolve is an error.
-    pub fn request_charge(&self, tracker: &TrackedExpressionAttributes) -> Result<usize, String> {
-        const STATEMENT: usize = 3;
-        const WRITES_A_VALUE: usize = 19;
-        const CLEARS: usize = 1;
-
-        let mut charge = STATEMENT;
+    /// Names and values must already be validated; one that does not resolve
+    /// is an error.
+    pub fn statement_size(&self, tracker: &TrackedExpressionAttributes) -> Result<usize, String> {
+        let mut size = 0;
         for action in &self.set_actions {
-            charge += WRITES_A_VALUE
-                + target_charge(&action.path, tracker)?
-                + set_value_charge(&action.value, tracker)?;
+            size += target_size(&action.path, tracker)? + set_value_size(&action.value, tracker)?;
         }
         for action in &self.add_actions {
-            charge += WRITES_A_VALUE
-                + target_charge(&action.path, tracker)?
+            size += target_size(&action.path, tracker)?
                 + tracker.resolve_value(&action.value_ref)?.size();
         }
-        for path in &self.remove_actions {
-            charge += CLEARS + target_charge(path, tracker)?;
-        }
-        for action in &self.delete_actions {
-            charge += CLEARS + target_charge(&action.path, tracker)?;
-        }
-        Ok(charge)
+        Ok(size)
     }
 }
 
-/// The length a path element counts for in the request charge.
-fn element_charge(
-    element: &PathElement,
-    tracker: &TrackedExpressionAttributes,
-) -> Result<usize, String> {
-    Ok(match element {
-        PathElement::Attribute(name) if name.starts_with('#') => tracker.resolve_name(name)?.len(),
-        PathElement::Attribute(name) => name.len(),
-        PathElement::Index(index) => index.to_string().len(),
-    })
-}
-
-/// A path the statement writes to: its first element, then four bytes plus
-/// the element for each step after it.
-fn target_charge(
+/// The attribute names in a target path, each at the UTF-8 bytes of the name
+/// it resolves to. A list index counts nothing.
+fn target_size(
     path: &[PathElement],
     tracker: &TrackedExpressionAttributes,
 ) -> Result<usize, String> {
-    const STEP: usize = 4;
-    let mut charge = 0;
-    for (i, element) in path.iter().enumerate() {
-        charge += element_charge(element, tracker)? + if i == 0 { 0 } else { STEP };
-    }
-    Ok(charge)
-}
-
-/// A path the statement reads from. Charged for the path alone; the value it
-/// reads is free.
-fn path_operand_charge(
-    path: &[PathElement],
-    tracker: &TrackedExpressionAttributes,
-) -> Result<usize, String> {
-    const OPERAND: usize = 1;
-    const STEP: usize = 14;
-    let mut charge = OPERAND;
+    let mut size = 0;
     for element in path {
-        charge += STEP + element_charge(element, tracker)?;
+        size += match element {
+            PathElement::Attribute(name) if name.starts_with('#') => {
+                tracker.resolve_name(name)?.len()
+            }
+            PathElement::Attribute(name) => name.len(),
+            PathElement::Index(_) => 0,
+        };
     }
-    Ok(charge)
+    Ok(size)
 }
 
-fn set_value_charge(
+/// The value operands of a SET clause's value, each at its size.
+fn set_value_size(
     value: &SetValue,
     tracker: &TrackedExpressionAttributes,
 ) -> Result<usize, String> {
-    const PLUS: usize = 34;
-    const MINUS: usize = 37;
-    Ok(match value {
-        SetValue::Operand(operand) => operand_charge(operand, tracker)?,
-        SetValue::Plus(a, b) => PLUS + operand_charge(a, tracker)? + operand_charge(b, tracker)?,
-        SetValue::Minus(a, b) => MINUS + operand_charge(a, tracker)? + operand_charge(b, tracker)?,
-    })
-}
-
-fn operand_charge(
-    operand: &SetOperand,
-    tracker: &TrackedExpressionAttributes,
-) -> Result<usize, String> {
-    const IF_NOT_EXISTS: usize = 39;
-    const LIST_APPEND: usize = 37;
-    Ok(match operand {
-        SetOperand::Path(path) => path_operand_charge(path, tracker)?,
-        SetOperand::ValueRef(name) => tracker.resolve_value(name)?.size(),
-        SetOperand::IfNotExists(path, fallback) => {
-            IF_NOT_EXISTS + path_operand_charge(path, tracker)? + operand_charge(fallback, tracker)?
+    // The value is read through a list of what is still to come, so its size
+    // costs the same stack however deeply it nests.
+    enum Part<'a> {
+        Value(&'a SetValue),
+        Operand(&'a SetOperand),
+    }
+    let mut size = 0;
+    let mut pending = vec![Part::Value(value)];
+    while let Some(part) = pending.pop() {
+        match part {
+            Part::Value(SetValue::Operand(operand)) => pending.push(Part::Operand(operand)),
+            Part::Value(SetValue::Plus(a, b) | SetValue::Minus(a, b)) => {
+                pending.push(Part::Operand(b));
+                pending.push(Part::Operand(a));
+            }
+            // A path is read from the stored item; neither it nor what it
+            // holds counts.
+            Part::Operand(SetOperand::Path(_)) => {}
+            Part::Operand(SetOperand::ValueRef(name)) => {
+                size += tracker.resolve_value(name)?.size()
+            }
+            Part::Operand(SetOperand::IfNotExists(_, fallback)) => {
+                pending.push(Part::Operand(fallback))
+            }
+            Part::Operand(SetOperand::ListAppend(a, b)) => {
+                pending.push(Part::Operand(b));
+                pending.push(Part::Operand(a));
+            }
+            Part::Operand(SetOperand::Group(inner)) => pending.push(Part::Value(inner)),
         }
-        SetOperand::ListAppend(a, b) => {
-            LIST_APPEND + operand_charge(a, tracker)? + operand_charge(b, tracker)?
-        }
-        SetOperand::Group(inner) => set_value_charge(inner, tracker)?,
-    })
+    }
+    Ok(size)
 }
 
 /// Parse an UpdateExpression string.
 pub fn parse(expr: &str) -> Result<UpdateExpr, String> {
+    let invalid = |message: String| format!("Invalid UpdateExpression: {message}");
     // Prefix the size error like every other UpdateExpression error; real
     // DynamoDB returns "Invalid UpdateExpression: Expression size has exceeded
     // the maximum allowed size". Confirmed against real DynamoDB (eu-west-2).
-    super::check_expression_size(expr).map_err(|e| format!("Invalid UpdateExpression: {e}"))?;
-    let tokens = tokenize(expr).map_err(|err| {
-        // A character the tokenizer can't read (e.g. a stray `!`) is reported
-        // in the same shape as a parser-level syntax error.
-        format!(
-            "Invalid UpdateExpression: {}",
-            tokenizer_syntax_error(expr, &err)
-        )
-    })?;
+    super::check_expression_size(expr).map_err(invalid)?;
+    let tokens = match tokenize(expr) {
+        Ok(tokens) => tokens,
+        Err(err) => {
+            // A character the tokenizer can't read (a stray `!`, or a number
+            // outside brackets) is reported in the same shape as a grammar
+            // fault. A grammar fault at an earlier token comes first, as the
+            // expression is read in order: `l[-1]` is refused at the `-` and
+            // `l[1.5]` at the `.`, ahead of the number after each (captured
+            // eu-west-2 and us-west-2, 2026-11-29).
+            let read = tokenize(&expr[..err.position]).unwrap_or_default();
+            let mut spans: Vec<TokenSpan> = read.iter().map(|(_, span)| *span).collect();
+            let read_len = spans.len();
+            let mut stream = TokenStream::new(read);
+            if let Err(Fault::Syntax) = parse_clauses(&mut stream)
+                && stream.pos() < read_len
+            {
+                spans.push(TokenSpan::new(err.position, err.bad_len));
+                return Err(invalid(syntax_error_at(expr, &spans, stream.pos())));
+            }
+            return Err(invalid(tokenizer_syntax_error(expr, &err)));
+        }
+    };
+    // `SET n = ((:v))`: parentheses around nothing but another pair, refused
+    // as in a condition (captured eu-west-2, 2026-11-29).
+    check_redundant_parens(&tokens).map_err(invalid)?;
     let mut stream = TokenStream::new(tokens);
+    let parsed = match parse_clauses(&mut stream) {
+        Ok(parsed) => parsed,
+        Err(Fault::Syntax) => return Err(invalid(stream.syntax_error(expr))),
+        Err(Fault::Message(message)) => return Err(message),
+    };
+    refuse_nested_list_append(&parsed)?;
+    Ok(parsed)
+}
+
+/// Why the clauses of an UpdateExpression don't parse.
+enum Fault {
+    /// A grammar fault at the token the stream is stopped at, or at its end.
+    Syntax,
+    /// A refusal in words of its own, `Invalid UpdateExpression: ` included.
+    Message(String),
+}
+
+/// A clause parser's error. A grammar failure ("Expected ...") leaves the
+/// stream on the offending token and becomes DynamoDB's `token: ..., near:
+/// ...` form; anything else keeps its own wording.
+fn clause_fault(err: String) -> Fault {
+    if err.starts_with("Expected ") {
+        Fault::Syntax
+    } else {
+        Fault::Message(wrap_syntax_error(err))
+    }
+}
+
+/// The clauses of an UpdateExpression, each of SET, REMOVE, ADD and DELETE at
+/// most once and in any order.
+fn parse_clauses(stream: &mut TokenStream) -> Result<UpdateExpr, Fault> {
     // Whitespace alone has no clause, and is refused at its end rather than
     // read as an update that changes nothing (captured eu-west-2 and
     // us-east-1, 2026-10-10). The caller refuses an empty string before this.
     if stream.at_end() {
-        return Err(format!(
-            "Invalid UpdateExpression: {}",
-            stream.syntax_error(expr)
-        ));
+        return Err(Fault::Syntax);
     }
 
     let mut set_actions = Vec::new();
     let mut remove_actions = Vec::new();
     let mut add_actions = Vec::new();
     let mut delete_actions = Vec::new();
+    let mut clauses: Vec<Clause> = Vec::new();
+    let mut too_deep = false;
 
-    let mut seen_set = false;
-    let mut seen_remove = false;
-    let mut seen_add = false;
-    let mut seen_delete = false;
-
-    while !stream.at_end() {
-        match stream.peek() {
-            Some(Token::Set) => {
-                if seen_set {
-                    return Err("Invalid UpdateExpression: The \"SET\" section can only be used once in an update expression;".to_string());
-                }
-                seen_set = true;
-                stream.next();
-                parse_set_clause(&mut stream, &mut set_actions)
-                    .map_err(|e| clause_error(expr, &stream, e))?;
-            }
-            Some(Token::Remove) => {
-                if seen_remove {
-                    return Err("Invalid UpdateExpression: The \"REMOVE\" section can only be used once in an update expression;".to_string());
-                }
-                seen_remove = true;
-                stream.next();
-                parse_remove_clause(&mut stream, &mut remove_actions)
-                    .map_err(|e| clause_error(expr, &stream, e))?;
-            }
-            Some(Token::Add) => {
-                if seen_add {
-                    return Err("Invalid UpdateExpression: The \"ADD\" section can only be used once in an update expression;".to_string());
-                }
-                seen_add = true;
-                stream.next();
-                parse_add_clause(&mut stream, &mut add_actions)
-                    .map_err(|e| clause_error(expr, &stream, e))?;
-            }
-            Some(Token::Delete) => {
-                if seen_delete {
-                    return Err("Invalid UpdateExpression: The \"DELETE\" section can only be used once in an update expression;".to_string());
-                }
-                seen_delete = true;
-                stream.next();
-                parse_delete_clause(&mut stream, &mut delete_actions)
-                    .map_err(|e| clause_error(expr, &stream, e))?;
-            }
-            Some(_) => {
-                // A token where SET, REMOVE, ADD or DELETE was required, at the
-                // start or after a complete clause.
-                return Err(format!(
-                    "Invalid UpdateExpression: {}",
-                    stream.syntax_error(expr)
-                ));
-            }
-            None => break,
+    while let Some(token) = stream.peek() {
+        let (clause, keyword) = match token {
+            Token::Set => (Clause::Set, "SET"),
+            Token::Remove => (Clause::Remove, "REMOVE"),
+            Token::Add => (Clause::Add, "ADD"),
+            Token::Delete => (Clause::Delete, "DELETE"),
+            // A token where SET, REMOVE, ADD or DELETE was required, at the
+            // start or after a complete clause.
+            _ => return Err(Fault::Syntax),
+        };
+        if clauses.contains(&clause) {
+            return Err(Fault::Message(format!(
+                "Invalid UpdateExpression: The \"{keyword}\" section can only be used once in an update expression;"
+            )));
         }
+        clauses.push(clause);
+        stream.next();
+        match clause {
+            Clause::Set => parse_set_clause(stream, &mut set_actions, &mut too_deep),
+            Clause::Remove => parse_remove_clause(stream, &mut remove_actions),
+            Clause::Add => parse_add_clause(stream, &mut add_actions),
+            Clause::Delete => parse_delete_clause(stream, &mut delete_actions),
+        }
+        .map_err(clause_fault)?;
+    }
+
+    // Reported once the whole expression has been read, so a syntax error
+    // anywhere in it comes first.
+    if too_deep {
+        return Err(Fault::Message(format!(
+            "Invalid UpdateExpression: The expression is nested too deeply; \
+             maximum depth: {MAX_SET_NESTING}"
+        )));
     }
 
     Ok(UpdateExpr {
@@ -289,18 +320,77 @@ pub fn parse(expr: &str) -> Result<UpdateExpr, String> {
         remove_actions,
         add_actions,
         delete_actions,
+        clauses,
     })
 }
 
-/// A clause parser's error as DynamoDB reports it. A grammar failure ("Expected
-/// ...") leaves the stream on the offending token and becomes the
-/// `token: ..., near: ...` form; anything else keeps its own wording.
-fn clause_error(expr: &str, stream: &TokenStream, err: String) -> String {
-    if err.starts_with("Expected ") {
-        format!("Invalid UpdateExpression: {}", stream.syntax_error(expr))
-    } else {
-        wrap_syntax_error(err)
+/// A document path in an UpdateExpression. A list index is held to
+/// 2,147,483,647, the largest DynamoDB reads; one more is refused by name
+/// before the item is looked at (captured eu-west-2 and us-west-2,
+/// 2026-11-29, for a SET target, a REMOVE target and a path a SET reads).
+fn parse_raw_path(stream: &mut TokenStream) -> Result<Vec<PathElement>, String> {
+    parse_raw_path_with(stream, |number| match number.parse::<usize>() {
+        Ok(index) if index <= i32::MAX as usize => Ok(index),
+        // Every character is a decimal numeral, so a number that doesn't
+        // parse is one too large to hold.
+        _ => Err(format!(
+            "Invalid UpdateExpression: List index is not within the allowable range; \
+             index: [{number}]"
+        )),
+    })
+}
+
+/// Refuse `list_append(list_append(a, b), c)`: a `list_append` cannot be the
+/// first operand of another (captured eu-west-2, 2026-11-29). Nor can it be
+/// the value `if_not_exists` falls back to: `if_not_exists(c,
+/// list_append(:a, :b))` is refused in the same words (captured eu-west-2 and
+/// us-west-2, 2026-11-30). `list_append(if_not_exists(a, b), c)` is fine.
+///
+/// Parentheses around the inner `list_append` change nothing, so
+/// `list_append((list_append(a, b)), c)` is refused too (eu-west-2, 2026-12-04).
+fn refuse_nested_list_append(expr: &UpdateExpr) -> Result<(), String> {
+    /// Whether `operand` is a `list_append`, in any number of parentheses.
+    fn is_list_append(operand: &SetOperand) -> bool {
+        match operand {
+            SetOperand::ListAppend(..) => true,
+            SetOperand::Group(inner) => {
+                matches!(&**inner, SetValue::Operand(operand) if is_list_append(operand))
+            }
+            _ => false,
+        }
     }
+    fn value_nests(value: &SetValue) -> bool {
+        match value {
+            SetValue::Operand(operand) => operand_nests(operand),
+            SetValue::Plus(left, right) | SetValue::Minus(left, right) => {
+                operand_nests(left) || operand_nests(right)
+            }
+        }
+    }
+    fn operand_nests(operand: &SetOperand) -> bool {
+        match operand {
+            SetOperand::Path(_) | SetOperand::ValueRef(_) => false,
+            SetOperand::IfNotExists(_, default) => {
+                is_list_append(default) || operand_nests(default)
+            }
+            SetOperand::ListAppend(first, second) => {
+                is_list_append(first) || operand_nests(first) || operand_nests(second)
+            }
+            SetOperand::Group(inner) => value_nests(inner),
+        }
+    }
+    if expr
+        .set_actions
+        .iter()
+        .any(|action| value_nests(&action.value))
+    {
+        return Err(
+            "Invalid UpdateExpression: The function is not allowed to be used this way in an \
+             expression; function: list_append"
+                .to_string(),
+        );
+    }
+    Ok(())
 }
 
 /// Wrap a sub-parser error with the standard syntax error prefix,
@@ -339,7 +429,6 @@ pub fn track_references(
     for action in &expr.delete_actions {
         track_path_refs(&action.path, tracker)?;
         let val = tracker.resolve_value(&action.value_ref)?;
-        // Validate DELETE operand type statically
         validate_delete_type(val)?;
     }
 
@@ -351,6 +440,54 @@ pub fn track_references(
     check_target_overlaps(expr, tracker)
 }
 
+/// Resolve every name and value a REMOVE or DELETE clause refers to, in the
+/// order [`apply`] resolves them, for a caller that skips `apply` because
+/// there is no item to take anything away from.
+pub(crate) fn resolve_takeaway_references(
+    expr: &UpdateExpr,
+    tracker: &TrackedExpressionAttributes,
+) -> Result<(), String> {
+    for action in &expr.delete_actions {
+        track_path_refs(&action.path, tracker)?;
+        tracker.resolve_value(&action.value_ref)?;
+    }
+    for path in &expr.remove_actions {
+        track_path_refs(path, tracker)?;
+    }
+    Ok(())
+}
+
+/// Refuse an expression whose DELETE clause has an operand that is not a set,
+/// on its own, for a caller that does not run [`track_references`]. A value
+/// the request does not define is left for the caller's own reference checks.
+pub(crate) fn validate_delete_operands(
+    expr: &UpdateExpr,
+    values: Option<&HashMap<String, AttributeValue>>,
+) -> Result<(), String> {
+    for action in &expr.delete_actions {
+        if let Some(val) = values.and_then(|values| values.get(&action.value_ref)) {
+            validate_delete_type(val)?;
+        }
+    }
+    Ok(())
+}
+
+/// Refuse a DELETE operand that is not a set, the one type DELETE takes. The
+/// operand is judged from the request alone, so the refusal is the same
+/// whatever the key holds: a set, an item without the attribute, or no item at
+/// all (captured on UpdateItem in eu-west-2 and us-west-2, 2026-11-30, for each
+/// of those and for every operand type).
+fn validate_delete_type(val: &AttributeValue) -> Result<(), String> {
+    if is_delete_operand(val) {
+        return Ok(());
+    }
+    Err(format!(
+        "Invalid UpdateExpression: Incorrect operand type for operator or function; \
+         operator: DELETE, operand type: {}, typeSet: ALLOWED_FOR_DELETE_OPERAND",
+        add_operand_type_name(val)
+    ))
+}
+
 /// Refuse an update whose target paths overlap or conflict, as DynamoDB does
 /// on UpdateItem and on a TransactWriteItems Update (captured eu-west-2 and
 /// us-east-1, 2026-10-09). Names resolve through `tracker`; no value is read.
@@ -359,12 +496,8 @@ pub fn check_target_overlaps(
     tracker: &TrackedExpressionAttributes,
 ) -> Result<(), String> {
     let paths: Vec<Vec<PathElement>> = expr
-        .set_actions
-        .iter()
-        .map(|action| &action.path)
-        .chain(&expr.remove_actions)
-        .chain(expr.add_actions.iter().map(|action| &action.path))
-        .chain(expr.delete_actions.iter().map(|action| &action.path))
+        .target_paths()
+        .into_iter()
         .map(|path| resolve_tracked_path(path, tracker))
         .collect();
     check_path_overlaps(&paths).map_err(|message| format!("Invalid UpdateExpression: {message}"))
@@ -386,17 +519,13 @@ fn validate_add_type(val: &crate::types::AttributeValue) -> Result<(), String> {
     }
 }
 
-/// Validate that a DELETE operand has a compatible type.
-fn validate_delete_type(val: &crate::types::AttributeValue) -> Result<(), String> {
+/// Whether a value is one DELETE can take from a set: a set itself.
+fn is_delete_operand(val: &crate::types::AttributeValue) -> bool {
     use crate::types::AttributeValue;
-    match val {
-        AttributeValue::SS(_) | AttributeValue::NS(_) | AttributeValue::BS(_) => Ok(()),
-        _ => Err(format!(
-            "Invalid UpdateExpression: Incorrect operand type for operator or function; \
-             operator: DELETE, operand type: {}, typeSet: ALLOWED_FOR_ADD_OPERAND",
-            add_operand_type_name(val)
-        )),
-    }
+    matches!(
+        val,
+        AttributeValue::SS(_) | AttributeValue::NS(_) | AttributeValue::BS(_)
+    )
 }
 
 /// How ADD's and DELETE's refusals name an operand's type: spelled out, with
@@ -739,6 +868,8 @@ pub fn apply(
 enum UpdateFailure {
     Path(String),
     Operand(String),
+    /// An ADD whose sum is a number DynamoDB can't hold.
+    Overflow,
 }
 
 impl UpdateFailure {
@@ -746,6 +877,7 @@ impl UpdateFailure {
     fn into_message(self) -> String {
         match self {
             UpdateFailure::Path(message) | UpdateFailure::Operand(message) => message,
+            UpdateFailure::Overflow => NUMBER_OVERFLOW.to_string(),
         }
     }
 }
@@ -755,7 +887,27 @@ fn operand_or_path_error(failure: UpdateFailure) -> String {
     match failure {
         UpdateFailure::Path(message) => message,
         UpdateFailure::Operand(_) => OPERAND_TYPE.to_string(),
+        UpdateFailure::Overflow => NUMBER_OVERFLOW.to_string(),
     }
+}
+
+/// DynamoDB's refusal of a sum it can't hold.
+const NUMBER_OVERFLOW: &str =
+    "Number overflow. Attempting to store a number with magnitude larger than supported range";
+
+/// The result of a SET `+` or `-`, or of an ADD, as the number to store, or
+/// `None` when it needs more than 38 significant digits. DynamoDB calls that
+/// an overflow, as it does a sum past the number range: 38 nines plus 2, by
+/// SET or by ADD (captured eu-west-2, 2026-11-29). 38 nines
+/// plus 1 is `1` and 38 zeros, one significant digit, and is stored. A sum
+/// past the range itself is refused in the same words when the finished item
+/// is checked.
+fn sum_as_number(total: &bigdecimal::BigDecimal) -> Option<AttributeValue> {
+    let (unscaled, _) = total.normalized().as_bigint_and_exponent();
+    if unscaled.magnitude().to_string().len() > 38 {
+        return None;
+    }
+    Some(AttributeValue::N(format_number(total)))
 }
 
 /// Whether ADD can apply `add_val` to `existing`: a number to a number, a set
@@ -809,71 +961,99 @@ fn evaluate_set_value(
     item: &HashMap<String, AttributeValue>,
     tracker: &TrackedExpressionAttributes,
 ) -> Result<AttributeValue, String> {
-    match value {
-        SetValue::Operand(op) => evaluate_set_operand(op, item, tracker),
-        SetValue::Plus(left, right) => {
-            let lv = evaluate_set_operand(left, item, tracker)?;
-            let rv = evaluate_set_operand(right, item, tracker)?;
-            match (&lv, &rv) {
-                (AttributeValue::N(a), AttributeValue::N(b)) => {
-                    use bigdecimal::BigDecimal;
-                    use std::str::FromStr;
-                    let da = BigDecimal::from_str(a).map_err(|_| format!("Invalid number: {a}"))?;
-                    let db = BigDecimal::from_str(b).map_err(|_| format!("Invalid number: {b}"))?;
-                    let result = &da + &db;
-                    Ok(AttributeValue::N(format_number(&result)))
-                }
-                _ => Err(OPERAND_TYPE.to_string()),
+    // The value is worked through as a list of steps and a list of results,
+    // in the order one call per level would take them: an operand before the
+    // one to its right, and both before the operator or function that joins
+    // them. Evaluating it costs the same stack however deeply it nests.
+    enum Step<'a> {
+        Value(&'a SetValue),
+        Operand(&'a SetOperand),
+        Add,
+        Subtract,
+        Append,
+    }
+    fn taken(results: &mut Vec<AttributeValue>) -> AttributeValue {
+        results
+            .pop()
+            .expect("every operand leaves its value before the step that joins it")
+    }
+
+    let mut steps = vec![Step::Value(value)];
+    let mut results: Vec<AttributeValue> = Vec::new();
+    while let Some(step) = steps.pop() {
+        match step {
+            Step::Value(SetValue::Operand(operand)) => steps.push(Step::Operand(operand)),
+            Step::Value(SetValue::Plus(left, right)) => {
+                steps.push(Step::Add);
+                steps.push(Step::Operand(right));
+                steps.push(Step::Operand(left));
             }
-        }
-        SetValue::Minus(left, right) => {
-            let lv = evaluate_set_operand(left, item, tracker)?;
-            let rv = evaluate_set_operand(right, item, tracker)?;
-            match (&lv, &rv) {
-                (AttributeValue::N(a), AttributeValue::N(b)) => {
-                    use bigdecimal::BigDecimal;
-                    use std::str::FromStr;
-                    let da = BigDecimal::from_str(a).map_err(|_| format!("Invalid number: {a}"))?;
-                    let db = BigDecimal::from_str(b).map_err(|_| format!("Invalid number: {b}"))?;
-                    let result = &da - &db;
-                    Ok(AttributeValue::N(format_number(&result)))
+            Step::Value(SetValue::Minus(left, right)) => {
+                steps.push(Step::Subtract);
+                steps.push(Step::Operand(right));
+                steps.push(Step::Operand(left));
+            }
+            Step::Operand(SetOperand::Path(path)) => {
+                let resolved = resolve_path_elements(path, tracker)?;
+                results.push(
+                    resolve_path(item, &resolved).ok_or_else(|| MISSING_ATTRIBUTE.to_string())?,
+                );
+            }
+            Step::Operand(SetOperand::ValueRef(name)) => {
+                results.push(tracker.resolve_value(name)?.clone())
+            }
+            Step::Operand(SetOperand::IfNotExists(path, default)) => {
+                let resolved = resolve_path_elements(path, tracker)?;
+                match resolve_path(item, &resolved) {
+                    Some(existing) => results.push(existing),
+                    None => steps.push(Step::Operand(default)),
                 }
-                _ => Err(OPERAND_TYPE.to_string()),
+            }
+            Step::Operand(SetOperand::ListAppend(list1, list2)) => {
+                steps.push(Step::Append);
+                steps.push(Step::Operand(list2));
+                steps.push(Step::Operand(list1));
+            }
+            Step::Operand(SetOperand::Group(inner)) => steps.push(Step::Value(inner)),
+            Step::Add | Step::Subtract => {
+                let rv = taken(&mut results);
+                let lv = taken(&mut results);
+                results.push(set_arithmetic(&lv, &rv, matches!(step, Step::Add))?);
+            }
+            Step::Append => {
+                let v2 = taken(&mut results);
+                let v1 = taken(&mut results);
+                match (v1, v2) {
+                    (AttributeValue::L(mut a), AttributeValue::L(b)) => {
+                        a.extend(b);
+                        results.push(AttributeValue::L(a));
+                    }
+                    _ => return Err(OPERAND_TYPE.to_string()),
+                }
             }
         }
     }
+    Ok(taken(&mut results))
 }
 
-fn evaluate_set_operand(
-    operand: &SetOperand,
-    item: &HashMap<String, AttributeValue>,
-    tracker: &TrackedExpressionAttributes,
+/// `left + right`, or `left - right` when `add` is false: two numbers, or the
+/// operand type refusal, or the overflow refusal for a result DynamoDB can't
+/// hold.
+fn set_arithmetic(
+    left: &AttributeValue,
+    right: &AttributeValue,
+    add: bool,
 ) -> Result<AttributeValue, String> {
-    match operand {
-        SetOperand::Path(path) => {
-            let resolved = resolve_path_elements(path, tracker)?;
-            resolve_path(item, &resolved).ok_or_else(|| MISSING_ATTRIBUTE.to_string())
+    match (left, right) {
+        (AttributeValue::N(a), AttributeValue::N(b)) => {
+            use bigdecimal::BigDecimal;
+            use std::str::FromStr;
+            let da = BigDecimal::from_str(a).map_err(|_| format!("Invalid number: {a}"))?;
+            let db = BigDecimal::from_str(b).map_err(|_| format!("Invalid number: {b}"))?;
+            let result = if add { &da + &db } else { &da - &db };
+            sum_as_number(&result).ok_or_else(|| NUMBER_OVERFLOW.to_string())
         }
-        SetOperand::ValueRef(name) => Ok(tracker.resolve_value(name)?.clone()),
-        SetOperand::IfNotExists(path, default) => {
-            let resolved = resolve_path_elements(path, tracker)?;
-            match resolve_path(item, &resolved) {
-                Some(existing) => Ok(existing),
-                None => evaluate_set_operand(default, item, tracker),
-            }
-        }
-        SetOperand::ListAppend(list1, list2) => {
-            let v1 = evaluate_set_operand(list1, item, tracker)?;
-            let v2 = evaluate_set_operand(list2, item, tracker)?;
-            match (v1, v2) {
-                (AttributeValue::L(mut a), AttributeValue::L(b)) => {
-                    a.extend(b);
-                    Ok(AttributeValue::L(a))
-                }
-                _ => Err(OPERAND_TYPE.to_string()),
-            }
-        }
-        SetOperand::Group(inner) => evaluate_set_value(inner, item, tracker),
+        _ => Err(OPERAND_TYPE.to_string()),
     }
 }
 
@@ -906,9 +1086,8 @@ fn apply_add(
                 .map_err(|_| UpdateFailure::Operand(format!("Invalid number: {existing_n}")))?;
             let da = BigDecimal::from_str(add_n)
                 .map_err(|_| UpdateFailure::Operand(format!("Invalid number: {add_n}")))?;
-            let result = &de + &da;
-            set_path(item, path, AttributeValue::N(format_number(&result)))
-                .map_err(UpdateFailure::Path)
+            let sum = sum_as_number(&(&de + &da)).ok_or(UpdateFailure::Overflow)?;
+            set_path(item, path, sum).map_err(UpdateFailure::Path)
         }
         (None, AttributeValue::N(_)) => {
             // Create with the provided value
@@ -1040,41 +1219,185 @@ fn apply_delete(
 // Parser
 // ---------------------------------------------------------------------------
 
-fn parse_set_clause(stream: &mut TokenStream, actions: &mut Vec<SetAction>) -> Result<(), String> {
-    actions.push(parse_set_action(stream)?);
+fn parse_set_clause(
+    stream: &mut TokenStream,
+    actions: &mut Vec<SetAction>,
+    too_deep: &mut bool,
+) -> Result<(), String> {
+    actions.push(parse_set_action(stream, too_deep)?);
     while matches!(stream.peek(), Some(Token::Comma)) {
         stream.next();
-        actions.push(parse_set_action(stream)?);
+        actions.push(parse_set_action(stream, too_deep)?);
     }
     Ok(())
 }
 
-fn parse_set_action(stream: &mut TokenStream) -> Result<SetAction, String> {
+fn parse_set_action(stream: &mut TokenStream, too_deep: &mut bool) -> Result<SetAction, String> {
     let path = parse_raw_path(stream)?;
     stream.expect(&Token::Eq)?;
-    let value = parse_set_value(stream)?;
+    let value = parse_set_value(stream, too_deep)?;
     Ok(SetAction { path, value })
 }
 
-fn parse_set_value(stream: &mut TokenStream) -> Result<SetValue, String> {
-    let left = parse_set_operand(stream)?;
+/// How deeply the right-hand side of a SET action may nest. Each `(`, and
+/// each `if_not_exists` or `list_append` written inside another, is one
+/// level.
+///
+/// The value is read without one call per level, but what is built from it is
+/// a tree that later steps walk and drop by calling themselves, so its depth
+/// has to be bounded by something other than the length of the text.
+///
+/// This limit is Dynoxide's own; it and its message were not captured from
+/// DynamoDB. DynamoDB documents a limit of 300 operators and functions in an
+/// expression, which this parser doesn't apply to an UpdateExpression, and
+/// 4,096 bytes hold about 240 nested calls, so nothing within DynamoDB's
+/// documented limits nests deeper than this unless it is parentheses holding
+/// nothing but more parentheses. A value past the limit used to run.
+const MAX_SET_NESTING: usize = 300;
 
-    match stream.peek() {
-        Some(Token::Plus) => {
-            stream.next();
-            let right = parse_set_operand(stream)?;
-            Ok(SetValue::Plus(left, right))
+/// What the reader has open while it reads the next operand of a SET value.
+enum OpenSet {
+    /// A `(`, waiting for the value inside it and its `)`.
+    Group,
+    /// `if_not_exists(path,`, waiting for the operand it falls back to.
+    IfNotExists(Vec<PathElement>),
+    /// `list_append(`, waiting for its first operand.
+    ListAppendFirst,
+    /// `list_append(first,`, waiting for its second operand.
+    ListAppendSecond(SetOperand),
+    /// `left +`, waiting for the operand on its right.
+    Plus(SetOperand),
+    /// `left -`, waiting for the operand on its right.
+    Minus(SetOperand),
+}
+
+/// What an operand starts with: something that nests another operand, or an
+/// operand complete in itself.
+enum SetOperandStart {
+    Nests(OpenSet),
+    Complete(SetOperand),
+}
+
+/// Read the right-hand side of a SET action: an operand, or two joined by `+`
+/// or `-`, where an operand may be a parenthesised value or a function call
+/// holding more operands.
+///
+/// What is open is kept in a list rather than in one call per level, so the
+/// stack this uses doesn't grow with how deeply the text nests. Tokens are
+/// taken in the order a recursive descent takes them, so a failure leaves the
+/// stream on the same token. Text nested past [`MAX_SET_NESTING`] is still
+/// read to its end, so that a syntax error anywhere in the expression is the
+/// error reported, but nothing is built from it and `too_deep` is set.
+fn parse_set_value(stream: &mut TokenStream, too_deep: &mut bool) -> Result<SetValue, String> {
+    let mut open: Vec<OpenSet> = Vec::new();
+    let mut nesting = 0usize;
+    // Past the limit every operand stands in for what was written, so the
+    // tree stays as shallow as the limit says.
+    let built = |operand: SetOperand, too_deep: &bool| {
+        if *too_deep {
+            SetOperand::Path(Vec::new())
+        } else {
+            operand
         }
-        Some(Token::Minus) => {
-            stream.next();
-            let right = parse_set_operand(stream)?;
-            Ok(SetValue::Minus(left, right))
+    };
+    loop {
+        let mut operand = loop {
+            match start_set_operand(stream)? {
+                SetOperandStart::Complete(operand) => break operand,
+                SetOperandStart::Nests(opened) => {
+                    nesting += 1;
+                    if nesting > MAX_SET_NESTING {
+                        *too_deep = true;
+                    }
+                    open.push(opened);
+                }
+            }
+        };
+        // Whether the operand is a sum in parentheses, which nothing more can
+        // be added to or taken from.
+        let mut grouped_sum = false;
+
+        // Close everything the operand completes, innermost first, until
+        // something asks for another operand.
+        loop {
+            // A complete value, when there is one: at the top it is the
+            // result, and inside a `(` it becomes an operand again.
+            let value = match open.pop() {
+                Some(OpenSet::IfNotExists(path)) => {
+                    stream.expect(&Token::RParen)?;
+                    nesting -= 1;
+                    operand = built(SetOperand::IfNotExists(path, Box::new(operand)), too_deep);
+                    grouped_sum = false;
+                    continue;
+                }
+                Some(OpenSet::ListAppendFirst) => {
+                    // Check for correct number of operands
+                    if !matches!(stream.peek(), Some(Token::Comma)) {
+                        return Err(
+                            "Invalid UpdateExpression: Incorrect number of operands for operator or function; \
+                             operator or function: list_append, number of operands: 1".to_string()
+                        );
+                    }
+                    stream.expect(&Token::Comma)?;
+                    open.push(OpenSet::ListAppendSecond(operand));
+                    break;
+                }
+                Some(OpenSet::ListAppendSecond(first)) => {
+                    stream.expect(&Token::RParen)?;
+                    nesting -= 1;
+                    operand = built(
+                        SetOperand::ListAppend(Box::new(first), Box::new(operand)),
+                        too_deep,
+                    );
+                    grouped_sum = false;
+                    continue;
+                }
+                Some(OpenSet::Plus(left)) => SetValue::Plus(left, operand),
+                Some(OpenSet::Minus(left)) => SetValue::Minus(left, operand),
+                enclosing @ (Some(OpenSet::Group) | None) => {
+                    // The operand is the left-hand side of a value.
+                    if enclosing.is_some() {
+                        open.push(OpenSet::Group);
+                    }
+                    match stream.peek() {
+                        // A sum in parentheses is a whole value: nothing more
+                        // can be added to it or taken from it. `(a + :x) - :y`
+                        // stops at the `-`, which the caller reports as the
+                        // syntax error DynamoDB gives (captured eu-west-2,
+                        // 2026-11-29).
+                        _ if grouped_sum => SetValue::Operand(operand),
+                        Some(Token::Plus) => {
+                            stream.next();
+                            open.push(OpenSet::Plus(operand));
+                            break;
+                        }
+                        Some(Token::Minus) => {
+                            stream.next();
+                            open.push(OpenSet::Minus(operand));
+                            break;
+                        }
+                        _ => SetValue::Operand(operand),
+                    }
+                }
+            };
+            match open.pop() {
+                None => return Ok(value),
+                Some(OpenSet::Group) => {
+                    stream.expect(&Token::RParen)?;
+                    nesting -= 1;
+                    grouped_sum = matches!(value, SetValue::Plus(..) | SetValue::Minus(..));
+                    operand = built(SetOperand::Group(Box::new(value)), too_deep);
+                }
+                // A sum is only ever opened at the top or directly inside a `(`.
+                Some(_) => unreachable!("a SET value is closed by its `(` or by nothing"),
+            }
         }
-        _ => Ok(SetValue::Operand(left)),
     }
 }
 
-fn parse_set_operand(stream: &mut TokenStream) -> Result<SetOperand, String> {
+/// Read the start of an operand, up to the point where it either is complete
+/// or needs another operand read first.
+fn start_set_operand(stream: &mut TokenStream) -> Result<SetOperandStart, String> {
     // Check for functions: if_not_exists, list_append
     if let Some(Token::Identifier(name)) = stream.peek() {
         let func_name = name.to_lowercase();
@@ -1114,26 +1437,15 @@ fn parse_set_operand(stream: &mut TokenStream) -> Result<SetOperand, String> {
                     );
                 }
                 stream.expect(&Token::Comma)?;
-                let default = parse_set_operand(stream)?;
-                stream.expect(&Token::RParen)?;
-                return Ok(SetOperand::IfNotExists(path, Box::new(default)));
+                return Ok(SetOperandStart::Nests(OpenSet::IfNotExists(path)));
             }
-            "list_append" => {
+            // Only as written: `LIST_APPEND`, or any other case, is an unknown
+            // function name (UpdateItem in eu-west-2). `if_not_exists` in
+            // another case is not captured and is still read as the function.
+            "list_append" if orig_name == "list_append" => {
                 stream.next();
                 stream.expect(&Token::LParen)?;
-                let list1 = parse_set_operand(stream)?;
-
-                // Check for correct number of operands
-                if !matches!(stream.peek(), Some(Token::Comma)) {
-                    return Err(
-                        "Invalid UpdateExpression: Incorrect number of operands for operator or function; \
-                         operator or function: list_append, number of operands: 1".to_string()
-                    );
-                }
-                stream.expect(&Token::Comma)?;
-                let list2 = parse_set_operand(stream)?;
-                stream.expect(&Token::RParen)?;
-                return Ok(SetOperand::ListAppend(Box::new(list1), Box::new(list2)));
+                return Ok(SetOperandStart::Nests(OpenSet::ListAppendFirst));
             }
             _ => {
                 // Check if this looks like a function call (identifier followed by '(')
@@ -1157,20 +1469,18 @@ fn parse_set_operand(stream: &mut TokenStream) -> Result<SetOperand, String> {
         // SET value (operand or arithmetic), evaluated on the same BigDecimal path.
         Some(Token::LParen) => {
             stream.next();
-            let inner = parse_set_value(stream)?;
-            stream.expect(&Token::RParen)?;
-            Ok(SetOperand::Group(Box::new(inner)))
+            Ok(SetOperandStart::Nests(OpenSet::Group))
         }
         Some(Token::ValueRef(_)) => {
             if let Some(Token::ValueRef(name)) = stream.next().cloned() {
-                Ok(SetOperand::ValueRef(name))
+                Ok(SetOperandStart::Complete(SetOperand::ValueRef(name)))
             } else {
                 unreachable!()
             }
         }
         Some(Token::Identifier(_)) | Some(Token::NameRef(_)) => {
             let path = parse_raw_path(stream)?;
-            Ok(SetOperand::Path(path))
+            Ok(SetOperandStart::Complete(SetOperand::Path(path)))
         }
         Some(t) => Err(format!("Expected operand in SET, got {t}")),
         None => Err("Expected operand in SET, got end of expression".to_string()),
@@ -1247,7 +1557,7 @@ fn format_number(n: &bigdecimal::BigDecimal) -> String {
 }
 
 #[cfg(test)]
-mod charge_tests {
+mod statement_size_tests {
     use super::parse;
     use crate::expressions::TrackedExpressionAttributes;
     use crate::types::AttributeValue;
@@ -1262,162 +1572,126 @@ mod charge_tests {
         HashMap::from([
             (":v1".to_string(), s(1)),
             (":v10".to_string(), s(10)),
-            (":s100".to_string(), s(100)),
+            (":w".to_string(), s(1_000)),
+            (":half".to_string(), s(500)),
+            (":zero".to_string(), AttributeValue::N("0".to_string())),
             (":one".to_string(), AttributeValue::N("1".to_string())),
             (
                 ":big".to_string(),
-                AttributeValue::N("12345678901234567890".to_string()),
+                AttributeValue::N("12345678901234567890123456789012345678".to_string()),
             ),
-            (":lst".to_string(), list(vec![s(10)])),
+            (":big_list".to_string(), list(vec![s(1_000)])),
+            (":half_list".to_string(), list(vec![s(500)])),
             (":empty".to_string(), list(vec![])),
             (":b100".to_string(), AttributeValue::B(vec![7; 100])),
             (":true".to_string(), AttributeValue::BOOL(true)),
             (":null".to_string(), AttributeValue::NULL(true)),
             (
-                ":ns".to_string(),
-                AttributeValue::NS(vec!["1".to_string(), "22".to_string(), "333".to_string()]),
+                ":ss".to_string(),
+                AttributeValue::SS(vec!["e".repeat(1_000)]),
             ),
             (
-                ":bs".to_string(),
-                AttributeValue::BS(vec![vec![1; 100], vec![2; 50]]),
+                ":two".to_string(),
+                AttributeValue::SS(vec!["e".repeat(1_000), "f".repeat(500)]),
             ),
+            (":l10".to_string(), list(vec![s(10)])),
             (
-                ":map".to_string(),
-                AttributeValue::M(HashMap::from([("a".to_string(), s(100))])),
-            ),
-            (
-                ":mixed".to_string(),
-                list(vec![s(100), AttributeValue::N("5".to_string())]),
+                ":m10".to_string(),
+                AttributeValue::M(HashMap::from([("k".to_string(), s(10))])),
             ),
         ])
     }
 
     fn names() -> HashMap<String, String> {
         HashMap::from([
-            ("#t".to_string(), "abcdefghij".to_string()),
-            ("#b".to_string(), "b".to_string()),
-            ("#e".to_string(), "\u{20ac}\u{20ac}".to_string()),
-            ("#a".to_string(), "\u{e9}".to_string()),
-            ("#m".to_string(), "\u{1f600}".to_string()),
+            ("#aaaaaaaaaa".to_string(), "m".to_string()),
+            ("#bbbbbbbbbb".to_string(), "x".to_string()),
+            ("#nnnnnnnnnn".to_string(), "n".to_string()),
         ])
     }
 
-    /// The charge of one statement, resolving only the names and values it uses.
-    fn charge(expr: &str) -> usize {
+    fn size(expr: &str) -> usize {
         let names = Some(names());
         let values = Some(values());
         let tracker = TrackedExpressionAttributes::without_tracking(&names, &values);
         parse(expr)
             .unwrap_or_else(|e| panic!("parse {expr:?}: {e}"))
-            .request_charge(&tracker)
-            .unwrap_or_else(|e| panic!("charge {expr:?}: {e}"))
+            .statement_size(&tracker)
+            .unwrap_or_else(|e| panic!("size {expr:?}: {e}"))
     }
 
-    /// Every form the UpdateExpression grammar allows, at the cost eu-west-2
-    /// charged for it on 9 October 2026. Each figure is the whole statement:
-    /// three for the statement itself plus its clauses.
+    /// What each form adds to the statement, from the figures eu-west-2 and
+    /// us-west-2 gave on 30 November 2026: the statement carried a padded
+    /// `SET c = if_not_exists(c, :v)` on an item holding `c`, beside the form,
+    /// and the limit moved by exactly what the form counts here. The figures
+    /// below leave the padded clause out.
     #[test]
-    fn each_form_is_charged_at_its_captured_cost() {
+    fn each_form_counts_its_target_names_and_the_values_it_is_given() {
         let cases: &[(&str, usize)] = &[
-            // Clauses, with a value operand.
-            ("SET b = :v1", 3 + 19 + 1 + 1),
-            ("SET #b = :v1", 3 + 19 + 1 + 1),
-            ("SET b = :v1, c = :v1", 3 + 2 * (19 + 1 + 1)),
-            ("ADD n :one", 3 + 19 + 1 + 2),
-            ("ADD abcdefghij :one", 3 + 19 + 10 + 2),
-            ("ADD m.n :one", 3 + 19 + 6 + 2),
-            ("REMOVE r", 3 + 1 + 1),
-            ("REMOVE abcdefghij", 3 + 1 + 10),
-            ("DELETE ss :v10", 3 + 1 + 2),
-            ("DELETE abcdefghij :v10", 3 + 1 + 10),
-            ("DELETE m.ss :v10", 3 + 1 + 7),
-            // Targets: the first element, then 4 plus each later element.
-            ("SET l[0] = :v10", 3 + 19 + 6 + 10),
-            ("SET l[10] = :v10", 3 + 19 + 7 + 10),
-            ("SET m.a.x = :v10", 3 + 19 + 11 + 10),
-            ("SET mmmmm.xxxxx = :v10", 3 + 19 + 14 + 10),
-            ("SET l[0].x = :v10", 3 + 19 + 11 + 10),
-            ("REMOVE l[1]", 3 + 1 + 6),
-            ("REMOVE l[10]", 3 + 1 + 7),
-            ("REMOVE m.y", 3 + 1 + 6),
-            ("REMOVE m.a.y", 3 + 1 + 11),
-            ("REMOVE abcdefghij[1]", 3 + 1 + 15),
-            // A name counts its UTF-8 bytes.
-            ("SET #e = :v10", 3 + 19 + 6 + 10),
-            ("SET #a = :v10", 3 + 19 + 2 + 10),
-            ("SET #m = :v10", 3 + 19 + 4 + 10),
-            ("SET m.#e = :v10", 3 + 19 + 11 + 10),
-            // Path operands: 1, then 14 plus each element; the value read is free.
-            ("SET c = big", 3 + 19 + 1 + 18),
-            ("SET c = abcdefghij", 3 + 19 + 1 + 25),
-            ("SET c = #t", 3 + 19 + 1 + 25),
-            ("SET c = #e", 3 + 19 + 1 + 21),
-            ("SET c = m.z", 3 + 19 + 1 + 31),
-            ("SET c = m.a.z", 3 + 19 + 1 + 46),
-            ("SET c = l[0]", 3 + 19 + 1 + 31),
-            ("SET c = l[10]", 3 + 19 + 1 + 32),
-            // Arithmetic, and parentheses, which cost nothing.
-            ("SET n = n + :one", 3 + 19 + 1 + 34 + 16 + 2),
-            ("SET n = :one + n", 3 + 19 + 1 + 34 + 16 + 2),
-            ("SET n = (n + :one)", 3 + 19 + 1 + 34 + 16 + 2),
-            ("SET n = n + :big", 3 + 19 + 1 + 34 + 16 + 11),
-            ("SET n = n + n", 3 + 19 + 1 + 34 + 16 + 16),
-            ("SET n = :v1 + :v10", 3 + 19 + 1 + 34 + 1 + 10),
-            ("SET n = n - :one", 3 + 19 + 1 + 37 + 16 + 2),
-            ("SET n = :v1 - :v10", 3 + 19 + 1 + 37 + 1 + 10),
-            ("SET #t = #t + :one", 3 + 19 + 10 + 34 + 25 + 2),
-            // if_not_exists and list_append.
-            ("SET c = if_not_exists(c, :v1)", 3 + 19 + 1 + 39 + 16 + 1),
-            ("SET l = list_append(l, :lst)", 3 + 19 + 1 + 37 + 16 + 14),
-            ("SET l = list_append(:lst, l)", 3 + 19 + 1 + 37 + 14 + 16),
+            // A SET counts its target's name and its value.
+            ("SET c = if_not_exists(c, :v1)", 1 + 1),
+            ("SET d = :v1", 1 + 1),
+            ("SET d = :w", 1 + 1_000),
+            // Every name in a nested path, an alias as the name it stands
+            // for, and a list index as nothing.
+            ("SET m.x = :v1", 1 + 1 + 1),
+            ("SET m.y.x = :v1", 3 + 1),
+            ("SET #aaaaaaaaaa.#bbbbbbbbbb = :v1", 2 + 1),
+            ("SET m.l[0] = :v1", 2 + 1),
+            ("SET l[3] = :w", 1 + 1_000),
+            // REMOVE and DELETE count nothing.
+            ("REMOVE w", 0),
+            ("REMOVE m.x, l[0]", 0),
+            ("DELETE s :ss", 0),
+            // ADD counts its target and the value given, not the result.
+            ("ADD n :zero", 1 + 1),
+            ("ADD n :big", 1 + 20),
+            ("ADD #nnnnnnnnnn :big", 1 + 20),
+            ("ADD s :ss", 1 + 1_000),
+            ("ADD s :two", 1 + 1_500),
+            // Arithmetic counts each number given.
+            ("SET n = n + :zero", 1 + 1),
+            ("SET n = n + :big", 1 + 20),
+            ("SET n = n - :big", 1 + 20),
+            ("SET n = :big + :one", 1 + 20 + 2),
+            ("SET n = if_not_exists(n, :big) + :one", 1 + 20 + 2),
+            ("SET n = (n + :big)", 1 + 20),
+            // list_append counts each list given, with its own three bytes.
+            ("SET l = list_append(l, :big_list)", 1 + 1_004),
             (
-                "SET l = list_append(:empty, :lst)",
-                3 + 19 + 1 + 37 + 3 + 14,
+                "SET l = list_append(:big_list, :half_list)",
+                1 + 1_004 + 504,
             ),
             (
-                "SET l = list_append(if_not_exists(l, :empty), :lst)",
-                3 + 19 + 1 + 37 + (39 + 16 + 3) + 14,
+                "SET d = list_append(if_not_exists(d, :empty), :big_list)",
+                1 + 3 + 1_004,
             ),
-            // Every value type costs its size, at every use.
+            // A value read from the item counts nothing.
+            ("SET d = e", 1),
+            ("SET d = m.x", 1),
+            // Every type at its size.
+            ("SET d = :b100", 1 + 100),
+            ("SET d = if_not_exists(d, :true)", 1 + 1),
+            ("SET d = if_not_exists(d, :null)", 1 + 1),
+            ("SET d = :l10", 1 + 14),
+            ("SET d = :m10", 1 + 15),
+            // A value counts at every use, and the clauses add up.
+            ("SET a = :w, b = :w", 2 * (1 + 1_000)),
             (
-                "SET c = if_not_exists(c, :s100)",
-                3 + 19 + 1 + 39 + 16 + 100,
-            ),
-            (
-                "SET c = if_not_exists(c, :b100)",
-                3 + 19 + 1 + 39 + 16 + 100,
-            ),
-            ("SET c = if_not_exists(c, :true)", 3 + 19 + 1 + 39 + 16 + 1),
-            ("SET c = if_not_exists(c, :null)", 3 + 19 + 1 + 39 + 16 + 1),
-            ("SET c = if_not_exists(c, :ns)", 3 + 19 + 1 + 39 + 16 + 7),
-            ("SET c = if_not_exists(c, :bs)", 3 + 19 + 1 + 39 + 16 + 150),
-            ("SET c = if_not_exists(c, :map)", 3 + 19 + 1 + 39 + 16 + 105),
-            (
-                "SET c = if_not_exists(c, :mixed)",
-                3 + 19 + 1 + 39 + 16 + 107,
-            ),
-            (
-                "SET c = if_not_exists(c, :s100), d = if_not_exists(d, :s100)",
-                3 + 2 * (19 + 1 + 39 + 16 + 100),
-            ),
-            // Clauses add up.
-            (
-                "SET c = :v10 ADD n :one REMOVE r DELETE ss :v1",
-                3 + (19 + 1 + 10) + (19 + 1 + 2) + (1 + 1) + (1 + 2),
+                "SET c = :v10 ADD n :one REMOVE r DELETE s :ss",
+                (1 + 10) + (1 + 2),
             ),
         ];
         let mut wrong = Vec::new();
         for (expr, expected) in cases {
-            let got = charge(expr);
+            let got = size(expr);
             if got != *expected {
-                wrong.push(format!(
-                    "{expr:?}: charged {got}, eu-west-2 charges {expected}"
-                ));
+                wrong.push(format!("{expr:?}: sized {got}, DynamoDB counts {expected}"));
             }
         }
         assert!(
             wrong.is_empty(),
-            "{} of {} forms charged wrongly:\n{}",
+            "{} of {} forms sized wrongly:\n{}",
             wrong.len(),
             cases.len(),
             wrong.join("\n")
@@ -1432,15 +1706,27 @@ mod charge_tests {
         assert!(
             parse("SET b = :v")
                 .unwrap()
-                .request_charge(&tracker)
+                .statement_size(&tracker)
                 .is_err()
         );
         assert!(
             parse("SET #b = b")
                 .unwrap()
-                .request_charge(&tracker)
+                .statement_size(&tracker)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn list_append_cannot_be_the_value_if_not_exists_falls_back_to() {
+        let refusal = "Invalid UpdateExpression: The function is not allowed to be used this \
+                       way in an expression; function: list_append";
+        assert_eq!(
+            parse("SET c = if_not_exists(c, list_append(:a, :b))").unwrap_err(),
+            refusal
+        );
+        assert!(parse("SET l = list_append(if_not_exists(l, :e), :b)").is_ok());
+        assert!(parse("SET c = if_not_exists(c, :v)").is_ok());
     }
 }
 

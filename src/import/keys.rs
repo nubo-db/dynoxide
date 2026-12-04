@@ -367,6 +367,31 @@ pub struct Batch {
     at_risk_results: Vec<(usize, usize, u64, u64)>,
 }
 
+impl Batch {
+    /// Fold in what `other` saw of later items, as if one batch had seen
+    /// them all: counts are added, and keys are kept in the order the items
+    /// came.
+    pub fn absorb(&mut self, other: Batch) {
+        fn add<K: Eq + Hash>(into: &mut HashMap<K, usize>, from: HashMap<K, usize>) {
+            for (key, count) in from {
+                *into.entry(key).or_insert(0) += count;
+            }
+        }
+        self.unmatched += other.unmatched;
+        self.ambiguous.extend(other.ambiguous);
+        add(&mut self.mismatch, other.mismatch);
+        add(&mut self.unrenderable, other.unrenderable);
+        self.rule_wins.extend(other.rule_wins);
+        add(&mut self.rule_skipped, other.rule_skipped);
+        for (key, count) in other.untemplated_index_keys {
+            *self.untemplated_index_keys.entry(key).or_insert(0) += count;
+        }
+        add(&mut self.survived, other.survived);
+        self.primary_keys.extend(other.primary_keys);
+        self.at_risk_results.extend(other.at_risk_results);
+    }
+}
+
 /// Count one more sighting of `key` in the batch, and say whether it is the
 /// first the run has had: none in a batch that landed, none earlier in this
 /// one. A caution raised on first sight is raised on this, so a sighting
@@ -2013,6 +2038,7 @@ mod tests {
     fn request() -> CreateTableRequest {
         serde_json::from_value(serde_json::json!({
             "TableName": "App",
+            "BillingMode": "PAY_PER_REQUEST",
             "KeySchema": [
                 {"AttributeName": "pk", "KeyType": "HASH"},
                 {"AttributeName": "sk", "KeyType": "RANGE"}
@@ -2038,6 +2064,7 @@ mod tests {
     fn two_index_request() -> CreateTableRequest {
         serde_json::from_value(serde_json::json!({
             "TableName": "App",
+            "BillingMode": "PAY_PER_REQUEST",
             "KeySchema": [
                 {"AttributeName": "pk", "KeyType": "HASH"},
                 {"AttributeName": "sk", "KeyType": "RANGE"}
@@ -3460,6 +3487,7 @@ mod tests {
         // every LSI table exit 3 was not.
         let request: CreateTableRequest = serde_json::from_value(serde_json::json!({
             "TableName": "App",
+            "BillingMode": "PAY_PER_REQUEST",
             "KeySchema": [
                 {"AttributeName": "pk", "KeyType": "HASH"},
                 {"AttributeName": "sk", "KeyType": "RANGE"}

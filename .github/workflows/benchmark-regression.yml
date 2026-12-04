@@ -233,6 +233,10 @@ jobs:
         #
         # `record` lists what the base produced, for the check further down,
         # and runs from the PR's checkout because the base may not have it.
+        #
+        # The base's build can rewrite tracked files, such as a
+        # benchmarks/Cargo.lock that names an older crate version, so the
+        # switch back discards those changes rather than refusing to move.
         id: base
         if: steps.version.outputs.compare == 'true'
         shell: bash
@@ -240,7 +244,7 @@ jobs:
           head_sha=$(git rev-parse HEAD)
           git checkout --quiet --detach HEAD^1
           (cd benchmarks && cargo bench --bench iai_core --features iai-callgrind -- --save-baseline=base --save-summary=json)
-          git checkout --quiet --detach "$head_sha"
+          git checkout --quiet --force --detach "$head_sha"
           python3 benchmarks/scripts/check_iai_baselines.py record \
             --iai-dir benchmarks/target/iai \
             --output benchmarks/iai_base_benchmarks.txt

@@ -33,6 +33,10 @@ pub async fn execute<S: StorageBackend>(
         ));
     }
 
+    // With strict timing on, the request is served as on an active table,
+    // so a table still being created is not reported CREATING again.
+    crate::actions::pending_changes::served(table_name);
+
     // Verify table exists
     if !storage.table_exists(table_name).await? {
         return Err(DynoxideError::ResourceNotFoundException(
@@ -40,7 +44,31 @@ pub async fn execute<S: StorageBackend>(
         ));
     }
 
-    storage.remove_tags(table_name, &request.tag_keys).await?;
+    // A stream's ARN removes the stream's own tags and leaves its table's
+    // (eu-west-2, 29 November 2026). An ARN whose label none of the table's
+    // streams has was not captured for this operation. It is refused in the
+    // words this operation already has for a table that doesn't exist, since
+    // TagResource and ListTagsOfResource refuse such an ARN too.
+    //
+    // The tags are read and written back inside one write transaction, as
+    // TagResource's are, so a tag another connection adds between the read
+    // and the write isn't lost.
+    helpers::with_write_transaction(storage, async {
+        if let Some((_, label)) = crate::streams::parse_stream_arn(arn) {
+            if !storage
+                .remove_stream_tags(table_name, label, &request.tag_keys)
+                .await?
+            {
+                return Err(DynoxideError::ResourceNotFoundException(
+                    "Requested resource not found".to_string(),
+                ));
+            }
+            return Ok(());
+        }
+        storage.remove_tags(table_name, &request.tag_keys).await?;
+        Ok(())
+    })
+    .await?;
 
     Ok(UntagResourceResponse {})
 }

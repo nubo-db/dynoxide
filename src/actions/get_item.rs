@@ -126,10 +126,27 @@ pub struct GetItemResponse {
 
 pub async fn execute<S: StorageBackend>(
     storage: &S,
+    mut request: GetItemRequest,
+) -> Result<GetItemResponse> {
+    // A table named by its ARN is worked on by its bare name from here, and
+    // named in the answer's ConsumedCapacity the way the request named it.
+    let spelling =
+        crate::table_arn::resolve(&mut request.table_name, crate::table_arn::Plane::Data)?;
+    let mut response = execute_by_name(storage, request).await?;
+    spelling.echo(&mut response.consumed_capacity);
+    Ok(response)
+}
+
+async fn execute_by_name<S: StorageBackend>(
+    storage: &S,
     request: GetItemRequest,
 ) -> Result<GetItemResponse> {
-    // Validate table name format before checking existence (DynamoDB validates input first)
-    crate::validation::validate_item_table_name(&request.table_name)?;
+    // The table name and ReturnConsumedCapacity, before the table is looked up
+    // (DynamoDB validates input first), as the request decoder checks them.
+    crate::validation::validate_item_table_name_and_capacity_mode(
+        &request.table_name,
+        request.return_consumed_capacity.as_deref(),
+    )?;
 
     // An empty attribute name in the key, AttributesToGet or the expression
     // names is refused bare, ahead of the table lookup (captured in ten regions).
@@ -163,6 +180,9 @@ pub async fn execute<S: StorageBackend>(
             expression_attribute_values: &None,
             expression_attribute_values_raw: &None,
             layer: crate::validation::ValueLayer::Current,
+            oversized_expression: helpers::any_oversized([request
+                .projection_expression
+                .as_deref()]),
         };
         helpers::validate_expression_params(&ctx)?;
     }
@@ -209,7 +229,7 @@ pub async fn execute<S: StorageBackend>(
     let (pk, sk) = helpers::extract_key_strings(&request.key, &key_schema)?;
 
     // Fetch item
-    let item_json = storage.get_item(&request.table_name, &pk, &sk).await?;
+    let item_json = storage.get_item(meta.data_table(), &pk, &sk).await?;
     let item: Option<HashMap<String, AttributeValue>> =
         item_json.and_then(|json| serde_json::from_str::<Item>(&json).ok());
 

@@ -12,10 +12,11 @@
 
 use crate::storage::{
     CreateTableMetadata, DatabaseInfo, QueryParams, ScanParams, StreamRecord, TableMetadata,
-    TableStats,
+    TableStats, TableStream,
 };
 use crate::storage_backend::{
-    BackendError, BaseItemRow, Clock, GsiItemRow, StorageBackend, VectorCandidateRow, VectorItemRow,
+    BackendError, BackupItemRow, BackupTable, BaseItemRow, Clock, DataTable, GsiItemRow, IndexKind,
+    IndexTable, JournalChange, StorageBackend, VectorCandidateRow, VectorItemRow,
 };
 use crate::types::Tag;
 
@@ -33,8 +34,7 @@ impl StorageBackend for TestBackend {
 
     async fn insert_gsi_items(
         &self,
-        _table_name: &str,
-        _index_name: &str,
+        _index: &IndexTable<'_>,
         _rows: &[GsiItemRow],
     ) -> Result<(), BackendError> {
         unimplemented!()
@@ -42,7 +42,7 @@ impl StorageBackend for TestBackend {
 
     async fn put_base_items(
         &self,
-        _table_name: &str,
+        _table: DataTable<'_>,
         _rows: &[BaseItemRow],
     ) -> Result<(), BackendError> {
         unimplemented!()
@@ -111,6 +111,22 @@ impl StorageBackend for TestBackend {
         unimplemented!()
     }
 
+    async fn get_record(&self, _key: &str) -> Result<Option<String>, BackendError> {
+        unimplemented!()
+    }
+
+    async fn set_record(&self, _key: &str, _value: Option<&str>) -> Result<(), BackendError> {
+        unimplemented!()
+    }
+
+    async fn delete_records(&self, _keys: &[String]) -> Result<(), BackendError> {
+        unimplemented!()
+    }
+
+    async fn list_records(&self, _kind: &str) -> Result<Vec<(String, String)>, BackendError> {
+        unimplemented!()
+    }
+
     async fn update_on_demand_throughput(
         &self,
         _table_name: &str,
@@ -147,74 +163,154 @@ impl StorageBackend for TestBackend {
         unimplemented!()
     }
 
-    async fn data_table_exists(&self, _table_name: &str) -> Result<bool, BackendError> {
+    async fn data_table_exists(&self, _table: DataTable<'_>) -> Result<bool, BackendError> {
         unimplemented!()
     }
 
-    async fn table_name_taken(&self, _table_name: &str) -> Result<bool, BackendError> {
+    async fn sqlite_table_names(&self) -> Result<Vec<String>, BackendError> {
         unimplemented!()
     }
 
-    async fn create_data_table(&self, _table_name: &str) -> Result<(), BackendError> {
+    async fn table_has_column(
+        &self,
+        _index: &IndexTable<'_>,
+        _column: &str,
+    ) -> Result<bool, BackendError> {
         unimplemented!()
     }
 
-    async fn drop_data_table(&self, _table_name: &str) -> Result<(), BackendError> {
+    async fn add_physical_name_columns(&self) -> Result<(), BackendError> {
         unimplemented!()
     }
 
-    async fn create_gsi_table(
+    async fn set_physical_names(
         &self,
         _table_name: &str,
-        _index_name: &str,
+        _physical_name: Option<&str>,
+        _index_tables: Option<&str>,
     ) -> Result<(), BackendError> {
         unimplemented!()
     }
 
-    async fn drop_gsi_table(
+    async fn set_index_tables(
         &self,
         _table_name: &str,
-        _index_name: &str,
+        _table_id: Option<&str>,
+        _index_tables: Option<&str>,
+    ) -> Result<bool, BackendError> {
+        unimplemented!()
+    }
+
+    async fn reload_metadata_columns(&self) -> Result<(), BackendError> {
+        unimplemented!()
+    }
+
+    async fn create_data_table(&self, _table: DataTable<'_>) -> Result<(), BackendError> {
+        unimplemented!()
+    }
+
+    async fn copy_into_backup(
+        &self,
+        _backup: &BackupTable,
+        _from: DataTable<'_>,
+    ) -> Result<(i64, i64), BackendError> {
+        unimplemented!()
+    }
+
+    async fn backup_items_page(
+        &self,
+        _backup: &BackupTable,
+        _after: i64,
+        _limit: usize,
+    ) -> Result<Vec<BackupItemRow>, BackendError> {
+        unimplemented!()
+    }
+
+    async fn drop_backup_table(&self, _backup: &BackupTable) -> Result<(), BackendError> {
+        unimplemented!()
+    }
+
+    async fn data_items_page(
+        &self,
+        _table: DataTable<'_>,
+        _after: i64,
+        _limit: usize,
+    ) -> Result<Vec<BackupItemRow>, BackendError> {
+        unimplemented!()
+    }
+
+    async fn create_journal_triggers(
+        &self,
+        _table: DataTable<'_>,
+        _table_id: &str,
     ) -> Result<(), BackendError> {
         unimplemented!()
     }
 
-    async fn create_lsi_table(
+    async fn stop_journal(
         &self,
-        _table_name: &str,
-        _index_name: &str,
+        _table: Option<DataTable<'_>>,
+        _table_id: &str,
     ) -> Result<(), BackendError> {
         unimplemented!()
     }
 
-    async fn drop_lsi_table(
-        &self,
-        _table_name: &str,
-        _index_name: &str,
-    ) -> Result<(), BackendError> {
+    async fn journal_triggers_on(&self, _table: DataTable<'_>) -> Result<u32, BackendError> {
         unimplemented!()
     }
 
-    async fn create_vector_table(
-        &self,
-        _table_name: &str,
-        _index_name: &str,
-    ) -> Result<(), BackendError> {
+    async fn drop_every_journal_trigger(&self) -> Result<usize, BackendError> {
         unimplemented!()
     }
 
-    async fn drop_vector_table(
+    async fn journal_cut(&self, _table_id: &str, _at_ms: i64) -> Result<i64, BackendError> {
+        unimplemented!()
+    }
+
+    async fn trim_journal(&self, _table_id: &str, _cut: i64) -> Result<Option<i64>, BackendError> {
+        unimplemented!()
+    }
+
+    async fn journal_rows_page(
         &self,
-        _table_name: &str,
-        _index_name: &str,
-    ) -> Result<(), BackendError> {
+        _table_id: &str,
+        _after: i64,
+        _limit: usize,
+    ) -> Result<Vec<JournalChange>, BackendError> {
+        unimplemented!()
+    }
+
+    async fn drop_data_table(&self, _table: DataTable<'_>) -> Result<(), BackendError> {
+        unimplemented!()
+    }
+
+    async fn create_gsi_table(&self, _index: &IndexTable<'_>) -> Result<(), BackendError> {
+        unimplemented!()
+    }
+
+    async fn drop_gsi_table(&self, _index: &IndexTable<'_>) -> Result<(), BackendError> {
+        unimplemented!()
+    }
+
+    async fn create_lsi_table(&self, _index: &IndexTable<'_>) -> Result<(), BackendError> {
+        unimplemented!()
+    }
+
+    async fn drop_lsi_table(&self, _index: &IndexTable<'_>) -> Result<(), BackendError> {
+        unimplemented!()
+    }
+
+    async fn create_vector_table(&self, _index: &IndexTable<'_>) -> Result<(), BackendError> {
+        unimplemented!()
+    }
+
+    async fn drop_vector_table(&self, _index: &IndexTable<'_>) -> Result<(), BackendError> {
         unimplemented!()
     }
 
     async fn insert_vector_items(
         &self,
-        _table_name: &str,
-        _index_name: &str,
+        _index: &IndexTable<'_>,
         _rows: &[VectorItemRow],
     ) -> Result<(), BackendError> {
         unimplemented!()
@@ -222,8 +318,7 @@ impl StorageBackend for TestBackend {
 
     async fn delete_vector_item(
         &self,
-        _table_name: &str,
-        _index_name: &str,
+        _index: &IndexTable<'_>,
         _table_pk: &str,
         _table_sk: &str,
     ) -> Result<(), BackendError> {
@@ -232,8 +327,7 @@ impl StorageBackend for TestBackend {
 
     async fn query_vector_candidates(
         &self,
-        _table_name: &str,
-        _index_name: &str,
+        _index: &IndexTable<'_>,
         _hash_value: Option<&str>,
     ) -> Result<Vec<VectorCandidateRow>, BackendError> {
         unimplemented!()
@@ -241,8 +335,7 @@ impl StorageBackend for TestBackend {
 
     async fn vector_items_for_keys(
         &self,
-        _table_name: &str,
-        _index_name: &str,
+        _index: &IndexTable<'_>,
         _keys: &[(String, String)],
     ) -> Result<Vec<(String, String, String)>, BackendError> {
         unimplemented!()
@@ -250,21 +343,21 @@ impl StorageBackend for TestBackend {
 
     async fn insert_gsi_item(
         &self,
-        _table_name: &str,
-        _index_name: &str,
+        _index: &IndexTable<'_>,
         _gsi_pk: &str,
         _gsi_sk: &str,
+        _tie_hash: &str,
         _table_pk: &str,
         _table_sk: &str,
         _item_json: &str,
+        _partition_hash: &str,
     ) -> Result<(), BackendError> {
         unimplemented!()
     }
 
     async fn delete_gsi_item(
         &self,
-        _table_name: &str,
-        _index_name: &str,
+        _index: &IndexTable<'_>,
         _table_pk: &str,
         _table_sk: &str,
     ) -> Result<(), BackendError> {
@@ -273,8 +366,7 @@ impl StorageBackend for TestBackend {
 
     async fn query_gsi_items(
         &self,
-        _table_name: &str,
-        _index_name: &str,
+        _index: &IndexTable<'_>,
         _gsi_pk: &str,
         _params: &QueryParams<'_>,
     ) -> Result<Vec<(String, String, String)>, BackendError> {
@@ -283,30 +375,37 @@ impl StorageBackend for TestBackend {
 
     async fn scan_gsi_items(
         &self,
-        _table_name: &str,
-        _index_name: &str,
+        _index: &IndexTable<'_>,
         _params: &ScanParams<'_>,
     ) -> Result<Vec<(String, String, String)>, BackendError> {
         unimplemented!()
     }
 
+    async fn scan_gsi_items_by_digest(
+        &self,
+        _index: &IndexTable<'_>,
+        _params: &ScanParams<'_>,
+    ) -> Result<Vec<super::ScannedRow>, BackendError> {
+        unimplemented!()
+    }
+
     async fn insert_lsi_item(
         &self,
-        _table_name: &str,
-        _index_name: &str,
+        _index: &IndexTable<'_>,
         _pk: &str,
         _sk: &str,
+        _tie_hash: &str,
         _base_pk: &str,
         _base_sk: &str,
         _item_json: &str,
+        _partition_hash: &str,
     ) -> Result<(), BackendError> {
         unimplemented!()
     }
 
     async fn delete_lsi_item(
         &self,
-        _table_name: &str,
-        _index_name: &str,
+        _index: &IndexTable<'_>,
         _base_pk: &str,
         _base_sk: &str,
     ) -> Result<(), BackendError> {
@@ -315,8 +414,7 @@ impl StorageBackend for TestBackend {
 
     async fn query_lsi_items(
         &self,
-        _table_name: &str,
-        _index_name: &str,
+        _index: &IndexTable<'_>,
         _pk: &str,
         _params: &QueryParams<'_>,
     ) -> Result<Vec<(String, String, String)>, BackendError> {
@@ -325,10 +423,17 @@ impl StorageBackend for TestBackend {
 
     async fn scan_lsi_items(
         &self,
-        _table_name: &str,
-        _index_name: &str,
+        _index: &IndexTable<'_>,
         _params: &ScanParams<'_>,
     ) -> Result<Vec<(String, String, String)>, BackendError> {
+        unimplemented!()
+    }
+
+    async fn scan_lsi_items_by_digest(
+        &self,
+        _index: &IndexTable<'_>,
+        _params: &ScanParams<'_>,
+    ) -> Result<Vec<super::ScannedRow>, BackendError> {
         unimplemented!()
     }
 
@@ -359,44 +464,35 @@ impl StorageBackend for TestBackend {
 
     async fn put_item(
         &self,
-        _table_name: &str,
+        _table: DataTable<'_>,
         _pk: &str,
         _sk: &str,
         _item_json: &str,
         _item_size: usize,
-    ) -> Result<Option<String>, BackendError> {
-        unimplemented!()
-    }
-
-    async fn put_item_with_hash(
-        &self,
-        _table_name: &str,
-        _pk: &str,
-        _sk: &str,
-        _item_json: &str,
-        _item_size: usize,
-        _hash_prefix: &str,
     ) -> Result<Option<String>, BackendError> {
         unimplemented!()
     }
 
     async fn get_item(
         &self,
-        _table_name: &str,
+        _table: DataTable<'_>,
         _pk: &str,
         _sk: &str,
     ) -> Result<Option<String>, BackendError> {
         unimplemented!()
     }
 
-    async fn get_partition_size(&self, _table_name: &str, _pk: &str) -> Result<i64, BackendError> {
+    async fn get_partition_size(
+        &self,
+        _table: DataTable<'_>,
+        _pk: &str,
+    ) -> Result<i64, BackendError> {
         unimplemented!()
     }
 
     async fn get_lsi_partition_size(
         &self,
-        _table_name: &str,
-        _index_name: &str,
+        _index: &IndexTable<'_>,
         _pk: &str,
     ) -> Result<i64, BackendError> {
         unimplemented!()
@@ -404,7 +500,7 @@ impl StorageBackend for TestBackend {
 
     async fn delete_item(
         &self,
-        _table_name: &str,
+        _table: DataTable<'_>,
         _pk: &str,
         _sk: &str,
     ) -> Result<Option<String>, BackendError> {
@@ -413,7 +509,7 @@ impl StorageBackend for TestBackend {
 
     async fn query_items(
         &self,
-        _table_name: &str,
+        _table: DataTable<'_>,
         _pk: &str,
         _params: &QueryParams<'_>,
     ) -> Result<Vec<(String, String, String)>, BackendError> {
@@ -422,24 +518,28 @@ impl StorageBackend for TestBackend {
 
     async fn scan_items(
         &self,
-        _table_name: &str,
+        _table: DataTable<'_>,
         _params: &ScanParams<'_>,
     ) -> Result<Vec<(String, String, String)>, BackendError> {
         unimplemented!()
     }
 
-    async fn count_items(&self, _table_name: &str) -> Result<i64, BackendError> {
+    async fn count_items(&self, _table: DataTable<'_>) -> Result<i64, BackendError> {
         unimplemented!()
     }
 
-    async fn item_count_and_size(&self, _table_name: &str) -> Result<(i64, i64), BackendError> {
+    async fn count_index_rows(&self, _index: &IndexTable<'_>) -> Result<i64, BackendError> {
+        unimplemented!()
+    }
+
+    async fn item_count_and_size(&self, _table: DataTable<'_>) -> Result<(i64, i64), BackendError> {
         unimplemented!()
     }
 
     async fn gsi_item_count_and_size(
         &self,
-        _table_name: &str,
-        _index_name: &str,
+        _table: DataTable<'_>,
+        _index: &IndexTable<'_>,
         _whole_items: bool,
     ) -> Result<(i64, i64), BackendError> {
         unimplemented!()
@@ -447,8 +547,8 @@ impl StorageBackend for TestBackend {
 
     async fn lsi_item_count_and_size(
         &self,
-        _table_name: &str,
-        _index_name: &str,
+        _table: DataTable<'_>,
+        _index: &IndexTable<'_>,
         _whole_items: bool,
     ) -> Result<(i64, i64), BackendError> {
         unimplemented!()
@@ -456,15 +556,14 @@ impl StorageBackend for TestBackend {
 
     async fn vector_item_count_and_size(
         &self,
-        _table_name: &str,
-        _index_name: &str,
+        _index: &IndexTable<'_>,
     ) -> Result<(i64, i64), BackendError> {
         unimplemented!()
     }
 
     async fn set_item_sizes(
         &self,
-        _table_name: &str,
+        _table: DataTable<'_>,
         _sizes: &[(String, String, usize)],
     ) -> Result<(), BackendError> {
         unimplemented!()
@@ -472,11 +571,72 @@ impl StorageBackend for TestBackend {
 
     async fn fill_hash_prefixes(
         &self,
-        _table_name: &str,
+        _table: DataTable<'_>,
         _fill: &[(String, String, String)],
         _after: Option<i64>,
         _limit: usize,
     ) -> Result<Vec<(i64, String, String)>, BackendError> {
+        unimplemented!()
+    }
+
+    async fn begin_index_rekey(
+        &self,
+        _index: &IndexTable<'_>,
+        _kind: IndexKind,
+    ) -> Result<(), BackendError> {
+        unimplemented!()
+    }
+
+    async fn create_scan_order_index(&self, _table: DataTable<'_>) -> Result<(), BackendError> {
+        unimplemented!()
+    }
+
+    async fn scan_items_by_digest(
+        &self,
+        _table: DataTable<'_>,
+        _params: &ScanParams<'_>,
+    ) -> Result<Vec<super::ScannedRow>, BackendError> {
+        unimplemented!()
+    }
+
+    async fn rewrite_key_digests(
+        &self,
+        _table: DataTable<'_>,
+        _digests: &[(i64, String)],
+        _after: Option<i64>,
+        _limit: usize,
+    ) -> Result<Vec<(i64, String, String)>, BackendError> {
+        unimplemented!()
+    }
+
+    async fn rekey_index_rows(
+        &self,
+        _index: &IndexTable<'_>,
+        _kind: IndexKind,
+        _digests: &[(i64, String, String)],
+        _after: Option<i64>,
+        _limit: usize,
+    ) -> Result<Vec<crate::storage_backend::IndexRowKeys>, BackendError> {
+        unimplemented!()
+    }
+
+    async fn finish_index_rekey(
+        &self,
+        _index: &IndexTable<'_>,
+        _kind: IndexKind,
+    ) -> Result<(), BackendError> {
+        unimplemented!()
+    }
+
+    async fn page_cache_size(&self) -> Result<i64, BackendError> {
+        unimplemented!()
+    }
+
+    async fn set_page_cache_size(&self, _size: i64) -> Result<(), BackendError> {
+        unimplemented!()
+    }
+
+    async fn truncate_log(&self) -> Result<(), BackendError> {
         unimplemented!()
     }
 
@@ -513,6 +673,10 @@ impl StorageBackend for TestBackend {
         unimplemented!()
     }
 
+    async fn close_stream(&self, _table_name: &str) -> Result<(), BackendError> {
+        unimplemented!()
+    }
+
     async fn insert_stream_record(
         &self,
         _table_name: &str,
@@ -542,7 +706,29 @@ impl StorageBackend for TestBackend {
         unimplemented!()
     }
 
+    async fn insert_stream_record_at_ms(
+        &self,
+        _table_name: &str,
+        _event_name: &str,
+        _keys_json: &str,
+        _new_image: Option<&str>,
+        _old_image: Option<&str>,
+        _sequence_number: &str,
+        _shard_id: &str,
+        _created_at_ms: i64,
+        _user_identity: Option<&str>,
+    ) -> Result<(), BackendError> {
+        unimplemented!()
+    }
+
     async fn next_stream_sequence_number(&self, _table_name: &str) -> Result<i64, BackendError> {
+        unimplemented!()
+    }
+
+    async fn stream_for_write(
+        &self,
+        _meta: &TableMetadata,
+    ) -> Result<Option<(String, i64)>, BackendError> {
         unimplemented!()
     }
 
@@ -570,6 +756,59 @@ impl StorageBackend for TestBackend {
         unimplemented!()
     }
 
+    async fn table_streams(&self, _table_name: &str) -> Result<Vec<TableStream>, BackendError> {
+        unimplemented!()
+    }
+
+    async fn all_streams(&self) -> Result<Vec<TableStream>, BackendError> {
+        unimplemented!()
+    }
+
+    async fn get_stream_records_between(
+        &self,
+        _table_name: &str,
+        _shard_id: &str,
+        _after_sequence: i64,
+        _up_to: Option<i64>,
+        _limit: usize,
+    ) -> Result<Vec<(StreamRecord, Option<String>)>, BackendError> {
+        unimplemented!()
+    }
+
+    async fn set_stream_tags(
+        &self,
+        _table_name: &str,
+        _label: &str,
+        _new_tags: &[Tag],
+    ) -> Result<bool, BackendError> {
+        unimplemented!()
+    }
+
+    async fn remove_stream_tags(
+        &self,
+        _table_name: &str,
+        _label: &str,
+        _keys: &[String],
+    ) -> Result<bool, BackendError> {
+        unimplemented!()
+    }
+
+    async fn streams_to_record(&self) -> Result<usize, BackendError> {
+        unimplemented!()
+    }
+
+    async fn record_stream_history(&self) -> Result<usize, BackendError> {
+        unimplemented!()
+    }
+
+    async fn recreate_restore_journal(&self) -> Result<(), BackendError> {
+        unimplemented!()
+    }
+
+    async fn index_stream_records(&self) -> Result<(), BackendError> {
+        unimplemented!()
+    }
+
     async fn update_ttl_config(
         &self,
         _table_name: &str,
@@ -591,9 +830,21 @@ impl StorageBackend for TestBackend {
         unimplemented!()
     }
 
-    async fn touch_cached_at(
+    async fn stream_position_at(
         &self,
         _table_name: &str,
+        _shard_id: &str,
+        _after: i64,
+        _up_to: Option<i64>,
+        _at_ms: i64,
+        _with_ms_column: bool,
+    ) -> Result<(Option<i64>, Option<i64>), BackendError> {
+        unimplemented!()
+    }
+
+    async fn touch_cached_at(
+        &self,
+        _table: DataTable<'_>,
         _pk: &str,
         _sk: &str,
         _timestamp: f64,
@@ -603,7 +854,7 @@ impl StorageBackend for TestBackend {
 
     async fn get_lru_items(
         &self,
-        _table_name: &str,
+        _table: DataTable<'_>,
         _limit: usize,
     ) -> Result<Vec<(String, String, i64)>, BackendError> {
         unimplemented!()

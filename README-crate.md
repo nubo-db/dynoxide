@@ -14,7 +14,7 @@ browser. See [the repository](https://github.com/nubo-db/dynoxide) for those.
 
 ```toml
 [dependencies]
-dynoxide-rs = "4.2"
+dynoxide-rs = "5.0"
 ```
 
 ```rust
@@ -28,7 +28,8 @@ let db = Database::memory().unwrap();
 let req = serde_json::from_value(json!({
     "TableName": "Users",
     "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
-    "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}]
+    "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}],
+    "BillingMode": "PAY_PER_REQUEST"
 })).unwrap();
 db.create_table(req).unwrap();
 
@@ -42,11 +43,11 @@ db.put_item(req).unwrap();
 Requests and responses are DynamoDB-shaped, so a test written against Dynoxide
 reads like one written against the real thing.
 
-The default features pull in the CLI, HTTP and MCP servers. For the library
+The default features pull in the CLI, the HTTP and MCP servers, the import and bulk put. For the library
 alone:
 
 ```toml
-dynoxide-rs = { version = "4.2", default-features = false, features = ["native-sqlite"] }
+dynoxide-rs = { version = "5.0", default-features = false, features = ["native-sqlite"] }
 ```
 
 [Library guide](https://github.com/nubo-db/dynoxide/blob/main/docs/library.md)

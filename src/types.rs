@@ -1305,6 +1305,7 @@ pub(crate) fn malformed_condition_value(conditions: Option<&serde_json::Value>) 
     feature = "http-server",
     feature = "wasm-sqlite",
     feature = "mcp-server",
+    feature = "bulk-put",
     test
 ))]
 pub(crate) fn reads_as_flag(text: &str) -> bool {
@@ -1442,6 +1443,7 @@ const TYPE_MEMBERS: [&str; 10] = ["S", "N", "B", "BOOL", "NULL", "SS", "NS", "BS
     feature = "http-server",
     feature = "wasm-sqlite",
     feature = "mcp-server",
+    feature = "bulk-put",
     test
 ))]
 pub(crate) fn reads_on_older_layer(value: &serde_json::Value) -> bool {
@@ -1467,16 +1469,21 @@ pub(crate) fn conditions_read_on_older_layer(conditions: &serde_json::Value) -> 
 #[derive(Clone, Copy)]
 enum Shape {
     /// A request's root object: its keys are the request's members, so the
-    /// legacy ones hold condition maps. Only a wire seam reads a whole
-    /// request (see [`reads_on_older_layer`]).
+    /// legacy ones hold condition maps. Only a wire seam, and a bulk put
+    /// reading a record as a PutItem request, reads a whole request (see
+    /// [`reads_on_older_layer`]).
     #[cfg_attr(
         not(any(
             feature = "http-server",
             feature = "wasm-sqlite",
             feature = "mcp-server",
+            feature = "bulk-put",
             test
         )),
-        expect(dead_code, reason = "only a wire seam reads a whole request")
+        expect(
+            dead_code,
+            reason = "only a wire seam or a bulk put reads a whole request"
+        )
     )]
     Request,
     /// Anything below the root (an item, a key, a value, a transaction
@@ -2590,9 +2597,12 @@ pub struct VectorCapacityDetail {
 ///
 /// The shape has no `CapacityUnits` and no `TableName`, reads identically under
 /// `TOTAL` and `INDEXES`, and is absent under `NONE` (captured 2026-08-11,
-/// eu-west-2). Despite the field name, real DynamoDB bills the figure on the
-/// data the search read rather than on the request, and does not reproduce it
-/// between identical calls; Dynoxide reports a deterministic stand-in instead.
+/// eu-west-2). The figure follows the formula captured in eu-west-2 and
+/// us-west-2 on 2026-11-30: a fixed part that grows with the index's
+/// dimensions, plus a cost for each result returned, held to the 1KB floor.
+/// The per-result cost follows DynamoDB's. The fixed part does not: real
+/// DynamoDB doesn't repeat it between identical calls, and Dynoxide fixes it
+/// at 28 bytes per dimension.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct VectorSearchCapacity {
     #[serde(rename = "VectorSearchRequestBytes")]
@@ -2609,9 +2619,11 @@ pub struct VectorSearchCapacity {
 /// is captured byte-exact (eu-west-2, 2026-08-18): five fixtures from 3 to 512
 /// dimensions fit `4 * dimensions + vector attribute name + item size of the
 /// rest of the projected entry` with no residual, and the tests fail on a
-/// one-byte error. The search figure has no oracle at all, because real
-/// DynamoDB does not reproduce its own, so what Dynoxide reports there is a
-/// deterministic stand-in rather than a match.
+/// one-byte error. The search figure's cost for each result is captured
+/// byte-exact too (eu-west-2 and us-west-2, 2026-11-30), but every search also
+/// carries a part that grows with the index's dimensions and that real
+/// DynamoDB doesn't reproduce between identical calls, so an absolute search
+/// figure above the floor is Dynoxide's own.
 pub const MIN_VECTOR_REQUEST_BYTES: f64 = 1024.0;
 
 /// The billable byte figure for a vector request measuring `bytes`.

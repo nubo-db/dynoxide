@@ -4,7 +4,9 @@ every platform.
 FAKE_MODE picks the behaviour. FAKE_RECORD, if set, is a file that gets the
 arguments and whether DYNOXIDE_ENCRYPTION_KEY reached it. FAKE_MARKER, if
 set, is written with how the fake was stopped. FAKE_VERSION is what
---version reports.
+--version reports. FAKE_STDERR, if set, is a line written to stderr before
+anything else the server does, and FAKE_DELAY a number of seconds to wait
+after it.
 """
 
 from __future__ import annotations
@@ -102,6 +104,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def log_message(self, *args: object) -> None:
         pass
 
+
+if os.environ.get("FAKE_STDERR"):
+    err(os.environ["FAKE_STDERR"] + "\n")
+time.sleep(float(os.environ.get("FAKE_DELAY", "0")))
 
 if mode == "port-in-use":
     port = port_arg()

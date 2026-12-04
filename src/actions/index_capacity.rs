@@ -60,6 +60,14 @@ pub(crate) fn entry_for(
     })
 }
 
+impl IndexEntry {
+    /// The entry's size in bytes, as an index's capacity is worked out from.
+    #[cfg(feature = "bulk-put")]
+    pub(crate) fn size(&self) -> usize {
+        self.size
+    }
+}
+
 /// Write capacity units one index consumes for a single write, or `None` when
 /// the index's stored view does not change.
 ///
@@ -375,6 +383,7 @@ mod tests {
             range_attrs: Vec::new(),
             projection_type: ProjectionType::INCLUDE,
             non_key_attributes: Some(vec!["proj".to_string()]),
+            key_types: None,
         }
     }
 
@@ -387,6 +396,7 @@ mod tests {
             range_attrs: Vec::new(),
             projection_type: ProjectionType::ALL,
             non_key_attributes: None,
+            key_types: None,
         }
     }
 
@@ -399,6 +409,7 @@ mod tests {
             range_attrs: Vec::new(),
             projection_type: ProjectionType::KEYS_ONLY,
             non_key_attributes: None,
+            key_types: None,
         }
     }
 
@@ -412,6 +423,7 @@ mod tests {
             range_attrs: vec!["lsiSk".to_string()],
             projection_type: ProjectionType::INCLUDE,
             non_key_attributes: Some(vec!["proj".to_string()]),
+            key_types: None,
         }
     }
 
@@ -1060,6 +1072,77 @@ mod tests {
         assert_eq!(
             units(Some(&round_tripped), Some(&original), &gsi_include()),
             None
+        );
+    }
+
+    #[test]
+    fn the_size_limits_figure_for_an_lsi_entry_is_the_built_entrys_size() {
+        // The 400KB check sizes an item's local secondary index entries from
+        // the item, without building them. It has to land on the size of the
+        // entry the index stores, for every projection and for an item the
+        // index leaves out.
+        let lsi = |projection_type, non_key_attributes| IndexDef {
+            projection_type,
+            non_key_attributes,
+            ..lsi_include()
+        };
+        let indexes = [
+            lsi(ProjectionType::ALL, None),
+            lsi(ProjectionType::KEYS_ONLY, None),
+            lsi(ProjectionType::INCLUDE, Some(vec!["proj".to_string()])),
+        ];
+        let mut nested = item(&[("pk", "p"), ("sk", "s"), ("lsiSk", "l"), ("proj", "v")]);
+        nested.insert(
+            "doc".to_string(),
+            AttributeValue::M(HashMap::from([(
+                "list".to_string(),
+                AttributeValue::L(vec![s("a"), AttributeValue::N("-12.5".to_string())]),
+            )])),
+        );
+        let mut wrong_type = item(&[("pk", "p"), ("sk", "s")]);
+        wrong_type.insert("lsiSk".to_string(), AttributeValue::BOOL(true));
+        let items = [
+            item(&[
+                ("pk", "p"),
+                ("sk", "s"),
+                ("lsiSk", "l"),
+                ("proj", &pad(300)),
+                ("other", &pad(700)),
+            ]),
+            item(&[("pk", "p"), ("sk", "s"), ("lsiSk", "l")]),
+            // No sort key value for the index, or one no key can hold: no entry.
+            item(&[("pk", "p"), ("sk", "s"), ("proj", &pad(300))]),
+            wrong_type,
+            nested,
+        ];
+        for index in &indexes {
+            for item in &items {
+                let built = entry_for(item, index, "pk", Some("sk")).map_or(0, |entry| entry.size);
+                let figured = crate::actions::lsi::lsi_entries_size(
+                    item,
+                    item_size(item),
+                    std::slice::from_ref(index),
+                    "pk",
+                    Some("sk"),
+                );
+                assert_eq!(figured, built, "{:?} over {item:?}", index.projection_type);
+            }
+        }
+        // Several indexes add up.
+        let all: usize = indexes
+            .iter()
+            .filter_map(|index| entry_for(&items[0], index, "pk", Some("sk")))
+            .map(|entry| entry.size)
+            .sum();
+        assert_eq!(
+            crate::actions::lsi::lsi_entries_size(
+                &items[0],
+                item_size(&items[0]),
+                &indexes,
+                "pk",
+                Some("sk")
+            ),
+            all
         );
     }
 }

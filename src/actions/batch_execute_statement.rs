@@ -337,12 +337,51 @@ pub async fn execute<S: StorageBackend>(
         ));
     }
 
+    // A SELECT on a table whose key conditions overlap is refused in its own
+    // slot, in ExecuteStatement's words (captured eu-west-2 and us-east-1,
+    // 2026-10-09). Worked out once here, as the duplicate check needs it too.
+    let overlaps: Vec<Option<String>> = request
+        .statements
+        .iter()
+        .zip(&prepared)
+        .map(|(stmt_req, p)| {
+            let stmt = p.stmt.as_ref().ok()?;
+            if !matches!(stmt, partiql::parser::Statement::Select { .. })
+                || partiql::parser::index_name(stmt).is_some()
+            {
+                return None;
+            }
+            let resolved = tables.get(partiql::parser::table_name(stmt)?)?;
+            let params = stmt_req.parameters.as_deref().unwrap_or_default();
+            partiql::executor::reject_overlapping_select(stmt, params, resolved)
+                .err()
+                .map(|e| e.to_string())
+        })
+        .collect();
+
     // Two statements against one item are rejected up front, reads included. A
     // statement whose key cannot be read off the request has no target and is
-    // left to fail on its own terms below.
+    // left to fail on its own terms below. A SELECT refused for overlapping
+    // key conditions is not a duplicate of a statement that runs: it fails
+    // alone, and a sibling naming the same key runs (run on DynamoDB in
+    // eu-west-2, 2026-11-29, for one such SELECT beside a plain one). Two
+    // refused SELECTs naming one key were not run, and are still duplicates
+    // of each other, as they always were.
     let mut seen_targets = HashSet::new();
-    for target in counted().filter_map(|p| p.target.as_ref()) {
-        if !seen_targets.insert(target) {
+    let mut seen_refused = HashSet::new();
+    let named = prepared
+        .iter()
+        .zip(&own_refusals)
+        .zip(&overlaps)
+        .filter(|((_, refusal), _)| refusal.is_none())
+        .filter_map(|((p, _), overlap)| Some((p.target.as_ref()?, overlap.is_some())));
+    for (target, refused) in named {
+        let seen = if refused {
+            &mut seen_refused
+        } else {
+            &mut seen_targets
+        };
+        if !seen.insert(target) {
             return Err(DynoxideError::ValidationException(
                 "Provided list of item keys contains duplicates".to_string(),
             ));
@@ -355,8 +394,12 @@ pub async fn execute<S: StorageBackend>(
     let mut read_units: Vec<(String, usize, bool)> = Vec::new();
     let mut failures: Vec<(String, f64)> = Vec::new();
 
-    for ((stmt_req, prepared), own_refusal) in
-        request.statements.iter().zip(prepared).zip(own_refusals)
+    for (((stmt_req, prepared), own_refusal), overlap) in request
+        .statements
+        .iter()
+        .zip(prepared)
+        .zip(own_refusals)
+        .zip(overlaps)
     {
         if let Some(message) = own_refusal {
             responses.push(BatchStatementResponse {
@@ -420,10 +463,8 @@ pub async fn execute<S: StorageBackend>(
                     Some(resolved) if matches!(stmt, partiql::parser::Statement::Select { .. }) => {
                         if partiql::parser::index_name(&stmt).is_some() {
                             Some(unkeyed())
-                        } else if let Err(e) =
-                            partiql::executor::reject_overlapping_select(&stmt, params, resolved)
-                        {
-                            Some(e.to_string())
+                        } else if overlap.is_some() {
+                            overlap
                         } else {
                             match partiql::executor::keyed_select(&stmt, params, resolved) {
                                 partiql::executor::KeyedSelect::ByPrimaryKey => None,
@@ -446,6 +487,14 @@ pub async fn execute<S: StorageBackend>(
                     });
                     continue;
                 }
+                let mut item_fault = None;
+                // A refusal of a statement that used to run fails its slot
+                // once the statement has got as far as it used to, and what
+                // an INSERT wrote goes with its transaction. A size limit the
+                // statement is also over came after that refusal, so it is
+                // held back and gives way to it.
+                let held = partiql::executor::held_refusal(&stmt);
+                let mut over_a_limit = None;
                 let run = partiql::executor::execute_written_page(
                     storage,
                     &stmt_req.statement,
@@ -457,7 +506,20 @@ pub async fn execute<S: StorageBackend>(
                     request.return_consumed_capacity.as_deref(),
                     table.as_deref().and_then(|t| tables.get(t)),
                     stmt_req.return_values_on_condition_check_failure.as_deref() == Some("ALL_OLD"),
+                    Some(&mut item_fault),
+                    held.is_some().then_some(&mut over_a_limit),
                 );
+                let mut refused_as_read = false;
+                let run = async {
+                    let page = run.await?;
+                    match held {
+                        Some(message) => {
+                            refused_as_read = true;
+                            Err(DynoxideError::ValidationException(message))
+                        }
+                        None => Ok(page),
+                    }
+                };
                 // One transaction per statement, not per batch: a batch is not
                 // atomic across its statements, so each one commits or rolls
                 // back on its own, base write and index fan-out together.
@@ -520,12 +582,22 @@ pub async fn execute<S: StorageBackend>(
                         // that is the one kind whose attempt can be sized
                         // without reading anything. Everything else falls back
                         // to the one-unit minimum.
+                        //
+                        // A statement refused for how it is written attempted
+                        // nothing and is charged nothing, as one refused while
+                        // it is read is.
                         if let Some(ref name) = table
                             && !refused_before_reading
+                            && !refused_as_read
                         {
-                            let units =
-                                attempted_units(storage, &stmt, params, prepared.target.as_ref())
-                                    .await;
+                            let units = attempted_units(
+                                storage,
+                                &stmt,
+                                params,
+                                prepared.target.as_ref(),
+                                &tables,
+                            )
+                            .await;
                             failures.push((name.clone(), units));
                         }
                         // DynamoDB echoes the table on a member whose statement
@@ -540,7 +612,20 @@ pub async fn execute<S: StorageBackend>(
                         // alike (captured eu-west-2 and us-east-1, 2026-10-10),
                         // and with the refusal of an UPDATE of a key attribute
                         // (captured eu-west-2 and us-east-1, 10 October 2026).
-                        let echoes_table = code != "ValidationError" || refused_before_reading;
+                        // So is an UPDATE that read its item and was refused
+                        // for what the item holds. Two statements were run on
+                        // DynamoDB, in eu-west-2 on 2026-11-29, one of each
+                        // kind: a sum with a stored string (`SET s = s + 1`)
+                        // and a SET path through a stored number (`SET m.x.y
+                        // = 1`). The rest of each kind is taken to follow and
+                        // was not run: a `list_append`, `set_add` or
+                        // `set_delete` on a stored value of the wrong type; a
+                        // path whose parent the item lacks, an index into a
+                        // value that is not a list, and a REMOVE path; and
+                        // any of them with a RETURNING clause.
+                        let echoes_table = code != "ValidationError"
+                            || refused_before_reading
+                            || item_fault.is_some();
                         BatchStatementResponse {
                             error: Some(BatchStatementError {
                                 code,
@@ -707,10 +792,12 @@ async fn attempted_units<S: StorageBackend>(
     stmt: &partiql::parser::Statement,
     parameters: &[AttributeValue],
     target: Option<&(String, String, String)>,
+    tables: &HashMap<String, ResolvedTable>,
 ) -> f64 {
-    let stored_size = match target {
-        Some((table, pk, sk)) => storage
-            .get_item(table, pk, sk)
+    // A target is only ever set from a table the preparation pass resolved.
+    let stored_size = match target.and_then(|(table, pk, sk)| Some((tables.get(table)?, pk, sk))) {
+        Some((resolved, pk, sk)) => storage
+            .get_item(resolved.meta.data_table(), pk, sk)
             .await
             .ok()
             .flatten()

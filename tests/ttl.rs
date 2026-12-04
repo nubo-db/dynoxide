@@ -15,6 +15,7 @@ use std::collections::HashMap;
 fn create_test_table(db: &Database, table_name: &str) {
     let request = CreateTableRequest {
         table_name: table_name.to_string(),
+        billing_mode: Some("PAY_PER_REQUEST".to_string()),
         key_schema: vec![KeySchemaElement {
             attribute_name: "pk".to_string(),
             key_type: KeyType::HASH,
@@ -41,7 +42,7 @@ fn create_test_table_with_streams(db: &Database, table_name: &str) {
         }],
         global_secondary_indexes: None,
         provisioned_throughput: None,
-        billing_mode: None,
+        billing_mode: Some("PAY_PER_REQUEST".to_string()),
         stream_specification: Some(StreamSpecification {
             stream_enabled: true,
             stream_view_type: Some("NEW_AND_OLD_IMAGES".to_string()),
@@ -297,6 +298,7 @@ fn test_ttl_deletion_generates_stream_remove_record() {
             shard_id: shard_id(&db, stream_arn.clone()),
             shard_iterator_type: "TRIM_HORIZON".to_string(),
             sequence_number: None,
+            timestamp: None,
         })
         .unwrap();
 
@@ -331,6 +333,82 @@ fn test_ttl_deletion_generates_stream_remove_record() {
     assert_ne!(id, &insert_record.event_id);
 }
 
+/// The records a stream returns from TRIM_HORIZON, as (event name, view
+/// type, whether it has a user identity).
+fn stream_events(db: &Database, stream_arn: &str) -> Vec<(String, String, bool)> {
+    let iterator = db
+        .get_shard_iterator(GetShardIteratorRequest {
+            stream_arn: stream_arn.to_string(),
+            shard_id: shard_id(db, stream_arn.to_string()),
+            shard_iterator_type: "TRIM_HORIZON".to_string(),
+            sequence_number: None,
+            timestamp: None,
+        })
+        .unwrap()
+        .shard_iterator
+        .unwrap();
+    db.get_records(GetRecordsRequest {
+        shard_iterator: iterator,
+        limit: None,
+    })
+    .unwrap()
+    .records
+    .into_iter()
+    .map(|record| {
+        (
+            record.event_name,
+            record.dynamodb.stream_view_type,
+            record.user_identity.is_some(),
+        )
+    })
+    .collect()
+}
+
+#[test]
+fn a_ttl_deletion_lands_in_the_stream_enabled_when_it_runs() {
+    let db = Database::memory().unwrap();
+    create_test_table_with_streams(&db, "TestTable");
+    enable_ttl(&db, "TestTable", "ttl");
+    put_item_with_ttl(&db, "TestTable", "item1", 1000);
+    for specification in [
+        serde_json::json!({"StreamEnabled": false}),
+        serde_json::json!({"StreamEnabled": true, "StreamViewType": "KEYS_ONLY"}),
+    ] {
+        let request = serde_json::json!({
+            "TableName": "TestTable",
+            "StreamSpecification": specification
+        });
+        db.update_table(serde_json::from_value(request).unwrap())
+            .unwrap();
+    }
+    assert_eq!(db.sweep_ttl().unwrap(), 1);
+
+    let streams = db
+        .list_streams(ListStreamsRequest {
+            table_name: Some("TestTable".to_string()),
+            exclusive_start_stream_arn: None,
+            limit: None,
+        })
+        .unwrap()
+        .streams;
+    assert_eq!(streams.len(), 2);
+    // Newest first: the stream enabled when the sweep ran holds the REMOVE,
+    // with the sweep's identity and that stream's view type, and the earlier
+    // one holds only the INSERT.
+    assert_eq!(
+        stream_events(&db, &streams[0].stream_arn),
+        [("REMOVE".to_string(), "KEYS_ONLY".to_string(), true)]
+    );
+    assert_eq!(
+        stream_events(&db, &streams[1].stream_arn),
+        [(
+            "INSERT".to_string(),
+            "NEW_AND_OLD_IMAGES".to_string(),
+            false
+        )]
+    );
+}
+
 #[test]
 fn test_ttl_deletion_no_stream_when_disabled() {
     let db = Database::memory().unwrap();
@@ -359,13 +437,17 @@ fn test_ttl_deletion_no_stream_when_disabled() {
 
 #[test]
 fn test_disable_ttl_stops_expiry() {
-    let db = Database::memory().unwrap();
+    // On a clock the test can move: a disable is refused for an hour after
+    // the enable, as DynamoDB refuses it.
+    let clock = dynoxide::storage_backend::ManualClock::new(1_800_000_000);
+    let db = Database::memory_with_clock(clock.arc()).unwrap();
     create_test_table(&db, "TestTable");
     enable_ttl(&db, "TestTable", "ttl");
 
     put_item_with_ttl(&db, "TestTable", "item1", 1000);
 
     // Disable TTL before sweep
+    clock.tick(std::time::Duration::from_secs(60 * 60));
     disable_ttl(&db, "TestTable", "ttl");
 
     let deleted = db.sweep_ttl().unwrap();
@@ -411,7 +493,7 @@ fn test_ttl_deletion_removes_from_gsi() {
             provisioned_throughput: None,
         }]),
         provisioned_throughput: None,
-        billing_mode: None,
+        billing_mode: Some("PAY_PER_REQUEST".to_string()),
         stream_specification: None,
         ..Default::default()
     };
@@ -523,6 +605,7 @@ fn test_sweep_with_no_ttl_enabled_tables() {
 fn create_gsi_table(db: &Database, table_name: &str) {
     db.create_table(CreateTableRequest {
         table_name: table_name.to_string(),
+        billing_mode: Some("PAY_PER_REQUEST".to_string()),
         key_schema: vec![KeySchemaElement {
             attribute_name: "pk".to_string(),
             key_type: KeyType::HASH,
@@ -657,6 +740,7 @@ fn test_sweep_across_pages_records_one_stream_remove_per_item() {
             stream_arn,
             shard_iterator_type: "TRIM_HORIZON".to_string(),
             sequence_number: None,
+            timestamp: None,
         })
         .unwrap()
         .shard_iterator

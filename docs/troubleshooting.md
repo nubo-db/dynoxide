@@ -43,8 +43,7 @@ dynoxide --port 0
 There are three ways to get it.
 
 - **A DynamoDB operation that only makes sense in the cloud**, such as
-  `CreateBackup`, `CreateGlobalTable`, `ExportTableToPointInTime` or
-  `PutResourcePolicy`. Dynoxide answers `400` with
+  `CreateGlobalTable`, `DescribeGlobalTable` or `ExportTableToPointInTime`. Dynoxide answers `400` with
   `{"__type":"com.amazon.coral.service#UnknownOperationException"}`. The
   [compatibility summary](compatibility-summary.md#not-implemented) lists them.
   If code you're testing calls one, stub that call.
@@ -84,6 +83,16 @@ your own. Add `--host 0.0.0.0`:
 docker run --rm -p 8000:8000 ghcr.io/nubo-db/dynoxide \
   serve --host 0.0.0.0 --port 8000 --log quiet
 ```
+
+## `this database was written by a newer version of Dynoxide`
+
+A newer release has opened the file and recorded a schema version this one
+doesn't know, so this one refuses it and leaves it as it is. Dynoxide 1.9.0
+does that the first time it opens a file writable: it moves the file to
+schema version 18, and 1.3.0 to 1.8.x then refuse it. Run 1.9.0 or later
+against the file, or go back to a copy taken before the upgrade.
+[Upgrading to 1.9.0](installation.md#upgrading-to-190) says what the upgrade
+changes and how long it takes.
 
 ## Tables are gone after a restart
 

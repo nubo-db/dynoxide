@@ -168,7 +168,7 @@ impl Sweep {
 
             let remaining = match self.remaining {
                 Some(remaining) => remaining,
-                None => usize::try_from(storage.count_items(&meta.table_name).await?).unwrap_or(0),
+                None => usize::try_from(storage.count_items(meta.data_table()).await?).unwrap_or(0),
             };
             let limit = self.page_size.min(remaining);
             if limit == 0 {
@@ -183,7 +183,7 @@ impl Sweep {
 
             let rows = storage
                 .scan_items(
-                    &meta.table_name,
+                    meta.data_table(),
                     &ScanParams {
                         limit: Some(limit),
                         exclusive_start_pk: self.after.as_ref().map(|(pk, _)| pk.as_str()),
@@ -238,9 +238,9 @@ async fn delete_expired_item<S: StorageBackend>(
     item: &Item,
 ) -> Result<()> {
     crate::actions::helpers::with_write_transaction(storage, async {
-        storage.delete_item(&meta.table_name, pk, sk).await?;
+        storage.delete_item(meta.data_table(), pk, sk).await?;
         let target = gsi::IndexWrite {
-            table_name: &meta.table_name,
+            meta,
             pk,
             sk,
             pk_attr: &defs.key_schema.partition_key,
@@ -261,9 +261,7 @@ async fn delete_expired_item<S: StorageBackend>(
         )
         .await?;
         // Generate stream REMOVE record with TTL service identity
-        if meta.stream_enabled {
-            record_ttl_stream_event(storage, meta, &defs.key_schema, item).await?;
-        }
+        record_ttl_stream_event(storage, meta, &defs.key_schema, item).await?;
         Ok(())
     })
     .await
@@ -289,36 +287,30 @@ fn is_expired(item: &Item, ttl_attr: &str, now_epoch_secs: u64) -> bool {
 }
 
 /// Record a stream REMOVE event for a TTL deletion, with the DynamoDB service
-/// user identity to distinguish from manual deletes.
+/// user identity to distinguish from manual deletes, when the table has a
+/// stream enabled. As for any write, the stream and its view type are read
+/// inside the deletion's transaction, not taken from the table metadata the
+/// sweep holds, which another process may have made stale.
 async fn record_ttl_stream_event<S: StorageBackend>(
     storage: &S,
     meta: &TableMetadata,
     key_schema: &KeySchema,
     old_item: &Item,
 ) -> Result<()> {
-    let view_type = meta
-        .stream_view_type
-        .as_deref()
-        .unwrap_or("NEW_AND_OLD_IMAGES");
+    let Some((view_type, seq_num)) = storage.stream_for_write(meta).await? else {
+        return Ok(());
+    };
 
     let keys = streams::extract_keys_with_schema(old_item, key_schema);
     let keys_json = serde_json::to_string(&keys).unwrap_or_default();
 
-    let old_image_json = match view_type {
-        "OLD_IMAGE" | "NEW_AND_OLD_IMAGES" => {
-            Some(serde_json::to_string(old_item).unwrap_or_default())
-        }
-        _ => None,
-    };
+    let (_, old_image_json) = streams::stream_images(&view_type, Some(old_item), None);
 
-    let seq_num = storage
-        .next_stream_sequence_number(&meta.table_name)
-        .await?;
     let sid = streams::shard_id(&meta.table_name);
-    let now = storage.clock().now_unix_secs() as i64;
+    let now_ms = crate::storage_backend::clock::stream_record_millis(storage.clock());
 
     storage
-        .insert_stream_record_with_identity(
+        .insert_stream_record_at_ms(
             &meta.table_name,
             "REMOVE",
             &keys_json,
@@ -326,7 +318,7 @@ async fn record_ttl_stream_event<S: StorageBackend>(
             old_image_json.as_deref(),
             &seq_num.to_string(),
             &sid,
-            now,
+            now_ms,
             Some(TTL_USER_IDENTITY),
         )
         .await?;
@@ -610,12 +602,16 @@ mod sweep_tests {
 
     #[test]
     fn disabling_ttl_mid_sweep_stops_that_table() {
-        let db = Database::memory().unwrap();
+        // On a clock the test can move: time to live can't be disabled until
+        // an hour after it was enabled.
+        let clock = crate::storage_backend::ManualClock::new(1_800_000_000);
+        let db = Database::memory_with_clock(clock.arc()).unwrap();
         ttl_table(&db, "tbl", false);
         fill(&db, "tbl", 0..3 * P);
 
         let mut sweep = begin(&db);
         assert!(page(&db, &mut sweep));
+        clock.tick(std::time::Duration::from_secs(60 * 60));
         set_ttl(&db, "tbl", false);
 
         assert_eq!(finish(&db, sweep), P);

@@ -1,0 +1,5925 @@
+{
+ "about": "UpdateItem size limits captured in eu-west-2 and us-west-2 on 30 November 2026, which agreed on every case. Each case was accepted at a padding of `accepted` and refused for the item size at `refused` (null where nothing larger can be sent); `finished_bytes` is the stored item read back at `accepted`. A case with `error` was refused in those words at a padding of `at`. A padded leaf is {\"$pad\": char, \"less\": n}, a string of padding - n of that character, or {\"$padB\": byte, \"less\": n}, that many bytes.",
+ "cases": [
+  {
+   "id": "A4 if_not_exists, target present (item stays small)",
+   "key": {
+    "pk": {
+     "S": "A"
+    }
+   },
+   "seed": {
+    "c": {
+     "S": "x"
+    }
+   },
+   "expression": "SET c = if_not_exists(c, :v)",
+   "values": {
+    ":v": {
+     "S": {
+      "$pad": "x",
+      "less": 0
+     }
+    }
+   },
+   "accepted": 409599,
+   "refused": 409600,
+   "finished_bytes": 5
+  },
+  {
+   "id": "A1 plain SET, target absent",
+   "key": {
+    "pk": {
+     "S": "A"
+    }
+   },
+   "seed": {},
+   "expression": "SET a = :v",
+   "values": {
+    ":v": {
+     "S": {
+      "$pad": "x",
+      "less": 0
+     }
+    }
+   },
+   "accepted": 409596,
+   "refused": 409597,
+   "finished_bytes": 409600
+  },
+  {
+   "id": "A3 plain SET beside a 999-byte untouched attribute",
+   "key": {
+    "pk": {
+     "S": "A"
+    }
+   },
+   "seed": {
+    "u": {
+     "S": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+    }
+   },
+   "expression": "SET a = :v",
+   "values": {
+    ":v": {
+     "S": {
+      "$pad": "x",
+      "less": 0
+     }
+    }
+   },
+   "accepted": 408596,
+   "refused": 408597,
+   "finished_bytes": 409600
+  },
+  {
+   "id": "A5 if_not_exists, target absent",
+   "key": {
+    "pk": {
+     "S": "A"
+    }
+   },
+   "seed": {},
+   "expression": "SET c = if_not_exists(c, :v)",
+   "values": {
+    ":v": {
+     "S": {
+      "$pad": "x",
+      "less": 0
+     }
+    }
+   },
+   "accepted": 409596,
+   "refused": 409597,
+   "finished_bytes": 409600
+  },
+  {
+   "id": "B1 two plain SETs, targets absent (v1 fixed z, v2 padded)",
+   "key": {
+    "pk": {
+     "S": "A"
+    }
+   },
+   "seed": {},
+   "expression": "SET v1 = :v1, v2 = :v2",
+   "values": {
+    ":v1": {
+     "S": "z"
+    },
+    ":v2": {
+     "S": {
+      "$pad": "y",
+      "less": 0
+     }
+    }
+   },
+   "accepted": 409592,
+   "refused": 409593,
+   "finished_bytes": 409600
+  },
+  {
+   "id": "B2 two plain SETs, targets present",
+   "key": {
+    "pk": {
+     "S": "A"
+    }
+   },
+   "seed": {
+    "v1": {
+     "S": "q"
+    },
+    "v2": {
+     "S": "q"
+    }
+   },
+   "expression": "SET v1 = :v1, v2 = :v2",
+   "values": {
+    ":v1": {
+     "S": "z"
+    },
+    ":v2": {
+     "S": {
+      "$pad": "y",
+      "less": 0
+     }
+    }
+   },
+   "accepted": 409592,
+   "refused": 409593,
+   "finished_bytes": 409600
+  },
+  {
+   "id": "A2 plain SET, target present",
+   "key": {
+    "pk": {
+     "S": "A"
+    }
+   },
+   "seed": {
+    "a": {
+     "S": "z"
+    }
+   },
+   "expression": "SET a = :v",
+   "values": {
+    ":v": {
+     "S": {
+      "$pad": "x",
+      "less": 0
+     }
+    }
+   },
+   "accepted": 409596,
+   "refused": 409597,
+   "finished_bytes": 409600
+  },
+  {
+   "id": "A6 plain SET to a 10-byte name, target absent",
+   "key": {
+    "pk": {
+     "S": "A"
+    }
+   },
+   "seed": {},
+   "expression": "SET aaaaaaaaaa = :v",
+   "values": {
+    ":v": {
+     "S": {
+      "$pad": "x",
+      "less": 0
+     }
+    }
+   },
+   "accepted": 409587,
+   "refused": 409588,
+   "finished_bytes": 409600
+  },
+  {
+   "id": "B4 if_not_exists pad beside a plain SET of 1 byte",
+   "key": {
+    "pk": {
+     "S": "A"
+    }
+   },
+   "seed": {
+    "c": {
+     "S": "x"
+    },
+    "d": {
+     "S": "z"
+    }
+   },
+   "expression": "SET c = if_not_exists(c, :v), d = :w",
+   "values": {
+    ":v": {
+     "S": {
+      "$pad": "x",
+      "less": 0
+     }
+    },
+    ":w": {
+     "S": "z"
+    }
+   },
+   "accepted": 409597,
+   "refused": 409598,
+   "finished_bytes": 7
+  },
+  {
+   "id": "B3 two plain SETs sharing the padded value",
+   "key": {
+    "pk": {
+     "S": "A"
+    }
+   },
+   "seed": {},
+   "expression": "SET a = :v, b = :v",
+   "values": {
+    ":v": {
+     "S": {
+      "$pad": "x",
+      "less": 0
+     }
+    }
+   },
+   "accepted": 204797,
+   "refused": 204798,
+   "finished_bytes": 409599
+  },
+  {
+   "id": "C1b plain SET v on the same seed (map m untouched)",
+   "key": {
+    "pk": {
+     "S": "A"
+    }
+   },
+   "seed": {
+    "m": {
+     "M": {
+      "x": {
+       "S": "z"
+      }
+     }
+    }
+   },
+   "expression": "SET v = :v",
+   "values": {
+    ":v": {
+     "S": {
+      "$pad": "x",
+      "less": 0
+     }
+    }
+   },
+   "accepted": 409589,
+   "refused": 409590,
+   "finished_bytes": 409600
+  },
+  {
+   "id": "C3 SET m.x = if_not_exists(m.x, pad), leaf present",
+   "key": {
+    "pk": {
+     "S": "A"
+    }
+   },
+   "seed": {
+    "m": {
+     "M": {
+      "x": {
+       "S": "z"
+      }
+     }
+    }
+   },
+   "expression": "SET m.x = if_not_exists(m.x, :v)",
+   "values": {
+    ":v": {
+     "S": {
+      "$pad": "x",
+      "less": 0
+     }
+    }
+   },
+   "accepted": 409598,
+   "refused": 409599,
+   "finished_bytes": 10
+  },
+  {
+   "id": "C2 SET m.x alone, leaf absent",
+   "key": {
+    "pk": {
+     "S": "A"
+    }
+   },
+   "seed": {
+    "m": {
+     "M": {}
+    }
+   },
+   "expression": "SET m.x = :v",
+   "values": {
+    ":v": {
+     "S": {
+      "$pad": "x",
+      "less": 0
+     }
+    }
+   },
+   "accepted": 409591,
+   "refused": 409592,
+   "finished_bytes": 409600
+  },
+  {
+   "id": "B5 if_not_exists pad beside a plain SET of 1000 bytes onto 1000 bytes",
+   "key": {
+    "pk": {
+     "S": "A"
+    }
+   },
+   "seed": {
+    "c": {
+     "S": "x"
+    },
+    "d": {
+     "S": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+    }
+   },
+   "expression": "SET c = if_not_exists(c, :v), d = :w",
+   "values": {
+    ":v": {
+     "S": {
+      "$pad": "x",
+      "less": 0
+     }
+    },
+    ":w": {
+     "S": "wwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwww"
+    }
+   },
+   "accepted": 408598,
+   "refused": 408599,
+   "finished_bytes": 1006
+  },
+  {
+   "id": "C1 SET m.x alone, leaf present",
+   "key": {
+    "pk": {
+     "S": "A"
+    }
+   },
+   "seed": {
+    "m": {
+     "M": {
+      "x": {
+       "S": "z"
+      }
+     }
+    }
+   },
+   "expression": "SET m.x = :v",
+   "values": {
+    ":v": {
+     "S": {
+      "$pad": "x",
+      "less": 0
+     }
+    }
+   },
+   "accepted": 409591,
+   "refused": 409592,
+   "finished_bytes": 409600
+  },
+  {
+   "id": "C3a same with a 10-byte top-level name",
+   "key": {
+    "pk": {
+     "S": "A"
+    }
+   },
+   "seed": {
+    "mmmmmmmmmm": {
+     "M": {
+      "x": {
+       "S": "z"
+      }
+     }
+    }
+   },
+   "expression": "SET mmmmmmmmmm.x = if_not_exists(mmmmmmmmmm.x, :v)",
+   "values": {
+    ":v": {
+     "S": {
+      "$pad": "x",
+      "less": 0
+     }
+    }
+   },
+   "accepted": 409589,
+   "refused": 409590,
+   "finished_bytes": 19
+  },
+  {
+   "id": "C3b same with a 10-byte leaf name",
+   "key": {
+    "pk": {
+     "S": "A"
+    }
+   },
+   "seed": {
+    "m": {
+     "M": {
+      "xxxxxxxxxx": {
+       "S": "z"
+      }
+     }
+    }
+   },
+   "expression": "SET m.xxxxxxxxxx = if_not_exists(m.xxxxxxxxxx, :v)",
+   "values": {
+    ":v": {
+     "S": {
+      "$pad": "x",
+      "less": 0
+     }
+    }
+   },
+   "accepted": 409589,
+   "refused": 409590,
+   "finished_bytes": 19
+  },
+  {
+   "id": "C5 if_not_exists pad beside SET m.x (1 byte onto 1 byte)",
+   "key": {
+    "pk": {
+     "S": "A"
+    }
+   },
+   "seed": {
+    "c": {
+     "S": "x"
+    },
+    "m": {
+     "M": {
+      "x": {
+       "S": "a"
+      }
+     }
+    }
+   },
+   "expression": "SET c = if_not_exists(c, :v), m.x = :mval",
+   "values": {
+    ":v": {
+     "S": {
+      "$pad": "x",
+      "less": 0
+     }
+    },
+    ":mval": {
+     "S": "a"
+    }
+   },
+   "accepted": 409596,
+   "refused": 409597,
+   "finished_bytes": 12
+  },
+  {
+   "id": "C5a same with a 10-byte top-level name",
+   "key": {
+    "pk": {
+     "S": "A"
+    }
+   },
+   "seed": {
+    "c": {
+     "S": "x"
+    },
+    "mmmmmmmmmm": {
+     "M": {
+      "x": {
+       "S": "a"
+      }
+     }
+    }
+   },
+   "expression": "SET c = if_not_exists(c, :v), mmmmmmmmmm.x = :mval",
+   "values": {
+    ":v": {
+     "S": {
+      "$pad": "x",
+      "less": 0
+     }
+    },
+    ":mval": {
+     "S": "a"
+    }
+   },
+   "accepted": 409587,
+   "refused": 409588,
+   "finished_bytes": 21
+  },
+  {
+   "id": "C5b same with a 10-byte leaf name",
+   "key": {
+    "pk": {
+     "S": "A"
+    }
+   },
+   "seed": {
+    "c": {
+     "S": "x"
+    },
+    "m": {
+     "M": {
+      "xxxxxxxxxx": {
+       "S": "a"
+      }
+     }
+    }
+   },
+   "expression": "SET c = if_not_exists(c, :v), m.xxxxxxxxxx = :mval",
+   "values": {
+    ":v": {
+     "S": {
+      "$pad": "x",
+      "less": 0
+     }
+    },
+    ":mval": {
+     "S": "a"
+    }
+   },
+   "accepted": 409587,
+   "refused": 409588,
+   "finished_bytes": 21
+  },
+  {
+   "id": "C5c if_not_exists pad beside SET m.x (1000 bytes onto 1000 bytes)",
+   "key": {
+    "pk": {
+     "S": "A"
+    }
+   },
+   "seed": {
+    "c": {
+     "S": "x"
+    },
+    "m": {
+     "M": {
+      "x": {
+       "S": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+      }
+     }
+    }
+   },
+   "expression": "SET c = if_not_exists(c, :v), m.x = :mval",
+   "values": {
+    ":v": {
+     "S": {
+      "$pad": "x",
+      "less": 0
+     }
+    },
+    ":mval": {
+     "S": "wwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwww"
+    }
+   },
+   "accepted": 408597,
+   "refused": 408598,
+   "finished_bytes": 1011
+  },
+  {
+   "id": "C4 plain SET beside SET m.x (1-byte value onto 1 byte)",
+   "key": {
+    "pk": {
+     "S": "A"
+    }
+   },
+   "seed": {
+    "m": {
+     "M": {
+      "x": {
+       "S": "a"
+      }
+     }
+    }
+   },
+   "expression": "SET v = :v, m.x = :mval",
+   "values": {
+    ":v": {
+     "S": {
+      "$pad": "x",
+      "less": 0
+     }
+    },
+    ":mval": {
+     "S": "a"
+    }
+   },
+   "accepted": 409589,
+   "refused": 409590,
+   "finished_bytes": 409600
+  },
+  {
+   "id": "D1 SET d[0] alone on a one-element list",
+   "key": {
+    "pk": {
+     "S": "A"
+    }
+   },
+   "seed": {
+    "d": {
+     "L": [
+      {
+       "S": "z"
+      }
+     ]
+    }
+   },
+   "expression": "SET d[0] = :v",
+   "values": {
+    ":v": {
+     "S": {
+      "$pad": "x",
+      "less": 0
+     }
+    }
+   },
+   "accepted": 409592,
+   "refused": 409593,
+   "finished_bytes": 409600
+  },
+  {
+   "id": "D1b plain SET v on the same seed (list d untouched)",
+   "key": {
+    "pk": {
+     "S": "A"
+    }
+   },
+   "seed": {
+    "d": {
+     "L": [
+      {
+       "S": "z"
+      }
+     ]
+    }
+   },
+   "expression": "SET v = :v",
+   "values": {
+    ":v": {
+     "S": {
+      "$pad": "x",
+      "less": 0
+     }
+    }
+   },
+   "accepted": 409590,
+   "refused": 409591,
+   "finished_bytes": 409600
+  },
+  {
+   "id": "D4 SET l[3] = if_not_exists(l[3], pad), element present",
+   "key": {
+    "pk": {
+     "S": "A"
+    }
+   },
+   "seed": {
+    "l": {
+     "L": [
+      {
+       "S": "a"
+      },
+      {
+       "S": "b"
+      },
+      {
+       "S": "c"
+      },
+      {
+       "S": "d"
+      }
+     ]
+    }
+   },
+   "expression": "SET l[3] = if_not_exists(l[3], :v)",
+   "values": {
+    ":v": {
+     "S": {
+      "$pad": "x",
+      "less": 0
+     }
+    }
+   },
+   "accepted": 409599,
+   "refused": 409600,
+   "finished_bytes": 15
+  },
+  {
+   "id": "C3c same one level deeper (m.y.x)",
+   "key": {
+    "pk": {
+     "S": "A"
+    }
+   },
+   "seed": {
+    "m": {
+     "M": {
+      "y": {
+       "M": {
+        "x": {
+         "S": "z"
+        }
+       }
+      }
+     }
+    }
+   },
+   "expression": "SET m.y.x = if_not_exists(m.y.x, :v)",
+   "values": {
+    ":v": {
+     "S": {
+      "$pad": "x",
+      "less": 0
+     }
+    }
+   },
+   "accepted": 409597,
+   "refused": 409598,
+   "finished_bytes": 15
+  },
+  {
+   "id": "D4a same with a 10-byte list name",
+   "key": {
+    "pk": {
+     "S": "A"
+    }
+   },
+   "seed": {
+    "llllllllll": {
+     "L": [
+      {
+       "S": "a"
+      },
+      {
+       "S": "b"
+      },
+      {
+       "S": "c"
+      },
+      {
+       "S": "d"
+      }
+     ]
+    }
+   },
+   "expression": "SET llllllllll[3] = if_not_exists(llllllllll[3], :v)",
+   "values": {
+    ":v": {
+     "S": {
+      "$pad": "x",
+      "less": 0
+     }
+    }
+   },
+   "accepted": 409590,
+   "refused": 409591,
+   "finished_bytes": 24
+  },
+  {
+   "id": "D2 SET l[3] alone, element present",
+   "key": {
+    "pk": {
+     "S": "A"
+    }
+   },
+   "seed": {
+    "l": {
+     "L": [
+      {
+       "S": "a"
+      },
+      {
+       "S": "b"
+      },
+      {
+       "S": "c"
+      },
+      {
+       "S": "d"
+      }
+     ]
+    }
+   },
+   "expression": "SET l[3] = :v",
+   "values": {
+    ":v": {
+     "S": {
+      "$pad": "x",
+      "less": 0
+     }
+    }
+   },
+   "accepted": 409586,
+   "refused": 409587,
+   "finished_bytes": 409600
+  },
+  {
+   "id": "D6 if_not_exists pad beside SET l[3] (1000 bytes onto 1000 bytes)",
+   "key": {
+    "pk": {
+     "S": "A"
+    }
+   },
+   "seed": {
+    "c": {
+     "S": "x"
+    },
+    "l": {
+     "L": [
+      {
+       "S": "a"
+      },
+      {
+       "S": "a"
+      },
+      {
+       "S": "a"
+      },
+      {
+       "S": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+      }
+     ]
+    }
+   },
+   "expression": "SET c = if_not_exists(c, :v), l[3] = :w",
+   "values": {
+    ":v": {
+     "S": {
+      "$pad": "x",
+      "less": 0
+     }
+    },
+    ":w": {
+     "S": "wwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwww"
+    }
+   },
+   "accepted": 408598,
+   "refused": 408599,
+   "finished_bytes": 1016
+  },
+  {
+   "id": "E2 REMOVE alone, attribute absent",
+   "key": {
+    "pk": {
+     "S": "A"
+    }
+   },
+   "seed": {
+    "p": {
+     "S": {
+      "$pad": "x",
+      "less": 4
+     }
+    }
+   },
+   "expression": "REMOVE ww",
+   "accepted": 409600,
+   "refused": null,
+   "finished_bytes": 409600
+  },
+  {
+   "id": "D3 SET l[3] alone, index past the end (appends)",
+   "key": {
+    "pk": {
+     "S": "A"
+    }
+   },
+   "seed": {
+    "l": {
+     "L": [
+      {
+       "S": "a"
+      }
+     ]
+    }
+   },
+   "expression": "SET l[3] = :v",
+   "values": {
+    ":v": {
+     "S": {
+      "$pad": "x",
+      "less": 0
+     }
+    }
+   },
+   "accepted": 409590,
+   "refused": 409591,
+   "finished_bytes": 409600
+  },
+  {
+   "id": "E1 REMOVE alone, attribute present",
+   "key": {
+    "pk": {
+     "S": "A"
+    }
+   },
+   "seed": {
+    "w": {
+     "S": "present"
+    },
+    "p": {
+     "S": {
+      "$pad": "x",
+      "less": 12
+     }
+    }
+   },
+   "expression": "REMOVE w",
+   "accepted": 409600,
+   "refused": null,
+   "finished_bytes": 409592
+  },
+  {
+   "id": "D5 plain SET beside SET l[3] (1 byte onto 1 byte)",
+   "key": {
+    "pk": {
+     "S": "A"
+    }
+   },
+   "seed": {
+    "l": {
+     "L": [
+      {
+       "S": "a"
+      },
+      {
+       "S": "b"
+      },
+      {
+       "S": "c"
+      },
+      {
+       "S": "d"
+      }
+     ]
+    }
+   },
+   "expression": "SET v = :v, l[3] = :one",
+   "values": {
+    ":v": {
+     "S": {
+      "$pad": "x",
+      "less": 0
+     }
+    },
+    ":one": {
+     "S": "a"
+    }
+   },
+   "accepted": 409584,
+   "refused": 409585,
+   "finished_bytes": 409600
+  },
+  {
+   "id": "E4 plain SET beside REMOVE ww (absent)",
+   "key": {
+    "pk": {
+     "S": "A"
+    }
+   },
+   "seed": {},
+   "expression": "SET v = :v REMOVE ww",
+   "values": {
+    ":v": {
+     "S": {
+      "$pad": "x",
+      "less": 0
+     }
+    }
+   },
+   "accepted": 409596,
+   "refused": 409597,
+   "finished_bytes": 409600
+  },
+  {
+   "id": "E3 plain SET beside REMOVE w (present)",
+   "key": {
+    "pk": {
+     "S": "A"
+    }
+   },
+   "seed": {
+    "w": {
+     "S": "present"
+    }
+   },
+   "expression": "SET v = :v REMOVE w",
+   "values": {
+    ":v": {
+     "S": {
+      "$pad": "x",
+      "less": 0
+     }
+    }
+   },
+   "accepted": 409596,
+   "refused": 409597,
+   "finished_bytes": 409600
+  },
+  {
+   "id": "F1 ADD 0 alone, number present (item unchanged)",
+   "key": {
+    "pk": {
+     "S": "A"
+    }
+   },
+   "seed": {
+    "c": {
+     "N": "0"
+    },
+    "p": {
+     "S": {
+      "$pad": "x",
+      "less": 6
+     }
+    }
+   },
+   "expression": "ADD c :zero",
+   "values": {
+    ":zero": {
+     "N": "0"
+    }
+   },
+   "accepted": 409600,
+   "refused": null,
+   "finished_bytes": 409600
+  },
+  {
+   "id": "E5 if_not_exists pad beside REMOVE of a 1000-byte attribute",
+   "key": {
+    "pk": {
+     "S": "A"
+    }
+   },
+   "seed": {
+    "c": {
+     "S": "x"
+    },
+    "w": {
+     "S": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+    }
+   },
+   "expression": "SET c = if_not_exists(c, :v) REMOVE w",
+   "values": {
+    ":v": {
+     "S": {
+      "$pad": "x",
+      "less": 0
+     }
+    }
+   },
+   "accepted": 409599,
+   "refused": 409600,
+   "finished_bytes": 5
+  },
+  {
+   "id": "E6 if_not_exists pad beside REMOVE of an absent 10-byte name",
+   "key": {
+    "pk": {
+     "S": "A"
+    }
+   },
+   "seed": {
+    "c": {
+     "S": "x"
+    }
+   },
+   "expression": "SET c = if_not_exists(c, :v) REMOVE wwwwwwwwww",
+   "values": {
+    ":v": {
+     "S": {
+      "$pad": "x",
+      "less": 0
+     }
+    }
+   },
+   "accepted": 409599,
+   "refused": 409600,
+   "finished_bytes": 5
+  },
+  {
+   "id": "F4 if_not_exists pad beside ADD n 0",
+   "key": {
+    "pk": {
+     "S": "A"
+    }
+   },
+   "seed": {
+    "c": {
+     "S": "x"
+    },
+    "n": {
+     "N": "0"
+    }
+   },
+   "expression": "SET c = if_not_exists(c, :v) ADD n :zero",
+   "values": {
+    ":v": {
+     "S": {
+      "$pad": "x",
+      "less": 0
+     }
+    },
+    ":zero": {
+     "N": "0"
+    }
+   },
+   "accepted": 409597,
+   "refused": 409598,
+   "finished_bytes": 7
+  },
+  {
+   "id": "F4b if_not_exists pad beside ADD n of a 20-byte number",
+   "key": {
+    "pk": {
+     "S": "A"
+    }
+   },
+   "seed": {
+    "c": {
+     "S": "x"
+    },
+    "n": {
+     "N": "0"
+    }
+   },
+   "expression": "SET c = if_not_exists(c, :v) ADD n :big",
+   "values": {
+    ":v": {
+     "S": {
+      "$pad": "x",
+      "less": 0
+     }
+    },
+    ":big": {
+     "N": "12345678901234567890123456789012345678"
+    }
+   },
+   "accepted": 409578,
+   "refused": 409579,
+   "finished_bytes": 26
+  },
+  {
+   "id": "F3 plain SET beside ADD c 0",
+   "key": {
+    "pk": {
+     "S": "A"
+    }
+   },
+   "seed": {
+    "c": {
+     "N": "0"
+    }
+   },
+   "expression": "SET v = :v ADD c :zero",
+   "values": {
+    ":v": {
+     "S": {
+      "$pad": "x",
+      "less": 0
+     }
+    },
+    ":zero": {
+     "N": "0"
+    }
+   },
+   "accepted": 409594,
+   "refused": 409595,
+   "finished_bytes": 409600
+  },
+  {
+   "id": "G3 if_not_exists pad beside ADD of a 1000-byte element already in the set",
+   "key": {
+    "pk": {
+     "S": "A"
+    }
+   },
+   "seed": {
+    "c": {
+     "S": "x"
+    },
+    "s": {
+     "SS": [
+      "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+     ]
+    }
+   },
+   "expression": "SET c = if_not_exists(c, :v) ADD s :e",
+   "values": {
+    ":v": {
+     "S": {
+      "$pad": "x",
+      "less": 0
+     }
+    },
+    ":e": {
+     "SS": [
+      "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+     ]
+    }
+   },
+   "accepted": 408598,
+   "refused": 408599,
+   "finished_bytes": 1006
+  },
+  {
+   "id": "H1 DELETE an absent element alone (item unchanged)",
+   "key": {
+    "pk": {
+     "S": "A"
+    }
+   },
+   "seed": {
+    "s": {
+     "SS": [
+      "a"
+     ]
+    },
+    "p": {
+     "S": {
+      "$pad": "x",
+      "less": 6
+     }
+    }
+   },
+   "expression": "DELETE s :absent",
+   "values": {
+    ":absent": {
+     "SS": [
+      "q"
+     ]
+    }
+   },
+   "accepted": 409600,
+   "refused": null,
+   "finished_bytes": 409600
+  },
+  {
+   "id": "F2 ADD 1 alone, number absent (item grows by 3)",
+   "key": {
+    "pk": {
+     "S": "A"
+    }
+   },
+   "seed": {
+    "p": {
+     "S": {
+      "$pad": "x",
+      "less": 4
+     }
+    }
+   },
+   "expression": "ADD c :one",
+   "values": {
+    ":one": {
+     "N": "1"
+    }
+   },
+   "accepted": 409597,
+   "refused": 409598,
+   "finished_bytes": 409600
+  },
+  {
+   "id": "H1b DELETE an absent 1000-byte element alone",
+   "key": {
+    "pk": {
+     "S": "A"
+    }
+   },
+   "seed": {
+    "s": {
+     "SS": [
+      "a"
+     ]
+    },
+    "p": {
+     "S": {
+      "$pad": "x",
+      "less": 6
+     }
+    }
+   },
+   "expression": "DELETE s :absent",
+   "values": {
+    ":absent": {
+     "SS": [
+      "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+     ]
+    }
+   },
+   "accepted": 409600,
+   "refused": null,
+   "finished_bytes": 409600
+  },
+  {
+   "id": "G2 plain SET beside ADD of a 10-byte element",
+   "key": {
+    "pk": {
+     "S": "A"
+    }
+   },
+   "seed": {
+    "s": {
+     "SS": [
+      "a"
+     ]
+    }
+   },
+   "expression": "SET v = :v ADD s :e",
+   "values": {
+    ":v": {
+     "S": {
+      "$pad": "x",
+      "less": 0
+     }
+    },
+    ":e": {
+     "SS": [
+      "bcdefghijk"
+     ]
+    }
+   },
+   "accepted": 409584,
+   "refused": 409585,
+   "finished_bytes": 409600
+  },
+  {
+   "id": "I1 SET n = n + 0 alone (item unchanged)",
+   "key": {
+    "pk": {
+     "S": "A"
+    }
+   },
+   "seed": {
+    "n": {
+     "N": "0"
+    },
+    "p": {
+     "S": {
+      "$pad": "x",
+      "less": 6
+     }
+    }
+   },
+   "expression": "SET n = n + :zero",
+   "values": {
+    ":zero": {
+     "N": "0"
+    }
+   },
+   "accepted": 409600,
+   "refused": null,
+   "finished_bytes": 409600
+  },
+  {
+   "id": "H3 if_not_exists pad beside DELETE of an absent 1000-byte element",
+   "key": {
+    "pk": {
+     "S": "A"
+    }
+   },
+   "seed": {
+    "c": {
+     "S": "x"
+    },
+    "s": {
+     "SS": [
+      "a"
+     ]
+    }
+   },
+   "expression": "SET c = if_not_exists(c, :v) DELETE s :big",
+   "values": {
+    ":v": {
+     "S": {
+      "$pad": "x",
+      "less": 0
+     }
+    },
+    ":big": {
+     "SS": [
+      "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+     ]
+    }
+   },
+   "accepted": 409599,
+   "refused": 409600,
+   "finished_bytes": 7
+  },
+  {
+   "id": "I2 plain SET beside n = n + 0",
+   "key": {
+    "pk": {
+     "S": "A"
+    }
+   },
+   "seed": {
+    "n": {
+     "N": "0"
+    }
+   },
+   "expression": "SET v = :v, n = n + :one",
+   "values": {
+    ":v": {
+     "S": {
+      "$pad": "x",
+      "less": 0
+     }
+    },
+    ":one": {
+     "N": "0"
+    }
+   },
+   "accepted": 409594,
+   "refused": 409595,
+   "finished_bytes": 409600
+  },
+  {
+   "id": "H2 plain SET beside DELETE of an absent element",
+   "key": {
+    "pk": {
+     "S": "A"
+    }
+   },
+   "seed": {
+    "s": {
+     "SS": [
+      "a"
+     ]
+    }
+   },
+   "expression": "SET v = :v DELETE s :absent",
+   "values": {
+    ":v": {
+     "S": {
+      "$pad": "x",
+      "less": 0
+     }
+    },
+    ":absent": {
+     "SS": [
+      "q"
+     ]
+    }
+   },
+   "accepted": 409594,
+   "refused": 409595,
+   "finished_bytes": 409600
+  },
+  {
+   "id": "I3 if_not_exists pad beside n = n + a 20-byte number",
+   "key": {
+    "pk": {
+     "S": "A"
+    }
+   },
+   "seed": {
+    "c": {
+     "S": "x"
+    },
+    "n": {
+     "N": "0"
+    }
+   },
+   "expression": "SET c = if_not_exists(c, :v), n = n + :big",
+   "values": {
+    ":v": {
+     "S": {
+      "$pad": "x",
+      "less": 0
+     }
+    },
+    ":big": {
+     "N": "12345678901234567890123456789012345678"
+    }
+   },
+   "accepted": 409578,
+   "refused": 409579,
+   "finished_bytes": 26
+  },
+  {
+   "id": "I4 if_not_exists pad beside n = n + 0",
+   "key": {
+    "pk": {
+     "S": "A"
+    }
+   },
+   "seed": {
+    "c": {
+     "S": "x"
+    },
+    "n": {
+     "N": "0"
+    }
+   },
+   "expression": "SET c = if_not_exists(c, :v), n = n + :zero",
+   "values": {
+    ":v": {
+     "S": {
+      "$pad": "x",
+      "less": 0
+     }
+    },
+    ":zero": {
+     "N": "0"
+    }
+   },
+   "accepted": 409597,
+   "refused": 409598,
+   "finished_bytes": 7
+  },
+  {
+   "id": "J3 list_append(l, [pad]) alone, list present",
+   "key": {
+    "pk": {
+     "S": "A"
+    }
+   },
+   "seed": {
+    "l": {
+     "L": [
+      {
+       "S": "a"
+      }
+     ]
+    }
+   },
+   "expression": "SET l = list_append(l, :pl)",
+   "values": {
+    ":pl": {
+     "L": [
+      {
+       "S": {
+        "$pad": "x",
+        "less": 0
+       }
+      }
+     ]
+    }
+   },
+   "accepted": 409590,
+   "refused": 409591,
+   "finished_bytes": 409600
+  },
+  {
+   "id": "J2 plain SET beside f = if_not_exists(f, a), f present",
+   "key": {
+    "pk": {
+     "S": "A"
+    }
+   },
+   "seed": {
+    "f": {
+     "S": "a"
+    }
+   },
+   "expression": "SET v = :v, f = if_not_exists(f, :fval)",
+   "values": {
+    ":v": {
+     "S": {
+      "$pad": "x",
+      "less": 0
+     }
+    },
+    ":fval": {
+     "S": "a"
+    }
+   },
+   "accepted": 409594,
+   "refused": 409595,
+   "finished_bytes": 409600
+  },
+  {
+   "id": "J3c c = if_not_exists(c, list_append([pad], [a])), c present",
+   "key": {
+    "pk": {
+     "S": "A"
+    }
+   },
+   "seed": {
+    "c": {
+     "S": "x"
+    }
+   },
+   "expression": "SET c = if_not_exists(c, list_append(:pl, :pl2))",
+   "values": {
+    ":pl": {
+     "L": [
+      {
+       "S": {
+        "$pad": "x",
+        "less": 0
+       }
+      }
+     ]
+    },
+    ":pl2": {
+     "L": [
+      {
+       "S": "a"
+      }
+     ]
+    }
+   },
+   "at": 409590,
+   "error": "1 validation error detected: Invalid UpdateExpression: The function is not allowed to be used this way in an expression; function: list_append"
+  },
+  {
+   "id": "J3b list_append([pad], [a]) alone, target absent",
+   "key": {
+    "pk": {
+     "S": "A"
+    }
+   },
+   "seed": {},
+   "expression": "SET l = list_append(:pl, :pl2)",
+   "values": {
+    ":pl": {
+     "L": [
+      {
+       "S": {
+        "$pad": "x",
+        "less": 0
+       }
+      }
+     ]
+    },
+    ":pl2": {
+     "L": [
+      {
+       "S": "a"
+      }
+     ]
+    }
+   },
+   "accepted": 409590,
+   "refused": 409591,
+   "finished_bytes": 409600
+  },
+  {
+   "id": "J4 plain SET beside l = list_append(l, [a])",
+   "key": {
+    "pk": {
+     "S": "A"
+    }
+   },
+   "seed": {
+    "l": {
+     "L": [
+      {
+       "S": "a"
+      }
+     ]
+    }
+   },
+   "expression": "SET v = :v, l = list_append(l, :one)",
+   "values": {
+    ":v": {
+     "S": {
+      "$pad": "x",
+      "less": 0
+     }
+    },
+    ":one": {
+     "L": [
+      {
+       "S": "a"
+      }
+     ]
+    }
+   },
+   "accepted": 409588,
+   "refused": 409589,
+   "finished_bytes": 409600
+  },
+  {
+   "id": "J5 if_not_exists pad beside l = list_append(l, [1000 bytes])",
+   "key": {
+    "pk": {
+     "S": "A"
+    }
+   },
+   "seed": {
+    "c": {
+     "S": "x"
+    },
+    "l": {
+     "L": [
+      {
+       "S": "a"
+      }
+     ]
+    }
+   },
+   "expression": "SET c = if_not_exists(c, :v), l = list_append(l, :big)",
+   "values": {
+    ":v": {
+     "S": {
+      "$pad": "x",
+      "less": 0
+     }
+    },
+    ":big": {
+     "L": [
+      {
+       "S": "wwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwww"
+      }
+     ]
+    }
+   },
+   "accepted": 408594,
+   "refused": 408595,
+   "finished_bytes": 1012
+  },
+  {
+   "id": "G1 ADD a 10-byte element alone (item grows by 10)",
+   "key": {
+    "pk": {
+     "S": "A"
+    }
+   },
+   "seed": {
+    "s": {
+     "SS": [
+      "a"
+     ]
+    },
+    "p": {
+     "S": {
+      "$pad": "x",
+      "less": 6
+     }
+    }
+   },
+   "expression": "ADD s :e",
+   "values": {
+    ":e": {
+     "SS": [
+      "bcdefghijk"
+     ]
+    }
+   },
+   "accepted": 409590,
+   "refused": 409591,
+   "finished_bytes": 409600
+  },
+  {
+   "id": "K2 plain SET of an L value [pad]",
+   "key": {
+    "pk": {
+     "S": "A"
+    }
+   },
+   "seed": {},
+   "expression": "SET a = :v",
+   "values": {
+    ":v": {
+     "L": [
+      {
+       "S": {
+        "$pad": "x",
+        "less": 0
+       }
+      }
+     ]
+    }
+   },
+   "accepted": 409592,
+   "refused": 409593,
+   "finished_bytes": 409600
+  },
+  {
+   "id": "K1 plain SET of a B value",
+   "key": {
+    "pk": {
+     "S": "A"
+    }
+   },
+   "seed": {},
+   "expression": "SET a = :v",
+   "values": {
+    ":v": {
+     "B": {
+      "$padB": 7,
+      "less": 0
+     }
+    }
+   },
+   "accepted": 409596,
+   "refused": 409597,
+   "finished_bytes": 409600
+  },
+  {
+   "id": "I1b SET n = n + 1 alone (item grows by 1)",
+   "key": {
+    "pk": {
+     "S": "A"
+    }
+   },
+   "seed": {
+    "n": {
+     "N": "0"
+    },
+    "p": {
+     "S": {
+      "$pad": "x",
+      "less": 6
+     }
+    }
+   },
+   "expression": "SET n = n + :one",
+   "values": {
+    ":one": {
+     "N": "1"
+    }
+   },
+   "accepted": 409599,
+   "refused": 409600,
+   "finished_bytes": 409600
+  },
+  {
+   "id": "K4 plain SET of an SS value [pad]",
+   "key": {
+    "pk": {
+     "S": "A"
+    }
+   },
+   "seed": {},
+   "expression": "SET a = :v",
+   "values": {
+    ":v": {
+     "SS": [
+      {
+       "$pad": "x",
+       "less": 0
+      }
+     ]
+    }
+   },
+   "accepted": 409596,
+   "refused": 409597,
+   "finished_bytes": 409600
+  },
+  {
+   "id": "K5 plain SET beside a plain SET of BOOL",
+   "key": {
+    "pk": {
+     "S": "A"
+    }
+   },
+   "seed": {},
+   "expression": "SET v = :v, b = :t",
+   "values": {
+    ":v": {
+     "S": {
+      "$pad": "x",
+      "less": 0
+     }
+    },
+    ":t": {
+     "BOOL": true
+    }
+   },
+   "accepted": 409594,
+   "refused": 409595,
+   "finished_bytes": 409600
+  },
+  {
+   "id": "K3 plain SET of an M value {k: pad}",
+   "key": {
+    "pk": {
+     "S": "A"
+    }
+   },
+   "seed": {},
+   "expression": "SET a = :v",
+   "values": {
+    ":v": {
+     "M": {
+      "k": {
+       "S": {
+        "$pad": "x",
+        "less": 0
+       }
+      }
+     }
+    }
+   },
+   "accepted": 409591,
+   "refused": 409592,
+   "finished_bytes": 409600
+  },
+  {
+   "id": "K8 if_not_exists with a B value, target present",
+   "key": {
+    "pk": {
+     "S": "A"
+    }
+   },
+   "seed": {
+    "c": {
+     "S": "x"
+    }
+   },
+   "expression": "SET c = if_not_exists(c, :v)",
+   "values": {
+    ":v": {
+     "B": {
+      "$padB": 7,
+      "less": 0
+     }
+    }
+   },
+   "accepted": 409599,
+   "refused": 409600,
+   "finished_bytes": 5
+  },
+  {
+   "id": "K7 plain SET beside a plain SET of N 1",
+   "key": {
+    "pk": {
+     "S": "A"
+    }
+   },
+   "seed": {},
+   "expression": "SET v = :v, b = :t",
+   "values": {
+    ":v": {
+     "S": {
+      "$pad": "x",
+      "less": 0
+     }
+    },
+    ":t": {
+     "N": "1"
+    }
+   },
+   "accepted": 409593,
+   "refused": 409594,
+   "finished_bytes": 409600
+  },
+  {
+   "id": "K11 if_not_exists with an SS value [pad], target present",
+   "key": {
+    "pk": {
+     "S": "A"
+    }
+   },
+   "seed": {
+    "c": {
+     "S": "x"
+    }
+   },
+   "expression": "SET c = if_not_exists(c, :v)",
+   "values": {
+    ":v": {
+     "SS": [
+      {
+       "$pad": "x",
+       "less": 0
+      }
+     ]
+    }
+   },
+   "accepted": 409599,
+   "refused": 409600,
+   "finished_bytes": 5
+  },
+  {
+   "id": "K10 if_not_exists with an M value {k: pad}, target present",
+   "key": {
+    "pk": {
+     "S": "A"
+    }
+   },
+   "seed": {
+    "c": {
+     "S": "x"
+    }
+   },
+   "expression": "SET c = if_not_exists(c, :v)",
+   "values": {
+    ":v": {
+     "M": {
+      "k": {
+       "S": {
+        "$pad": "x",
+        "less": 0
+       }
+      }
+     }
+    }
+   },
+   "accepted": 409594,
+   "refused": 409595,
+   "finished_bytes": 5
+  },
+  {
+   "id": "K12 if_not_exists pad beside d = if_not_exists(d, BOOL)",
+   "key": {
+    "pk": {
+     "S": "A"
+    }
+   },
+   "seed": {
+    "c": {
+     "S": "x"
+    },
+    "d": {
+     "S": "x"
+    }
+   },
+   "expression": "SET c = if_not_exists(c, :v), d = if_not_exists(d, :t)",
+   "values": {
+    ":v": {
+     "S": {
+      "$pad": "x",
+      "less": 0
+     }
+    },
+    ":t": {
+     "BOOL": true
+    }
+   },
+   "accepted": 409597,
+   "refused": 409598,
+   "finished_bytes": 7
+  },
+  {
+   "id": "K6 plain SET beside a plain SET of NULL",
+   "key": {
+    "pk": {
+     "S": "A"
+    }
+   },
+   "seed": {},
+   "expression": "SET v = :v, b = :t",
+   "values": {
+    ":v": {
+     "S": {
+      "$pad": "x",
+      "less": 0
+     }
+    },
+    ":t": {
+     "NULL": true
+    }
+   },
+   "accepted": 409594,
+   "refused": 409595,
+   "finished_bytes": 409600
+  },
+  {
+   "id": "K13 if_not_exists pad beside d = if_not_exists(d, NULL)",
+   "key": {
+    "pk": {
+     "S": "A"
+    }
+   },
+   "seed": {
+    "c": {
+     "S": "x"
+    },
+    "d": {
+     "S": "x"
+    }
+   },
+   "expression": "SET c = if_not_exists(c, :v), d = if_not_exists(d, :t)",
+   "values": {
+    ":v": {
+     "S": {
+      "$pad": "x",
+      "less": 0
+     }
+    },
+    ":t": {
+     "NULL": true
+    }
+   },
+   "accepted": 409597,
+   "refused": 409598,
+   "finished_bytes": 7
+  },
+  {
+   "id": "S1 SET c = if_not_exists(c, 5 bytes) alone, c present (item unchanged)",
+   "key": {
+    "pk": {
+     "S": "A"
+    }
+   },
+   "seed": {
+    "c": {
+     "S": "x"
+    },
+    "p": {
+     "S": {
+      "$pad": "x",
+      "less": 6
+     }
+    }
+   },
+   "expression": "SET c = if_not_exists(c, :s)",
+   "values": {
+    ":s": {
+     "S": "yyyyy"
+    }
+   },
+   "accepted": 409600,
+   "refused": null,
+   "finished_bytes": 409600
+  },
+  {
+   "id": "L1 if_not_exists pad beside d = e (1000 bytes onto 1000 bytes)",
+   "key": {
+    "pk": {
+     "S": "A"
+    }
+   },
+   "seed": {
+    "c": {
+     "S": "x"
+    },
+    "d": {
+     "S": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+    },
+    "e": {
+     "S": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+    }
+   },
+   "expression": "SET c = if_not_exists(c, :v), d = e",
+   "values": {
+    ":v": {
+     "S": {
+      "$pad": "x",
+      "less": 0
+     }
+    }
+   },
+   "accepted": 409598,
+   "refused": 409599,
+   "finished_bytes": 2007
+  },
+  {
+   "id": "S2 plain SET of 1 byte onto 1 byte (item unchanged)",
+   "key": {
+    "pk": {
+     "S": "A"
+    }
+   },
+   "seed": {
+    "a": {
+     "S": "z"
+    },
+    "p": {
+     "S": {
+      "$pad": "x",
+      "less": 6
+     }
+    }
+   },
+   "expression": "SET a = :q",
+   "values": {
+    ":q": {
+     "S": "q"
+    }
+   },
+   "accepted": 409600,
+   "refused": null,
+   "finished_bytes": 409600
+  },
+  {
+   "id": "K9 if_not_exists with an L value [pad], target present",
+   "key": {
+    "pk": {
+     "S": "A"
+    }
+   },
+   "seed": {
+    "c": {
+     "S": "x"
+    }
+   },
+   "expression": "SET c = if_not_exists(c, :v)",
+   "values": {
+    ":v": {
+     "L": [
+      {
+       "S": {
+        "$pad": "x",
+        "less": 0
+       }
+      }
+     ]
+    }
+   },
+   "accepted": 409595,
+   "refused": 409596,
+   "finished_bytes": 5
+  },
+  {
+   "id": "L2 plain SET beside d = e (copies 10 bytes)",
+   "key": {
+    "pk": {
+     "S": "A"
+    }
+   },
+   "seed": {
+    "e": {
+     "S": "xxxxxxxxxx"
+    }
+   },
+   "expression": "SET v = :v, d = e",
+   "values": {
+    ":v": {
+     "S": {
+      "$pad": "x",
+      "less": 0
+     }
+    }
+   },
+   "accepted": 409574,
+   "refused": 409575,
+   "finished_bytes": 409600
+  },
+  {
+   "id": "S4 SET m.x of 1 byte onto 1 byte (item unchanged)",
+   "key": {
+    "pk": {
+     "S": "A"
+    }
+   },
+   "seed": {
+    "m": {
+     "M": {
+      "x": {
+       "S": "z"
+      }
+     }
+    },
+    "p": {
+     "S": {
+      "$pad": "x",
+      "less": 11
+     }
+    }
+   },
+   "expression": "SET m.x = :q",
+   "values": {
+    ":q": {
+     "S": "q"
+    }
+   },
+   "accepted": 409600,
+   "refused": null,
+   "finished_bytes": 409600
+  },
+  {
+   "id": "A1 plain SET, target absent",
+   "key": {
+    "pk": {
+     "S": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    }
+   },
+   "seed": {},
+   "expression": "SET a = :v",
+   "values": {
+    ":v": {
+     "S": {
+      "$pad": "x",
+      "less": 0
+     }
+    }
+   },
+   "accepted": 409497,
+   "refused": 409498,
+   "finished_bytes": 409600
+  },
+  {
+   "id": "S5 SET l[3] of 1 byte onto 1 byte (item unchanged)",
+   "key": {
+    "pk": {
+     "S": "A"
+    }
+   },
+   "seed": {
+    "l": {
+     "L": [
+      {
+       "S": "a"
+      },
+      {
+       "S": "b"
+      },
+      {
+       "S": "c"
+      },
+      {
+       "S": "d"
+      }
+     ]
+    },
+    "p": {
+     "S": {
+      "$pad": "x",
+      "less": 16
+     }
+    }
+   },
+   "expression": "SET l[3] = :q",
+   "values": {
+    ":q": {
+     "S": "q"
+    }
+   },
+   "accepted": 409600,
+   "refused": null,
+   "finished_bytes": 409600
+  },
+  {
+   "id": "S6 plain SET of a new 1-byte attribute (item grows by 2)",
+   "key": {
+    "pk": {
+     "S": "A"
+    }
+   },
+   "seed": {
+    "p": {
+     "S": {
+      "$pad": "x",
+      "less": 4
+     }
+    }
+   },
+   "expression": "SET a = :q",
+   "values": {
+    ":q": {
+     "S": "q"
+    }
+   },
+   "accepted": 409598,
+   "refused": 409599,
+   "finished_bytes": 409600
+  },
+  {
+   "id": "A2 plain SET, target present",
+   "key": {
+    "pk": {
+     "S": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    }
+   },
+   "seed": {
+    "a": {
+     "S": "z"
+    }
+   },
+   "expression": "SET a = :v",
+   "values": {
+    ":v": {
+     "S": {
+      "$pad": "x",
+      "less": 0
+     }
+    }
+   },
+   "accepted": 409497,
+   "refused": 409498,
+   "finished_bytes": 409600
+  },
+  {
+   "id": "S3 list_append(l, [a]) alone (item grows by 2)",
+   "key": {
+    "pk": {
+     "S": "A"
+    }
+   },
+   "seed": {
+    "l": {
+     "L": [
+      {
+       "S": "a"
+      }
+     ]
+    },
+    "p": {
+     "S": {
+      "$pad": "x",
+      "less": 10
+     }
+    }
+   },
+   "expression": "SET l = list_append(l, :one)",
+   "values": {
+    ":one": {
+     "L": [
+      {
+       "S": "a"
+      }
+     ]
+    }
+   },
+   "accepted": 409598,
+   "refused": 409599,
+   "finished_bytes": 409600
+  },
+  {
+   "id": "A4 if_not_exists, target present (item stays small)",
+   "key": {
+    "pk": {
+     "S": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    }
+   },
+   "seed": {
+    "c": {
+     "S": "x"
+    }
+   },
+   "expression": "SET c = if_not_exists(c, :v)",
+   "values": {
+    ":v": {
+     "S": {
+      "$pad": "x",
+      "less": 0
+     }
+    }
+   },
+   "accepted": 409599,
+   "refused": 409600,
+   "finished_bytes": 104
+  },
+  {
+   "id": "A6 plain SET to a 10-byte name, target absent",
+   "key": {
+    "pk": {
+     "S": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    }
+   },
+   "seed": {},
+   "expression": "SET aaaaaaaaaa = :v",
+   "values": {
+    ":v": {
+     "S": {
+      "$pad": "x",
+      "less": 0
+     }
+    }
+   },
+   "accepted": 409488,
+   "refused": 409489,
+   "finished_bytes": 409600
+  },
+  {
+   "id": "A3 plain SET beside a 999-byte untouched attribute",
+   "key": {
+    "pk": {
+     "S": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    }
+   },
+   "seed": {
+    "u": {
+     "S": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+    }
+   },
+   "expression": "SET a = :v",
+   "values": {
+    ":v": {
+     "S": {
+      "$pad": "x",
+      "less": 0
+     }
+    }
+   },
+   "accepted": 408497,
+   "refused": 408498,
+   "finished_bytes": 409600
+  },
+  {
+   "id": "B2 two plain SETs, targets present",
+   "key": {
+    "pk": {
+     "S": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    }
+   },
+   "seed": {
+    "v1": {
+     "S": "q"
+    },
+    "v2": {
+     "S": "q"
+    }
+   },
+   "expression": "SET v1 = :v1, v2 = :v2",
+   "values": {
+    ":v1": {
+     "S": "z"
+    },
+    ":v2": {
+     "S": {
+      "$pad": "y",
+      "less": 0
+     }
+    }
+   },
+   "accepted": 409493,
+   "refused": 409494,
+   "finished_bytes": 409600
+  },
+  {
+   "id": "B4 if_not_exists pad beside a plain SET of 1 byte",
+   "key": {
+    "pk": {
+     "S": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    }
+   },
+   "seed": {
+    "c": {
+     "S": "x"
+    },
+    "d": {
+     "S": "z"
+    }
+   },
+   "expression": "SET c = if_not_exists(c, :v), d = :w",
+   "values": {
+    ":v": {
+     "S": {
+      "$pad": "x",
+      "less": 0
+     }
+    },
+    ":w": {
+     "S": "z"
+    }
+   },
+   "accepted": 409597,
+   "refused": 409598,
+   "finished_bytes": 106
+  },
+  {
+   "id": "A5 if_not_exists, target absent",
+   "key": {
+    "pk": {
+     "S": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    }
+   },
+   "seed": {},
+   "expression": "SET c = if_not_exists(c, :v)",
+   "values": {
+    ":v": {
+     "S": {
+      "$pad": "x",
+      "less": 0
+     }
+    }
+   },
+   "accepted": 409497,
+   "refused": 409498,
+   "finished_bytes": 409600
+  },
+  {
+   "id": "B5 if_not_exists pad beside a plain SET of 1000 bytes onto 1000 bytes",
+   "key": {
+    "pk": {
+     "S": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    }
+   },
+   "seed": {
+    "c": {
+     "S": "x"
+    },
+    "d": {
+     "S": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+    }
+   },
+   "expression": "SET c = if_not_exists(c, :v), d = :w",
+   "values": {
+    ":v": {
+     "S": {
+      "$pad": "x",
+      "less": 0
+     }
+    },
+    ":w": {
+     "S": "wwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwww"
+    }
+   },
+   "accepted": 408598,
+   "refused": 408599,
+   "finished_bytes": 1105
+  },
+  {
+   "id": "C1b plain SET v on the same seed (map m untouched)",
+   "key": {
+    "pk": {
+     "S": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    }
+   },
+   "seed": {
+    "m": {
+     "M": {
+      "x": {
+       "S": "z"
+      }
+     }
+    }
+   },
+   "expression": "SET v = :v",
+   "values": {
+    ":v": {
+     "S": {
+      "$pad": "x",
+      "less": 0
+     }
+    }
+   },
+   "accepted": 409490,
+   "refused": 409491,
+   "finished_bytes": 409600
+  },
+  {
+   "id": "C1 SET m.x alone, leaf present",
+   "key": {
+    "pk": {
+     "S": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    }
+   },
+   "seed": {
+    "m": {
+     "M": {
+      "x": {
+       "S": "z"
+      }
+     }
+    }
+   },
+   "expression": "SET m.x = :v",
+   "values": {
+    ":v": {
+     "S": {
+      "$pad": "x",
+      "less": 0
+     }
+    }
+   },
+   "accepted": 409492,
+   "refused": 409493,
+   "finished_bytes": 409600
+  },
+  {
+   "id": "B1 two plain SETs, targets absent (v1 fixed z, v2 padded)",
+   "key": {
+    "pk": {
+     "S": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    }
+   },
+   "seed": {},
+   "expression": "SET v1 = :v1, v2 = :v2",
+   "values": {
+    ":v1": {
+     "S": "z"
+    },
+    ":v2": {
+     "S": {
+      "$pad": "y",
+      "less": 0
+     }
+    }
+   },
+   "accepted": 409493,
+   "refused": 409494,
+   "finished_bytes": 409600
+  },
+  {
+   "id": "B3 two plain SETs sharing the padded value",
+   "key": {
+    "pk": {
+     "S": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    }
+   },
+   "seed": {},
+   "expression": "SET a = :v, b = :v",
+   "values": {
+    ":v": {
+     "S": {
+      "$pad": "x",
+      "less": 0
+     }
+    }
+   },
+   "accepted": 204748,
+   "refused": 204749,
+   "finished_bytes": 409600
+  },
+  {
+   "id": "C2 SET m.x alone, leaf absent",
+   "key": {
+    "pk": {
+     "S": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    }
+   },
+   "seed": {
+    "m": {
+     "M": {}
+    }
+   },
+   "expression": "SET m.x = :v",
+   "values": {
+    ":v": {
+     "S": {
+      "$pad": "x",
+      "less": 0
+     }
+    }
+   },
+   "accepted": 409492,
+   "refused": 409493,
+   "finished_bytes": 409600
+  },
+  {
+   "id": "C3 SET m.x = if_not_exists(m.x, pad), leaf present",
+   "key": {
+    "pk": {
+     "S": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    }
+   },
+   "seed": {
+    "m": {
+     "M": {
+      "x": {
+       "S": "z"
+      }
+     }
+    }
+   },
+   "expression": "SET m.x = if_not_exists(m.x, :v)",
+   "values": {
+    ":v": {
+     "S": {
+      "$pad": "x",
+      "less": 0
+     }
+    }
+   },
+   "accepted": 409598,
+   "refused": 409599,
+   "finished_bytes": 109
+  },
+  {
+   "id": "C3c same one level deeper (m.y.x)",
+   "key": {
+    "pk": {
+     "S": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    }
+   },
+   "seed": {
+    "m": {
+     "M": {
+      "y": {
+       "M": {
+        "x": {
+         "S": "z"
+        }
+       }
+      }
+     }
+    }
+   },
+   "expression": "SET m.y.x = if_not_exists(m.y.x, :v)",
+   "values": {
+    ":v": {
+     "S": {
+      "$pad": "x",
+      "less": 0
+     }
+    }
+   },
+   "accepted": 409597,
+   "refused": 409598,
+   "finished_bytes": 114
+  },
+  {
+   "id": "C5 if_not_exists pad beside SET m.x (1 byte onto 1 byte)",
+   "key": {
+    "pk": {
+     "S": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    }
+   },
+   "seed": {
+    "c": {
+     "S": "x"
+    },
+    "m": {
+     "M": {
+      "x": {
+       "S": "a"
+      }
+     }
+    }
+   },
+   "expression": "SET c = if_not_exists(c, :v), m.x = :mval",
+   "values": {
+    ":v": {
+     "S": {
+      "$pad": "x",
+      "less": 0
+     }
+    },
+    ":mval": {
+     "S": "a"
+    }
+   },
+   "accepted": 409596,
+   "refused": 409597,
+   "finished_bytes": 111
+  },
+  {
+   "id": "C3a same with a 10-byte top-level name",
+   "key": {
+    "pk": {
+     "S": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    }
+   },
+   "seed": {
+    "mmmmmmmmmm": {
+     "M": {
+      "x": {
+       "S": "z"
+      }
+     }
+    }
+   },
+   "expression": "SET mmmmmmmmmm.x = if_not_exists(mmmmmmmmmm.x, :v)",
+   "values": {
+    ":v": {
+     "S": {
+      "$pad": "x",
+      "less": 0
+     }
+    }
+   },
+   "accepted": 409589,
+   "refused": 409590,
+   "finished_bytes": 118
+  },
+  {
+   "id": "C3b same with a 10-byte leaf name",
+   "key": {
+    "pk": {
+     "S": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    }
+   },
+   "seed": {
+    "m": {
+     "M": {
+      "xxxxxxxxxx": {
+       "S": "z"
+      }
+     }
+    }
+   },
+   "expression": "SET m.xxxxxxxxxx = if_not_exists(m.xxxxxxxxxx, :v)",
+   "values": {
+    ":v": {
+     "S": {
+      "$pad": "x",
+      "less": 0
+     }
+    }
+   },
+   "accepted": 409589,
+   "refused": 409590,
+   "finished_bytes": 118
+  },
+  {
+   "id": "C5a same with a 10-byte top-level name",
+   "key": {
+    "pk": {
+     "S": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    }
+   },
+   "seed": {
+    "c": {
+     "S": "x"
+    },
+    "mmmmmmmmmm": {
+     "M": {
+      "x": {
+       "S": "a"
+      }
+     }
+    }
+   },
+   "expression": "SET c = if_not_exists(c, :v), mmmmmmmmmm.x = :mval",
+   "values": {
+    ":v": {
+     "S": {
+      "$pad": "x",
+      "less": 0
+     }
+    },
+    ":mval": {
+     "S": "a"
+    }
+   },
+   "accepted": 409587,
+   "refused": 409588,
+   "finished_bytes": 120
+  },
+  {
+   "id": "C5c if_not_exists pad beside SET m.x (1000 bytes onto 1000 bytes)",
+   "key": {
+    "pk": {
+     "S": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    }
+   },
+   "seed": {
+    "c": {
+     "S": "x"
+    },
+    "m": {
+     "M": {
+      "x": {
+       "S": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+      }
+     }
+    }
+   },
+   "expression": "SET c = if_not_exists(c, :v), m.x = :mval",
+   "values": {
+    ":v": {
+     "S": {
+      "$pad": "x",
+      "less": 0
+     }
+    },
+    ":mval": {
+     "S": "wwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwww"
+    }
+   },
+   "accepted": 408597,
+   "refused": 408598,
+   "finished_bytes": 1110
+  },
+  {
+   "id": "C4 plain SET beside SET m.x (1-byte value onto 1 byte)",
+   "key": {
+    "pk": {
+     "S": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    }
+   },
+   "seed": {
+    "m": {
+     "M": {
+      "x": {
+       "S": "a"
+      }
+     }
+    }
+   },
+   "expression": "SET v = :v, m.x = :mval",
+   "values": {
+    ":v": {
+     "S": {
+      "$pad": "x",
+      "less": 0
+     }
+    },
+    ":mval": {
+     "S": "a"
+    }
+   },
+   "accepted": 409490,
+   "refused": 409491,
+   "finished_bytes": 409600
+  },
+  {
+   "id": "D1 SET d[0] alone on a one-element list",
+   "key": {
+    "pk": {
+     "S": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    }
+   },
+   "seed": {
+    "d": {
+     "L": [
+      {
+       "S": "z"
+      }
+     ]
+    }
+   },
+   "expression": "SET d[0] = :v",
+   "values": {
+    ":v": {
+     "S": {
+      "$pad": "x",
+      "less": 0
+     }
+    }
+   },
+   "accepted": 409493,
+   "refused": 409494,
+   "finished_bytes": 409600
+  },
+  {
+   "id": "C5b same with a 10-byte leaf name",
+   "key": {
+    "pk": {
+     "S": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    }
+   },
+   "seed": {
+    "c": {
+     "S": "x"
+    },
+    "m": {
+     "M": {
+      "xxxxxxxxxx": {
+       "S": "a"
+      }
+     }
+    }
+   },
+   "expression": "SET c = if_not_exists(c, :v), m.xxxxxxxxxx = :mval",
+   "values": {
+    ":v": {
+     "S": {
+      "$pad": "x",
+      "less": 0
+     }
+    },
+    ":mval": {
+     "S": "a"
+    }
+   },
+   "accepted": 409587,
+   "refused": 409588,
+   "finished_bytes": 120
+  },
+  {
+   "id": "D4 SET l[3] = if_not_exists(l[3], pad), element present",
+   "key": {
+    "pk": {
+     "S": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    }
+   },
+   "seed": {
+    "l": {
+     "L": [
+      {
+       "S": "a"
+      },
+      {
+       "S": "b"
+      },
+      {
+       "S": "c"
+      },
+      {
+       "S": "d"
+      }
+     ]
+    }
+   },
+   "expression": "SET l[3] = if_not_exists(l[3], :v)",
+   "values": {
+    ":v": {
+     "S": {
+      "$pad": "x",
+      "less": 0
+     }
+    }
+   },
+   "accepted": 409599,
+   "refused": 409600,
+   "finished_bytes": 114
+  },
+  {
+   "id": "D3 SET l[3] alone, index past the end (appends)",
+   "key": {
+    "pk": {
+     "S": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    }
+   },
+   "seed": {
+    "l": {
+     "L": [
+      {
+       "S": "a"
+      }
+     ]
+    }
+   },
+   "expression": "SET l[3] = :v",
+   "values": {
+    ":v": {
+     "S": {
+      "$pad": "x",
+      "less": 0
+     }
+    }
+   },
+   "accepted": 409491,
+   "refused": 409492,
+   "finished_bytes": 409600
+  },
+  {
+   "id": "D4a same with a 10-byte list name",
+   "key": {
+    "pk": {
+     "S": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    }
+   },
+   "seed": {
+    "llllllllll": {
+     "L": [
+      {
+       "S": "a"
+      },
+      {
+       "S": "b"
+      },
+      {
+       "S": "c"
+      },
+      {
+       "S": "d"
+      }
+     ]
+    }
+   },
+   "expression": "SET llllllllll[3] = if_not_exists(llllllllll[3], :v)",
+   "values": {
+    ":v": {
+     "S": {
+      "$pad": "x",
+      "less": 0
+     }
+    }
+   },
+   "accepted": 409590,
+   "refused": 409591,
+   "finished_bytes": 123
+  },
+  {
+   "id": "D2 SET l[3] alone, element present",
+   "key": {
+    "pk": {
+     "S": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    }
+   },
+   "seed": {
+    "l": {
+     "L": [
+      {
+       "S": "a"
+      },
+      {
+       "S": "b"
+      },
+      {
+       "S": "c"
+      },
+      {
+       "S": "d"
+      }
+     ]
+    }
+   },
+   "expression": "SET l[3] = :v",
+   "values": {
+    ":v": {
+     "S": {
+      "$pad": "x",
+      "less": 0
+     }
+    }
+   },
+   "accepted": 409487,
+   "refused": 409488,
+   "finished_bytes": 409600
+  },
+  {
+   "id": "D1b plain SET v on the same seed (list d untouched)",
+   "key": {
+    "pk": {
+     "S": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    }
+   },
+   "seed": {
+    "d": {
+     "L": [
+      {
+       "S": "z"
+      }
+     ]
+    }
+   },
+   "expression": "SET v = :v",
+   "values": {
+    ":v": {
+     "S": {
+      "$pad": "x",
+      "less": 0
+     }
+    }
+   },
+   "accepted": 409491,
+   "refused": 409492,
+   "finished_bytes": 409600
+  },
+  {
+   "id": "E1 REMOVE alone, attribute present",
+   "key": {
+    "pk": {
+     "S": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    }
+   },
+   "seed": {
+    "w": {
+     "S": "present"
+    },
+    "p": {
+     "S": {
+      "$pad": "x",
+      "less": 111
+     }
+    }
+   },
+   "expression": "REMOVE w",
+   "accepted": 409600,
+   "refused": null,
+   "finished_bytes": 409592
+  },
+  {
+   "id": "D5 plain SET beside SET l[3] (1 byte onto 1 byte)",
+   "key": {
+    "pk": {
+     "S": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    }
+   },
+   "seed": {
+    "l": {
+     "L": [
+      {
+       "S": "a"
+      },
+      {
+       "S": "b"
+      },
+      {
+       "S": "c"
+      },
+      {
+       "S": "d"
+      }
+     ]
+    }
+   },
+   "expression": "SET v = :v, l[3] = :one",
+   "values": {
+    ":v": {
+     "S": {
+      "$pad": "x",
+      "less": 0
+     }
+    },
+    ":one": {
+     "S": "a"
+    }
+   },
+   "accepted": 409485,
+   "refused": 409486,
+   "finished_bytes": 409600
+  },
+  {
+   "id": "D6 if_not_exists pad beside SET l[3] (1000 bytes onto 1000 bytes)",
+   "key": {
+    "pk": {
+     "S": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    }
+   },
+   "seed": {
+    "c": {
+     "S": "x"
+    },
+    "l": {
+     "L": [
+      {
+       "S": "a"
+      },
+      {
+       "S": "a"
+      },
+      {
+       "S": "a"
+      },
+      {
+       "S": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+      }
+     ]
+    }
+   },
+   "expression": "SET c = if_not_exists(c, :v), l[3] = :w",
+   "values": {
+    ":v": {
+     "S": {
+      "$pad": "x",
+      "less": 0
+     }
+    },
+    ":w": {
+     "S": "wwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwww"
+    }
+   },
+   "accepted": 408598,
+   "refused": 408599,
+   "finished_bytes": 1115
+  },
+  {
+   "id": "E4 plain SET beside REMOVE ww (absent)",
+   "key": {
+    "pk": {
+     "S": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    }
+   },
+   "seed": {},
+   "expression": "SET v = :v REMOVE ww",
+   "values": {
+    ":v": {
+     "S": {
+      "$pad": "x",
+      "less": 0
+     }
+    }
+   },
+   "accepted": 409497,
+   "refused": 409498,
+   "finished_bytes": 409600
+  },
+  {
+   "id": "E2 REMOVE alone, attribute absent",
+   "key": {
+    "pk": {
+     "S": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    }
+   },
+   "seed": {
+    "p": {
+     "S": {
+      "$pad": "x",
+      "less": 103
+     }
+    }
+   },
+   "expression": "REMOVE ww",
+   "accepted": 409600,
+   "refused": null,
+   "finished_bytes": 409600
+  },
+  {
+   "id": "E6 if_not_exists pad beside REMOVE of an absent 10-byte name",
+   "key": {
+    "pk": {
+     "S": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    }
+   },
+   "seed": {
+    "c": {
+     "S": "x"
+    }
+   },
+   "expression": "SET c = if_not_exists(c, :v) REMOVE wwwwwwwwww",
+   "values": {
+    ":v": {
+     "S": {
+      "$pad": "x",
+      "less": 0
+     }
+    }
+   },
+   "accepted": 409599,
+   "refused": 409600,
+   "finished_bytes": 104
+  },
+  {
+   "id": "E5 if_not_exists pad beside REMOVE of a 1000-byte attribute",
+   "key": {
+    "pk": {
+     "S": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    }
+   },
+   "seed": {
+    "c": {
+     "S": "x"
+    },
+    "w": {
+     "S": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+    }
+   },
+   "expression": "SET c = if_not_exists(c, :v) REMOVE w",
+   "values": {
+    ":v": {
+     "S": {
+      "$pad": "x",
+      "less": 0
+     }
+    }
+   },
+   "accepted": 409599,
+   "refused": 409600,
+   "finished_bytes": 104
+  },
+  {
+   "id": "E3 plain SET beside REMOVE w (present)",
+   "key": {
+    "pk": {
+     "S": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    }
+   },
+   "seed": {
+    "w": {
+     "S": "present"
+    }
+   },
+   "expression": "SET v = :v REMOVE w",
+   "values": {
+    ":v": {
+     "S": {
+      "$pad": "x",
+      "less": 0
+     }
+    }
+   },
+   "accepted": 409497,
+   "refused": 409498,
+   "finished_bytes": 409600
+  },
+  {
+   "id": "F1 ADD 0 alone, number present (item unchanged)",
+   "key": {
+    "pk": {
+     "S": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    }
+   },
+   "seed": {
+    "c": {
+     "N": "0"
+    },
+    "p": {
+     "S": {
+      "$pad": "x",
+      "less": 105
+     }
+    }
+   },
+   "expression": "ADD c :zero",
+   "values": {
+    ":zero": {
+     "N": "0"
+    }
+   },
+   "accepted": 409600,
+   "refused": null,
+   "finished_bytes": 409600
+  },
+  {
+   "id": "F4b if_not_exists pad beside ADD n of a 20-byte number",
+   "key": {
+    "pk": {
+     "S": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    }
+   },
+   "seed": {
+    "c": {
+     "S": "x"
+    },
+    "n": {
+     "N": "0"
+    }
+   },
+   "expression": "SET c = if_not_exists(c, :v) ADD n :big",
+   "values": {
+    ":v": {
+     "S": {
+      "$pad": "x",
+      "less": 0
+     }
+    },
+    ":big": {
+     "N": "12345678901234567890123456789012345678"
+    }
+   },
+   "accepted": 409578,
+   "refused": 409579,
+   "finished_bytes": 125
+  },
+  {
+   "id": "F3 plain SET beside ADD c 0",
+   "key": {
+    "pk": {
+     "S": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    }
+   },
+   "seed": {
+    "c": {
+     "N": "0"
+    }
+   },
+   "expression": "SET v = :v ADD c :zero",
+   "values": {
+    ":v": {
+     "S": {
+      "$pad": "x",
+      "less": 0
+     }
+    },
+    ":zero": {
+     "N": "0"
+    }
+   },
+   "accepted": 409495,
+   "refused": 409496,
+   "finished_bytes": 409600
+  },
+  {
+   "id": "F4 if_not_exists pad beside ADD n 0",
+   "key": {
+    "pk": {
+     "S": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    }
+   },
+   "seed": {
+    "c": {
+     "S": "x"
+    },
+    "n": {
+     "N": "0"
+    }
+   },
+   "expression": "SET c = if_not_exists(c, :v) ADD n :zero",
+   "values": {
+    ":v": {
+     "S": {
+      "$pad": "x",
+      "less": 0
+     }
+    },
+    ":zero": {
+     "N": "0"
+    }
+   },
+   "accepted": 409597,
+   "refused": 409598,
+   "finished_bytes": 106
+  },
+  {
+   "id": "F2 ADD 1 alone, number absent (item grows by 3)",
+   "key": {
+    "pk": {
+     "S": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    }
+   },
+   "seed": {
+    "p": {
+     "S": {
+      "$pad": "x",
+      "less": 103
+     }
+    }
+   },
+   "expression": "ADD c :one",
+   "values": {
+    ":one": {
+     "N": "1"
+    }
+   },
+   "accepted": 409597,
+   "refused": 409598,
+   "finished_bytes": 409600
+  },
+  {
+   "id": "H1 DELETE an absent element alone (item unchanged)",
+   "key": {
+    "pk": {
+     "S": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    }
+   },
+   "seed": {
+    "s": {
+     "SS": [
+      "a"
+     ]
+    },
+    "p": {
+     "S": {
+      "$pad": "x",
+      "less": 105
+     }
+    }
+   },
+   "expression": "DELETE s :absent",
+   "values": {
+    ":absent": {
+     "SS": [
+      "q"
+     ]
+    }
+   },
+   "accepted": 409600,
+   "refused": null,
+   "finished_bytes": 409600
+  },
+  {
+   "id": "H1b DELETE an absent 1000-byte element alone",
+   "key": {
+    "pk": {
+     "S": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    }
+   },
+   "seed": {
+    "s": {
+     "SS": [
+      "a"
+     ]
+    },
+    "p": {
+     "S": {
+      "$pad": "x",
+      "less": 105
+     }
+    }
+   },
+   "expression": "DELETE s :absent",
+   "values": {
+    ":absent": {
+     "SS": [
+      "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+     ]
+    }
+   },
+   "accepted": 409600,
+   "refused": null,
+   "finished_bytes": 409600
+  },
+  {
+   "id": "G2 plain SET beside ADD of a 10-byte element",
+   "key": {
+    "pk": {
+     "S": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    }
+   },
+   "seed": {
+    "s": {
+     "SS": [
+      "a"
+     ]
+    }
+   },
+   "expression": "SET v = :v ADD s :e",
+   "values": {
+    ":v": {
+     "S": {
+      "$pad": "x",
+      "less": 0
+     }
+    },
+    ":e": {
+     "SS": [
+      "bcdefghijk"
+     ]
+    }
+   },
+   "accepted": 409485,
+   "refused": 409486,
+   "finished_bytes": 409600
+  },
+  {
+   "id": "H3 if_not_exists pad beside DELETE of an absent 1000-byte element",
+   "key": {
+    "pk": {
+     "S": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    }
+   },
+   "seed": {
+    "c": {
+     "S": "x"
+    },
+    "s": {
+     "SS": [
+      "a"
+     ]
+    }
+   },
+   "expression": "SET c = if_not_exists(c, :v) DELETE s :big",
+   "values": {
+    ":v": {
+     "S": {
+      "$pad": "x",
+      "less": 0
+     }
+    },
+    ":big": {
+     "SS": [
+      "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+     ]
+    }
+   },
+   "accepted": 409599,
+   "refused": 409600,
+   "finished_bytes": 106
+  },
+  {
+   "id": "H2 plain SET beside DELETE of an absent element",
+   "key": {
+    "pk": {
+     "S": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    }
+   },
+   "seed": {
+    "s": {
+     "SS": [
+      "a"
+     ]
+    }
+   },
+   "expression": "SET v = :v DELETE s :absent",
+   "values": {
+    ":v": {
+     "S": {
+      "$pad": "x",
+      "less": 0
+     }
+    },
+    ":absent": {
+     "SS": [
+      "q"
+     ]
+    }
+   },
+   "accepted": 409495,
+   "refused": 409496,
+   "finished_bytes": 409600
+  },
+  {
+   "id": "G3 if_not_exists pad beside ADD of a 1000-byte element already in the set",
+   "key": {
+    "pk": {
+     "S": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    }
+   },
+   "seed": {
+    "c": {
+     "S": "x"
+    },
+    "s": {
+     "SS": [
+      "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+     ]
+    }
+   },
+   "expression": "SET c = if_not_exists(c, :v) ADD s :e",
+   "values": {
+    ":v": {
+     "S": {
+      "$pad": "x",
+      "less": 0
+     }
+    },
+    ":e": {
+     "SS": [
+      "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+     ]
+    }
+   },
+   "accepted": 408598,
+   "refused": 408599,
+   "finished_bytes": 1105
+  },
+  {
+   "id": "I1 SET n = n + 0 alone (item unchanged)",
+   "key": {
+    "pk": {
+     "S": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    }
+   },
+   "seed": {
+    "n": {
+     "N": "0"
+    },
+    "p": {
+     "S": {
+      "$pad": "x",
+      "less": 105
+     }
+    }
+   },
+   "expression": "SET n = n + :zero",
+   "values": {
+    ":zero": {
+     "N": "0"
+    }
+   },
+   "accepted": 409600,
+   "refused": null,
+   "finished_bytes": 409600
+  },
+  {
+   "id": "I3 if_not_exists pad beside n = n + a 20-byte number",
+   "key": {
+    "pk": {
+     "S": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    }
+   },
+   "seed": {
+    "c": {
+     "S": "x"
+    },
+    "n": {
+     "N": "0"
+    }
+   },
+   "expression": "SET c = if_not_exists(c, :v), n = n + :big",
+   "values": {
+    ":v": {
+     "S": {
+      "$pad": "x",
+      "less": 0
+     }
+    },
+    ":big": {
+     "N": "12345678901234567890123456789012345678"
+    }
+   },
+   "accepted": 409578,
+   "refused": 409579,
+   "finished_bytes": 125
+  },
+  {
+   "id": "I2 plain SET beside n = n + 0",
+   "key": {
+    "pk": {
+     "S": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    }
+   },
+   "seed": {
+    "n": {
+     "N": "0"
+    }
+   },
+   "expression": "SET v = :v, n = n + :one",
+   "values": {
+    ":v": {
+     "S": {
+      "$pad": "x",
+      "less": 0
+     }
+    },
+    ":one": {
+     "N": "0"
+    }
+   },
+   "accepted": 409495,
+   "refused": 409496,
+   "finished_bytes": 409600
+  },
+  {
+   "id": "G1 ADD a 10-byte element alone (item grows by 10)",
+   "key": {
+    "pk": {
+     "S": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    }
+   },
+   "seed": {
+    "s": {
+     "SS": [
+      "a"
+     ]
+    },
+    "p": {
+     "S": {
+      "$pad": "x",
+      "less": 105
+     }
+    }
+   },
+   "expression": "ADD s :e",
+   "values": {
+    ":e": {
+     "SS": [
+      "bcdefghijk"
+     ]
+    }
+   },
+   "accepted": 409590,
+   "refused": 409591,
+   "finished_bytes": 409600
+  },
+  {
+   "id": "I4 if_not_exists pad beside n = n + 0",
+   "key": {
+    "pk": {
+     "S": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    }
+   },
+   "seed": {
+    "c": {
+     "S": "x"
+    },
+    "n": {
+     "N": "0"
+    }
+   },
+   "expression": "SET c = if_not_exists(c, :v), n = n + :zero",
+   "values": {
+    ":v": {
+     "S": {
+      "$pad": "x",
+      "less": 0
+     }
+    },
+    ":zero": {
+     "N": "0"
+    }
+   },
+   "accepted": 409597,
+   "refused": 409598,
+   "finished_bytes": 106
+  },
+  {
+   "id": "I1b SET n = n + 1 alone (item grows by 1)",
+   "key": {
+    "pk": {
+     "S": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    }
+   },
+   "seed": {
+    "n": {
+     "N": "0"
+    },
+    "p": {
+     "S": {
+      "$pad": "x",
+      "less": 105
+     }
+    }
+   },
+   "expression": "SET n = n + :one",
+   "values": {
+    ":one": {
+     "N": "1"
+    }
+   },
+   "accepted": 409599,
+   "refused": 409600,
+   "finished_bytes": 409600
+  },
+  {
+   "id": "J3c c = if_not_exists(c, list_append([pad], [a])), c present",
+   "key": {
+    "pk": {
+     "S": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    }
+   },
+   "seed": {
+    "c": {
+     "S": "x"
+    }
+   },
+   "expression": "SET c = if_not_exists(c, list_append(:pl, :pl2))",
+   "values": {
+    ":pl": {
+     "L": [
+      {
+       "S": {
+        "$pad": "x",
+        "less": 0
+       }
+      }
+     ]
+    },
+    ":pl2": {
+     "L": [
+      {
+       "S": "a"
+      }
+     ]
+    }
+   },
+   "at": 409590,
+   "error": "1 validation error detected: Invalid UpdateExpression: The function is not allowed to be used this way in an expression; function: list_append"
+  },
+  {
+   "id": "J4 plain SET beside l = list_append(l, [a])",
+   "key": {
+    "pk": {
+     "S": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    }
+   },
+   "seed": {
+    "l": {
+     "L": [
+      {
+       "S": "a"
+      }
+     ]
+    }
+   },
+   "expression": "SET v = :v, l = list_append(l, :one)",
+   "values": {
+    ":v": {
+     "S": {
+      "$pad": "x",
+      "less": 0
+     }
+    },
+    ":one": {
+     "L": [
+      {
+       "S": "a"
+      }
+     ]
+    }
+   },
+   "accepted": 409489,
+   "refused": 409490,
+   "finished_bytes": 409600
+  },
+  {
+   "id": "J3 list_append(l, [pad]) alone, list present",
+   "key": {
+    "pk": {
+     "S": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    }
+   },
+   "seed": {
+    "l": {
+     "L": [
+      {
+       "S": "a"
+      }
+     ]
+    }
+   },
+   "expression": "SET l = list_append(l, :pl)",
+   "values": {
+    ":pl": {
+     "L": [
+      {
+       "S": {
+        "$pad": "x",
+        "less": 0
+       }
+      }
+     ]
+    }
+   },
+   "accepted": 409491,
+   "refused": 409492,
+   "finished_bytes": 409600
+  },
+  {
+   "id": "J5 if_not_exists pad beside l = list_append(l, [1000 bytes])",
+   "key": {
+    "pk": {
+     "S": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    }
+   },
+   "seed": {
+    "c": {
+     "S": "x"
+    },
+    "l": {
+     "L": [
+      {
+       "S": "a"
+      }
+     ]
+    }
+   },
+   "expression": "SET c = if_not_exists(c, :v), l = list_append(l, :big)",
+   "values": {
+    ":v": {
+     "S": {
+      "$pad": "x",
+      "less": 0
+     }
+    },
+    ":big": {
+     "L": [
+      {
+       "S": "wwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwww"
+      }
+     ]
+    }
+   },
+   "accepted": 408594,
+   "refused": 408595,
+   "finished_bytes": 1111
+  },
+  {
+   "id": "K2 plain SET of an L value [pad]",
+   "key": {
+    "pk": {
+     "S": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    }
+   },
+   "seed": {},
+   "expression": "SET a = :v",
+   "values": {
+    ":v": {
+     "L": [
+      {
+       "S": {
+        "$pad": "x",
+        "less": 0
+       }
+      }
+     ]
+    }
+   },
+   "accepted": 409493,
+   "refused": 409494,
+   "finished_bytes": 409600
+  },
+  {
+   "id": "J3b list_append([pad], [a]) alone, target absent",
+   "key": {
+    "pk": {
+     "S": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    }
+   },
+   "seed": {},
+   "expression": "SET l = list_append(:pl, :pl2)",
+   "values": {
+    ":pl": {
+     "L": [
+      {
+       "S": {
+        "$pad": "x",
+        "less": 0
+       }
+      }
+     ]
+    },
+    ":pl2": {
+     "L": [
+      {
+       "S": "a"
+      }
+     ]
+    }
+   },
+   "accepted": 409491,
+   "refused": 409492,
+   "finished_bytes": 409600
+  },
+  {
+   "id": "K3 plain SET of an M value {k: pad}",
+   "key": {
+    "pk": {
+     "S": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    }
+   },
+   "seed": {},
+   "expression": "SET a = :v",
+   "values": {
+    ":v": {
+     "M": {
+      "k": {
+       "S": {
+        "$pad": "x",
+        "less": 0
+       }
+      }
+     }
+    }
+   },
+   "accepted": 409492,
+   "refused": 409493,
+   "finished_bytes": 409600
+  },
+  {
+   "id": "K5 plain SET beside a plain SET of BOOL",
+   "key": {
+    "pk": {
+     "S": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    }
+   },
+   "seed": {},
+   "expression": "SET v = :v, b = :t",
+   "values": {
+    ":v": {
+     "S": {
+      "$pad": "x",
+      "less": 0
+     }
+    },
+    ":t": {
+     "BOOL": true
+    }
+   },
+   "accepted": 409495,
+   "refused": 409496,
+   "finished_bytes": 409600
+  },
+  {
+   "id": "K4 plain SET of an SS value [pad]",
+   "key": {
+    "pk": {
+     "S": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    }
+   },
+   "seed": {},
+   "expression": "SET a = :v",
+   "values": {
+    ":v": {
+     "SS": [
+      {
+       "$pad": "x",
+       "less": 0
+      }
+     ]
+    }
+   },
+   "accepted": 409497,
+   "refused": 409498,
+   "finished_bytes": 409600
+  },
+  {
+   "id": "J2 plain SET beside f = if_not_exists(f, a), f present",
+   "key": {
+    "pk": {
+     "S": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    }
+   },
+   "seed": {
+    "f": {
+     "S": "a"
+    }
+   },
+   "expression": "SET v = :v, f = if_not_exists(f, :fval)",
+   "values": {
+    ":v": {
+     "S": {
+      "$pad": "x",
+      "less": 0
+     }
+    },
+    ":fval": {
+     "S": "a"
+    }
+   },
+   "accepted": 409495,
+   "refused": 409496,
+   "finished_bytes": 409600
+  },
+  {
+   "id": "K1 plain SET of a B value",
+   "key": {
+    "pk": {
+     "S": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    }
+   },
+   "seed": {},
+   "expression": "SET a = :v",
+   "values": {
+    ":v": {
+     "B": {
+      "$padB": 7,
+      "less": 0
+     }
+    }
+   },
+   "accepted": 409497,
+   "refused": 409498,
+   "finished_bytes": 409600
+  },
+  {
+   "id": "K6 plain SET beside a plain SET of NULL",
+   "key": {
+    "pk": {
+     "S": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    }
+   },
+   "seed": {},
+   "expression": "SET v = :v, b = :t",
+   "values": {
+    ":v": {
+     "S": {
+      "$pad": "x",
+      "less": 0
+     }
+    },
+    ":t": {
+     "NULL": true
+    }
+   },
+   "accepted": 409495,
+   "refused": 409496,
+   "finished_bytes": 409600
+  },
+  {
+   "id": "K8 if_not_exists with a B value, target present",
+   "key": {
+    "pk": {
+     "S": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    }
+   },
+   "seed": {
+    "c": {
+     "S": "x"
+    }
+   },
+   "expression": "SET c = if_not_exists(c, :v)",
+   "values": {
+    ":v": {
+     "B": {
+      "$padB": 7,
+      "less": 0
+     }
+    }
+   },
+   "accepted": 409599,
+   "refused": 409600,
+   "finished_bytes": 104
+  },
+  {
+   "id": "K10 if_not_exists with an M value {k: pad}, target present",
+   "key": {
+    "pk": {
+     "S": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    }
+   },
+   "seed": {
+    "c": {
+     "S": "x"
+    }
+   },
+   "expression": "SET c = if_not_exists(c, :v)",
+   "values": {
+    ":v": {
+     "M": {
+      "k": {
+       "S": {
+        "$pad": "x",
+        "less": 0
+       }
+      }
+     }
+    }
+   },
+   "accepted": 409594,
+   "refused": 409595,
+   "finished_bytes": 104
+  },
+  {
+   "id": "K12 if_not_exists pad beside d = if_not_exists(d, BOOL)",
+   "key": {
+    "pk": {
+     "S": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    }
+   },
+   "seed": {
+    "c": {
+     "S": "x"
+    },
+    "d": {
+     "S": "x"
+    }
+   },
+   "expression": "SET c = if_not_exists(c, :v), d = if_not_exists(d, :t)",
+   "values": {
+    ":v": {
+     "S": {
+      "$pad": "x",
+      "less": 0
+     }
+    },
+    ":t": {
+     "BOOL": true
+    }
+   },
+   "accepted": 409597,
+   "refused": 409598,
+   "finished_bytes": 106
+  },
+  {
+   "id": "K9 if_not_exists with an L value [pad], target present",
+   "key": {
+    "pk": {
+     "S": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    }
+   },
+   "seed": {
+    "c": {
+     "S": "x"
+    }
+   },
+   "expression": "SET c = if_not_exists(c, :v)",
+   "values": {
+    ":v": {
+     "L": [
+      {
+       "S": {
+        "$pad": "x",
+        "less": 0
+       }
+      }
+     ]
+    }
+   },
+   "accepted": 409595,
+   "refused": 409596,
+   "finished_bytes": 104
+  },
+  {
+   "id": "K7 plain SET beside a plain SET of N 1",
+   "key": {
+    "pk": {
+     "S": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    }
+   },
+   "seed": {},
+   "expression": "SET v = :v, b = :t",
+   "values": {
+    ":v": {
+     "S": {
+      "$pad": "x",
+      "less": 0
+     }
+    },
+    ":t": {
+     "N": "1"
+    }
+   },
+   "accepted": 409494,
+   "refused": 409495,
+   "finished_bytes": 409600
+  },
+  {
+   "id": "K13 if_not_exists pad beside d = if_not_exists(d, NULL)",
+   "key": {
+    "pk": {
+     "S": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    }
+   },
+   "seed": {
+    "c": {
+     "S": "x"
+    },
+    "d": {
+     "S": "x"
+    }
+   },
+   "expression": "SET c = if_not_exists(c, :v), d = if_not_exists(d, :t)",
+   "values": {
+    ":v": {
+     "S": {
+      "$pad": "x",
+      "less": 0
+     }
+    },
+    ":t": {
+     "NULL": true
+    }
+   },
+   "accepted": 409597,
+   "refused": 409598,
+   "finished_bytes": 106
+  },
+  {
+   "id": "S1 SET c = if_not_exists(c, 5 bytes) alone, c present (item unchanged)",
+   "key": {
+    "pk": {
+     "S": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    }
+   },
+   "seed": {
+    "c": {
+     "S": "x"
+    },
+    "p": {
+     "S": {
+      "$pad": "x",
+      "less": 105
+     }
+    }
+   },
+   "expression": "SET c = if_not_exists(c, :s)",
+   "values": {
+    ":s": {
+     "S": "yyyyy"
+    }
+   },
+   "accepted": 409600,
+   "refused": null,
+   "finished_bytes": 409600
+  },
+  {
+   "id": "L1 if_not_exists pad beside d = e (1000 bytes onto 1000 bytes)",
+   "key": {
+    "pk": {
+     "S": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    }
+   },
+   "seed": {
+    "c": {
+     "S": "x"
+    },
+    "d": {
+     "S": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+    },
+    "e": {
+     "S": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+    }
+   },
+   "expression": "SET c = if_not_exists(c, :v), d = e",
+   "values": {
+    ":v": {
+     "S": {
+      "$pad": "x",
+      "less": 0
+     }
+    }
+   },
+   "accepted": 409598,
+   "refused": 409599,
+   "finished_bytes": 2106
+  },
+  {
+   "id": "S2 plain SET of 1 byte onto 1 byte (item unchanged)",
+   "key": {
+    "pk": {
+     "S": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    }
+   },
+   "seed": {
+    "a": {
+     "S": "z"
+    },
+    "p": {
+     "S": {
+      "$pad": "x",
+      "less": 105
+     }
+    }
+   },
+   "expression": "SET a = :q",
+   "values": {
+    ":q": {
+     "S": "q"
+    }
+   },
+   "accepted": 409600,
+   "refused": null,
+   "finished_bytes": 409600
+  },
+  {
+   "id": "K11 if_not_exists with an SS value [pad], target present",
+   "key": {
+    "pk": {
+     "S": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    }
+   },
+   "seed": {
+    "c": {
+     "S": "x"
+    }
+   },
+   "expression": "SET c = if_not_exists(c, :v)",
+   "values": {
+    ":v": {
+     "SS": [
+      {
+       "$pad": "x",
+       "less": 0
+      }
+     ]
+    }
+   },
+   "accepted": 409599,
+   "refused": 409600,
+   "finished_bytes": 104
+  },
+  {
+   "id": "S4 SET m.x of 1 byte onto 1 byte (item unchanged)",
+   "key": {
+    "pk": {
+     "S": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    }
+   },
+   "seed": {
+    "m": {
+     "M": {
+      "x": {
+       "S": "z"
+      }
+     }
+    },
+    "p": {
+     "S": {
+      "$pad": "x",
+      "less": 110
+     }
+    }
+   },
+   "expression": "SET m.x = :q",
+   "values": {
+    ":q": {
+     "S": "q"
+    }
+   },
+   "accepted": 409600,
+   "refused": null,
+   "finished_bytes": 409600
+  },
+  {
+   "id": "L2 plain SET beside d = e (copies 10 bytes)",
+   "key": {
+    "pk": {
+     "S": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    }
+   },
+   "seed": {
+    "e": {
+     "S": "xxxxxxxxxx"
+    }
+   },
+   "expression": "SET v = :v, d = e",
+   "values": {
+    ":v": {
+     "S": {
+      "$pad": "x",
+      "less": 0
+     }
+    }
+   },
+   "accepted": 409475,
+   "refused": 409476,
+   "finished_bytes": 409600
+  },
+  {
+   "id": "A1 plain SET, target absent [composite key, 1-byte sort key]",
+   "key": {
+    "pk": {
+     "S": "A"
+    },
+    "sk": {
+     "S": "r"
+    }
+   },
+   "seed": {},
+   "expression": "SET a = :v",
+   "values": {
+    ":v": {
+     "S": {
+      "$pad": "x",
+      "less": 0
+     }
+    }
+   },
+   "accepted": 409593,
+   "refused": 409594,
+   "finished_bytes": 409600
+  },
+  {
+   "id": "S5 SET l[3] of 1 byte onto 1 byte (item unchanged)",
+   "key": {
+    "pk": {
+     "S": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    }
+   },
+   "seed": {
+    "l": {
+     "L": [
+      {
+       "S": "a"
+      },
+      {
+       "S": "b"
+      },
+      {
+       "S": "c"
+      },
+      {
+       "S": "d"
+      }
+     ]
+    },
+    "p": {
+     "S": {
+      "$pad": "x",
+      "less": 115
+     }
+    }
+   },
+   "expression": "SET l[3] = :q",
+   "values": {
+    ":q": {
+     "S": "q"
+    }
+   },
+   "accepted": 409600,
+   "refused": null,
+   "finished_bytes": 409600
+  },
+  {
+   "id": "A1 plain SET, target absent [composite key, 100-byte sort key]",
+   "key": {
+    "pk": {
+     "S": "A"
+    },
+    "sk": {
+     "S": "rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr"
+    }
+   },
+   "seed": {},
+   "expression": "SET a = :v",
+   "values": {
+    ":v": {
+     "S": {
+      "$pad": "x",
+      "less": 0
+     }
+    }
+   },
+   "accepted": 409494,
+   "refused": 409495,
+   "finished_bytes": 409600
+  },
+  {
+   "id": "S6 plain SET of a new 1-byte attribute (item grows by 2)",
+   "key": {
+    "pk": {
+     "S": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    }
+   },
+   "seed": {
+    "p": {
+     "S": {
+      "$pad": "x",
+      "less": 103
+     }
+    }
+   },
+   "expression": "SET a = :q",
+   "values": {
+    ":q": {
+     "S": "q"
+    }
+   },
+   "accepted": 409598,
+   "refused": 409599,
+   "finished_bytes": 409600
+  },
+  {
+   "id": "S3 list_append(l, [a]) alone (item grows by 2)",
+   "key": {
+    "pk": {
+     "S": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    }
+   },
+   "seed": {
+    "l": {
+     "L": [
+      {
+       "S": "a"
+      }
+     ]
+    },
+    "p": {
+     "S": {
+      "$pad": "x",
+      "less": 109
+     }
+    }
+   },
+   "expression": "SET l = list_append(l, :one)",
+   "values": {
+    ":one": {
+     "L": [
+      {
+       "S": "a"
+      }
+     ]
+    }
+   },
+   "accepted": 409598,
+   "refused": 409599,
+   "finished_bytes": 409600
+  },
+  {
+   "id": "X1 if_not_exists pad beside ADD n 0 onto a 20-byte number",
+   "key": {
+    "pk": {
+     "S": "A"
+    }
+   },
+   "seed": {
+    "c": {
+     "S": "x"
+    },
+    "n": {
+     "N": "12345678901234567890123456789012345678"
+    }
+   },
+   "expression": "SET c = if_not_exists(c, :v) ADD n :zero",
+   "values": {
+    ":v": {
+     "S": {
+      "$pad": "x",
+      "less": 0
+     }
+    },
+    ":zero": {
+     "N": "0"
+    }
+   },
+   "accepted": 409597,
+   "refused": 409598,
+   "finished_bytes": 26
+  },
+  {
+   "id": "X2 if_not_exists pad beside ADD of a new 10-byte element to a 1000-byte set",
+   "key": {
+    "pk": {
+     "S": "A"
+    }
+   },
+   "seed": {
+    "c": {
+     "S": "x"
+    },
+    "s": {
+     "SS": [
+      "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+     ]
+    }
+   },
+   "expression": "SET c = if_not_exists(c, :v) ADD s :e",
+   "values": {
+    ":v": {
+     "S": {
+      "$pad": "x",
+      "less": 0
+     }
+    },
+    ":e": {
+     "SS": [
+      "bcdefghijk"
+     ]
+    }
+   },
+   "accepted": 409588,
+   "refused": 409589,
+   "finished_bytes": 1016
+  },
+  {
+   "id": "X3 if_not_exists pad beside n = n + 0 onto a 20-byte number",
+   "key": {
+    "pk": {
+     "S": "A"
+    }
+   },
+   "seed": {
+    "c": {
+     "S": "x"
+    },
+    "n": {
+     "N": "12345678901234567890123456789012345678"
+    }
+   },
+   "expression": "SET c = if_not_exists(c, :v), n = n + :zero",
+   "values": {
+    ":v": {
+     "S": {
+      "$pad": "x",
+      "less": 0
+     }
+    },
+    ":zero": {
+     "N": "0"
+    }
+   },
+   "accepted": 409597,
+   "refused": 409598,
+   "finished_bytes": 26
+  },
+  {
+   "id": "X5 if_not_exists pad beside l = list_append([1000 bytes], [500 bytes])",
+   "key": {
+    "pk": {
+     "S": "A"
+    }
+   },
+   "seed": {
+    "c": {
+     "S": "x"
+    },
+    "l": {
+     "L": [
+      {
+       "S": "a"
+      }
+     ]
+    }
+   },
+   "expression": "SET c = if_not_exists(c, :v), l = list_append(:la, :lb)",
+   "values": {
+    ":v": {
+     "S": {
+      "$pad": "x",
+      "less": 0
+     }
+    },
+    ":la": {
+     "L": [
+      {
+       "S": "wwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwww"
+      }
+     ]
+    },
+    ":lb": {
+     "L": [
+      {
+       "S": "wwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwww"
+      }
+     ]
+    }
+   },
+   "accepted": 408090,
+   "refused": 408091,
+   "finished_bytes": 1511
+  },
+  {
+   "id": "X6 if_not_exists pad beside ADD of a 20-byte number to an absent attribute",
+   "key": {
+    "pk": {
+     "S": "A"
+    }
+   },
+   "seed": {
+    "c": {
+     "S": "x"
+    }
+   },
+   "expression": "SET c = if_not_exists(c, :v) ADD n :big",
+   "values": {
+    ":v": {
+     "S": {
+      "$pad": "x",
+      "less": 0
+     }
+    },
+    ":big": {
+     "N": "12345678901234567890123456789012345678"
+    }
+   },
+   "accepted": 409578,
+   "refused": 409579,
+   "finished_bytes": 26
+  },
+  {
+   "id": "X4 if_not_exists pad beside n = (20-byte number) + 1",
+   "key": {
+    "pk": {
+     "S": "A"
+    }
+   },
+   "seed": {
+    "c": {
+     "S": "x"
+    },
+    "n": {
+     "N": "0"
+    }
+   },
+   "expression": "SET c = if_not_exists(c, :v), n = :big + :one",
+   "values": {
+    ":v": {
+     "S": {
+      "$pad": "x",
+      "less": 0
+     }
+    },
+    ":big": {
+     "N": "12345678901234567890123456789012345678"
+    },
+    ":one": {
+     "N": "1"
+    }
+   },
+   "accepted": 409576,
+   "refused": 409577,
+   "finished_bytes": 26
+  },
+  {
+   "id": "X7 if_not_exists pad beside DELETE of a present 1000-byte element",
+   "key": {
+    "pk": {
+     "S": "A"
+    }
+   },
+   "seed": {
+    "c": {
+     "S": "x"
+    },
+    "s": {
+     "SS": [
+      "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+      "a"
+     ]
+    }
+   },
+   "expression": "SET c = if_not_exists(c, :v) DELETE s :e",
+   "values": {
+    ":v": {
+     "S": {
+      "$pad": "x",
+      "less": 0
+     }
+    },
+    ":e": {
+     "SS": [
+      "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+     ]
+    }
+   },
+   "accepted": 409599,
+   "refused": 409600,
+   "finished_bytes": 7
+  },
+  {
+   "id": "X9 SET m.x = if_not_exists(m.x, pad) through two 10-byte aliases",
+   "key": {
+    "pk": {
+     "S": "A"
+    }
+   },
+   "seed": {
+    "m": {
+     "M": {
+      "x": {
+       "S": "z"
+      }
+     }
+    }
+   },
+   "expression": "SET #aaaaaaaaaa.#bbbbbbbbbb = if_not_exists(#aaaaaaaaaa.#bbbbbbbbbb, :v)",
+   "names": {
+    "#aaaaaaaaaa": "m",
+    "#bbbbbbbbbb": "x"
+   },
+   "values": {
+    ":v": {
+     "S": {
+      "$pad": "x",
+      "less": 0
+     }
+    }
+   },
+   "accepted": 409598,
+   "refused": 409599,
+   "finished_bytes": 10
+  },
+  {
+   "id": "X8 if_not_exists pad beside ADD through a 10-byte alias for n",
+   "key": {
+    "pk": {
+     "S": "A"
+    }
+   },
+   "seed": {
+    "c": {
+     "S": "x"
+    },
+    "n": {
+     "N": "0"
+    }
+   },
+   "expression": "SET c = if_not_exists(c, :v) ADD #nnnnnnnnnn :big",
+   "names": {
+    "#nnnnnnnnnn": "n"
+   },
+   "values": {
+    ":v": {
+     "S": {
+      "$pad": "x",
+      "less": 0
+     }
+    },
+    ":big": {
+     "N": "12345678901234567890123456789012345678"
+    }
+   },
+   "accepted": 409578,
+   "refused": 409579,
+   "finished_bytes": 26
+  },
+  {
+   "id": "X13 if_not_exists pad beside REMOVE m.x, l[0]",
+   "key": {
+    "pk": {
+     "S": "A"
+    }
+   },
+   "seed": {
+    "c": {
+     "S": "x"
+    },
+    "m": {
+     "M": {
+      "x": {
+       "S": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+      }
+     }
+    },
+    "l": {
+     "L": [
+      {
+       "S": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+      }
+     ]
+    }
+   },
+   "expression": "SET c = if_not_exists(c, :v) REMOVE m.x, l[0]",
+   "values": {
+    ":v": {
+     "S": {
+      "$pad": "x",
+      "less": 0
+     }
+    }
+   },
+   "accepted": 409599,
+   "refused": 409600,
+   "finished_bytes": 13
+  },
+  {
+   "id": "X12 if_not_exists pad beside ADD of two new elements (1000 and 500 bytes)",
+   "key": {
+    "pk": {
+     "S": "A"
+    }
+   },
+   "seed": {
+    "c": {
+     "S": "x"
+    },
+    "s": {
+     "SS": [
+      "a"
+     ]
+    }
+   },
+   "expression": "SET c = if_not_exists(c, :v) ADD s :e",
+   "values": {
+    ":v": {
+     "S": {
+      "$pad": "x",
+      "less": 0
+     }
+    },
+    ":e": {
+     "SS": [
+      "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+      "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+     ]
+    }
+   },
+   "accepted": 408098,
+   "refused": 408099,
+   "finished_bytes": 1507
+  },
+  {
+   "id": "X14 if_not_exists pad beside n = n - a 20-byte number",
+   "key": {
+    "pk": {
+     "S": "A"
+    }
+   },
+   "seed": {
+    "c": {
+     "S": "x"
+    },
+    "n": {
+     "N": "0"
+    }
+   },
+   "expression": "SET c = if_not_exists(c, :v), n = n - :big",
+   "values": {
+    ":v": {
+     "S": {
+      "$pad": "x",
+      "less": 0
+     }
+    },
+    ":big": {
+     "N": "12345678901234567890123456789012345678"
+    }
+   },
+   "accepted": 409578,
+   "refused": 409579,
+   "finished_bytes": 27
+  },
+  {
+   "id": "X10 SET m.l[0] = if_not_exists(m.l[0], pad)",
+   "key": {
+    "pk": {
+     "S": "A"
+    }
+   },
+   "seed": {
+    "m": {
+     "M": {
+      "l": {
+       "L": [
+        {
+         "S": "a"
+        }
+       ]
+      }
+     }
+    }
+   },
+   "expression": "SET m.l[0] = if_not_exists(m.l[0], :v)",
+   "values": {
+    ":v": {
+     "S": {
+      "$pad": "x",
+      "less": 0
+     }
+    }
+   },
+   "accepted": 409598,
+   "refused": 409599,
+   "finished_bytes": 14
+  },
+  {
+   "id": "X15 if_not_exists pad beside n = if_not_exists(n, 20-byte number) + 1",
+   "key": {
+    "pk": {
+     "S": "A"
+    }
+   },
+   "seed": {
+    "c": {
+     "S": "x"
+    },
+    "n": {
+     "N": "0"
+    }
+   },
+   "expression": "SET c = if_not_exists(c, :v), n = if_not_exists(n, :big) + :one",
+   "values": {
+    ":v": {
+     "S": {
+      "$pad": "x",
+      "less": 0
+     }
+    },
+    ":big": {
+     "N": "12345678901234567890123456789012345678"
+    },
+    ":one": {
+     "N": "1"
+    }
+   },
+   "accepted": 409576,
+   "refused": 409577,
+   "finished_bytes": 8
+  },
+  {
+   "id": "X20 if_not_exists pad beside a plain SET of a 1000-byte value, target absent",
+   "key": {
+    "pk": {
+     "S": "A"
+    }
+   },
+   "seed": {
+    "c": {
+     "S": "x"
+    }
+   },
+   "expression": "SET c = if_not_exists(c, :v), d = :w",
+   "values": {
+    ":v": {
+     "S": {
+      "$pad": "x",
+      "less": 0
+     }
+    },
+    ":w": {
+     "S": "wwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwww"
+    }
+   },
+   "accepted": 408598,
+   "refused": 408599,
+   "finished_bytes": 1006
+  },
+  {
+   "id": "X19 if_not_exists pad beside d = list_append(if_not_exists(d, []), [1000 bytes])",
+   "key": {
+    "pk": {
+     "S": "A"
+    }
+   },
+   "seed": {
+    "c": {
+     "S": "x"
+    },
+    "d": {
+     "L": [
+      {
+       "S": "a"
+      }
+     ]
+    }
+   },
+   "expression": "SET c = if_not_exists(c, :v), d = list_append(if_not_exists(d, :empty), :big)",
+   "values": {
+    ":v": {
+     "S": {
+      "$pad": "x",
+      "less": 0
+     }
+    },
+    ":empty": {
+     "L": []
+    },
+    ":big": {
+     "L": [
+      {
+       "S": "wwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwww"
+      }
+     ]
+    }
+   },
+   "accepted": 408591,
+   "refused": 408592,
+   "finished_bytes": 1012
+  },
+  {
+   "id": "X2 if_not_exists pad beside ADD of a new 10-byte element to a 1000-byte set",
+   "key": {
+    "pk": {
+     "S": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    }
+   },
+   "seed": {
+    "c": {
+     "S": "x"
+    },
+    "s": {
+     "SS": [
+      "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+     ]
+    }
+   },
+   "expression": "SET c = if_not_exists(c, :v) ADD s :e",
+   "values": {
+    ":v": {
+     "S": {
+      "$pad": "x",
+      "less": 0
+     }
+    },
+    ":e": {
+     "SS": [
+      "bcdefghijk"
+     ]
+    }
+   },
+   "accepted": 409588,
+   "refused": 409589,
+   "finished_bytes": 1115
+  },
+  {
+   "id": "X3 if_not_exists pad beside n = n + 0 onto a 20-byte number",
+   "key": {
+    "pk": {
+     "S": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    }
+   },
+   "seed": {
+    "c": {
+     "S": "x"
+    },
+    "n": {
+     "N": "12345678901234567890123456789012345678"
+    }
+   },
+   "expression": "SET c = if_not_exists(c, :v), n = n + :zero",
+   "values": {
+    ":v": {
+     "S": {
+      "$pad": "x",
+      "less": 0
+     }
+    },
+    ":zero": {
+     "N": "0"
+    }
+   },
+   "accepted": 409597,
+   "refused": 409598,
+   "finished_bytes": 125
+  },
+  {
+   "id": "X4 if_not_exists pad beside n = (20-byte number) + 1",
+   "key": {
+    "pk": {
+     "S": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    }
+   },
+   "seed": {
+    "c": {
+     "S": "x"
+    },
+    "n": {
+     "N": "0"
+    }
+   },
+   "expression": "SET c = if_not_exists(c, :v), n = :big + :one",
+   "values": {
+    ":v": {
+     "S": {
+      "$pad": "x",
+      "less": 0
+     }
+    },
+    ":big": {
+     "N": "12345678901234567890123456789012345678"
+    },
+    ":one": {
+     "N": "1"
+    }
+   },
+   "accepted": 409576,
+   "refused": 409577,
+   "finished_bytes": 125
+  },
+  {
+   "id": "X1 if_not_exists pad beside ADD n 0 onto a 20-byte number",
+   "key": {
+    "pk": {
+     "S": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    }
+   },
+   "seed": {
+    "c": {
+     "S": "x"
+    },
+    "n": {
+     "N": "12345678901234567890123456789012345678"
+    }
+   },
+   "expression": "SET c = if_not_exists(c, :v) ADD n :zero",
+   "values": {
+    ":v": {
+     "S": {
+      "$pad": "x",
+      "less": 0
+     }
+    },
+    ":zero": {
+     "N": "0"
+    }
+   },
+   "accepted": 409597,
+   "refused": 409598,
+   "finished_bytes": 125
+  },
+  {
+   "id": "X5 if_not_exists pad beside l = list_append([1000 bytes], [500 bytes])",
+   "key": {
+    "pk": {
+     "S": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    }
+   },
+   "seed": {
+    "c": {
+     "S": "x"
+    },
+    "l": {
+     "L": [
+      {
+       "S": "a"
+      }
+     ]
+    }
+   },
+   "expression": "SET c = if_not_exists(c, :v), l = list_append(:la, :lb)",
+   "values": {
+    ":v": {
+     "S": {
+      "$pad": "x",
+      "less": 0
+     }
+    },
+    ":la": {
+     "L": [
+      {
+       "S": "wwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwww"
+      }
+     ]
+    },
+    ":lb": {
+     "L": [
+      {
+       "S": "wwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwww"
+      }
+     ]
+    }
+   },
+   "accepted": 408090,
+   "refused": 408091,
+   "finished_bytes": 1610
+  },
+  {
+   "id": "X6 if_not_exists pad beside ADD of a 20-byte number to an absent attribute",
+   "key": {
+    "pk": {
+     "S": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    }
+   },
+   "seed": {
+    "c": {
+     "S": "x"
+    }
+   },
+   "expression": "SET c = if_not_exists(c, :v) ADD n :big",
+   "values": {
+    ":v": {
+     "S": {
+      "$pad": "x",
+      "less": 0
+     }
+    },
+    ":big": {
+     "N": "12345678901234567890123456789012345678"
+    }
+   },
+   "accepted": 409578,
+   "refused": 409579,
+   "finished_bytes": 125
+  },
+  {
+   "id": "X7 if_not_exists pad beside DELETE of a present 1000-byte element",
+   "key": {
+    "pk": {
+     "S": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    }
+   },
+   "seed": {
+    "c": {
+     "S": "x"
+    },
+    "s": {
+     "SS": [
+      "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+      "a"
+     ]
+    }
+   },
+   "expression": "SET c = if_not_exists(c, :v) DELETE s :e",
+   "values": {
+    ":v": {
+     "S": {
+      "$pad": "x",
+      "less": 0
+     }
+    },
+    ":e": {
+     "SS": [
+      "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+     ]
+    }
+   },
+   "accepted": 409599,
+   "refused": 409600,
+   "finished_bytes": 106
+  },
+  {
+   "id": "X8 if_not_exists pad beside ADD through a 10-byte alias for n",
+   "key": {
+    "pk": {
+     "S": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    }
+   },
+   "seed": {
+    "c": {
+     "S": "x"
+    },
+    "n": {
+     "N": "0"
+    }
+   },
+   "expression": "SET c = if_not_exists(c, :v) ADD #nnnnnnnnnn :big",
+   "names": {
+    "#nnnnnnnnnn": "n"
+   },
+   "values": {
+    ":v": {
+     "S": {
+      "$pad": "x",
+      "less": 0
+     }
+    },
+    ":big": {
+     "N": "12345678901234567890123456789012345678"
+    }
+   },
+   "accepted": 409578,
+   "refused": 409579,
+   "finished_bytes": 125
+  },
+  {
+   "id": "X9 SET m.x = if_not_exists(m.x, pad) through two 10-byte aliases",
+   "key": {
+    "pk": {
+     "S": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    }
+   },
+   "seed": {
+    "m": {
+     "M": {
+      "x": {
+       "S": "z"
+      }
+     }
+    }
+   },
+   "expression": "SET #aaaaaaaaaa.#bbbbbbbbbb = if_not_exists(#aaaaaaaaaa.#bbbbbbbbbb, :v)",
+   "names": {
+    "#aaaaaaaaaa": "m",
+    "#bbbbbbbbbb": "x"
+   },
+   "values": {
+    ":v": {
+     "S": {
+      "$pad": "x",
+      "less": 0
+     }
+    }
+   },
+   "accepted": 409598,
+   "refused": 409599,
+   "finished_bytes": 109
+  },
+  {
+   "id": "X10 SET m.l[0] = if_not_exists(m.l[0], pad)",
+   "key": {
+    "pk": {
+     "S": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    }
+   },
+   "seed": {
+    "m": {
+     "M": {
+      "l": {
+       "L": [
+        {
+         "S": "a"
+        }
+       ]
+      }
+     }
+    }
+   },
+   "expression": "SET m.l[0] = if_not_exists(m.l[0], :v)",
+   "values": {
+    ":v": {
+     "S": {
+      "$pad": "x",
+      "less": 0
+     }
+    }
+   },
+   "accepted": 409598,
+   "refused": 409599,
+   "finished_bytes": 113
+  },
+  {
+   "id": "X12 if_not_exists pad beside ADD of two new elements (1000 and 500 bytes)",
+   "key": {
+    "pk": {
+     "S": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    }
+   },
+   "seed": {
+    "c": {
+     "S": "x"
+    },
+    "s": {
+     "SS": [
+      "a"
+     ]
+    }
+   },
+   "expression": "SET c = if_not_exists(c, :v) ADD s :e",
+   "values": {
+    ":v": {
+     "S": {
+      "$pad": "x",
+      "less": 0
+     }
+    },
+    ":e": {
+     "SS": [
+      "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+      "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+     ]
+    }
+   },
+   "accepted": 408098,
+   "refused": 408099,
+   "finished_bytes": 1606
+  },
+  {
+   "id": "X14 if_not_exists pad beside n = n - a 20-byte number",
+   "key": {
+    "pk": {
+     "S": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    }
+   },
+   "seed": {
+    "c": {
+     "S": "x"
+    },
+    "n": {
+     "N": "0"
+    }
+   },
+   "expression": "SET c = if_not_exists(c, :v), n = n - :big",
+   "values": {
+    ":v": {
+     "S": {
+      "$pad": "x",
+      "less": 0
+     }
+    },
+    ":big": {
+     "N": "12345678901234567890123456789012345678"
+    }
+   },
+   "accepted": 409578,
+   "refused": 409579,
+   "finished_bytes": 126
+  },
+  {
+   "id": "X15 if_not_exists pad beside n = if_not_exists(n, 20-byte number) + 1",
+   "key": {
+    "pk": {
+     "S": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    }
+   },
+   "seed": {
+    "c": {
+     "S": "x"
+    },
+    "n": {
+     "N": "0"
+    }
+   },
+   "expression": "SET c = if_not_exists(c, :v), n = if_not_exists(n, :big) + :one",
+   "values": {
+    ":v": {
+     "S": {
+      "$pad": "x",
+      "less": 0
+     }
+    },
+    ":big": {
+     "N": "12345678901234567890123456789012345678"
+    },
+    ":one": {
+     "N": "1"
+    }
+   },
+   "accepted": 409576,
+   "refused": 409577,
+   "finished_bytes": 107
+  },
+  {
+   "id": "X19 if_not_exists pad beside d = list_append(if_not_exists(d, []), [1000 bytes])",
+   "key": {
+    "pk": {
+     "S": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    }
+   },
+   "seed": {
+    "c": {
+     "S": "x"
+    },
+    "d": {
+     "L": [
+      {
+       "S": "a"
+      }
+     ]
+    }
+   },
+   "expression": "SET c = if_not_exists(c, :v), d = list_append(if_not_exists(d, :empty), :big)",
+   "values": {
+    ":v": {
+     "S": {
+      "$pad": "x",
+      "less": 0
+     }
+    },
+    ":empty": {
+     "L": []
+    },
+    ":big": {
+     "L": [
+      {
+       "S": "wwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwww"
+      }
+     ]
+    }
+   },
+   "accepted": 408591,
+   "refused": 408592,
+   "finished_bytes": 1111
+  },
+  {
+   "id": "X13 if_not_exists pad beside REMOVE m.x, l[0]",
+   "key": {
+    "pk": {
+     "S": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    }
+   },
+   "seed": {
+    "c": {
+     "S": "x"
+    },
+    "m": {
+     "M": {
+      "x": {
+       "S": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+      }
+     }
+    },
+    "l": {
+     "L": [
+      {
+       "S": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+      }
+     ]
+    }
+   },
+   "expression": "SET c = if_not_exists(c, :v) REMOVE m.x, l[0]",
+   "values": {
+    ":v": {
+     "S": {
+      "$pad": "x",
+      "less": 0
+     }
+    }
+   },
+   "accepted": 409599,
+   "refused": 409600,
+   "finished_bytes": 112
+  },
+  {
+   "id": "X20 if_not_exists pad beside a plain SET of a 1000-byte value, target absent",
+   "key": {
+    "pk": {
+     "S": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    }
+   },
+   "seed": {
+    "c": {
+     "S": "x"
+    }
+   },
+   "expression": "SET c = if_not_exists(c, :v), d = :w",
+   "values": {
+    ":v": {
+     "S": {
+      "$pad": "x",
+      "less": 0
+     }
+    },
+    ":w": {
+     "S": "wwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwww"
+    }
+   },
+   "accepted": 408598,
+   "refused": 408599,
+   "finished_bytes": 1105
+  }
+ ]
+}

@@ -6,6 +6,16 @@ use crate::types::{AttributeValue, Item};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 
+/// The most the items a TransactGetItems returns may come to between them.
+///
+/// AWS's API reference gives the limit: "The aggregate size of the items in
+/// the transaction cannot exceed 4 MB" (read 30 November 2026). A run on
+/// DynamoDB bounds it only loosely: ten items of 3,993,720 bytes in all came
+/// back and eleven of 4,393,092 were refused (eu-west-2, 2026-11-29). That
+/// the limit is 4,194,304 bytes exactly, and that it is counted on item sizes
+/// and not on the bytes of the response, are both inferred.
+const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+
 #[derive(Debug, Default)]
 pub struct TransactGetItemsRequest {
     pub transact_items: Vec<TransactGetItem>,
@@ -198,6 +208,21 @@ fn write_gets(out: &mut dyn std::fmt::Write, gets: &[TransactGetRaw]) -> std::fm
 
 pub async fn execute<S: StorageBackend>(
     storage: &S,
+    mut request: TransactGetItemsRequest,
+) -> Result<TransactGetItemsResponse> {
+    // A table named by its ARN is worked on by its bare name from here, and
+    // named in the answer's ConsumedCapacity the way the request named it.
+    let spellings =
+        crate::table_arn::Spellings::resolve_each(&mut request.transact_items, |item| {
+            Some(&mut item.get.table_name)
+        })?;
+    let mut response = execute_by_name(storage, request).await?;
+    spellings.echo(&mut response.consumed_capacity);
+    Ok(response)
+}
+
+async fn execute_by_name<S: StorageBackend>(
+    storage: &S,
     request: TransactGetItemsRequest,
 ) -> Result<TransactGetItemsResponse> {
     // Validate: at least 1 action
@@ -265,17 +290,26 @@ pub async fn execute<S: StorageBackend>(
         crate::value_nesting::check_key(&transact_item.get.key)?;
     }
 
-    // So does a key set that is empty or repeats a member, in the older
-    // layer's words (us-east-1, eu-west-1 and us-west-2, 2026-10-09;
-    // eu-west-2 uses the current layer's).
+    // So does a key number DynamoDB can't store, and a key set that is empty
+    // or repeats a member, in the current layer's words and bare, as GetItem
+    // gives them (31 of 33 regions on 2026-11-13, and eu-west-2 on
+    // 2026-11-29; us-east-1, eu-west-1 and us-west-2 were on the older layer
+    // on 2026-10-09).
+    let layer = crate::validation::ValueLayer::Current;
     for transact_item in &request.transact_items {
         let key = &transact_item.get.key;
         let mut names: Vec<&String> = key.keys().collect();
         names.sort();
         for name in names {
-            if let Some(message) =
-                crate::validation::find_set_error(&key[name], crate::validation::ValueLayer::Older)
-            {
+            let numbers: &[String] = match &key[name] {
+                AttributeValue::N(n) => std::slice::from_ref(n),
+                AttributeValue::NS(set) => set,
+                _ => &[],
+            };
+            for number in numbers {
+                layer.check_number(number)?;
+            }
+            if let Some(message) = crate::validation::find_set_error(&key[name], layer) {
                 return Err(DynoxideError::ValidationException(message));
             }
         }
@@ -324,12 +358,14 @@ pub async fn execute<S: StorageBackend>(
         Vec::with_capacity(request.transact_items.len());
     let mut vector_defs: Vec<Vec<crate::types::VectorIndex>> =
         Vec::with_capacity(request.transact_items.len());
+    let mut metas: Vec<crate::storage::TableMetadata> =
+        Vec::with_capacity(request.transact_items.len());
     let mut has_failure = false;
 
     for transact_item in &request.transact_items {
         let get = &transact_item.get;
         match validate_action(storage, get).await {
-            Ok((schema, defs)) => {
+            Ok((schema, defs, meta)) => {
                 reasons.push(CancellationReason {
                     code: "None".to_string(),
                     message: None,
@@ -337,6 +373,7 @@ pub async fn execute<S: StorageBackend>(
                 });
                 validated_schemas.push(Some(schema));
                 vector_defs.push(defs);
+                metas.push(meta);
             }
             // Group KeyEmptyValueValidation with ValidationException so an
             // empty-value key stays a per-action ValidationError cancellation
@@ -393,11 +430,12 @@ pub async fn execute<S: StorageBackend>(
     let mut responses = Vec::with_capacity(request.transact_items.len());
     let mut read_sizes = Vec::with_capacity(request.transact_items.len());
 
-    for ((transact_item, schema), defs) in request
+    for (((transact_item, schema), defs), meta) in request
         .transact_items
         .iter()
         .zip(validated_schemas.iter())
         .zip(vector_defs.iter())
+        .zip(metas.iter())
     {
         let get = &transact_item.get;
         let key_schema = schema.as_ref().expect("validated above");
@@ -405,7 +443,7 @@ pub async fn execute<S: StorageBackend>(
         // TODO: validation must precede this call -- if reaching this line, caller has already validated keys.
         let (pk, sk) = helpers::extract_key_strings(&get.key, key_schema)?;
 
-        let item_json = storage.get_item(&get.table_name, &pk, &sk).await?;
+        let item_json = storage.get_item(meta.data_table(), &pk, &sk).await?;
 
         let item: Option<Item> = item_json.and_then(|j| serde_json::from_str(&j).ok());
 
@@ -432,36 +470,34 @@ pub async fn execute<S: StorageBackend>(
             expressions::projection::validate(&projection, &tracker)
                 .map_err(DynoxideError::ValidationException)?;
 
-            if let Some(item) = item {
-                let mut key_attrs = vec![key_schema.partition_key.clone()];
-                if let Some(ref sk) = key_schema.sort_key {
-                    key_attrs.push(sk.clone());
-                }
-
-                // AWS omits `Item` entirely when a ProjectionExpression matches
-                // no attribute on an otherwise-present item. `projection::apply`
-                // always re-injects the key attributes, so its result is never
-                // literally empty. Apply the projection without those keys to
-                // see whether any path actually resolved, then return the
-                // key-bearing result only when one did.
-                let matched = expressions::projection::apply(&item, &projection, &tracker, &[])
-                    .map_err(DynoxideError::ValidationException)?;
-                if matched.is_empty() {
-                    None
-                } else {
-                    let projected =
-                        expressions::projection::apply(&item, &projection, &tracker, &key_attrs)
-                            .map_err(DynoxideError::ValidationException)?;
-                    Some(projected)
-                }
-            } else {
-                None
-            }
+            // Only what the projection names comes back, and the key is not
+            // added to it: `a.b, x` returns those two and no key attribute
+            // (run on DynamoDB in eu-west-2, 2026-11-29). A projection that
+            // names nothing the item holds leaves `Item` out altogether.
+            item.map(|item| expressions::projection::apply(&item, &projection, &tracker, &[]))
+                .transpose()
+                .map_err(DynoxideError::ValidationException)?
+                .filter(|projected| !projected.is_empty())
         } else {
             item
         };
 
         responses.push(TransactGetResponse { item });
+    }
+
+    // The items returned may come to 4 MB between them and no more; see
+    // `MAX_RESPONSE_BYTES` for what of that is captured. Measured on what is
+    // returned, as the message says; whether a projection that brings a
+    // large read under the limit is let through is not captured.
+    let returned_bytes: usize = responses
+        .iter()
+        .filter_map(|response| response.item.as_ref())
+        .map(crate::types::item_size)
+        .sum();
+    if returned_bytes > MAX_RESPONSE_BYTES {
+        return Err(DynoxideError::ValidationException(
+            "Payload in response is too large.".to_string(),
+        ));
     }
 
     // Build consumed capacity per table
@@ -507,16 +543,20 @@ pub async fn execute<S: StorageBackend>(
 /// through the cancellation channel as ValidationError) for a single
 /// TransactGet action: table-name shape, table existence, parsed key schema,
 /// and key shape against that schema. Returns the resolved KeySchema so the
-/// caller can avoid re-parsing it before extract_key_strings, and the table's
-/// vector indexes, which the read is billed by.
+/// caller can avoid re-parsing it before extract_key_strings, the table's
+/// vector indexes, which the read is billed by, and the table's metadata.
 async fn validate_action<S: StorageBackend>(
     storage: &S,
     get: &TransactGet,
-) -> Result<(helpers::KeySchema, Vec<crate::types::VectorIndex>)> {
+) -> Result<(
+    helpers::KeySchema,
+    Vec<crate::types::VectorIndex>,
+    crate::storage::TableMetadata,
+)> {
     crate::validation::validate_table_name(&get.table_name)?;
     let meta = helpers::require_table_for_item_op(storage, &get.table_name).await?;
     let key_schema = helpers::parse_key_schema(&meta)?;
     helpers::validate_key_only(&get.key, &key_schema)?;
     let vector_defs = crate::actions::vector_index::parse_vector_defs(&meta)?;
-    Ok((key_schema, vector_defs))
+    Ok((key_schema, vector_defs, meta))
 }

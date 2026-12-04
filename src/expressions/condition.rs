@@ -3,7 +3,7 @@
 //! Both use identical syntax: comparisons, functions, BETWEEN, IN, AND/OR/NOT.
 
 use crate::expressions::tokenizer::{
-    Token, TokenStream, check_redundant_parens, tokenize, tokenizer_syntax_error,
+    Token, TokenSpan, TokenStream, check_redundant_parens, tokenize, tokenizer_syntax_error,
 };
 use crate::expressions::{
     PathElement, TrackedExpressionAttributes, resolve_path, resolve_path_elements,
@@ -63,6 +63,21 @@ pub enum CompOp {
     Ge,
 }
 
+impl CompOp {
+    /// The operator as an expression writes it, which is how DynamoDB names
+    /// it in an error.
+    fn symbol(&self) -> &'static str {
+        match self {
+            CompOp::Eq => "=",
+            CompOp::Ne => "<>",
+            CompOp::Lt => "<",
+            CompOp::Le => "<=",
+            CompOp::Gt => ">",
+            CompOp::Ge => ">=",
+        }
+    }
+}
+
 /// An operand in an expression.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Operand {
@@ -82,37 +97,287 @@ pub fn parse(expr: &str) -> Result<ConditionExpr, String> {
     super::check_expression_size(expr)?;
     let tokens = tokenize(expr).map_err(|e| tokenizer_syntax_error(expr, &e))?;
     check_redundant_parens(&tokens)?;
+    let parsed = parse_tokens(expr, tokens)?;
+    if let Err(over) = check_limits(&parsed) {
+        // Until this check has passed, nothing bounds how deep the tree is.
+        dismantle(parsed);
+        return Err(over);
+    }
+    Ok(parsed)
+}
+
+/// Read a SearchVectors `SearchConditionExpression` as [`parse`] reads a
+/// condition, with two differences. A reserved word used as a name is read
+/// as a name, and no limit is applied to the operators or to an `IN`'s
+/// operands. SearchVectors reports those faults itself, the first in the
+/// order the expression is written, and counts the operators in full: 301
+/// `NOT`s before a comparison are `operator count: 302` there (captured in
+/// eu-west-2 and us-west-2, 2 December 2026). A syntax error is reported
+/// whatever is written before it, a reserved word or an undefined value
+/// included (captured in eu-west-2 and us-west-2, 3 December 2026). Any
+/// other expression that can't be read gets the answer [`parse`] gives it:
+/// an unknown function is not a syntax error, so a reserved word written
+/// before one is still the fault reported (captured on the same day).
+///
+/// Nothing bounds the depth of what comes back, so a caller that refuses it
+/// takes it apart with [`dismantle`].
+pub(crate) fn parse_search_condition(expr: &str) -> Result<ConditionExpr, String> {
+    super::check_expression_size(expr)?;
+    let tokens = tokenize(expr).map_err(|e| tokenizer_syntax_error(expr, &e))?;
+    check_redundant_parens(&tokens)?;
+    let mut stream = TokenStream::new(tokens).with_reserved_words_as_names();
+    parse_stream(expr, &mut stream).map_err(|lenient| {
+        if lenient.starts_with("Syntax error; ") {
+            return lenient;
+        }
+        match parse(expr) {
+            Ok(parsed) => {
+                dismantle(parsed);
+                lenient
+            }
+            Err(e) => e,
+        }
+    })
+}
+
+/// Run `visit` on every comparison and function of a condition in the order
+/// they were written, stopping at the first error. The ANDs, ORs and NOTs
+/// between them are walked through a list, not by one call per level.
+fn try_each_term<'a>(
+    expr: &'a ConditionExpr,
+    mut visit: impl FnMut(&'a ConditionExpr) -> Result<(), String>,
+) -> Result<(), String> {
+    let mut pending = vec![expr];
+    while let Some(node) = pending.pop() {
+        match node {
+            ConditionExpr::And(left, right) | ConditionExpr::Or(left, right) => {
+                pending.push(right);
+                pending.push(left);
+            }
+            ConditionExpr::Not(inner) => pending.push(inner),
+            term => visit(term)?,
+        }
+    }
+    Ok(())
+}
+
+/// How many operators and functions one expression may hold. DynamoDB
+/// refuses an expression with more as `operator count: 301`, the count it
+/// had reached when it stopped.
+const MAX_OPERATORS: usize = 300;
+
+/// How many operands an IN may take.
+const MAX_IN_OPERANDS: usize = 100;
+
+/// Refuse an expression with more than [`MAX_OPERATORS`] operators or an IN
+/// with more than [`MAX_IN_OPERANDS`] operands, whichever is met first as the
+/// expression is read.
+///
+/// AND, OR, NOT, a comparison, BETWEEN, IN and a function call each count as
+/// one operator, so an IN counts one however many operands it has.
+///
+/// Captured on DynamoDB in eu-west-2, 2026-11-29: a Scan FilterExpression of
+/// `#a = :v` comparisons joined by AND runs with 150 of them (299 operators)
+/// and is refused with 151 (301), and both answers are the same when the last
+/// comparison is an IN of 100 operands instead; and a Query FilterExpression
+/// whose IN has 101 operands is refused. The rest is from DynamoDB's
+/// documentation, which gives both limits for an expression and names what
+/// counts as an operator: that exactly 300 run, what NOT, OR, BETWEEN and
+/// each function count, and both limits on every other operation that reads
+/// a condition.
+///
+/// The documentation gives the 300 for an UpdateExpression too. Dynoxide
+/// doesn't apply it to one: only a condition comes through here.
+fn check_limits(expr: &ConditionExpr) -> Result<(), String> {
+    fn count(operators: &mut usize) -> Result<(), String> {
+        *operators += 1;
+        if *operators > MAX_OPERATORS {
+            return Err(format!(
+                "The expression contains too many operators; operator count: {operators}"
+            ));
+        }
+        Ok(())
+    }
+    fn operand(operand: &Operand, operators: &mut usize) -> Result<(), String> {
+        match operand {
+            Operand::Size(_) => count(operators),
+            Operand::Path(_) | Operand::ValueRef(_) => Ok(()),
+        }
+    }
+    fn term(expr: &ConditionExpr, operators: &mut usize) -> Result<(), String> {
+        match expr {
+            ConditionExpr::Comparison { left, right, .. } => {
+                operand(left, operators)?;
+                count(operators)?;
+                operand(right, operators)
+            }
+            ConditionExpr::Between { operand: o, lo, hi } => {
+                operand(o, operators)?;
+                count(operators)?;
+                operand(lo, operators)?;
+                operand(hi, operators)
+            }
+            ConditionExpr::In { operand: o, values } => {
+                operand(o, operators)?;
+                count(operators)?;
+                if values.len() > MAX_IN_OPERANDS {
+                    return Err(format!(
+                        "The IN operator is provided with too many operands; number of operands: {}",
+                        values.len()
+                    ));
+                }
+                values.iter().try_for_each(|v| operand(v, operators))
+            }
+            ConditionExpr::AttributeExists(_) | ConditionExpr::AttributeNotExists(_) => {
+                count(operators)
+            }
+            ConditionExpr::AttributeType(_, o) => {
+                count(operators)?;
+                operand(o, operators)
+            }
+            ConditionExpr::BeginsWith(a, b) | ConditionExpr::Contains(a, b) => {
+                count(operators)?;
+                operand(a, operators)?;
+                operand(b, operators)
+            }
+            // Counted by the caller, which walks them.
+            ConditionExpr::And(..) | ConditionExpr::Or(..) | ConditionExpr::Not(_) => Ok(()),
+        }
+    }
+
+    // The expression is read left to right through a list of what is still
+    // to come, so an expression too deep to walk by recursion is refused like
+    // any other with too many operators.
+    enum Next<'a> {
+        Read(&'a ConditionExpr),
+        CountOperator,
+    }
+    let mut operators = 0;
+    let mut pending = vec![Next::Read(expr)];
+    while let Some(next) = pending.pop() {
+        match next {
+            Next::CountOperator => count(&mut operators)?,
+            Next::Read(ConditionExpr::And(left, right) | ConditionExpr::Or(left, right)) => {
+                pending.push(Next::Read(right));
+                pending.push(Next::CountOperator);
+                pending.push(Next::Read(left));
+            }
+            Next::Read(ConditionExpr::Not(inner)) => {
+                count(&mut operators)?;
+                pending.push(Next::Read(inner));
+            }
+            Next::Read(other) => term(other, &mut operators)?,
+        }
+    }
+    Ok(())
+}
+
+/// Parse a condition that is either the caller's own expression
+/// (`generated` false, read by [`parse`]) or text Dynoxide wrote from a legacy
+/// condition: `ScanFilter`, `QueryFilter` or `Expected`.
+///
+/// The limits on an expression belong to what a caller writes. A legacy
+/// condition is not an expression in DynamoDB, which runs a `ScanFilter` IN
+/// with 27,500 values (captured on DynamoDB in eu-west-2, 2026-11-29), so the
+/// text standing in for one is read without them.
+pub(crate) fn parse_text(expr: &str, generated: bool) -> Result<ConditionExpr, String> {
+    if !generated {
+        return parse(expr);
+    }
+    let tokens = tokenize(expr).map_err(|e| tokenizer_syntax_error(expr, &e))?;
     parse_tokens(expr, tokens)
 }
 
-/// The grammar error DynamoDB would report for `expr`, if it has one: a
-/// `Syntax error; token: ..., near: ...` or an unknown function name. Size,
-/// redundant parentheses, reserved words and everything that needs the
-/// expression's values are left to the caller.
+/// What DynamoDB says of a KeyConditionExpression that the general expression
+/// grammar either cannot read or reads as something a key condition may not
+/// hold. The caller adds the `Invalid KeyConditionExpression: ` prefix. Size,
+/// redundant parentheses and everything that needs the expression's values or
+/// the key schema are left to the caller.
 ///
 /// KeyConditionExpression is read with the same grammar before its own rules
-/// apply, so its parser asks here when it fails, to report a syntax error the
-/// way DynamoDB does.
-pub(crate) fn syntax_error(expr: &str) -> Option<String> {
-    let result = match tokenize(expr) {
-        Ok(tokens) => parse_tokens(expr, tokens).map(|_| ()),
-        Err(e) => Err(tokenizer_syntax_error(expr, &e)),
+/// apply, so its parser asks here when it fails:
+///
+/// - text that breaks the grammar is its `Syntax error; token: ..., near:
+///   ...` or an unknown function name, wherever in the text it is;
+/// - otherwise the first thing in the text, reading left to right, that a key
+///   condition may not hold: a reserved word used as a name, which comes
+///   ahead of the rule on nested attributes (`data.foo = :v`); `size()`,
+///   which is a nested operation; or one of OR, NOT, `<>`, IN and the
+///   functions other than `begins_with`, which are operators a key condition
+///   cannot use.
+///
+/// The reserved word, `size(pk) = :n`, `sk <> :s`, OR, `attribute_type` and
+/// `contains` were captured on DynamoDB in eu-west-2, 2026-11-29, each as the
+/// only fault in its expression. NOT, IN and the two existence functions are
+/// inferred from those. So is the order when an expression holds more than
+/// one of them: the first in the text is the one the key condition's own
+/// parser stopped on before these messages were DynamoDB's, and that is kept.
+///
+/// The grammar is applied without operands in parentheses (see
+/// [`TokenStream::without_parenthesised_operands`]).
+pub(crate) fn key_condition_fault(expr: &str) -> Option<String> {
+    /// What the token at `at` is, if a key condition may not hold it.
+    fn fault_at(tokens: &[(Token, TokenSpan)], at: usize) -> Option<&'static str> {
+        const NESTED_OPERATION: &str = "KeyConditionExpressions cannot contain nested operations";
+        const OTHER_OPERATOR: &str = "Invalid operator used in KeyConditionExpression";
+        match &tokens[at].0 {
+            Token::Ne | Token::Or | Token::Not | Token::In => Some(OTHER_OPERATOR),
+            Token::Identifier(name) if matches!(tokens.get(at + 1), Some((Token::LParen, _))) => {
+                // A function whose name is not in lower case is left to the
+                // key condition's own parser, which reported it before
+                // these messages were DynamoDB's (see `wrongly_cased_function`).
+                match name.as_str() {
+                    "size" => Some(NESTED_OPERATION),
+                    "attribute_exists" | "attribute_not_exists" | "attribute_type" | "contains" => {
+                        Some(OTHER_OPERATOR)
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    let tokens = match tokenize(expr) {
+        Ok(tokens) => tokens,
+        Err(e) => return Some(tokenizer_syntax_error(expr, &e)),
     };
-    result
-        .err()
-        .filter(|e| e.starts_with("Syntax error; ") || e.starts_with("Invalid function name;"))
+    let first_fault_before = |end: usize| {
+        (0..end.min(tokens.len()))
+            .find_map(|at| fault_at(&tokens, at))
+            .map(str::to_string)
+    };
+    let mut stream = TokenStream::new(tokens.clone()).without_parenthesised_operands();
+    match parse_stream(expr, &mut stream) {
+        Ok(parsed) => {
+            // No limit has been applied to this text, so the tree is taken
+            // apart through a list.
+            dismantle(parsed);
+            first_fault_before(tokens.len())
+        }
+        Err(e) if e.starts_with("Syntax error; ") || e.starts_with("Invalid function name;") => {
+            Some(e)
+        }
+        // The stream is left on the reserved word.
+        Err(e) if e.starts_with("Attribute name is a reserved keyword;") => {
+            first_fault_before(stream.pos()).or(Some(e))
+        }
+        Err(_) => None,
+    }
 }
 
-fn parse_tokens(
-    expr: &str,
-    tokens: Vec<(Token, crate::expressions::tokenizer::TokenSpan)>,
-) -> Result<ConditionExpr, String> {
-    let mut stream = TokenStream::new(tokens);
+fn parse_tokens(expr: &str, tokens: Vec<(Token, TokenSpan)>) -> Result<ConditionExpr, String> {
+    parse_stream(expr, &mut TokenStream::new(tokens))
+}
+
+/// Read the whole of `stream` as one condition. On a failure the stream is
+/// left on the token that caused it.
+fn parse_stream(expr: &str, stream: &mut TokenStream) -> Result<ConditionExpr, String> {
     // Every grammar failure below leaves the stream on the token it stopped at
     // and says "Expected ..."; that becomes DynamoDB's token and near window.
     // Other failures (reserved words, unknown functions) pass through as they
     // are.
-    let result = parse_or(&mut stream).map_err(|e| {
+    let result = parse_condition(stream).map_err(|e| {
         if e.starts_with("Expected ") {
             stream.syntax_error(expr)
         } else {
@@ -120,6 +385,7 @@ fn parse_tokens(
         }
     })?;
     if !stream.at_end() {
+        dismantle(result);
         return Err(stream.syntax_error(expr));
     }
     Ok(result)
@@ -128,6 +394,36 @@ fn parse_tokens(
 /// Evaluate a condition expression against an item, using a `TrackedExpressionAttributes`
 /// to resolve and track which names/values are referenced.
 pub fn evaluate(
+    expr: &ConditionExpr,
+    item: &HashMap<String, AttributeValue>,
+    tracker: &TrackedExpressionAttributes,
+) -> Result<bool, String> {
+    // This function calls itself once per level of AND, OR and NOT, and an
+    // expression of 300 operators can be 300 levels deep, so it holds nothing
+    // but the level: the comparisons and functions are evaluated in
+    // `evaluate_term`, which is kept out of line so that its working space
+    // isn't paid for at every level.
+    match expr {
+        ConditionExpr::And(left, right) => {
+            if !evaluate(left, item, tracker)? {
+                return Ok(false); // short-circuit
+            }
+            evaluate(right, item, tracker)
+        }
+        ConditionExpr::Or(left, right) => {
+            if evaluate(left, item, tracker)? {
+                return Ok(true); // short-circuit
+            }
+            evaluate(right, item, tracker)
+        }
+        ConditionExpr::Not(inner) => Ok(!evaluate(inner, item, tracker)?),
+        term => evaluate_term(term, item, tracker),
+    }
+}
+
+/// Evaluate one comparison or function against an item.
+#[inline(never)]
+fn evaluate_term(
     expr: &ConditionExpr,
     item: &HashMap<String, AttributeValue>,
     tracker: &TrackedExpressionAttributes,
@@ -159,21 +455,35 @@ pub fn evaluate(
         }
 
         ConditionExpr::In { operand, values } => {
-            let val = resolve_operand(operand, item, tracker)?;
-            match val {
-                Some(v) => {
-                    for candidate in values {
-                        let cv = resolve_operand(candidate, item, tracker)?;
-                        if let Some(c) = cv
-                            && compare_values(&v, &CompOp::Eq, &c)
-                        {
-                            return Ok(true);
-                        }
-                    }
-                    Ok(false)
-                }
-                None => Ok(false),
+            let Some(v) = resolve_operand(operand, item, tracker)? else {
+                return Ok(false);
+            };
+            // Only a legacy filter's list can be longer than an expression's
+            // own limit, and it may hold tens of thousands of values. This
+            // runs once for each item read, so the names of such a list are
+            // looked up once for the request.
+            if values.len() > MAX_IN_OPERANDS
+                && let Some(found) =
+                    tracker.any_listed_value(values, |c| compare_values(&v, &CompOp::Eq, c))
+            {
+                return Ok(found);
             }
+            for candidate in values {
+                let found = match candidate {
+                    // A value is compared where it is, not copied first.
+                    Operand::ValueRef(name) => {
+                        compare_values(&v, &CompOp::Eq, tracker.resolve_value(name)?)
+                    }
+                    Operand::Path(_) | Operand::Size(_) => {
+                        resolve_operand(candidate, item, tracker)?
+                            .is_some_and(|c| compare_values(&v, &CompOp::Eq, &c))
+                    }
+                };
+                if found {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
         }
 
         ConditionExpr::AttributeExists(path) => {
@@ -238,73 +548,162 @@ pub fn evaluate(
             }
         }
 
-        ConditionExpr::And(left, right) => {
-            if !evaluate(left, item, tracker)? {
-                return Ok(false); // short-circuit
-            }
-            evaluate(right, item, tracker)
-        }
-
-        ConditionExpr::Or(left, right) => {
-            if evaluate(left, item, tracker)? {
-                return Ok(true); // short-circuit
-            }
-            evaluate(right, item, tracker)
-        }
-
-        ConditionExpr::Not(inner) => {
-            let v = evaluate(inner, item, tracker)?;
-            Ok(!v)
+        ConditionExpr::And(..) | ConditionExpr::Or(..) | ConditionExpr::Not(_) => {
+            evaluate(expr, item, tracker)
         }
     }
 }
 
 // ---------------------------------------------------------------------------
-// Parser (recursive descent with precedence: OR < AND < NOT < comparison)
+// Parser (precedence: OR < AND < NOT < comparison)
 // ---------------------------------------------------------------------------
 
-fn parse_or(stream: &mut TokenStream) -> Result<ConditionExpr, String> {
-    let mut left = parse_and(stream)?;
-    while matches!(stream.peek(), Some(Token::Or)) {
-        stream.next();
-        let right = parse_and(stream)?;
-        left = ConditionExpr::Or(Box::new(left), Box::new(right));
-    }
-    Ok(left)
+/// What the reader has open while it reads the next term of a condition.
+enum Open {
+    /// A `(`, waiting for its `)`.
+    Paren,
+    /// A `NOT`, waiting for the term it negates.
+    Not,
+    /// `left AND`, waiting for its right-hand side.
+    And(ConditionExpr),
+    /// `left OR`, waiting for its right-hand side.
+    Or(ConditionExpr),
 }
 
-fn parse_and(stream: &mut TokenStream) -> Result<ConditionExpr, String> {
-    let mut left = parse_not(stream)?;
-    while matches!(stream.peek(), Some(Token::And)) {
-        stream.next();
-        let right = parse_not(stream)?;
-        left = ConditionExpr::And(Box::new(left), Box::new(right));
+/// Read a whole condition: terms joined by AND and OR, each of them a
+/// comparison or a function, negated or parenthesised any number of times.
+///
+/// What is open is kept in a list rather than in one call per level, so the
+/// stack this uses doesn't grow with how deeply the text nests. Tokens are
+/// taken in the order a recursive descent takes them, so a failure leaves the
+/// stream on the same token.
+fn parse_condition(stream: &mut TokenStream) -> Result<ConditionExpr, String> {
+    let mut open: Vec<Open> = Vec::new();
+    let parsed = parse_condition_with(stream, &mut open);
+    // What was read before a failure can itself be deep; take it apart here.
+    for unfinished in open {
+        if let Open::And(left) | Open::Or(left) = unfinished {
+            dismantle(left);
+        }
     }
-    Ok(left)
+    parsed
 }
 
-fn parse_not(stream: &mut TokenStream) -> Result<ConditionExpr, String> {
-    if matches!(stream.peek(), Some(Token::Not)) {
-        stream.next();
-        let inner = parse_not(stream)?;
-        return Ok(ConditionExpr::Not(Box::new(inner)));
+fn parse_condition_with(
+    stream: &mut TokenStream,
+    open: &mut Vec<Open>,
+) -> Result<ConditionExpr, String> {
+    loop {
+        // A term starts with any number of NOTs and opening parentheses.
+        loop {
+            if matches!(stream.peek(), Some(Token::Not)) {
+                stream.next();
+                open.push(Open::Not);
+            } else if matches!(stream.peek(), Some(Token::LParen))
+                && !parenthesised_operand_starts_comparison(stream)
+            {
+                stream.next();
+                open.push(Open::Paren);
+            } else {
+                break;
+            }
+        }
+        let mut expr = parse_comparison_or_function(stream)?;
+
+        // Close everything the term completes, innermost first, until an AND
+        // or an OR asks for another term.
+        loop {
+            while matches!(open.last(), Some(Open::Not)) {
+                open.pop();
+                expr = ConditionExpr::Not(Box::new(expr));
+            }
+            if matches!(open.last(), Some(Open::And(_)))
+                && let Some(Open::And(left)) = open.pop()
+            {
+                expr = ConditionExpr::And(Box::new(left), Box::new(expr));
+            }
+            if matches!(stream.peek(), Some(Token::And)) {
+                stream.next();
+                open.push(Open::And(expr));
+                break;
+            }
+            if matches!(open.last(), Some(Open::Or(_)))
+                && let Some(Open::Or(left)) = open.pop()
+            {
+                expr = ConditionExpr::Or(Box::new(left), Box::new(expr));
+            }
+            if matches!(stream.peek(), Some(Token::Or)) {
+                stream.next();
+                open.push(Open::Or(expr));
+                break;
+            }
+            match open.last() {
+                None => return Ok(expr),
+                Some(Open::Paren) => {
+                    if let Err(e) = stream.expect(&Token::RParen) {
+                        dismantle(expr);
+                        return Err(e);
+                    }
+                    open.pop();
+                }
+                // A NOT, an AND or an OR on top was closed above.
+                Some(Open::Not | Open::And(_) | Open::Or(_)) => {
+                    unreachable!("an operator is closed before what encloses it")
+                }
+            }
+        }
     }
-    parse_primary(stream)
 }
 
-fn parse_primary(stream: &mut TokenStream) -> Result<ConditionExpr, String> {
-    // Parenthesized expression
-    if matches!(stream.peek(), Some(Token::LParen)) {
-        stream.next();
-        let expr = parse_or(stream)?;
-        stream.expect(&Token::RParen)?;
-        return Ok(expr);
+/// Drop a condition without one call per level. Until the operator limit has
+/// been applied to it, a condition is as deep as its text made it, and the
+/// drop the compiler writes for a boxed tree calls itself once per level.
+pub(crate) fn dismantle(expr: ConditionExpr) {
+    let mut pending = vec![expr];
+    while let Some(node) = pending.pop() {
+        match node {
+            ConditionExpr::And(left, right) | ConditionExpr::Or(left, right) => {
+                pending.push(*left);
+                pending.push(*right);
+            }
+            ConditionExpr::Not(inner) => pending.push(*inner),
+            _ => {}
+        }
     }
+}
 
-    // Check for function calls
+/// Whether the parenthesis the stream is on opens an operand, as in
+/// `(size(a)) = :v`, rather than a condition, as in `(a = :v)`. It is an
+/// operand when one closes it and a comparison follows; anything else is read
+/// as a condition, errors included. The stream is left where it was.
+fn parenthesised_operand_starts_comparison(stream: &mut TokenStream) -> bool {
+    let saved = stream.pos();
+    let starts_comparison = parse_operand(stream).is_ok()
+        && matches!(
+            stream.peek(),
+            Some(
+                Token::Eq
+                    | Token::Ne
+                    | Token::Lt
+                    | Token::Le
+                    | Token::Gt
+                    | Token::Ge
+                    | Token::Between
+                    | Token::In
+            )
+        );
+    stream.set_pos(saved);
+    starts_comparison
+}
+
+/// Read one comparison, BETWEEN, IN or function call.
+fn parse_comparison_or_function(stream: &mut TokenStream) -> Result<ConditionExpr, String> {
+    // Check for function calls. A function's name is read here in any case,
+    // as it always has been, and one not written in lower case is refused
+    // later (see [`wrongly_cased_function`]).
     if let Some(Token::Identifier(name)) = stream.peek() {
         let name_owned = name.clone();
-        let func_name = name_owned.to_lowercase();
+        let func_name = name_owned.to_ascii_lowercase();
 
         // If the next token after the identifier is '(', this is a function call
         let is_function_call = {
@@ -321,21 +720,25 @@ fn parse_primary(stream: &mut TokenStream) -> Result<ConditionExpr, String> {
                 "attribute_exists" => {
                     stream.next();
                     stream.expect(&Token::LParen)?;
-                    let path = parse_raw_path(stream)?;
+                    let path = if name_owned == "attribute_exists" {
+                        parse_attribute_exists_argument(stream)?
+                    } else {
+                        parse_path_argument(stream)?
+                    };
                     expect_function_close(stream)?;
                     return Ok(ConditionExpr::AttributeExists(path));
                 }
                 "attribute_not_exists" => {
                     stream.next();
                     stream.expect(&Token::LParen)?;
-                    let path = parse_raw_path(stream)?;
+                    let path = parse_path_argument(stream)?;
                     expect_function_close(stream)?;
                     return Ok(ConditionExpr::AttributeNotExists(path));
                 }
                 "attribute_type" => {
                     stream.next();
                     stream.expect(&Token::LParen)?;
-                    let path = parse_raw_path(stream)?;
+                    let path = parse_path_argument(stream)?;
                     stream.expect(&Token::Comma)?;
                     let type_val = parse_operand(stream)?;
                     expect_function_close(stream)?;
@@ -474,15 +877,84 @@ fn expect_function_close(stream: &mut TokenStream) -> Result<(), String> {
     stream.expect(&Token::RParen)
 }
 
-/// Parse an operand (path, value ref, or size function).
+/// The path argument of `attribute_exists`. A run of `(` that ends the text is
+/// read as opening the argument, so `attribute_exists((` runs out of input
+/// inside the second parenthesis: `token: "<EOF>", near: "("` (captured in a
+/// ConditionExpression on PutItem and on a transaction's Put, on DynamoDB in
+/// eu-west-2, 2026-11-29). Any other `(` there is the syntax error at that `(`
+/// it always was, as it is in every other function's path argument (see
+/// [`parse_path_argument`]): nothing else of the kind was captured.
+fn parse_attribute_exists_argument(stream: &mut TokenStream) -> Result<Vec<PathElement>, String> {
+    let parens = skip_open_parens(stream, |after| after[0].is_none());
+    let path = parse_raw_path(stream)?;
+    expect_close_parens(stream, parens)?;
+    Ok(path)
+}
+
+/// A function's path argument, which may not stand in parentheses: a `(`
+/// there is a syntax error at that `(`.
+fn parse_path_argument(stream: &mut TokenStream) -> Result<Vec<PathElement>, String> {
+    parse_raw_path(stream)
+}
+
+/// Step over a run of `(` and say how many there were, when `opens_operand`
+/// accepts the two tokens after the run; otherwise step over nothing, leaving
+/// the stream on the first `(`. An operand's parentheses are counted here and
+/// closed by [`expect_close_parens`], so a long run of them costs no stack.
+fn skip_open_parens(
+    stream: &mut TokenStream,
+    opens_operand: impl Fn([Option<&Token>; 2]) -> bool,
+) -> usize {
+    if !stream.takes_parenthesised_operands() {
+        return 0;
+    }
+    let mut parens = 0;
+    while matches!(stream.peek_at(parens), Some(Token::LParen)) {
+        parens += 1;
+    }
+    if parens == 0 || !opens_operand([stream.peek_at(parens), stream.peek_at(parens + 1)]) {
+        return 0;
+    }
+    for _ in 0..parens {
+        stream.next();
+    }
+    parens
+}
+
+fn expect_close_parens(stream: &mut TokenStream, parens: usize) -> Result<(), String> {
+    for _ in 0..parens {
+        stream.expect(&Token::RParen)?;
+    }
+    Ok(())
+}
+
+/// Parse an operand: a path, a value ref or the size function, the last of
+/// them also in parentheses, as in `(size(a)) = :n`, which DynamoDB runs
+/// (captured in a Scan FilterExpression on DynamoDB in eu-west-2,
+/// 2026-11-29). A path or a value in parentheses, `(a) = :v`, is the syntax
+/// error it always was: nothing captured says DynamoDB reads it.
 fn parse_operand(stream: &mut TokenStream) -> Result<Operand, String> {
-    // Check for size() function
+    let parens = skip_open_parens(
+        stream,
+        |after| matches!(after, [Some(Token::Identifier(name)), Some(Token::LParen)] if name == "size"),
+    );
+    let operand = parse_bare_operand(stream)?;
+    expect_close_parens(stream, parens)?;
+    Ok(operand)
+}
+
+/// An operand with no parentheses around it.
+fn parse_bare_operand(stream: &mut TokenStream) -> Result<Operand, String> {
+    // size() is the one function that stands as an operand, its name read in
+    // any case like every function's (see [`wrongly_cased_function`]). The
+    // word with no argument list after it is a syntax error at the token that
+    // follows: what DynamoDB says of `size = :n` was not captured.
     if let Some(Token::Identifier(name)) = stream.peek()
-        && name.to_lowercase() == "size"
+        && name.eq_ignore_ascii_case("size")
     {
         stream.next();
         stream.expect(&Token::LParen)?;
-        let path = parse_raw_path(stream)?;
+        let path = parse_path_argument(stream)?;
         expect_function_close(stream)?;
         return Ok(Operand::Size(path));
     }
@@ -510,6 +982,19 @@ fn parse_operand(stream: &mut TokenStream) -> Result<Operand, String> {
 /// A token that doesn't fit is left unconsumed, so a caller building a
 /// `token: ..., near: ...` error finds the stream on it.
 pub fn parse_raw_path(stream: &mut TokenStream) -> Result<Vec<PathElement>, String> {
+    parse_raw_path_with(stream, |number| {
+        number
+            .parse()
+            .map_err(|_| format!("Invalid index: {number}"))
+    })
+}
+
+/// [`parse_raw_path`] with the caller's reading of the number in a list index,
+/// for an expression that holds an index to a range of its own.
+pub fn parse_raw_path_with(
+    stream: &mut TokenStream,
+    index: impl Fn(&str) -> Result<usize, String>,
+) -> Result<Vec<PathElement>, String> {
     let first = path_name(stream, "Expected attribute name")?;
     let mut path = vec![first];
 
@@ -522,9 +1007,7 @@ pub fn parse_raw_path(stream: &mut TokenStream) -> Result<Vec<PathElement>, Stri
             Some(Token::LBracket) => {
                 stream.next();
                 let idx = match stream.peek() {
-                    Some(Token::Number(n)) => {
-                        n.parse().map_err(|_| format!("Invalid index: {n}"))?
-                    }
+                    Some(Token::Number(n)) => index(n)?,
                     Some(t) => return Err(format!("Expected number in brackets, got {t}")),
                     None => return Err("Expected number in brackets".to_string()),
                 };
@@ -544,7 +1027,8 @@ pub fn parse_raw_path(stream: &mut TokenStream) -> Result<Vec<PathElement>, Stri
 fn path_name(stream: &mut TokenStream, expected: &str) -> Result<PathElement, String> {
     let element = match stream.peek() {
         Some(Token::Identifier(name)) => {
-            if super::reserved::is_reserved_keyword(name) {
+            if !stream.reads_reserved_words_as_names() && super::reserved::is_reserved_keyword(name)
+            {
                 return Err(format!(
                     "Attribute name is a reserved keyword; reserved keyword: {name}"
                 ));
@@ -608,17 +1092,12 @@ fn resolve_operand(
 // Comparison logic
 // ---------------------------------------------------------------------------
 
-/// DynamoDB equality between two resolved attribute values. Exposed for the
-/// SearchVectors filter evaluation so its wire-shape comparisons agree with
-/// the condition machinery (numeric `N` equality in particular).
-pub fn values_equal(left: &AttributeValue, right: &AttributeValue) -> bool {
-    compare_values(left, &CompOp::Eq, right)
-}
-
 /// Compare two AttributeValues using a comparison operator.
 ///
 /// Shared with the PartiQL executor, which reaches the same predicates by a
-/// different route. The two had separate implementations and drifted: PartiQL's
+/// different route, and with the SearchVectors filter evaluation, so its
+/// wire-shape comparisons agree with the condition machinery (numeric `N`
+/// comparison in particular). The two had separate implementations and drifted: PartiQL's
 /// handled strings, numbers and booleans and answered every other type from a
 /// catch-all. A capture against real DynamoDB found the two surfaces agree on
 /// every type, so there is one set of semantics to implement and this is it.
@@ -767,7 +1246,7 @@ pub fn track_references(
     expr: &ConditionExpr,
     tracker: &TrackedExpressionAttributes,
 ) -> Result<(), String> {
-    match expr {
+    try_each_term(expr, |term| match term {
         ConditionExpr::Comparison { left, op: _, right } => {
             track_operand_refs(left, tracker)?;
             track_operand_refs(right, tracker)
@@ -795,12 +1274,8 @@ pub fn track_references(
             track_operand_refs(a, tracker)?;
             track_operand_refs(b, tracker)
         }
-        ConditionExpr::And(left, right) | ConditionExpr::Or(left, right) => {
-            track_references(left, tracker)?;
-            track_references(right, tracker)
-        }
-        ConditionExpr::Not(inner) => track_references(inner, tracker),
-    }
+        ConditionExpr::And(..) | ConditionExpr::Or(..) | ConditionExpr::Not(_) => Ok(()),
+    })
 }
 
 fn track_operand_refs(
@@ -831,117 +1306,338 @@ fn track_cond_path_refs(
     Ok(())
 }
 
-/// Statically validate a condition expression against ExpressionAttributeValues.
+/// The type names `attribute_type` accepts, matched as written.
+const ATTRIBUTE_TYPE_NAMES: [&str; 10] =
+    ["S", "SS", "N", "NS", "B", "BS", "BOOL", "NULL", "L", "M"];
+
+/// Semantic validation that needs resolved names and/or values, run before
+/// any item is read so that it refuses on an empty table the way DynamoDB
+/// does. Returns the raw reason; callers add the `Invalid <X>Expression:`
+/// prefix.
 ///
-/// Checks BETWEEN operands for:
-/// - Same data type (lower and upper bound must have the same type)
-/// - Correct ordering (lower bound must not be greater than upper bound)
+/// - `contains` given the same operand twice: the first operand must be
+///   distinct from the rest.
+/// - `begins_with` given a value that is not a string or binary.
 ///
-/// This validation happens before table lookup, matching DynamoDB behaviour.
-/// Semantic validation that needs resolved names and/or values: rejects
-/// `contains(x, x)` (operands must be distinct) and `begins_with(_, :v)` where
-/// the value operand is not a string or binary. Returns the raw reason; callers
-/// add the `Invalid <X>Expression:` prefix. Runs before execution, so it
-/// rejects on empty tables the way real DynamoDB does.
+/// These two are the rules Dynoxide has long applied. The ones added since
+/// are in [`validate_operand_rules`], which runs later.
 pub fn validate_operand_semantics(
     expr: &ConditionExpr,
     names: &Option<HashMap<String, String>>,
     values: &Option<HashMap<String, AttributeValue>>,
 ) -> Result<(), String> {
-    match expr {
-        ConditionExpr::Contains(first, rest) => {
-            if first == rest {
-                return Err(format!(
-                    "The first operand must be distinct from the remaining operands for this operator or function; operator: contains, first operand: [{}]",
-                    render_operand_name(first, names)
-                ));
+    try_each_term(expr, |term| match term {
+        ConditionExpr::Contains(first, rest) if first == rest => {
+            Err(not_distinct("contains", first, names))
+        }
+        ConditionExpr::BeginsWith(_, Operand::ValueRef(prefix)) => {
+            match values.as_ref().and_then(|m| m.get(prefix.as_str())) {
+                Some(value) if !matches!(value, AttributeValue::S(_) | AttributeValue::B(_)) => {
+                    Err(incorrect_operand_type("begins_with", value))
+                }
+                _ => Ok(()),
             }
-            Ok(())
         }
-        ConditionExpr::BeginsWith(_, prefix) => {
-            if let Operand::ValueRef(vname) = prefix
-                && let Some(v) = values.as_ref().and_then(|m| m.get(vname.as_str()))
-                && !matches!(v, AttributeValue::S(_) | AttributeValue::B(_))
-            {
-                return Err(format!(
-                    "Incorrect operand type for operator or function; operator or function: begins_with, operand type: {}",
-                    v.type_name()
-                ));
-            }
-            Ok(())
-        }
-        ConditionExpr::And(a, b) | ConditionExpr::Or(a, b) => {
-            validate_operand_semantics(a, names, values)?;
-            validate_operand_semantics(b, names, values)
-        }
-        ConditionExpr::Not(inner) => validate_operand_semantics(inner, names, values),
         _ => Ok(()),
-    }
+    })
 }
 
-/// Render an operand's path for error messages, resolving `#name` aliases.
-fn render_operand_name(op: &Operand, names: &Option<HashMap<String, String>>) -> String {
-    let elems = match op {
-        Operand::Path(elems) | Operand::Size(elems) => elems,
-        Operand::ValueRef(name) => return name.clone(),
-    };
-    elems
-        .iter()
-        .map(|e| match e {
-            PathElement::Attribute(a) if a.starts_with('#') => names
-                .as_ref()
-                .and_then(|m| m.get(a))
-                .cloned()
-                .unwrap_or_else(|| a.clone()),
-            PathElement::Attribute(a) => a.clone(),
-            PathElement::Index(i) => format!("[{i}]"),
-        })
-        .collect::<Vec<_>>()
-        .join(".")
+/// The functions a condition or a key condition can call.
+const FUNCTION_NAMES: [&str; 6] = [
+    "attribute_exists",
+    "attribute_not_exists",
+    "attribute_type",
+    "begins_with",
+    "contains",
+    "size",
+];
+
+/// The refusal of the first function call in `expr` whose name is one of the
+/// functions but not written in lower case, as `Size(a)` and `SIZE(a)` are.
+///
+/// DynamoDB refuses `Size` and `SIZE` as unknown functions, naming them as
+/// written (captured on the left of a comparison in a Scan FilterExpression,
+/// eu-west-2, 2026-11-29). The other functions, the other operations and a
+/// KeyConditionExpression are held to the same rule by inference.
+///
+/// The parsers read a function's name in any case, as they did before this
+/// rule, so a request whose wrongly cased name sits beside another fault is
+/// refused for that fault, as it was: nothing captured says which DynamoDB
+/// reports. This is checked with [`validate_operand_rules`], ahead of the
+/// rules there, and by a Query once its key condition has passed every other
+/// check.
+pub(crate) fn wrongly_cased_function(expr: &str) -> Option<String> {
+    let tokens = tokenize(expr).ok()?;
+    tokens.windows(2).find_map(|pair| match pair {
+        [(Token::Identifier(name), _), (Token::LParen, _)]
+            if !FUNCTION_NAMES.contains(&name.as_str())
+                && FUNCTION_NAMES.contains(&name.to_ascii_lowercase().as_str()) =>
+        {
+            Some(format!("Invalid function name; function: {name}"))
+        }
+        _ => None,
+    })
 }
 
-pub fn validate_static(
+/// The operand rules added to the two in [`validate_operand_semantics`] and
+/// the two on BETWEEN's bounds in [`validate_static`], after the case of
+/// `text`'s function names (see [`wrongly_cased_function`]). `text` is the
+/// expression `expr` was read from. Returns the raw reason; callers add the
+/// `Invalid <X>Expression:` prefix.
+///
+/// - A comparison, `begins_with`, `contains` or `attribute_type` whose
+///   operands are the same document path once its `#names` are resolved: the
+///   first operand must be distinct from the rest.
+/// - `<`, `<=`, `>`, `>=` or BETWEEN given a value with no order: a BOOL, a
+///   NULL, a set, a list or a map. Dynoxide used to run these, failing a
+///   write's condition and returning nothing from a read.
+/// - `attribute_type` given a type name DynamoDB doesn't have.
+///
+/// What was captured on DynamoDB (eu-west-2, 2026-11-29), each as the only
+/// fault in its request:
+///
+/// - the distinct-operand rule for `=` and `begins_with` on a DeleteItem
+///   condition and for `<>`, `>`, `begins_with` and `attribute_type` on a Scan
+///   filter, with a top-level attribute, a nested one (`[info, label]`) and
+///   ones given through `#names`;
+/// - the operand type: on PutItem, the four ordering comparisons with a BOOL,
+///   a NULL, a set, a list and a map, and BETWEEN with two BOOL bounds; on a
+///   Scan filter, the four with a BOOL, a NULL and a list, `<` and `>` with a
+///   set, `>` with a map, and BETWEEN with set bounds; on a Query filter,
+///   `<=` and `>=` with a BOOL and a NULL, and `<` with a set; and `>` with a
+///   BOOL on UpdateItem, DeleteItem and each TransactWriteItems action;
+/// - the type name on DeleteItem, a Query filter and a ConditionCheck.
+///
+/// Everything else here follows from those without a capture of its own: each
+/// rule on the operations it wasn't captured on, the distinct-operand rule
+/// for the other comparisons, for `contains` under two spellings of one path
+/// and for a path that ends in a list index (rendered `[l, [0]]`), and
+/// BETWEEN with a bound of any other unordered type.
+///
+/// Where a request has one of these faults and another fault besides,
+/// nothing captured says which DynamoDB reports, so the other fault, which
+/// Dynoxide already reported, still is. An operation makes this check once,
+/// whether or not there is an item to evaluate the condition against, and
+/// what it finds refuses only a request that would otherwise have run:
+///
+/// - PutItem, DeleteItem, Query and Scan make it where they are about to
+///   evaluate the caller's condition or filter. Every other refusal they can
+///   make has been made by then: a missing table, a key that doesn't fit the
+///   schema, a bad starting key.
+/// - UpdateItem reports it where the update would have failed its condition
+///   or been written, since an update can be refused after its condition has
+///   held (a SET on a key attribute, an operand of the wrong type).
+/// - TransactWriteItems reports it once the actions have been run, unless one
+///   of them cancels the transaction with a `ValidationError` reason.
+///
+/// For the same reason every older rule is checked across the whole
+/// expression before any of these, and BETWEEN's bounds of two types are
+/// reported as that, not as an unordered type.
+pub fn validate_operand_rules(
+    text: &str,
     expr: &ConditionExpr,
+    names: &Option<HashMap<String, String>>,
     values: &Option<HashMap<String, AttributeValue>>,
 ) -> Result<(), String> {
-    match expr {
-        ConditionExpr::Between { operand: _, lo, hi } => {
-            // Only validate when both bounds are value refs
-            if let (Operand::ValueRef(lo_name), Operand::ValueRef(hi_name)) = (lo, hi)
-                && let Some(vals) = values
-            {
-                let lo_val = vals.get(lo_name.as_str());
-                let hi_val = vals.get(hi_name.as_str());
-                if let (Some(lo_v), Some(hi_v)) = (lo_val, hi_val) {
-                    // Check same data type
-                    if std::mem::discriminant(lo_v) != std::mem::discriminant(hi_v) {
-                        return Err(format!(
-                            "Invalid ConditionExpression: The BETWEEN operator requires same data type for lower and upper bounds; \
-                                 lower bound operand: AttributeValue: {{{}}}, upper bound operand: AttributeValue: {{{}}}",
-                            format_av_for_error(lo_v),
-                            format_av_for_error(hi_v),
-                        ));
-                    }
-                    // Check ordering
-                    if compare_values(lo_v, &CompOp::Gt, hi_v) {
-                        return Err(format!(
-                            "Invalid ConditionExpression: The BETWEEN operator requires upper bound to be greater than or equal to lower bound; \
-                                 lower bound operand: AttributeValue: {{{}}}, upper bound operand: AttributeValue: {{{}}}",
-                            format_av_for_error(lo_v),
-                            format_av_for_error(hi_v),
-                        ));
+    if let Some(fault) = wrongly_cased_function(text) {
+        return Err(fault);
+    }
+    let value_of = |operand: &Operand| match operand {
+        Operand::ValueRef(name) => values.as_ref().and_then(|m| m.get(name.as_str())),
+        Operand::Path(_) | Operand::Size(_) => None,
+    };
+    try_each_term(expr, |term| match term {
+        ConditionExpr::Comparison { left, op, right } => {
+            if same_path(left, right, names) {
+                return Err(not_distinct(op.symbol(), left, names));
+            }
+            if matches!(op, CompOp::Lt | CompOp::Le | CompOp::Gt | CompOp::Ge) {
+                for operand in [left, right] {
+                    if let Some(value) = value_of(operand)
+                        && !has_an_order(value)
+                    {
+                        return Err(incorrect_operand_type(op.symbol(), value));
                     }
                 }
             }
             Ok(())
         }
-        ConditionExpr::And(left, right) | ConditionExpr::Or(left, right) => {
-            validate_static(left, values)?;
-            validate_static(right, values)
+        ConditionExpr::Between { operand, lo, hi } => {
+            for value in [operand, lo, hi].into_iter().filter_map(value_of) {
+                if !has_an_order(value) {
+                    return Err(incorrect_operand_type("BETWEEN", value));
+                }
+            }
+            Ok(())
         }
-        ConditionExpr::Not(inner) => validate_static(inner, values),
-        _ => Ok(()),
+        ConditionExpr::Contains(first, rest) => {
+            if same_path(first, rest, names) {
+                return Err(not_distinct("contains", first, names));
+            }
+            Ok(())
+        }
+        ConditionExpr::BeginsWith(first, prefix) => {
+            if same_path(first, prefix, names) {
+                return Err(not_distinct("begins_with", first, names));
+            }
+            Ok(())
+        }
+        ConditionExpr::AttributeType(path, type_operand) => {
+            let first = Operand::Path(path.clone());
+            if same_path(&first, type_operand, names) {
+                return Err(not_distinct("attribute_type", &first, names));
+            }
+            if let Some(AttributeValue::S(name)) = value_of(type_operand)
+                && !ATTRIBUTE_TYPE_NAMES.contains(&name.as_str())
+            {
+                return Err(format!(
+                    "Invalid attribute type name found; type: {name}, valid types: {{{}}}",
+                    ATTRIBUTE_TYPE_NAMES.join(",")
+                ));
+            }
+            Ok(())
+        }
+        ConditionExpr::In { .. }
+        | ConditionExpr::AttributeExists(_)
+        | ConditionExpr::AttributeNotExists(_)
+        | ConditionExpr::And(..)
+        | ConditionExpr::Or(..)
+        | ConditionExpr::Not(_) => Ok(()),
+    })
+}
+
+/// Whether `<`, `<=`, `>`, `>=` and BETWEEN can take a value of this type.
+fn has_an_order(value: &AttributeValue) -> bool {
+    matches!(
+        value,
+        AttributeValue::S(_) | AttributeValue::N(_) | AttributeValue::B(_)
+    )
+}
+
+fn incorrect_operand_type(operator: &str, value: &AttributeValue) -> String {
+    format!(
+        "Incorrect operand type for operator or function; operator or function: {operator}, \
+         operand type: {}",
+        value.type_name()
+    )
+}
+
+fn not_distinct(
+    operator: &str,
+    first: &Operand,
+    names: &Option<HashMap<String, String>>,
+) -> String {
+    format!(
+        "The first operand must be distinct from the remaining operands for this operator or \
+         function; operator: {operator}, first operand: [{}]",
+        render_operand_name(first, names)
+    )
+}
+
+/// A path's elements with each `#name` replaced by the attribute it stands
+/// for, so `#a.b` and `a.#b` are seen to be the same path.
+fn resolved_path(
+    path: &[PathElement],
+    names: &Option<HashMap<String, String>>,
+) -> Vec<PathElement> {
+    path.iter()
+        .map(|element| match element {
+            PathElement::Attribute(name) if name.starts_with('#') => PathElement::Attribute(
+                names
+                    .as_ref()
+                    .and_then(|m| m.get(name))
+                    .cloned()
+                    .unwrap_or_else(|| name.clone()),
+            ),
+            other => other.clone(),
+        })
+        .collect()
+}
+
+/// Whether two operands are the same document path once their names are
+/// resolved. `size(a)` is a different operand from `a`.
+fn same_path(a: &Operand, b: &Operand, names: &Option<HashMap<String, String>>) -> bool {
+    match (a, b) {
+        (Operand::Path(a), Operand::Path(b)) => resolved_path(a, names) == resolved_path(b, names),
+        _ => false,
     }
+}
+
+/// Render an operand's path for error messages, resolving `#name` aliases:
+/// the path's parts in order, as DynamoDB lists them (`info.label` is
+/// `info, label`).
+fn render_operand_name(op: &Operand, names: &Option<HashMap<String, String>>) -> String {
+    let elems = match op {
+        Operand::Path(elems) | Operand::Size(elems) => elems,
+        Operand::ValueRef(name) => return name.clone(),
+    };
+    resolved_path(elems, names)
+        .iter()
+        .map(|e| match e {
+            PathElement::Attribute(a) => a.clone(),
+            PathElement::Index(i) => format!("[{i}]"),
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Statically validate a condition expression against ExpressionAttributeValues.
+///
+/// Checks BETWEEN bounds for:
+/// - Same data type (lower and upper bound must have the same type)
+/// - Correct ordering (lower bound must not be greater than upper bound)
+///
+/// PutItem, UpdateItem and DeleteItem make this check before the table is
+/// looked up, as they did. Query and Scan, which didn't make it, make it
+/// where the filter is about to be run, and a transaction once every other
+/// check it makes before it starts has passed.
+///
+/// Returns the raw reason; callers add the `Invalid <X>Expression:` prefix, so
+/// a FilterExpression on Query or Scan names itself rather than a
+/// ConditionExpression. Captured for a filter on DynamoDB in eu-west-2,
+/// 2026-11-29: bounds the wrong way round on a Scan and on a Query, and
+/// bounds of two types on a Scan. Bounds of two types on a Query are
+/// inferred.
+///
+/// A bound of a type with no order is [`validate_operand_rules`]'s to refuse.
+pub fn validate_static(
+    expr: &ConditionExpr,
+    values: &Option<HashMap<String, AttributeValue>>,
+) -> Result<(), String> {
+    try_each_term(expr, |term| match term {
+        ConditionExpr::Between { operand: _, lo, hi } => {
+            let Some(vals) = values else {
+                return Ok(());
+            };
+            let value_of = |operand: &Operand| match operand {
+                Operand::ValueRef(name) => vals.get(name.as_str()),
+                Operand::Path(_) | Operand::Size(_) => None,
+            };
+            // The bounds are compared only when both are values.
+            if let (Some(lo_v), Some(hi_v)) = (value_of(lo), value_of(hi)) {
+                // Check same data type
+                if std::mem::discriminant(lo_v) != std::mem::discriminant(hi_v) {
+                    return Err(format!(
+                        "The BETWEEN operator requires same data type for lower and upper bounds; \
+                         lower bound operand: AttributeValue: {{{}}}, upper bound operand: AttributeValue: {{{}}}",
+                        format_av_for_error(lo_v),
+                        format_av_for_error(hi_v),
+                    ));
+                }
+                // Check ordering
+                if compare_values(lo_v, &CompOp::Gt, hi_v) {
+                    return Err(format!(
+                        "The BETWEEN operator requires upper bound to be greater than or equal to lower bound; \
+                         lower bound operand: AttributeValue: {{{}}}, upper bound operand: AttributeValue: {{{}}}",
+                        format_av_for_error(lo_v),
+                        format_av_for_error(hi_v),
+                    ));
+                }
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    })
 }
 
 /// Format an AttributeValue for error messages (e.g., "S:hello", "N:42").

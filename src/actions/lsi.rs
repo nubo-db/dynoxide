@@ -5,8 +5,8 @@
 use super::gsi::IndexWrite;
 use crate::errors::{DynoxideError, Result};
 use crate::storage::TableMetadata;
-use crate::storage_backend::{IndexWriteOp, StorageBackend};
-use crate::types::{Item, KeyType, LocalSecondaryIndex};
+use crate::storage_backend::{DataTable, IndexKind, IndexTable, IndexWriteOp, StorageBackend};
+use crate::types::{AttributeValue, Item, KeyType, LocalSecondaryIndex};
 use std::collections::HashMap;
 
 /// Type alias: LSI definitions reuse the shared IndexDef from gsi.
@@ -38,6 +38,7 @@ pub fn lsi_to_def(lsi: &LocalSecondaryIndex) -> Result<LsiDef> {
         range_attrs,
         projection_type: lsi.projection.projection_type.clone().unwrap_or_default(),
         non_key_attributes: lsi.projection.non_key_attributes.clone(),
+        key_types: None,
     })
 }
 
@@ -55,6 +56,55 @@ pub fn parse_lsi_defs(meta: &TableMetadata) -> Result<Vec<LsiDef>> {
     lsis.iter().map(lsi_to_def).collect()
 }
 
+/// The most local secondary indexes a table can have. CreateTable refuses a
+/// sixth.
+pub(crate) const MAX_LOCAL_SECONDARY_INDEXES: usize = 5;
+
+/// The bytes `item`'s entries in the local secondary indexes `lsi_defs` come
+/// to, where `item_size` is [`crate::types::item_size`] of the item.
+///
+/// DynamoDB holds an item and its local secondary index entries to the 400KB
+/// limit together, so a write adds this to the item's own size before it
+/// checks the limit. An entry is what the index stores: the whole item under
+/// an ALL projection, otherwise the table's keys, the index's sort key and
+/// any attributes the projection includes. An item with no key value for an
+/// index has no entry in it.
+///
+/// Worked out from the item as it stands, without building the entries, so it
+/// costs a pass over the item's attributes for each index that doesn't project
+/// everything and nothing for one that does. It gives the figure
+/// [`super::index_capacity::entry_for`] sizes the built entry at.
+pub(crate) fn lsi_entries_size(
+    item: &Item,
+    item_size: usize,
+    lsi_defs: &[LsiDef],
+    table_pk: &str,
+    table_sk: Option<&str>,
+) -> usize {
+    // The sparse-index rule of `IndexDef::index_key_strings`, without building
+    // the key strings: every key attribute present and of a type a key can be.
+    let has_entry = |lsi: &LsiDef| {
+        lsi.hash_attrs.iter().chain(&lsi.range_attrs).all(|attr| {
+            matches!(
+                item.get(attr),
+                Some(AttributeValue::S(_) | AttributeValue::N(_) | AttributeValue::B(_))
+            )
+        })
+    };
+    lsi_defs
+        .iter()
+        .filter(|lsi| has_entry(lsi))
+        .map(|lsi| match lsi.projection_type {
+            crate::types::ProjectionType::ALL => item_size,
+            _ => item
+                .iter()
+                .filter(|(name, _)| lsi.projects(name, table_pk, table_sk))
+                .map(|(name, value)| name.len() + value.size())
+                .sum(),
+        })
+        .sum()
+}
+
 /// Parse key attribute names for an LSI.
 pub fn parse_lsi_key_schema(
     meta: &TableMetadata,
@@ -70,6 +120,77 @@ pub fn parse_lsi_key_schema(
             ))
         })?;
     Ok((lsi.pk_attr, lsi.sk_attr))
+}
+
+/// Backfill the items of the data table `from` into the LSI table `into`,
+/// processing in batches like [`super::gsi::backfill_gsi_into`]. An LSI is
+/// only ever created with its table, so the one caller is the open that gives
+/// an index a table of its own. Each entry is the one a live write of the item
+/// stores.
+pub(crate) async fn backfill_lsi_into<S: StorageBackend>(
+    storage: &S,
+    from: DataTable<'_>,
+    key_schema: &super::helpers::KeySchema,
+    lsi_def: &LsiDef,
+    into: &IndexTable<'_>,
+) -> Result<()> {
+    const BATCH_SIZE: usize = 1000;
+    let mut last_pk: Option<String> = None;
+    let mut last_sk: Option<String> = None;
+    loop {
+        let items = storage
+            .scan_items(
+                from,
+                &crate::storage::ScanParams {
+                    limit: Some(BATCH_SIZE),
+                    exclusive_start_pk: last_pk.as_deref(),
+                    exclusive_start_sk: last_sk.as_deref(),
+                    ..Default::default()
+                },
+            )
+            .await?;
+        if items.is_empty() {
+            break;
+        }
+        let mut ops = Vec::new();
+        for (pk, sk, item_json) in &items {
+            let item: Item = serde_json::from_str(item_json)
+                .map_err(|e| DynoxideError::InternalServerError(format!("Bad item JSON: {e}")))?;
+            let Some(entry) = super::index_capacity::entry_for(
+                &item,
+                lsi_def,
+                &key_schema.partition_key,
+                key_schema.sort_key.as_deref(),
+            ) else {
+                continue;
+            };
+            let (lsi_pk, lsi_sk) = entry.key;
+            ops.push(IndexWriteOp::InsertLsi {
+                partition_hash: lsi_def.partition_hash(&lsi_pk),
+                index: into.clone().into_owned(),
+                pk: lsi_pk,
+                sk: lsi_sk,
+                tie_hash: lsi_def.tie_hash(
+                    &key_schema.partition_key,
+                    key_schema.sort_key.as_deref(),
+                    pk,
+                    sk,
+                ),
+                base_pk: pk.clone(),
+                base_sk: sk.clone(),
+                item_json: serde_json::to_string(&entry.projected)
+                    .map_err(|e| DynoxideError::InternalServerError(e.to_string()))?,
+            });
+        }
+        storage.apply_index_writes(&ops).await?;
+        let last = &items[items.len() - 1];
+        last_pk = Some(last.0.clone());
+        last_sk = Some(last.1.clone());
+        if items.len() < BATCH_SIZE {
+            break;
+        }
+    }
+    Ok(())
 }
 
 /// Update all LSI tables after an item write (put/update).
@@ -100,12 +221,17 @@ pub async fn maintain_lsis_after_write_with_defs<S: StorageBackend>(
     let want_capacity = crate::types::capacity_wanted(target.capacity_mode);
     let mut lsi_units: HashMap<String, f64> = HashMap::new();
     let mut ops: Vec<IndexWriteOp> = Vec::new();
+    let mut tie_hashes =
+        super::gsi::TieHashes::new(target.pk_attr, target.sk_attr, target.pk, target.sk);
 
     for lsi in lsi_defs {
+        let index = target
+            .meta
+            .index_table(IndexKind::Lsi, &lsi.index_name)?
+            .into_owned();
         // First, remove any existing LSI entry for this base table key
         ops.push(IndexWriteOp::DeleteLsi {
-            table_name: target.table_name.to_string(),
-            index_name: lsi.index_name.clone(),
+            index: index.clone(),
             base_pk: target.pk.to_string(),
             base_sk: target.sk.to_string(),
         });
@@ -121,10 +247,11 @@ pub async fn maintain_lsis_after_write_with_defs<S: StorageBackend>(
                 .map_err(|e| DynoxideError::InternalServerError(e.to_string()))?;
 
             ops.push(IndexWriteOp::InsertLsi {
-                table_name: target.table_name.to_string(),
-                index_name: lsi.index_name.clone(),
+                partition_hash: lsi.partition_hash(&lsi_pk),
+                index,
                 pk: lsi_pk,
                 sk: lsi_sk,
+                tie_hash: tie_hashes.for_index(lsi),
                 base_pk: target.pk.to_string(),
                 base_sk: target.sk.to_string(),
                 item_json,
@@ -175,8 +302,10 @@ pub async fn maintain_lsis_after_delete_with_defs<S: StorageBackend>(
 
     for lsi in lsi_defs {
         ops.push(IndexWriteOp::DeleteLsi {
-            table_name: target.table_name.to_string(),
-            index_name: lsi.index_name.clone(),
+            index: target
+                .meta
+                .index_table(IndexKind::Lsi, &lsi.index_name)?
+                .into_owned(),
             base_pk: target.pk.to_string(),
             base_sk: target.sk.to_string(),
         });

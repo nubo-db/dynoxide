@@ -9,9 +9,16 @@ fn make_db() -> Database {
     Database::memory().unwrap()
 }
 
+/// A database with strict timing on, for the tests of what a table refuses
+/// while a change to it is still being applied.
+fn make_strict_db() -> Database {
+    Database::memory().unwrap().with_strict_timing(true)
+}
+
 fn create_simple_table(db: &Database, name: &str) {
     let req = CreateTableRequest {
         table_name: name.to_string(),
+        billing_mode: Some("PAY_PER_REQUEST".to_string()),
         key_schema: vec![
             KeySchemaElement {
                 attribute_name: "PK".to_string(),
@@ -306,6 +313,7 @@ fn test_update_table_delete_gsi() {
     // Create table with a GSI
     let req: CreateTableRequest = serde_json::from_value(json!({
         "TableName": "TestTable",
+        "BillingMode": "PAY_PER_REQUEST",
         "KeySchema": [
             {"AttributeName": "PK", "KeyType": "HASH"},
             {"AttributeName": "SK", "KeyType": "RANGE"},
@@ -361,6 +369,7 @@ fn test_update_table_create_duplicate_gsi_fails() {
 
     let req: CreateTableRequest = serde_json::from_value(json!({
         "TableName": "TestTable",
+        "BillingMode": "PAY_PER_REQUEST",
         "KeySchema": [{"AttributeName": "PK", "KeyType": "HASH"}],
         "AttributeDefinitions": [
             {"AttributeName": "PK", "AttributeType": "S"},
@@ -393,7 +402,10 @@ fn test_update_table_create_duplicate_gsi_fails() {
     .unwrap();
 
     let err = db.update_table(req).unwrap_err();
-    assert!(err.to_string().contains("Index already exists"));
+    assert_eq!(
+        err.to_string(),
+        "Attempting to create an index which already exists"
+    );
 }
 
 #[test]
@@ -640,6 +652,7 @@ fn test_update_table_delete_gsi_prunes_orphaned_attributes() {
     let db = make_db();
     let req: CreateTableRequest = serde_json::from_value(json!({
         "TableName": "TestTable",
+        "BillingMode": "PAY_PER_REQUEST",
         "KeySchema": [
             {"AttributeName": "PK", "KeyType": "HASH"},
             {"AttributeName": "SK", "KeyType": "RANGE"},
@@ -733,6 +746,7 @@ fn test_update_table_delete_gsi_keeps_lsi_attributes() {
     let db = make_db();
     let req: CreateTableRequest = serde_json::from_value(json!({
         "TableName": "TestTable",
+        "BillingMode": "PAY_PER_REQUEST",
         "KeySchema": [
             {"AttributeName": "PK", "KeyType": "HASH"},
             {"AttributeName": "SK", "KeyType": "RANGE"},
@@ -794,6 +808,7 @@ fn test_update_table_non_index_update_preserves_attribute_definitions() {
     let db = make_db();
     let req: CreateTableRequest = serde_json::from_value(json!({
         "TableName": "TestTable",
+        "BillingMode": "PAY_PER_REQUEST",
         "KeySchema": [
             {"AttributeName": "PK", "KeyType": "HASH"},
             {"AttributeName": "SK", "KeyType": "RANGE"},
@@ -854,6 +869,7 @@ fn test_update_table_delete_gsi_keeps_shared_attribute() {
     let db = make_db();
     let req: CreateTableRequest = serde_json::from_value(json!({
         "TableName": "TestTable",
+        "BillingMode": "PAY_PER_REQUEST",
         "KeySchema": [
             {"AttributeName": "PK", "KeyType": "HASH"},
             {"AttributeName": "SK", "KeyType": "RANGE"},
@@ -1197,6 +1213,110 @@ fn test_same_read_write_validation() {
     );
 }
 
+fn set_throughput(db: &Database, name: &str, rcu: i64, wcu: i64) -> Result<(), String> {
+    let req: UpdateTableRequest = serde_json::from_value(json!({
+        "TableName": name,
+        "ProvisionedThroughput": {"ReadCapacityUnits": rcu, "WriteCapacityUnits": wcu}
+    }))
+    .unwrap();
+    db.update_table(req)
+        .map(|_| ())
+        .map_err(|e| format!("{}: {e}", e.error_type().rsplit('#').next().unwrap()))
+}
+
+// DynamoDB applies a throughput change in the background and takes no second
+// one until it is done (eu-west-2, 29 November 2026). With strict timing on,
+// the change is made inside the request and held as still applying until the
+// table is described.
+#[test]
+fn a_second_throughput_change_is_refused_until_the_table_is_described() {
+    let db = make_strict_db();
+    create_provisioned_table(&db, "TestTable", 1, 1);
+    // Twice, which is what a new table takes to become active.
+    describe(&db, "TestTable");
+    describe(&db, "TestTable");
+    set_throughput(&db, "TestTable", 3, 3).unwrap();
+
+    assert_eq!(
+        set_throughput(&db, "TestTable", 5, 5),
+        Err(
+            "ResourceInUseException: Attempt to change a resource which is still in use: Table \
+             IOPS are currently being updated. Table: TestTable"
+                .to_string()
+        )
+    );
+
+    // The describe finds the first change applied and the table active.
+    let desc = describe(&db, "TestTable");
+    assert_eq!(desc.table_status, "ACTIVE");
+    let pt = desc.provisioned_throughput.unwrap();
+    assert_eq!((pt.read_capacity_units, pt.write_capacity_units), (3, 3));
+
+    set_throughput(&db, "TestTable", 5, 5).unwrap();
+}
+
+// By default nothing waits: the request still answers UPDATING, as it always
+// has, and the next change is taken straight away.
+#[test]
+fn a_second_throughput_change_is_accepted_at_once_by_default() {
+    let db = make_db();
+    create_provisioned_table(&db, "TestTable", 1, 1);
+    set_throughput(&db, "TestTable", 3, 3).unwrap();
+    set_throughput(&db, "TestTable", 5, 5).unwrap();
+
+    let desc = describe(&db, "TestTable");
+    assert_eq!(desc.table_status, "ACTIVE");
+    let pt = desc.provisioned_throughput.unwrap();
+    assert_eq!((pt.read_capacity_units, pt.write_capacity_units), (5, 5));
+}
+
+#[test]
+fn a_throughput_change_being_applied_holds_off_another_throughput_change_and_a_delete() {
+    let db = make_strict_db();
+    create_provisioned_table(&db, "TestTable", 1, 1);
+    create_provisioned_table(&db, "Other", 1, 1);
+    // Twice each, which is what a new table takes to become active.
+    for name in ["TestTable", "Other", "TestTable", "Other"] {
+        describe(&db, name);
+    }
+    set_throughput(&db, "TestTable", 3, 3).unwrap();
+
+    // Another table is not held.
+    set_throughput(&db, "Other", 3, 3).unwrap();
+
+    // A request wrong in itself is still told so. That this answer comes
+    // ahead of the one for a change still being applied is this engine's
+    // order of checks: DynamoDB was not sent the request during a change.
+    let err = set_throughput(&db, "TestTable", 3, 3).unwrap_err();
+    assert!(
+        err.contains("The provisioned throughput for the table will not change"),
+        "{err}"
+    );
+
+    // An update that changes no throughput is accepted, and describes the
+    // table as still UPDATING. Not captured either.
+    let req: UpdateTableRequest = serde_json::from_value(json!({
+        "TableName": "TestTable",
+        "DeletionProtectionEnabled": false
+    }))
+    .unwrap();
+    let resp = db.update_table(req).unwrap();
+    assert_eq!(resp.table_description.table_status, "UPDATING");
+    assert!(set_throughput(&db, "TestTable", 5, 5).is_err());
+
+    // A delete is refused too, and the table stays UPDATING (eu-west-2 and
+    // us-west-2, 30 November 2026).
+    let err = db
+        .delete_table(serde_json::from_value(json!({"TableName": "TestTable"})).unwrap())
+        .unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "Attempt to change a resource which is still in use: Table: TestTable is in the \
+         process of being updated."
+    );
+    assert!(set_throughput(&db, "TestTable", 5, 5).is_err());
+}
+
 #[test]
 fn test_triple_rates_and_reduce() {
     let db = make_db();
@@ -1296,10 +1416,12 @@ fn test_switch_pay_per_request_to_provisioned() {
     // DescribeTable should reflect PROVISIONED with throughput values
     let desc_req = serde_json::from_value(json!({"TableName": "TestTable"})).unwrap();
     let desc_resp = db.describe_table(desc_req).unwrap();
-    // BillingModeSummary should be absent for PROVISIONED tables
-    assert!(
-        desc_resp.table.billing_mode_summary.is_none(),
-        "BillingModeSummary should be None for PROVISIONED tables"
+    // A table switched to PROVISIONED is described with its billing mode
+    // (eu-west-2, 29 November 2026). This used to expect no summary.
+    let summary = desc_resp.table.billing_mode_summary.as_ref();
+    assert_eq!(
+        summary.map(|s| s.billing_mode.as_str()),
+        Some("PROVISIONED")
     );
     let pt = desc_resp
         .table
@@ -1310,6 +1432,9 @@ fn test_switch_pay_per_request_to_provisioned() {
     assert_eq!(pt.write_capacity_units, 5);
 }
 
+// DynamoDB gave this message to an on-demand table (eu-west-2, 29 November
+// 2026). The table here is provisioned and the request would switch it, which
+// was not sent to DynamoDB: this pins an extension of the capture.
 #[test]
 fn test_reject_pay_per_request_with_provisioned_throughput() {
     let db = make_db();
@@ -1328,7 +1453,7 @@ fn test_reject_pay_per_request_with_provisioned_throughput() {
     let err = db.update_table(req).unwrap_err();
     assert!(
         err.to_string().contains(
-            "Neither ReadCapacityUnits nor WriteCapacityUnits can be specified when BillingMode is PAY_PER_REQUEST"
+            "ProvisionedThroughput cannot be specified when BillingMode is PAY_PER_REQUEST"
         ),
         "Expected PAY_PER_REQUEST + PT validation, got: {}",
         err
@@ -1463,7 +1588,7 @@ fn test_update_table_rejects_on_demand_throughput_on_provisioned_table() {
     // OnDemandThroughput on a provisioned table is rejected, and the update
     // wording differs from CreateTable's ("the table", no full stop).
     let db = make_db();
-    create_simple_table(&db, "OdtGate");
+    create_provisioned_table(&db, "OdtGate", 5, 5);
 
     let req: UpdateTableRequest = serde_json::from_value(json!({
         "TableName": "OdtGate",
@@ -1618,7 +1743,7 @@ fn test_update_table_gate_beats_bounds() {
     // Captured: a PROVISIONED table with an out-of-range member gets the
     // billing-mode gate error, not the range error.
     let db = make_db();
-    create_simple_table(&db, "OdtOrder");
+    create_provisioned_table(&db, "OdtOrder", 5, 5);
 
     let req: UpdateTableRequest = serde_json::from_value(json!({
         "TableName": "OdtOrder",
@@ -1676,7 +1801,12 @@ fn test_update_table_switch_to_provisioned_clears_on_demand_throughput() {
     db.update_table(req).unwrap();
 
     let desc = describe(&db, "OdtClear");
-    assert!(desc.billing_mode_summary.is_none());
+    // The switch is described with the mode the table went to (eu-west-2,
+    // 29 November 2026). This used to expect no summary.
+    assert_eq!(
+        desc.billing_mode_summary.map(|s| s.billing_mode),
+        Some("PROVISIONED".to_string())
+    );
     assert!(desc.on_demand_throughput.is_none());
 }
 

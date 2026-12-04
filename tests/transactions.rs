@@ -8,6 +8,7 @@ use serde_json::json;
 fn create_test_table(db: &Database, name: &str) {
     let req: serde_json::Value = json!({
         "TableName": name,
+        "BillingMode": "PAY_PER_REQUEST",
         "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
         "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}]
     });
@@ -243,10 +244,196 @@ fn test_transact_get_with_projection() {
     let transact_req = serde_json::from_value(req).unwrap();
     let resp = db.transact_get_items(transact_req).unwrap();
 
+    // Only what the projection names comes back: the key is not added to it
+    // (run on DynamoDB in eu-west-2, 2026-11-29).
     let item = resp.responses[0].item.as_ref().unwrap();
-    assert!(item.contains_key("pk")); // key always included
-    assert!(item.contains_key("val"));
-    assert!(!item.contains_key("extra"));
+    let mut names: Vec<&String> = item.keys().collect();
+    names.sort();
+    assert_eq!(names, ["val"]);
+}
+
+#[test]
+fn test_transact_get_projection_returns_a_nested_path_without_the_key() {
+    // Run on DynamoDB in eu-west-2, 2026-11-29, on a table keyed on a
+    // partition key alone: `a.b, x` returns the nested member and `x`, and
+    // not the key. This table has a sort key too, which that run did not:
+    // neither key attribute coming back follows from it and is not captured.
+    let db = Database::memory().unwrap();
+    create_pk_sk_table(&db, "Table1");
+    let req: serde_json::Value = json!({
+        "TableName": "Table1",
+        "Item": {
+            "PK": {"S": "p"}, "SK": {"S": "s"},
+            "a": {"M": {"b": {"S": "vb"}, "c": {"S": "vc"}}},
+            "x": {"S": "vx"}, "y": {"S": "vy"}
+        }
+    });
+    db.put_item(serde_json::from_value(req).unwrap()).unwrap();
+
+    let req: serde_json::Value = json!({
+        "TransactItems": [{"Get": {
+            "TableName": "Table1",
+            "Key": {"PK": {"S": "p"}, "SK": {"S": "s"}},
+            "ProjectionExpression": "a.b, x"
+        }}]
+    });
+    let resp = db
+        .transact_get_items(serde_json::from_value(req).unwrap())
+        .unwrap();
+    assert_eq!(
+        serde_json::to_value(&resp.responses).unwrap(),
+        json!([{"Item": {"a": {"M": {"b": {"S": "vb"}}}, "x": {"S": "vx"}}}])
+    );
+}
+
+/// A TransactGetItems request for `count` items of one short key and one
+/// 390 KB string, each written first.
+fn get_big_items(db: &Database, table: &str, count: usize) -> serde_json::Value {
+    let filler = "x".repeat(390 * 1024);
+    let mut gets = Vec::new();
+    for i in 0..count {
+        let pk = format!("big-{i:02}");
+        let req: serde_json::Value = json!({
+            "TableName": table,
+            "Item": {"pk": {"S": pk}, "data": {"S": filler}}
+        });
+        db.put_item(serde_json::from_value(req).unwrap()).unwrap();
+        gets.push(json!({"Get": {"TableName": table, "Key": {"pk": {"S": pk}}}}));
+    }
+    json!({"TransactItems": gets})
+}
+
+#[test]
+fn test_transact_get_over_4mb_in_total_is_refused() {
+    // Run on DynamoDB in eu-west-2, 2026-11-29: eleven items of 399,372 bytes
+    // (4,393,092 in all) are refused, with no cancellation reasons.
+    let db = Database::memory().unwrap();
+    create_test_table(&db, "Table1");
+    let req = get_big_items(&db, "Table1", 11);
+    let err = db
+        .transact_get_items(serde_json::from_value(req).unwrap())
+        .unwrap_err();
+    match err {
+        DynoxideError::ValidationException(message) => {
+            assert_eq!(message, "Payload in response is too large.")
+        }
+        other => panic!("expected a ValidationException, got {other:?}"),
+    }
+}
+
+#[test]
+fn test_transact_get_under_4mb_in_total_returns_every_item() {
+    // Run on DynamoDB in eu-west-2, 2026-11-29: ten of the same items
+    // (3,993,720 bytes) come back whole.
+    let db = Database::memory().unwrap();
+    create_test_table(&db, "Table1");
+    let req = get_big_items(&db, "Table1", 10);
+    let resp = db
+        .transact_get_items(serde_json::from_value(req).unwrap())
+        .unwrap();
+    assert_eq!(resp.responses.len(), 10);
+    for response in &resp.responses {
+        let item = response.item.as_ref().expect("every item is returned");
+        assert_eq!(dynoxide::types::item_size(item), 399_372);
+    }
+}
+
+/// An item of exactly `size` bytes as DynamoDB counts an item, which is the
+/// lengths of its attribute names and values added up: `pk`, the key's text,
+/// `d` and a filler string.
+fn sized_item(pk: &str, size: usize) -> serde_json::Value {
+    let fixed = "pk".len() + pk.len() + "d".len();
+    let item = json!({"pk": {"S": pk}, "d": {"S": "x".repeat(size - fixed)}});
+    let typed: std::collections::HashMap<String, AttributeValue> =
+        serde_json::from_value(item.clone()).unwrap();
+    assert_eq!(dynoxide::types::item_size(&typed), size);
+    item
+}
+
+/// Eleven items that come to `total` bytes: ten of 400,000 and one more.
+fn items_totalling(total: usize) -> Vec<serde_json::Value> {
+    let mut items: Vec<serde_json::Value> = (0..10)
+        .map(|i| sized_item(&format!("edge-{i:02}"), 400_000))
+        .collect();
+    items.push(sized_item("edge-10", total - 4_000_000));
+    items
+}
+
+/// The boundary is inferred, not captured. AWS's API reference says "The
+/// aggregate size of the items in the transaction cannot exceed 4 MB" (read
+/// 30 November 2026), and the run on DynamoDB bounds it only loosely: ten
+/// items of 3,993,720 bytes came back and eleven of 4,393,092 were refused
+/// (eu-west-2, 2026-11-29). That 4 MB is 4,194,304 bytes, and that it is
+/// counted on item sizes and not on the bytes of the response, are both
+/// taken from that. Items of exactly 4,194,304 bytes come back and one byte
+/// more is refused.
+#[test]
+fn test_transact_get_is_refused_one_byte_past_4_194_304() {
+    let db = Database::memory().unwrap();
+    create_test_table(&db, "Table1");
+    let items = items_totalling(4 * 1024 * 1024);
+    let mut gets = Vec::new();
+    for item in &items {
+        let req = json!({"TableName": "Table1", "Item": item});
+        db.put_item(serde_json::from_value(req).unwrap()).unwrap();
+        gets.push(json!({"Get": {"TableName": "Table1", "Key": {"pk": item["pk"]}}}));
+    }
+    let request = json!({"TransactItems": gets});
+    let resp = db
+        .transact_get_items(serde_json::from_value(request.clone()).unwrap())
+        .unwrap();
+    let returned: usize = resp
+        .responses
+        .iter()
+        .map(|r| dynoxide::types::item_size(r.item.as_ref().unwrap()))
+        .sum();
+    assert_eq!(returned, 4_194_304);
+
+    // The last item one byte longer.
+    let req = json!({"TableName": "Table1", "Item": sized_item("edge-10", 194_305)});
+    db.put_item(serde_json::from_value(req).unwrap()).unwrap();
+    match db.transact_get_items(serde_json::from_value(request).unwrap()) {
+        Err(DynoxideError::ValidationException(message)) => {
+            assert_eq!(message, "Payload in response is too large.")
+        }
+        other => panic!("expected a ValidationException, got {other:?}"),
+    }
+}
+
+/// The boundary is inferred, not captured. AWS's API reference says "The
+/// aggregate size of the items in the transaction cannot exceed 4 MB" (read
+/// 30 November 2026), and the run on DynamoDB gave one point: eleven Puts of
+/// 4,393,092 bytes refused, with that figure in the message (eu-west-2,
+/// 2026-11-29). Puts of exactly 4,194,304 bytes are written, and one byte
+/// more is refused with its own figure.
+#[test]
+fn test_transact_write_is_refused_one_byte_past_4_194_304() {
+    let db = Database::memory().unwrap();
+    create_test_table(&db, "Table1");
+    let puts = |total: usize| {
+        let actions: Vec<serde_json::Value> = items_totalling(total)
+            .into_iter()
+            .map(|item| json!({"Put": {"TableName": "Table1", "Item": item}}))
+            .collect();
+        db.transact_write_items(serde_json::from_value(json!({"TransactItems": actions})).unwrap())
+    };
+    match puts(4_194_305) {
+        Err(DynoxideError::ValidationException(message)) => assert_eq!(
+            message,
+            "Transaction payload size cannot exceed 4MB. Payload Size: 4194305"
+        ),
+        other => panic!("expected a ValidationException, got {other:?}"),
+    }
+    let get: serde_json::Value = json!({"TableName": "Table1", "Key": {"pk": {"S": "edge-00"}}});
+    let stored = |db: &Database| {
+        db.get_item(serde_json::from_value(get.clone()).unwrap())
+            .unwrap()
+            .item
+            .is_some()
+    };
+    assert!(!stored(&db), "a refused transaction wrote an item");
+    puts(4_194_304).unwrap();
+    assert!(stored(&db));
 }
 
 #[test]
@@ -332,6 +519,42 @@ fn test_transact_write_exceeds_4mb_aggregate_size() {
     let err = db.transact_write_items(transact_req).unwrap_err();
     let msg = format!("{err}");
     assert!(msg.contains("4MB"), "Expected 4MB limit error, got: {msg}");
+}
+
+#[test]
+fn test_transact_write_over_4mb_reports_the_payload_size() {
+    // Run on DynamoDB in eu-west-2, 2026-11-29: eleven Puts of 399,372 bytes
+    // each are refused with the total in the message, and nothing is written.
+    let db = Database::memory().unwrap();
+    create_test_table(&db, "Table1");
+    let filler = "x".repeat(390 * 1024);
+    let items: Vec<serde_json::Value> = (0..11)
+        .map(|i| {
+            json!({"Put": {
+                "TableName": "Table1",
+                "Item": {"pk": {"S": format!("big-{i:02}")}, "data": {"S": filler}}
+            }})
+        })
+        .collect();
+    let req: serde_json::Value = json!({"TransactItems": items});
+    let err = db
+        .transact_write_items(serde_json::from_value(req).unwrap())
+        .unwrap_err();
+    match err {
+        DynoxideError::ValidationException(message) => assert_eq!(
+            message,
+            "Transaction payload size cannot exceed 4MB. Payload Size: 4393092"
+        ),
+        other => panic!("expected a ValidationException, got {other:?}"),
+    }
+    assert_eq!(get_val(&db, "Table1", "big-00"), None);
+    let get: serde_json::Value = json!({"TableName": "Table1", "Key": {"pk": {"S": "big-00"}}});
+    assert!(
+        db.get_item(serde_json::from_value(get).unwrap())
+            .unwrap()
+            .item
+            .is_none()
+    );
 }
 
 #[test]
@@ -475,14 +698,7 @@ fn test_transact_write_idempotent_parameter_mismatch() {
     let transact_req2 = serde_json::from_value(req2).unwrap();
     let err = db.transact_write_items(transact_req2).unwrap_err();
 
-    assert!(
-        matches!(
-            err,
-            dynoxide::errors::DynoxideError::IdempotentParameterMismatchException(_)
-        ),
-        "expected IdempotentParameterMismatchException, got: {:?}",
-        err
-    );
+    assert_token_mismatch(err);
 
     // Original item should still exist, mismatch item should not
     assert_eq!(get_val(&db, "Table1", "a"), Some("1".to_string()));
@@ -730,6 +946,7 @@ fn test_transact_get_empty_items_rejected() {
 fn create_pk_sk_table(db: &Database, name: &str) {
     let req: serde_json::Value = json!({
         "TableName": name,
+        "BillingMode": "PAY_PER_REQUEST",
         "KeySchema": [
             {"AttributeName": "PK", "KeyType": "HASH"},
             {"AttributeName": "SK", "KeyType": "RANGE"}
@@ -1113,70 +1330,202 @@ fn test_transact_write_replay_recomputes_read_above_1kb() {
     assert_eq!(replay_entry.write_capacity_units, None);
 }
 
-/// A same-token replay honours the replay request's own ReturnConsumedCapacity
-/// mode, not the first call's. First call INDEXES, replay TOTAL: the replay
-/// reports read capacity in TOTAL shape (no Table breakdown).
-#[test]
-fn test_transact_write_replay_honours_replay_mode() {
-    let db = Database::memory().unwrap();
-    create_test_table(&db, "Txn");
+/// DynamoDB's message for a token reused with a different request.
+const TOKEN_MISMATCH: &str = "Specified idempotent token was used with different request parameters within the idempotency window";
 
-    let items = json!([
-        {"Put": {"TableName": "Txn", "Item": {"pk": {"S": "a"}, "v": {"N": "1"}}}}
-    ]);
-    let first = json!({
-        "ClientRequestToken": "replay-mode-token",
-        "ReturnConsumedCapacity": "INDEXES",
-        "TransactItems": items.clone()
-    });
-    db.transact_write_items(serde_json::from_value(first).unwrap())
-        .unwrap();
-
-    let replay = json!({
-        "ClientRequestToken": "replay-mode-token",
-        "ReturnConsumedCapacity": "TOTAL",
-        "TransactItems": items
-    });
-    let resp = db
-        .transact_write_items(serde_json::from_value(replay).unwrap())
-        .unwrap();
-    let entry = &resp.consumed_capacity.unwrap()[0];
-    assert_eq!(entry.capacity_units, 2.0);
-    assert_eq!(entry.read_capacity_units, Some(2.0));
-    assert_eq!(entry.write_capacity_units, None);
-    assert!(
-        entry.table.is_none(),
-        "TOTAL mode carries no Table breakdown"
-    );
+fn assert_token_mismatch(err: DynoxideError) {
+    match err {
+        DynoxideError::IdempotentParameterMismatchException(message) => {
+            assert_eq!(message, TOKEN_MISMATCH)
+        }
+        other => panic!("expected IdempotentParameterMismatchException, got {other:?}"),
+    }
 }
 
-/// A same-token replay with no ReturnConsumedCapacity reports no capacity at
-/// all, even though the first call requested INDEXES (the replay honours its
-/// own mode).
+/// The return options are part of what a token is matched on. Run on DynamoDB
+/// in eu-west-2, 2026-11-29: after a first call asking for TOTAL, the same
+/// request replays and is billed as a read, the same request asking for NONE
+/// is a mismatch, and so is the same request with ReturnItemCollectionMetrics
+/// added. Nothing is applied a second time, and a fresh token still writes.
 #[test]
-fn test_transact_write_replay_without_capacity_mode_returns_none() {
+fn test_transact_write_replay_with_changed_return_options_is_a_mismatch() {
     let db = Database::memory().unwrap();
     create_test_table(&db, "Txn");
+    let request = |token: &str, options: serde_json::Value| {
+        let mut req = json!({
+            "ClientRequestToken": token,
+            "TransactItems": [{"Update": {
+                "TableName": "Txn",
+                "Key": {"pk": {"S": "counter"}},
+                "UpdateExpression": "ADD n :one",
+                "ExpressionAttributeValues": {":one": {"N": "1"}}
+            }}]
+        });
+        for (name, value) in options.as_object().unwrap() {
+            req[name] = value.clone();
+        }
+        db.transact_write_items(serde_json::from_value(req).unwrap())
+    };
+    let counter = || {
+        let get: serde_json::Value = json!({"TableName": "Txn", "Key": {"pk": {"S": "counter"}}});
+        let item = db
+            .get_item(serde_json::from_value(get).unwrap())
+            .unwrap()
+            .item;
+        match item.unwrap().get("n") {
+            Some(AttributeValue::N(n)) => n.clone(),
+            other => panic!("no counter: {other:?}"),
+        }
+    };
 
-    let items = json!([
-        {"Put": {"TableName": "Txn", "Item": {"pk": {"S": "a"}, "v": {"N": "1"}}}}
-    ]);
-    let first = json!({
-        "ClientRequestToken": "replay-none-token",
-        "ReturnConsumedCapacity": "INDEXES",
-        "TransactItems": items.clone()
-    });
-    db.transact_write_items(serde_json::from_value(first).unwrap())
-        .unwrap();
+    let first = request("options", json!({"ReturnConsumedCapacity": "TOTAL"})).unwrap();
+    assert!(
+        first.consumed_capacity.unwrap()[0]
+            .write_capacity_units
+            .is_some()
+    );
 
-    let replay = json!({
-        "ClientRequestToken": "replay-none-token",
-        "TransactItems": items
-    });
-    let resp = db
-        .transact_write_items(serde_json::from_value(replay).unwrap())
+    let replay = request("options", json!({"ReturnConsumedCapacity": "TOTAL"})).unwrap();
+    let entry = &replay.consumed_capacity.unwrap()[0];
+    assert_eq!(entry.write_capacity_units, None);
+    assert!(entry.read_capacity_units.is_some_and(|units| units > 0.0));
+
+    assert_token_mismatch(
+        request("options", json!({"ReturnConsumedCapacity": "NONE"})).unwrap_err(),
+    );
+    assert_token_mismatch(
+        request(
+            "options",
+            json!({"ReturnConsumedCapacity": "TOTAL", "ReturnItemCollectionMetrics": "SIZE"}),
+        )
+        .unwrap_err(),
+    );
+    // Any other change of the mode mismatches the same way, a mode left out
+    // included (every ordered pair of INDEXES, TOTAL, NONE and left out, in
+    // eu-west-2 and us-west-2, 2026-11-30).
+    assert_token_mismatch(
+        request("options", json!({"ReturnConsumedCapacity": "INDEXES"})).unwrap_err(),
+    );
+    assert_token_mismatch(request("options", json!({})).unwrap_err());
+    assert_eq!(counter(), "1");
+
+    request("fresh", json!({})).unwrap();
+    assert_eq!(counter(), "2");
+}
+
+/// Either of the request's two return options left out matches one given as
+/// `NONE` (captured in eu-west-2 and us-west-2, 2026-11-30, both ways round
+/// for each option). It goes for these two options only: an action's
+/// ReturnValuesOnConditionCheckFailure left out, then sent as `NONE`, is a
+/// mismatch (see the HTTP tests), which is not captured.
+#[test]
+fn test_transact_write_replay_treats_an_option_left_out_as_none() {
+    let db = Database::memory().unwrap();
+    create_test_table(&db, "Txn");
+    let request = |options: serde_json::Value| {
+        let mut req = json!({
+            "ClientRequestToken": "left-out",
+            "TransactItems": [{"Put": {"TableName": "Txn", "Item": {"pk": {"S": "a"}}}}]
+        });
+        for (name, value) in options.as_object().unwrap() {
+            req[name] = value.clone();
+        }
+        db.transact_write_items(serde_json::from_value(req).unwrap())
+    };
+    request(json!({})).unwrap();
+    request(json!({"ReturnConsumedCapacity": "NONE"})).unwrap();
+    request(json!({"ReturnItemCollectionMetrics": "NONE"})).unwrap();
+}
+
+/// An Update's number value respelt is the same request under one token,
+/// in code as over HTTP (captured in eu-west-2 and us-west-2, 2026-11-30).
+#[test]
+fn test_transact_write_replay_matches_an_updates_number_value_by_value() {
+    let db = Database::memory().unwrap();
+    create_test_table(&db, "Txn");
+    let add = |amount: &str| {
+        db.transact_write_items(
+            serde_json::from_value(json!({
+                "ClientRequestToken": "respelt",
+                "TransactItems": [{"Update": {
+                    "TableName": "Txn",
+                    "Key": {"pk": {"S": "counter"}},
+                    "UpdateExpression": "ADD n :amount",
+                    "ExpressionAttributeValues": {":amount": {"N": amount}}
+                }}]
+            }))
+            .unwrap(),
+        )
+    };
+    add("1").unwrap();
+    add("1.0").unwrap();
+    add("1e0").unwrap();
+    assert_token_mismatch(add("2").unwrap_err());
+    let item = db
+        .get_item(
+            serde_json::from_value(json!({"TableName": "Txn", "Key": {"pk": {"S": "counter"}}}))
+                .unwrap(),
+        )
+        .unwrap()
+        .item
         .unwrap();
-    assert!(resp.consumed_capacity.is_none());
+    assert_eq!(item.get("n"), Some(&AttributeValue::N("1".to_string())));
+}
+
+/// A token whose first use was cancelled is not used up. Run on DynamoDB in
+/// eu-west-2, 2026-11-29: the same request under the same token commits once
+/// its condition holds, a replay after that applies nothing more, and a
+/// changed request under it is then a mismatch.
+#[test]
+fn test_transact_write_a_cancelled_first_use_does_not_use_the_token_up() {
+    let db = Database::memory().unwrap();
+    create_test_table(&db, "Txn");
+    let request = |amount: &str| {
+        let req = json!({
+            "ClientRequestToken": "cancelled-first",
+            "TransactItems": [
+                {"ConditionCheck": {
+                    "TableName": "Txn",
+                    "Key": {"pk": {"S": "gate"}},
+                    "ConditionExpression": "attribute_exists(pk)"
+                }},
+                {"Update": {
+                    "TableName": "Txn",
+                    "Key": {"pk": {"S": "counter"}},
+                    "UpdateExpression": "ADD n :amount",
+                    "ExpressionAttributeValues": {":amount": {"N": amount}}
+                }}
+            ]
+        });
+        db.transact_write_items(serde_json::from_value(req).unwrap())
+    };
+    let counter = || {
+        let get: serde_json::Value = json!({"TableName": "Txn", "Key": {"pk": {"S": "counter"}}});
+        db.get_item(serde_json::from_value(get).unwrap())
+            .unwrap()
+            .item
+            .and_then(|item| match item.get("n") {
+                Some(AttributeValue::N(n)) => Some(n.clone()),
+                _ => None,
+            })
+    };
+
+    assert_eq!(
+        cancellation_reasons(request("1").unwrap_err()),
+        [
+            reason("ConditionalCheckFailed", "The conditional request failed"),
+            no_reason()
+        ]
+    );
+    assert_eq!(counter(), None);
+
+    put_item(&db, "Txn", "gate", "open");
+    request("1").unwrap();
+    assert_eq!(counter(), Some("1".to_string()));
+    request("1").unwrap();
+    assert_eq!(counter(), Some("1".to_string()));
+    assert_token_mismatch(request("5").unwrap_err());
+    assert_eq!(counter(), Some("1".to_string()));
 }
 
 /// Under TOTAL mode a transactional write reports top-level WriteCapacityUnits
@@ -1688,6 +2037,7 @@ const EMPTY_BINARY_KEY_MSG: &str = "One or more parameter values are not valid. 
 fn create_binary_key_table(db: &Database, name: &str) {
     let req: serde_json::Value = json!({
         "TableName": name,
+        "BillingMode": "PAY_PER_REQUEST",
         "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
         "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "B"}]
     });
@@ -1779,6 +2129,7 @@ fn test_transact_update_empty_binary_sort_key_is_top_level_validation() {
     let db = Database::memory().unwrap();
     let create: serde_json::Value = json!({
         "TableName": "BinComposite",
+        "BillingMode": "PAY_PER_REQUEST",
         "KeySchema": [
             {"AttributeName": "pk", "KeyType": "HASH"},
             {"AttributeName": "sk", "KeyType": "RANGE"}
@@ -1820,18 +2171,17 @@ fn test_transact_update_empty_binary_sort_key_is_top_level_validation() {
 // DynamoDB checks the actions in request order, each for its expressions and its
 // Put item, before it looks up a table, checks for duplicate targets or reads a
 // key. Captured in us-east-1, us-east-2, us-west-2, sa-east-1, eu-west-1,
-// eu-central-1, ap-northeast-1 and ap-southeast-2, 2026-10-08.
+// eu-central-1, ap-northeast-1 and ap-southeast-2, 2026-10-08. Those regions
+// ended the ConditionExpression size message with `expression size: <n>`;
+// eu-west-2 ended it at `size;` on 2026-10-09 and again on 2026-11-29, and
+// that newer answer is the one held here.
 
 const NESTING_MSG: &str = "Nesting Levels have exceeded supported limits: \
                            Attributes in the item have nested levels beyond supported limit";
 const ITEM_SIZE_MSG: &str = "Item size has exceeded the maximum allowed size";
 
-fn condition_size_msg(len: usize) -> String {
-    format!(
-        "Invalid ConditionExpression: Expression size has exceeded the maximum allowed size; \
-         expression size: {len}"
-    )
-}
+const CONDITION_SIZE_MSG: &str =
+    "Invalid ConditionExpression: Expression size has exceeded the maximum allowed size;";
 
 /// `attribute_not_exists(c0000) AND attribute_not_exists(c0001) ...`, padded to
 /// exactly `len` bytes. True against any item that has none of the names.
@@ -1927,7 +2277,7 @@ fn test_transact_oversized_condition_check_is_top_level_validation() {
         }}]),
     )
     .unwrap_err();
-    assert_top_level_validation(err, &condition_size_msg(4495));
+    assert_top_level_validation(err, CONDITION_SIZE_MSG);
 }
 
 #[test]
@@ -1940,7 +2290,7 @@ fn test_transact_oversized_expression_on_each_action_is_top_level_validation() {
         (
             json!({"Put": {"TableName": "Table1", "Item": {"pk": {"S": "p"}},
                 "ConditionExpression": over}}),
-            condition_size_msg(4097),
+            CONDITION_SIZE_MSG.to_string(),
         ),
         (
             // The UpdateExpression form carries no size figure, in every region.
@@ -1954,12 +2304,12 @@ fn test_transact_oversized_expression_on_each_action_is_top_level_validation() {
             json!({"Update": {"TableName": "Table1", "Key": {"pk": {"S": "u"}},
                 "UpdateExpression": "SET x = :v", "ConditionExpression": over,
                 "ExpressionAttributeValues": {":v": {"S": "x"}}}}),
-            condition_size_msg(4097),
+            CONDITION_SIZE_MSG.to_string(),
         ),
         (
             json!({"Delete": {"TableName": "Table1", "Key": {"pk": {"S": "a"}},
                 "ConditionExpression": over}}),
-            condition_size_msg(4097),
+            CONDITION_SIZE_MSG.to_string(),
         ),
     ];
     for (action, expected) in cases {
@@ -1982,7 +2332,7 @@ fn test_transact_oversized_second_action_writes_nothing() {
         ]),
     )
     .unwrap_err();
-    assert_top_level_validation(err, &condition_size_msg(4097));
+    assert_top_level_validation(err, CONDITION_SIZE_MSG);
     assert_eq!(get_val(&db, "Table1", "first"), None);
 }
 
@@ -2054,7 +2404,7 @@ fn test_transact_oversized_expression_is_checked_before_tables_and_keys() {
     ];
     for items in cases {
         let err = transact(&db, items).unwrap_err();
-        assert_top_level_validation(err, &condition_size_msg(4097));
+        assert_top_level_validation(err, CONDITION_SIZE_MSG);
     }
 }
 
@@ -2115,11 +2465,11 @@ fn test_transact_up_front_checks_take_actions_in_request_order() {
     let big = json!({"Put": {"TableName": "Table1",
         "Item": {"pk": {"S": "big"}, "pad": {"S": "x".repeat(400 * 1024)}}}});
     let cases = [
-        (json!([oversized, deep]), condition_size_msg(4097)),
+        (json!([oversized, deep]), CONDITION_SIZE_MSG.to_string()),
         (json!([deep, oversized]), NESTING_MSG.to_string()),
         (json!([big, deep]), ITEM_SIZE_MSG.to_string()),
         (json!([deep, big]), NESTING_MSG.to_string()),
-        (json!([oversized, big]), condition_size_msg(4097)),
+        (json!([oversized, big]), CONDITION_SIZE_MSG.to_string()),
     ];
     for (items, expected) in cases {
         let err = transact(&db, items).unwrap_err();
@@ -2495,7 +2845,8 @@ fn test_transact_unused_value_is_reported_ahead_of_tables_keys_and_duplicates() 
 fn test_transact_unused_value_takes_its_place_in_request_order() {
     // Across actions the first failing action wins; within one action the
     // expression size and syntax come first. Captured us-east-1 and eu-west-2,
-    // 2026-10-09 (the size message's figure is the us-east-1 form).
+    // 2026-10-09 (the size message ends at `size;`, as eu-west-2 sent it then
+    // and on 2026-11-29).
     let db = Database::memory().unwrap();
     create_test_table(&db, "Table1");
     put_item(&db, "Table1", "a", "v");
@@ -2504,8 +2855,7 @@ fn test_transact_unused_value_takes_its_place_in_request_order() {
         "Item": {"pk": {"S": "deep"}, "data": deep_value(32)}}});
     let oversized = json!({"ConditionCheck": {"TableName": "Table1",
         "Key": {"pk": {"S": "b"}}, "ConditionExpression": condition_of_len(4097)}});
-    let size_msg = "Invalid ConditionExpression: Expression size has exceeded the maximum \
-                    allowed size; expression size: 4097";
+    let size_msg = CONDITION_SIZE_MSG;
     let syntax_msg = r#"Invalid ConditionExpression: Syntax error; token: "<EOF>", near: "(""#;
     let cases = [
         (
@@ -2670,4 +3020,383 @@ fn test_transact_put_with_values_and_no_condition_is_accepted() {
     )
     .unwrap();
     assert_eq!(get_val(&db, "Table1", "u24"), Some("w".to_string()));
+}
+
+// ---------------------------------------------------------------------------
+// A key that does not match the schema blanks the other actions' reasons
+// ---------------------------------------------------------------------------
+
+const KEY_SCHEMA_MISMATCH: &str = "The provided key element does not match the schema";
+
+/// Each reason of a cancelled transaction as `(code, message)`.
+fn cancellation_reasons(err: DynoxideError) -> Vec<(String, Option<String>)> {
+    match err {
+        DynoxideError::TransactionCanceledException(_, reasons) => reasons
+            .into_iter()
+            .map(|reason| (reason.code, reason.message))
+            .collect(),
+        other => panic!("expected a cancellation, got {other:?}"),
+    }
+}
+
+fn reason(code: &str, message: &str) -> (String, Option<String>) {
+    (code.to_string(), Some(message.to_string()))
+}
+
+fn no_reason() -> (String, Option<String>) {
+    ("None".to_string(), None)
+}
+
+/// Run on DynamoDB in eu-west-2, 2026-11-29, against a table keyed on a string
+/// `pk`: a Delete whose key is a number cancels the transaction with the
+/// schema-mismatch reason, and every other action is reported `None`, before
+/// it or after it, even one whose own condition fails or whose update is
+/// refused. Without such a key each of those keeps its own reason.
+#[test]
+fn test_transact_key_schema_mismatch_blanks_the_other_reasons() {
+    let db = Database::memory().unwrap();
+    create_test_table(&db, "Table1");
+    put_item(&db, "Table1", "typed", "not-a-number");
+
+    let failing_check = json!({"ConditionCheck": {
+        "TableName": "Table1",
+        "Key": {"pk": {"S": "absent-target"}},
+        "ConditionExpression": "attribute_exists(pk)"
+    }});
+    let refused_update = json!({"Update": {
+        "TableName": "Table1",
+        "Key": {"pk": {"S": "typed"}},
+        "UpdateExpression": "ADD val :inc",
+        "ExpressionAttributeValues": {":inc": {"N": "1"}}
+    }});
+    let wrong_key_delete = json!({"Delete": {"TableName": "Table1", "Key": {"pk": {"N": "1"}}}});
+    let plain_put = json!({"Put": {"TableName": "Table1", "Item": {"pk": {"S": "baseline"}}}});
+    let cancelled = |actions: Vec<&serde_json::Value>| {
+        let req = json!({"TransactItems": actions});
+        cancellation_reasons(
+            db.transact_write_items(serde_json::from_value(req).unwrap())
+                .unwrap_err(),
+        )
+    };
+    let condition_failed = reason("ConditionalCheckFailed", "The conditional request failed");
+    let type_error = reason(
+        "ValidationError",
+        "An operand in the update expression has an incorrect data type",
+    );
+    let mismatch = reason("ValidationError", KEY_SCHEMA_MISMATCH);
+
+    // Without a mismatched key, each failure carries its own reason.
+    assert_eq!(
+        cancelled(vec![&failing_check, &plain_put]),
+        [condition_failed, no_reason()]
+    );
+    assert_eq!(
+        cancelled(vec![&refused_update, &plain_put]),
+        [type_error, no_reason()]
+    );
+
+    assert_eq!(
+        cancelled(vec![&failing_check, &wrong_key_delete]),
+        [no_reason(), mismatch.clone()]
+    );
+    assert_eq!(
+        cancelled(vec![&wrong_key_delete, &failing_check]),
+        [mismatch.clone(), no_reason()]
+    );
+    assert_eq!(
+        cancelled(vec![&refused_update, &wrong_key_delete]),
+        [no_reason(), mismatch]
+    );
+
+    // Nothing was written by any of them.
+    assert_eq!(
+        get_val(&db, "Table1", "typed"),
+        Some("not-a-number".to_string())
+    );
+    for pk in ["absent-target", "baseline"] {
+        let get: serde_json::Value = json!({"TableName": "Table1", "Key": {"pk": {"S": pk}}});
+        let resp = db.get_item(serde_json::from_value(get).unwrap()).unwrap();
+        assert!(resp.item.is_none(), "{pk} was written");
+    }
+}
+
+/// Not captured, and as it was before: a Put whose key attribute has the
+/// wrong type is not a schema mismatch in this sense. It is cancelled with
+/// its own reason, which leaves the reasons beside it as they are, and beside
+/// another action's schema mismatch it is reported `None` like any other.
+#[test]
+fn test_transact_put_with_a_wrong_typed_key_keeps_its_own_reason() {
+    let db = Database::memory().unwrap();
+    create_test_table(&db, "Table1");
+    let failing_check = json!({"ConditionCheck": {
+        "TableName": "Table1",
+        "Key": {"pk": {"S": "absent-target"}},
+        "ConditionExpression": "attribute_exists(pk)"
+    }});
+    let wrong_key_put = json!({"Put": {"TableName": "Table1", "Item": {"pk": {"N": "1"}}}});
+    let wrong_key_delete = json!({"Delete": {"TableName": "Table1", "Key": {"pk": {"N": "2"}}}});
+    let cancelled = |actions: Vec<&serde_json::Value>| {
+        let req = json!({"TransactItems": actions});
+        cancellation_reasons(
+            db.transact_write_items(serde_json::from_value(req).unwrap())
+                .unwrap_err(),
+        )
+    };
+    let condition_failed = reason("ConditionalCheckFailed", "The conditional request failed");
+    let type_mismatch = reason(
+        "ValidationError",
+        "One or more parameter values were invalid: Type mismatch for key pk expected: S actual: N",
+    );
+    assert_eq!(
+        cancelled(vec![&failing_check, &wrong_key_put]),
+        [condition_failed, type_mismatch]
+    );
+    assert_eq!(
+        cancelled(vec![&wrong_key_put, &wrong_key_delete]),
+        [no_reason(), reason("ValidationError", KEY_SCHEMA_MISMATCH)]
+    );
+}
+
+/// Not captured, taken from the run above: any key refused with the
+/// schema-mismatch message has the same effect, whichever action carries it
+/// and whatever is wrong with it, on a table with a sort key as on one
+/// without. And a failed condition beside it loses the item `ALL_OLD` would
+/// have returned, with the rest of its reason.
+#[test]
+fn test_transact_every_key_schema_mismatch_blanks_the_other_reasons() {
+    let db = Database::memory().unwrap();
+    create_pk_sk_table(&db, "Table1");
+    let seeded = json!({
+        "TableName": "Table1",
+        "Item": {"PK": {"S": "seen"}, "SK": {"S": "1"}, "val": {"S": "v"}}
+    });
+    db.put_item(serde_json::from_value(seeded).unwrap())
+        .unwrap();
+    let failing_check = json!({"ConditionCheck": {
+        "TableName": "Table1",
+        "Key": {"PK": {"S": "seen"}, "SK": {"S": "1"}},
+        "ConditionExpression": "attribute_not_exists(PK)",
+        "ReturnValuesOnConditionCheckFailure": "ALL_OLD"
+    }});
+    let cancelled = |actions: Vec<&serde_json::Value>| {
+        let req = json!({"TransactItems": actions});
+        match db
+            .transact_write_items(serde_json::from_value(req).unwrap())
+            .unwrap_err()
+        {
+            DynoxideError::TransactionCanceledException(_, reasons) => reasons,
+            other => panic!("expected a cancellation, got {other:?}"),
+        }
+    };
+
+    // On its own the check fails with its item.
+    let plain = json!({"Put": {
+        "TableName": "Table1",
+        "Item": {"PK": {"S": "new"}, "SK": {"S": "1"}}
+    }});
+    let reasons = cancelled(vec![&failing_check, &plain]);
+    assert_eq!(reasons[0].code, "ConditionalCheckFailed");
+    assert!(reasons[0].item.is_some());
+
+    for (what, action) in [
+        (
+            "a Delete missing its sort key",
+            json!({"Delete": {"TableName": "Table1", "Key": {"PK": {"S": "a"}}}}),
+        ),
+        (
+            "an Update with an attribute too many",
+            json!({"Update": {
+                "TableName": "Table1",
+                "Key": {"PK": {"S": "a"}, "SK": {"S": "1"}, "extra": {"S": "x"}},
+                "UpdateExpression": "SET v = :v",
+                "ExpressionAttributeValues": {":v": {"S": "x"}}
+            }}),
+        ),
+        (
+            "a ConditionCheck whose sort key has the wrong type",
+            json!({"ConditionCheck": {
+                "TableName": "Table1",
+                "Key": {"PK": {"S": "a"}, "SK": {"N": "1"}},
+                "ConditionExpression": "attribute_exists(PK)"
+            }}),
+        ),
+    ] {
+        let reasons = cancelled(vec![&failing_check, &action]);
+        assert_eq!(reasons[0].code, "None", "{what}");
+        assert!(reasons[0].message.is_none(), "{what}");
+        assert!(reasons[0].item.is_none(), "{what}");
+        assert_eq!(reasons[1].code, "ValidationError", "{what}");
+        assert_eq!(
+            reasons[1].message.as_deref(),
+            Some(KEY_SCHEMA_MISMATCH),
+            "{what}"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ItemCollectionMetrics
+// ---------------------------------------------------------------------------
+
+/// A table keyed on `pk` and `sk` with one local secondary index on `alt`.
+fn create_lsi_table(db: &Database, name: &str) {
+    let req: serde_json::Value = json!({
+        "TableName": name,
+        "BillingMode": "PAY_PER_REQUEST",
+        "KeySchema": [
+            {"AttributeName": "pk", "KeyType": "HASH"},
+            {"AttributeName": "sk", "KeyType": "RANGE"}
+        ],
+        "AttributeDefinitions": [
+            {"AttributeName": "pk", "AttributeType": "S"},
+            {"AttributeName": "sk", "AttributeType": "S"},
+            {"AttributeName": "alt", "AttributeType": "S"}
+        ],
+        "LocalSecondaryIndexes": [{
+            "IndexName": "alt-index",
+            "KeySchema": [
+                {"AttributeName": "pk", "KeyType": "HASH"},
+                {"AttributeName": "alt", "KeyType": "RANGE"}
+            ],
+            "Projection": {"ProjectionType": "ALL"}
+        }]
+    });
+    db.create_table(serde_json::from_value(req).unwrap())
+        .unwrap();
+}
+
+fn lsi_put(table: &str, pk: &str, sk: &str) -> serde_json::Value {
+    json!({"Put": {
+        "TableName": table,
+        "Item": {"pk": {"S": pk}, "sk": {"S": sk}, "alt": {"S": "a"}}
+    }})
+}
+
+/// The `ItemCollectionMetrics` of a response as JSON, each table's entries
+/// sorted by their key.
+fn collection_metrics(
+    resp: &dynoxide::actions::transact_write_items::TransactWriteItemsResponse,
+) -> serde_json::Value {
+    let mut value = serde_json::to_value(resp).unwrap();
+    let Some(metrics) = value.get_mut("ItemCollectionMetrics") else {
+        return serde_json::Value::Null;
+    };
+    for entries in metrics.as_object_mut().unwrap().values_mut() {
+        entries
+            .as_array_mut()
+            .unwrap()
+            .sort_by_key(|entry| entry["ItemCollectionKey"].to_string());
+    }
+    metrics.clone()
+}
+
+fn collection(pk: &str) -> serde_json::Value {
+    json!({"ItemCollectionKey": {"pk": {"S": pk}}, "SizeEstimateRangeGB": [0.0, 1.0]})
+}
+
+#[test]
+fn test_transact_write_returns_item_collection_metrics_for_a_table_with_an_lsi() {
+    // Run on DynamoDB in eu-west-2, 2026-11-29: a committed Put into a table
+    // with a local secondary index, asked for SIZE, reports the collection it
+    // wrote to under the table's name, and three write units with INDEXES.
+    let db = Database::memory().unwrap();
+    create_lsi_table(&db, "Lsi");
+    let req = json!({
+        "ReturnConsumedCapacity": "INDEXES",
+        "ReturnItemCollectionMetrics": "SIZE",
+        "TransactItems": [lsi_put("Lsi", "free", "v1")]
+    });
+    let resp = db
+        .transact_write_items(serde_json::from_value(req).unwrap())
+        .unwrap();
+    assert_eq!(
+        collection_metrics(&resp),
+        json!({"Lsi": [collection("free")]})
+    );
+    let capacity = &resp.consumed_capacity.as_ref().unwrap()[0];
+    assert_eq!(capacity.write_capacity_units, Some(3.0));
+}
+
+#[test]
+fn test_transact_write_item_collection_metrics_are_per_table_and_per_collection() {
+    // As BatchWriteItem builds them: one entry for each collection written
+    // to, however many actions wrote to it, under its table; nothing for a
+    // table with no local secondary index, and nothing unless SIZE is asked
+    // for. Which actions count is not captured: a ConditionCheck writes
+    // nothing, so it is left out.
+    let db = Database::memory().unwrap();
+    create_lsi_table(&db, "Lsi");
+    create_lsi_table(&db, "Lsi2");
+    create_test_table(&db, "Plain");
+    put_item(&db, "Plain", "seen", "v");
+    let actions = json!([
+        lsi_put("Lsi", "a", "1"),
+        lsi_put("Lsi", "a", "2"),
+        lsi_put("Lsi", "b", "1"),
+        {"Delete": {"TableName": "Lsi2", "Key": {"pk": {"S": "c"}, "sk": {"S": "1"}}}},
+        {"Update": {
+            "TableName": "Lsi2",
+            "Key": {"pk": {"S": "d"}, "sk": {"S": "1"}},
+            "UpdateExpression": "SET alt = :a",
+            "ExpressionAttributeValues": {":a": {"S": "x"}}
+        }},
+        {"ConditionCheck": {
+            "TableName": "Lsi2",
+            "Key": {"pk": {"S": "e"}, "sk": {"S": "1"}},
+            "ConditionExpression": "attribute_not_exists(pk)"
+        }},
+        {"Put": {"TableName": "Plain", "Item": {"pk": {"S": "p"}}}}
+    ]);
+    let with_size = json!({"ReturnItemCollectionMetrics": "SIZE", "TransactItems": actions});
+    let resp = db
+        .transact_write_items(serde_json::from_value(with_size).unwrap())
+        .unwrap();
+    assert_eq!(
+        collection_metrics(&resp),
+        json!({
+            "Lsi": [collection("a"), collection("b")],
+            "Lsi2": [collection("c"), collection("d")]
+        })
+    );
+
+    for mode in [json!("NONE"), serde_json::Value::Null] {
+        let mut req = json!({"TransactItems": [lsi_put("Lsi", "z", "1")]});
+        if !mode.is_null() {
+            req["ReturnItemCollectionMetrics"] = mode;
+        }
+        let resp = db
+            .transact_write_items(serde_json::from_value(req).unwrap())
+            .unwrap();
+        assert!(resp.item_collection_metrics.is_none());
+    }
+    let plain = json!({
+        "ReturnItemCollectionMetrics": "SIZE",
+        "TransactItems": [{"Put": {"TableName": "Plain", "Item": {"pk": {"S": "q"}}}}]
+    });
+    let resp = db
+        .transact_write_items(serde_json::from_value(plain).unwrap())
+        .unwrap();
+    assert!(resp.item_collection_metrics.is_none());
+}
+
+#[test]
+fn test_transact_write_replay_returns_the_first_calls_item_collection_metrics() {
+    let db = Database::memory().unwrap();
+    create_lsi_table(&db, "Lsi");
+    let req = json!({
+        "ClientRequestToken": "icm-replay",
+        "ReturnItemCollectionMetrics": "SIZE",
+        "TransactItems": [lsi_put("Lsi", "free", "v1")]
+    });
+    let first = db
+        .transact_write_items(serde_json::from_value(req.clone()).unwrap())
+        .unwrap();
+    let replay = db
+        .transact_write_items(serde_json::from_value(req).unwrap())
+        .unwrap();
+    assert_eq!(
+        collection_metrics(&first),
+        json!({"Lsi": [collection("free")]})
+    );
+    assert_eq!(collection_metrics(&replay), collection_metrics(&first));
 }

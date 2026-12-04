@@ -39,6 +39,10 @@ STDERR_LINES = 20
 _LINE_LIMIT = 64 * 1024
 _POLL = 0.02
 _EXIT_PORT_IN_USE = 4
+# How the stderr line starts that a server writes before it upgrades a database
+# an older Dynoxide wrote (launcher contract 3). The upgrade can take minutes
+# on a large file, so the ready timeout stops counting from that line.
+_UPGRADING = "Dynoxide is upgrading this database"
 _LISTENING = re.compile(r"Dynoxide listening on (http://(\[[0-9a-fA-F:.]+\]|[^\s:/]+):(\d{1,5}))\s*$")
 
 _logger = logging.getLogger("dynoxide")
@@ -79,6 +83,7 @@ def start(
     port: int = 0,
     ready_timeout: float = 10.0,
     log: Callable[[str], None] | None = None,
+    strict_timing: bool = False,
 ) -> Server:
     """Starts a Dynoxide server and returns once it's ready for requests.
 
@@ -87,6 +92,11 @@ def start(
     process exits, however it exits (with Dynoxide 1.7.0 or later: an older
     binary is left running if this process is killed outright).
 
+    ``strict_timing=True`` makes tables and indexes pass through DynamoDB's
+    CREATING, UPDATING and DELETING states, each ending when the table has
+    been described, as a boto3 waiter does. It needs Dynoxide 1.9.0 or later.
+    Left off, a new table is ready at once.
+
     Raises DynoxideError (or PortInUseError, a subclass) if it can't start.
     """
     return _launch(
@@ -94,6 +104,7 @@ def start(
         binary_from_path=binary_from_path,
         db_path=db_path,
         schema=schema,
+        strict_timing=strict_timing,
         port=port,
         ready_timeout=ready_timeout,
         log=log,
@@ -120,6 +131,7 @@ def _launch(
     port: int = 0,
     ready_timeout: float = 10.0,
     log: Callable[[str], None] | None = None,
+    strict_timing: bool = False,
     command: Sequence[str] = (),
     env: Mapping[str, str] | None = None,
     grace: float = GRACE,
@@ -154,6 +166,8 @@ def _launch(
         args.append(f"--db-path={db}")
     if schema_file is not None:
         args.append(f"--schema={schema_file}")
+    if strict_timing:
+        args.append("--strict-timing")
 
     try:
         output = _Output()
@@ -395,6 +409,10 @@ class _Process:
     def wait_ready(self, found: Binary, timeout: float, port: int) -> _Ready:
         deadline = time.monotonic() + timeout
         listening: _Ready | None = None
+        # A server that says it is upgrading its database is waited for
+        # without a limit: it prints its ready line when the upgrade is done,
+        # or exits, and both are seen here.
+        upgrading = False
         while True:
             # Checked before the output is read, so anything written just
             # before the exit still counts.
@@ -403,18 +421,19 @@ class _Process:
                 line = self._ready_line()
                 if line is not None:
                     return self._parse_ready(line, found)
-            elif listening is None:
+            if not upgrading or (listening is None and not self.launcher_flags):
                 for line in self._new_stderr_lines():
-                    match = _LISTENING.search(line)
+                    if line.startswith(_UPGRADING):
+                        upgrading = True
+                    match = None if self.launcher_flags or listening is not None else _LISTENING.search(line)
                     if match:
                         endpoint, host, bound = match.group(1), match.group(2).strip("[]"), int(match.group(3))
                         listening = _Ready(endpoint, host, bound, found.version)
-                        break
             if listening is not None and _answers_get(listening.host, listening.port):
                 return listening
             if exited:
                 self._raise_exited(found, port)
-            if time.monotonic() >= deadline:
+            if not upgrading and time.monotonic() >= deadline:
                 if listening is None and not self.launcher_flags:
                     what = f"didn't say it was listening within {timeout:g} seconds"
                 elif listening is not None:

@@ -101,13 +101,14 @@ With a OneTable data model for single-table designs:
 }
 ```
 
-## Available tools (35)
+## Available tools (55)
 
 | Category | Tools |
 |----------|-------|
 | Tables | `list_tables`, `describe_table`, `create_table`, `delete_table`, `update_table` |
 | Items | `get_item`, `put_item`, `update_item`, `delete_item` |
 | Batch | `batch_get_item`, `batch_write_item`, `bulk_put_items` |
+| Bulk put | `start_bulk_put_items`, `describe_bulk_operation`, `list_bulk_operations`, `cancel_bulk_operation` |
 | Query | `query`, `scan` |
 | Vector search | `search_vectors` |
 | Transactions | `transact_get_items`, `transact_write_items` |
@@ -115,8 +116,68 @@ With a OneTable data model for single-table designs:
 | TTL | `update_time_to_live`, `describe_time_to_live`, `sweep_ttl` |
 | Tags | `tag_resource`, `untag_resource`, `list_tags_of_resource` |
 | Streams | `list_streams`, `describe_stream`, `get_shard_iterator`, `get_records` |
+| Contributor insights | `describe_contributor_insights`, `update_contributor_insights`, `list_contributor_insights` |
+| Resource policies | `put_resource_policy`, `get_resource_policy`, `delete_resource_policy` |
+| Backups | `create_backup`, `describe_backup`, `list_backups`, `delete_backup`, `restore_table_from_backup` |
+| Point-in-time recovery | `describe_continuous_backups`, `update_continuous_backups`, `restore_table_to_point_in_time` |
+| Account | `describe_limits`, `describe_endpoints` |
 | Snapshots | `create_snapshot`, `restore_snapshot`, `list_snapshots`, `delete_snapshot` |
 | Info | `get_database_info` |
+
+`create_table` makes the table on demand when it is given neither
+`billing_mode` nor `provisioned_throughput` and no index has a throughput
+with units. An index throughput of 0 and 0, as an on-demand table's
+describe gives, counts as none and is dropped. Given a
+`provisioned_throughput`, the table is provisioned. When only an index has
+units, the table is refused for its missing throughput. DynamoDB, and
+Dynoxide's own API, refuse a CreateTable with neither.
+
+`get_shard_iterator` takes `shard_iterator_type` `AT_TIMESTAMP` with
+`timestamp`, in seconds since the epoch with a fraction, and starts at the
+first record written at or after that time. It gives the same answers as
+GetShardIterator over HTTP: see [Reading from a
+time](streams.md#reading-from-a-time).
+
+## Bulk put
+
+`start_bulk_put_items` loads DynamoDB JSON or Ion files from the folder given
+by `--s3-root` (or `DYNOXIDE_S3_ROOT`) into a table in the background, as
+DynamoDB's StartBulkPutItems loads them from S3. It returns the operation
+`IN_PROGRESS` at once; `describe_bulk_operation` shows its counts and final
+status, `list_bulk_operations` lists the recent ones and
+`cancel_bulk_operation` stops one. The two S3 configurations are JSON objects
+in DynamoDB's member names:
+
+```json
+{
+  "table_name": "Things",
+  "input_s3_configuration": {"S3Bucket": "landing", "S3KeyPrefix": "exports/", "InputFormat": "DYNAMODB_JSON"},
+  "output_s3_configuration": {"S3Bucket": "reports", "OutputType": ["ERROR"]}
+}
+```
+
+`client_token` is optional here, and a new one is made when it's left out.
+`--read-only` refuses `start_bulk_put_items` and `cancel_bulk_operation`.
+
+`bulk_put_items` is a different tool: it writes up to 10,000 items given in
+the call straight away, overwriting, with no stream records unless
+`record_streams` is set. Use it for items
+an agent already has, and `start_bulk_put_items` for files.
+[Bulk put](bulk-put.md) covers the folder, the formats and the reports.
+
+## Strict timing
+
+By default a table is ready as soon as `create_table` returns and a GSI as soon as the `update_table` that adds it returns, so an agent can use either in its next call. Start the server with `--strict-timing`, or with `DYNOXIDE_STRICT_TIMING=1` in its environment, and both pass through DynamoDB's transient states instead, with the refusals DynamoDB gives meanwhile. That is for checking that code waits where it has to. The rest of this section applies only with the setting on.
+
+A table from `create_table` is `CREATING` until `describe_table` has been called for it twice: the first call shows `status` `CREATING` and the second `ACTIVE`. Until then the item tools answer `Requested resource not found`, and `update_table` and `delete_table` answer `Table is being created: <name>`. After `delete_table`, the first `describe_table` shows the table `DELETING` and the second no longer finds it. A second `delete_table` in between answers `Table is being deleted: <name>`, and a `create_table` of the name answers `Table already exists: <name>`.
+
+A GSI added through `update_table` is reported `CREATING`, and a `query` or `scan` of it answers `The table does not have the specified index: <name>` until `describe_table` has been called for the table twice. The first call shows the index with `index_status` `CREATING` and the table `UPDATING`, and the second shows both `ACTIVE`. Reads work from then on. Until that second call, no other GSI can be created or deleted, the new one can't be deleted, and `delete_table` answers `Cannot delete table while indexes are being created, updated, or deleted.` A GSI created as part of `create_table` is ready when its table is.
+
+A change to a table's provisioned throughput is held in a similar way: a second one answers `Table IOPS are currently being updated`, and `delete_table` answers `Table: <name> is in the process of being updated.`, until `describe_table` has been called once.
+
+Each wait also ends at the eighth other call about the table, so a refused call sent again gets through in the end, and a table that an item tool has been told is gone after `delete_table` is not found by `describe_table` either. Calling `describe_table` twice is the quickest way through. [Strict timing](compatibility-summary.md#strict-timing) in the compatibility summary lists every answer.
+
+Two settings are limited by the clock, and no call lifts either limit. Like the waits above, these limits apply only with `--strict-timing`. `update_table` changes a table's class twice in 30 days and answers the third change with `Updates to TableClass are limited to 2 times in 30 day(s).` `update_time_to_live` turns time to live on or off once an hour, and answers a call inside the hour after a change that would turn it on or off again with `Time to live has been modified multiple times within a fixed interval`. A call that would change nothing is refused in any case, as `TimeToLive is already enabled` or `already disabled`. The times are stored with the table, so restarting the server doesn't clear them. A new table starts with none.
 
 ## Vector indexes
 
@@ -131,7 +192,7 @@ Two other limits apply while the index is being added:
 
 An index created as part of `create_table` is searchable at once and needs none of this.
 
-The search is exact brute-force KNN over the whole index, so the top-k it returns is the true top-k. That's one of four ways vector search will never match AWS, and each of them can make a test pass here and fail there. `docs/compatibility-summary.md` sets all four out. `COSINE` and `EUCLIDEAN` score as distances, where a self match is 0; `DOT_PRODUCT` scores as a similarity and can be negative. The vector attribute is left out of results unless a projection expression names it and the index projects it. A table carrying a vector index has to be `PAY_PER_REQUEST`.
+The search is exact brute-force KNN over the whole index, so the top-k it returns is the true top-k. That's one of four ways vector search will never match AWS, and each of them can make a test pass here and fail there. `docs/compatibility-summary.md` sets all four out. `COSINE` and `EUCLIDEAN` score as distances, where a self match is 0; `DOT_PRODUCT` scores as a similarity and can be negative. The vector attribute is left out of results unless a projection expression names it, and then it comes back whatever the index projects, as it does on AWS. A table carrying a vector index has to be `PAY_PER_REQUEST`.
 
 The tools are thin wrappers over the same engine the wire surface uses, so an agent sees the same behaviour and the same error text a DynamoDB client would. A tool's arguments arrive already parsed, so the order they were written in, and any name written twice, are lost. Where DynamoDB would report whichever of two faults was written first, a tool may report the other one.
 
@@ -164,6 +225,20 @@ With `TOTAL` or `INDEXES` the reply gains a `ConsumedCapacity` key, spelt in Pas
 The single-item tools, `query`, `scan` and `execute_partiql` return one object. The batch and transaction tools, `batch_execute_partiql` and `execute_transaction_partiql` return an array with one entry per table, as DynamoDB does: `"ConsumedCapacity": [{"TableName": "Users", "CapacityUnits": 0.5}]`. `search_vectors` reports `VectorSearchRequestBytes` rather than capacity units.
 
 When `--max-items` caps a `query` or `scan`, the figure is for the capped read, because that is the read that ran. On `query`, `scan` and `search_vectors` the block counts towards `--max-size-bytes`, so a page that only just fitted can be refused once capacity is asked for.
+
+## Item collection metrics
+
+`batch_write_item` and `transact_write_items` take an optional `return_item_collection_metrics`, with the values `ReturnItemCollectionMetrics` takes on the wire: `SIZE` or `NONE`. With `SIZE` the reply gains an `ItemCollectionMetrics` key, with an entry for each item collection the call wrote to on a table that has a local secondary index:
+
+```json
+{
+  "ItemCollectionMetrics": {
+    "Orders": [{"ItemCollectionKey": {"pk": {"S": "user#1"}}, "SizeEstimateRangeGB": [0.0, 1.0]}]
+  }
+}
+```
+
+On `batch_write_item` a call with `SIZE` whose tables have no local secondary index gets `"ItemCollectionMetrics": {}`, as DynamoDB answers. Leaving it out is the same as `NONE`, and any other value is refused with DynamoDB's validation error. The single-item write tools (`put_item`, `update_item` and `delete_item`) don't take it.
 
 ## Failed conditions
 
@@ -201,6 +276,20 @@ dynoxide mcp --read-only --db-path prod-snapshot.db
 dynoxide mcp --max-items 100 --max-size-bytes 65536
 ```
 
+`dynoxide mcp --read-only` with `--db-path` opens the file read-only, so the
+server changes nothing in it, the upgrade an open of a file from an earlier
+release would run included. The file must already exist. On Windows it must
+be on a drive letter: a network share (`\\server\share\...`) or a device path
+is refused, as SQLite has no read-only form for one. A snapshot, or any other
+copy made with `VACUUM INTO`, is read as it is. A file that needs
+that upgrade before it can be read is refused with a message saying to open it
+writable once, as a read-only file is; see the
+[changelog](../CHANGELOG.md) for which files need it. Without `--db-path` the
+read-only server runs on an empty in-memory database. `dynoxide serve --mcp
+--mcp-read-only` and `dynoxide import --mcp --mcp-read-only` still open the
+database writable, since the HTTP server or the import writes to it; only the
+agent's tools are refused writes.
+
 ## Snapshots
 
 The MCP server supports database snapshots for safe experimentation:
@@ -225,4 +314,4 @@ The data model is context-only - dynoxide does not validate writes against the s
 
 `dynoxide import --mcp` loads a DynamoDB export into memory and serves it over stdio, so an agent can work on a copy of real data that disappears with the process. With `--rules`, the data is anonymised on the way in and the run is gated on the result. If an original value reached the output, the import exits 3 before any server starts; `--accept-exposure` lets it serve anyway. `--mcp-read-only` applies here as it does to `dynoxide mcp --read-only`, so the copy can be served without letting the agent write to it. The [exit codes](import.md#exit-codes) section of the import docs sets out what counts as an exposure.
 
-The agent does not see the import's stderr, so the server tells it instead. The instructions name the import and its counts, and `get_database_info` returns an `import` object with every notice, its concern (`exposure` or `caution`), and whether exposures were accepted. Read it before treating the data as anonymised.
+The agent does not see the import's stderr, so the server tells it instead. The instructions name the import and its counts, and `get_database_info` returns an `import` object with the counts of tables, items, lines skipped and items refused under `--continue-on-error`, every notice with its concern (`exposure` or `caution`), and whether exposures were accepted. Read it before treating the data as anonymised.

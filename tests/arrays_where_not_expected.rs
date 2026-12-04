@@ -18,7 +18,12 @@
 //! forms, and Dynoxide follows eu-west-2. The one other row where they differ
 //! is an operator outside the enum, which the regions word differently
 //! whatever form the condition takes, and Dynoxide gives it in us-east-1's
-//! words. Every request in the third round runs, in order, against a table
+//! words. One answer is later than the rest: a BatchWriteItem with an empty
+//! `RequestItems` object, row 30 of the seventh round, holds the answer
+//! eu-west-2 gave it on 29 November 2026, and the row's `why` keeps the answer
+//! both regions gave when the round was captured. The same map given by
+//! position, the body `[{}]`, was not sent again and keeps its captured
+//! answer. Every request in the third round runs, in order, against a table
 //! holding one item; every other request names a table that doesn't exist.
 //! Answers are compared as parsed JSON, since DynamoDB and Dynoxide order
 //! members differently.

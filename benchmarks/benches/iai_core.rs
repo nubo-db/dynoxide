@@ -196,12 +196,89 @@ fn setup_delete_item() -> (Database, DeleteItemRequest) {
     (db, request)
 }
 
+// ---- Warm setups ----
+//
+// Each cold setup above hands the measured request to a connection that has
+// run nothing of its shape, so it pays for preparing every statement the
+// request uses. These first run one untimed request of the same shape on a
+// different item, so the measured request finds them prepared, as every
+// request after the first does on a long-lived connection.
+
+#[cfg(feature = "iai-callgrind")]
+fn setup_put_item_warm_sized(size: ItemSize) -> (Database, PutItemRequest) {
+    let db = Database::memory().unwrap();
+    db.create_table(create_table_request(BENCH_TABLE)).unwrap();
+    db.put_item(PutItemRequest {
+        table_name: BENCH_TABLE.to_string(),
+        item: generate_item(1, size),
+        ..Default::default()
+    })
+    .unwrap();
+    let request = PutItemRequest {
+        table_name: BENCH_TABLE.to_string(),
+        item: generate_item(0, size),
+        ..Default::default()
+    };
+    (db, request)
+}
+
+#[cfg(feature = "iai-callgrind")]
+fn setup_put_item_warm() -> (Database, PutItemRequest) {
+    setup_put_item_warm_sized(ItemSize::Medium)
+}
+
+#[cfg(feature = "iai-callgrind")]
+fn setup_put_item_large_warm() -> (Database, PutItemRequest) {
+    setup_put_item_warm_sized(ItemSize::Large)
+}
+
+#[cfg(feature = "iai-callgrind")]
+fn setup_get_item_warm() -> (Database, GetItemRequest) {
+    let (db, request) = setup_get_item();
+    db.get_item(GetItemRequest {
+        table_name: BENCH_TABLE.to_string(),
+        key: make_key(&generate_item(499, ItemSize::Medium)),
+        ..Default::default()
+    })
+    .unwrap();
+    (db, request)
+}
+
+#[cfg(feature = "iai-callgrind")]
+fn setup_update_item_warm() -> (Database, UpdateItemRequest) {
+    let (db, request) = setup_update_item();
+    db.update_item(UpdateItemRequest {
+        table_name: request.table_name.clone(),
+        key: make_key(&generate_item(499, ItemSize::Medium)),
+        update_expression: request.update_expression.clone(),
+        condition_expression: request.condition_expression.clone(),
+        expression_attribute_values: request.expression_attribute_values.clone(),
+        ..Default::default()
+    })
+    .unwrap();
+    (db, request)
+}
+
+#[cfg(feature = "iai-callgrind")]
+fn setup_delete_item_warm() -> (Database, DeleteItemRequest) {
+    let (db, request) = setup_delete_item();
+    db.delete_item(DeleteItemRequest {
+        table_name: BENCH_TABLE.to_string(),
+        key: make_key(&generate_item(499, ItemSize::Medium)),
+        ..Default::default()
+    })
+    .unwrap();
+    (db, request)
+}
+
 // ---- Benchmarks (only the function body is measured) ----
 
 #[cfg(feature = "iai-callgrind")]
 #[library_benchmark]
 #[bench::medium(setup_put_item())]
 #[bench::large(setup_put_item_large())]
+#[bench::medium_warm(setup_put_item_warm())]
+#[bench::large_warm(setup_put_item_large_warm())]
 fn bench_put_item((db, request): (Database, PutItemRequest)) {
     black_box(db.put_item(request).unwrap());
 }
@@ -216,6 +293,7 @@ fn bench_put_item_vector((db, request): (Database, PutItemRequest)) {
 #[cfg(feature = "iai-callgrind")]
 #[library_benchmark]
 #[bench::by_key(setup_get_item())]
+#[bench::by_key_warm(setup_get_item_warm())]
 fn bench_get_item((db, request): (Database, GetItemRequest)) {
     black_box(db.get_item(request).unwrap());
 }
@@ -237,6 +315,7 @@ fn bench_scan((db, request): (Database, ScanRequest)) {
 #[cfg(feature = "iai-callgrind")]
 #[library_benchmark]
 #[bench::list_append(setup_update_item())]
+#[bench::list_append_warm(setup_update_item_warm())]
 fn bench_update_item((db, request): (Database, UpdateItemRequest)) {
     black_box(db.update_item(request).unwrap());
 }
@@ -244,6 +323,7 @@ fn bench_update_item((db, request): (Database, UpdateItemRequest)) {
 #[cfg(feature = "iai-callgrind")]
 #[library_benchmark]
 #[bench::single(setup_delete_item())]
+#[bench::single_warm(setup_delete_item_warm())]
 fn bench_delete_item((db, request): (Database, DeleteItemRequest)) {
     black_box(db.delete_item(request).unwrap());
 }
@@ -337,29 +417,33 @@ fn setup_overwrite_two_indexes_indexes() -> (Database, PutItemRequest) {
 }
 
 #[cfg(feature = "iai-callgrind")]
+fn batch_of_inserts(prefix: &str) -> BatchExecuteStatementRequest {
+    let statements = (0..25)
+        .map(|i| {
+            let mut stmt = BatchStatementRequest::default();
+            // `sk` is declared N on the bench table. A string here is
+            // rejected per statement while the batch still returns Ok, so
+            // the benchmark would silently measure the rejection path.
+            stmt.statement =
+                format!("INSERT INTO \"{BENCH_TABLE}\" VALUE {{'pk':'{prefix}-{i}','sk':{i}}}");
+            stmt
+        })
+        .collect();
+    BatchExecuteStatementRequest {
+        statements,
+        ..Default::default()
+    }
+}
+
+#[cfg(feature = "iai-callgrind")]
 fn setup_batch_execute_statement() -> (Database, BatchExecuteStatementRequest) {
     let db = setup_database(1000, ItemSize::Medium);
-    let build = || -> BatchExecuteStatementRequest {
-        let statements = (0..25)
-            .map(|i| {
-                let mut stmt = BatchStatementRequest::default();
-                // `sk` is declared N on the bench table. A string here is
-                // rejected per statement while the batch still returns Ok, so
-                // the benchmark would silently measure the rejection path.
-                stmt.statement =
-                    format!("INSERT INTO \"{BENCH_TABLE}\" VALUE {{'pk':'bench-{i}','sk':{i}}}");
-                stmt
-            })
-            .collect();
-        BatchExecuteStatementRequest {
-            statements,
-            ..Default::default()
-        }
-    };
 
     // Setup is excluded from measurement, so prove the workload runs here
     // rather than trusting an outer Ok that member errors do not disturb.
-    let check = db.batch_execute_statement(build()).unwrap();
+    let check = db
+        .batch_execute_statement(batch_of_inserts("bench"))
+        .unwrap();
     assert!(
         check.responses.iter().all(|r| r.error.is_none()),
         "benchmark workload is failing, so this measures rejection"
@@ -368,12 +452,29 @@ fn setup_batch_execute_statement() -> (Database, BatchExecuteStatementRequest) {
     // A fresh database, so the measured call inserts rather than duplicating
     // what the check above just wrote.
     let db = setup_database(1000, ItemSize::Medium);
-    (db, build())
+    (db, batch_of_inserts("bench"))
+}
+
+/// As [`setup_batch_execute_statement`], with one untimed batch of the same
+/// shape, on other keys, run on the connection first. Every statement in it
+/// must succeed, so the measured batch finds the connection warm.
+#[cfg(feature = "iai-callgrind")]
+fn setup_batch_execute_statement_warm() -> (Database, BatchExecuteStatementRequest) {
+    let db = setup_database(1000, ItemSize::Medium);
+    let warm = db
+        .batch_execute_statement(batch_of_inserts("warm"))
+        .unwrap();
+    assert!(
+        warm.responses.iter().all(|r| r.error.is_none()),
+        "the warming batch is failing, so the measured batch is not warm"
+    );
+    (db, batch_of_inserts("bench"))
 }
 
 #[cfg(feature = "iai-callgrind")]
 #[library_benchmark]
 #[bench::batch25(setup_batch_execute_statement())]
+#[bench::batch25_warm(setup_batch_execute_statement_warm())]
 fn bench_batch_execute_statement((db, request): (Database, BatchExecuteStatementRequest)) {
     black_box(db.batch_execute_statement(request).unwrap());
 }

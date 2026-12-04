@@ -15,7 +15,7 @@ use dynoxide::actions::vector_lifecycle::{
     ACTIVE_AFTER_SECS, BACKFILLING_AFTER_SECS, SEARCHABLE_AFTER_SECS, VectorIndexLifecycle,
 };
 use dynoxide::storage::Storage;
-use dynoxide::storage_backend::ManualClock;
+use dynoxide::storage_backend::{IndexKind, ManualClock};
 use dynoxide::types::{
     AttributeDefinition, KeySchemaElement, KeyType, Projection, ProjectionType,
     ScalarAttributeType, SearchSchemaElement, VectorAttributeDefinition, VectorIndex,
@@ -258,6 +258,52 @@ fn provisioned_mode_rejected_with_captured_string() {
         err,
         "One or more parameter values were invalid: Vector indexes are only supported \
          for PAY_PER_REQUEST tables"
+    );
+}
+
+/// CreateTable refuses a vector index whose projection is INCLUDE with no
+/// NonKeyAttributes, in the words a GSI and an LSI get, and creates no table
+/// (captured on DynamoDB in eu-west-2, 2026-11-29). INCLUDE with a list is
+/// accepted and described back.
+#[test]
+fn include_projection_without_non_key_attributes_is_refused_on_create_table() {
+    let db = make_db();
+    let with_projection = |table: &str, projection: serde_json::Value| {
+        let mut vix = vix_json("vix");
+        vix["Projection"] = projection;
+        parse(base_request(table, json!([vix])))
+    };
+
+    let listed = json!({"ProjectionType": "INCLUDE", "NonKeyAttributes": ["extra"]});
+    db.create_table(with_projection("VecInclListed", listed.clone()))
+        .unwrap();
+    let described = describe(&db, "VecInclListed");
+    assert_eq!(
+        serde_json::to_value(&described.table.vector_indexes.unwrap()[0].projection).unwrap(),
+        listed
+    );
+
+    let err = db
+        .create_table(with_projection(
+            "VecInclBare",
+            json!({"ProjectionType": "INCLUDE"}),
+        ))
+        .unwrap_err()
+        .to_string();
+    assert_eq!(
+        err,
+        "One or more parameter values were invalid: ProjectionType is INCLUDE, but \
+         NonKeyAttributes is not specified"
+    );
+    let err = db
+        .describe_table(DescribeTableRequest {
+            table_name: "VecInclBare".to_string(),
+        })
+        .unwrap_err()
+        .to_string();
+    assert_eq!(
+        err,
+        "Requested resource not found: Table: VecInclBare not found"
     );
 }
 
@@ -797,7 +843,7 @@ async fn classic_index_capacity_is_unchanged_beside_vector_maintenance() {
     // All three families report in one response, and the vector bytes stay off
     // the unit total asserted above.
     assert_eq!(vector_arm(&cc, "vix"), Some(1024.0));
-    assert_eq!(shadow_row_count(&storage, "MixedCap::vector::vix"), 1);
+    assert_eq!(shadow_row_count(&storage, &vix_table("MixedCap", "vix")), 1);
 
     let delete = serde_json::from_value(json!({
         "TableName": "MixedCap",
@@ -814,7 +860,7 @@ async fn classic_index_capacity_is_unchanged_beside_vector_maintenance() {
     assert_eq!(index_arm(&cc.global_secondary_indexes, "gsi1"), Some(1.0));
     assert_eq!(index_arm(&cc.local_secondary_indexes, "lsi1"), Some(1.0));
     assert_eq!(vector_arm(&cc, "vix"), Some(1024.0));
-    assert_eq!(shadow_row_count(&storage, "MixedCap::vector::vix"), 0);
+    assert_eq!(shadow_row_count(&storage, &vix_table("MixedCap", "vix")), 0);
 }
 
 /// The batch path parses each index family's definitions once per table and
@@ -858,7 +904,10 @@ async fn batch_write_reports_classic_index_capacity_beside_vector_maintenance() 
     assert_eq!(cc.capacity_units, 6.0, "total");
     assert_eq!(index_arm(&cc.global_secondary_indexes, "gsi1"), Some(2.0));
     assert_eq!(index_arm(&cc.local_secondary_indexes, "lsi1"), Some(2.0));
-    assert_eq!(shadow_row_count(&storage, "MixedBatch::vector::vix"), 2);
+    assert_eq!(
+        shadow_row_count(&storage, &vix_table("MixedBatch", "vix")),
+        2
+    );
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -870,10 +919,27 @@ async fn vector_index_coexists_with_gsi_and_lsi() {
         .unwrap();
 
     // All three index families have physical tables alongside the data table.
-    assert!(physical_table_exists(&storage, "Mixed"));
-    assert!(physical_table_exists(&storage, "Mixed::gsi::gsi1"));
-    assert!(physical_table_exists(&storage, "Mixed::lsi::lsi1"));
-    assert!(physical_table_exists(&storage, "Mixed::vector::vix"));
+    assert!(physical_table_exists(
+        &storage,
+        &dynoxide::storage_backend::sql_builders::encoded_table_name("Mixed")
+    ));
+    assert!(physical_table_exists(
+        &storage,
+        &dynoxide::storage_backend::sql_builders::encoded_index_name(
+            "Mixed",
+            IndexKind::Gsi,
+            "gsi1"
+        )
+    ));
+    assert!(physical_table_exists(
+        &storage,
+        &dynoxide::storage_backend::sql_builders::encoded_index_name(
+            "Mixed",
+            IndexKind::Lsi,
+            "lsi1"
+        )
+    ));
+    assert!(physical_table_exists(&storage, &vix_table("Mixed", "vix")));
 
     // Metadata for all three coexists in the description.
     let desc = describe_raw(&storage, "Mixed").await;
@@ -895,7 +961,7 @@ async fn delete_drops_vector_shadow_tables_and_recreate_succeeds() {
     dynoxide::actions::create_table::execute(&storage, req)
         .await
         .unwrap();
-    assert!(physical_table_exists(&storage, "Cycle::vector::vix"));
+    assert!(physical_table_exists(&storage, &vix_table("Cycle", "vix")));
 
     dynoxide::actions::delete_table::execute(
         &storage,
@@ -906,10 +972,27 @@ async fn delete_drops_vector_shadow_tables_and_recreate_succeeds() {
     )
     .await
     .unwrap();
-    assert!(!physical_table_exists(&storage, "Cycle"));
-    assert!(!physical_table_exists(&storage, "Cycle::gsi::gsi1"));
-    assert!(!physical_table_exists(&storage, "Cycle::lsi::lsi1"));
-    assert!(!physical_table_exists(&storage, "Cycle::vector::vix"));
+    assert!(!physical_table_exists(
+        &storage,
+        &dynoxide::storage_backend::sql_builders::encoded_table_name("Cycle")
+    ));
+    assert!(!physical_table_exists(
+        &storage,
+        &dynoxide::storage_backend::sql_builders::encoded_index_name(
+            "Cycle",
+            IndexKind::Gsi,
+            "gsi1"
+        )
+    ));
+    assert!(!physical_table_exists(
+        &storage,
+        &dynoxide::storage_backend::sql_builders::encoded_index_name(
+            "Cycle",
+            IndexKind::Lsi,
+            "lsi1"
+        )
+    ));
+    assert!(!physical_table_exists(&storage, &vix_table("Cycle", "vix")));
 
     // Recreating with the same table and index names succeeds and the
     // metadata is fresh (the shadow tables were dropped with the base table).
@@ -917,7 +1000,7 @@ async fn delete_drops_vector_shadow_tables_and_recreate_succeeds() {
     dynoxide::actions::create_table::execute(&storage, req)
         .await
         .unwrap();
-    assert!(physical_table_exists(&storage, "Cycle::vector::vix"));
+    assert!(physical_table_exists(&storage, &vix_table("Cycle", "vix")));
     let desc = describe_raw(&storage, "Cycle").await;
     let vix = &desc.table.vector_indexes.as_ref().unwrap()[0];
     assert_eq!(vix.index_status, "ACTIVE");
@@ -925,16 +1008,17 @@ async fn delete_drops_vector_shadow_tables_and_recreate_succeeds() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn create_succeeds_when_orphaned_vector_shadow_table_exists() {
-    // An orphaned shadow table, as a partial failure or an older binary's
-    // DeleteTable could leave behind, must neither wedge recreation nor leak
-    // stale rows into the fresh index.
+    // An orphaned shadow table under the name the index is stored under, as
+    // something outside Dynoxide could leave behind, must neither wedge
+    // recreation nor leak stale rows into the fresh index.
     let storage = Storage::memory().unwrap();
+    let shadow = vix_table("Orphan", "vix");
     storage
         .conn()
-        .execute_batch(
-            "CREATE TABLE \"Orphan::vector::vix\" (stale TEXT);
-             INSERT INTO \"Orphan::vector::vix\" (stale) VALUES ('row');",
-        )
+        .execute_batch(&format!(
+            "CREATE TABLE \"{shadow}\" (stale TEXT);
+             INSERT INTO \"{shadow}\" (stale) VALUES ('row');"
+        ))
         .unwrap();
 
     let req: CreateTableRequest =
@@ -946,7 +1030,7 @@ async fn create_succeeds_when_orphaned_vector_shadow_table_exists() {
     // The shadow table was recreated with the current shape and no rows.
     let stale_rows: i64 = storage
         .conn()
-        .query_row("SELECT COUNT(*) FROM \"Orphan::vector::vix\"", [], |r| {
+        .query_row(&format!("SELECT COUNT(*) FROM \"{shadow}\""), [], |r| {
             r.get(0)
         })
         .unwrap();
@@ -954,8 +1038,10 @@ async fn create_succeeds_when_orphaned_vector_shadow_table_exists() {
     let has_vector_json: i64 = storage
         .conn()
         .query_row(
-            "SELECT COUNT(*) FROM pragma_table_info('Orphan::vector::vix') \
-             WHERE name = 'vector_json'",
+            &format!(
+                "SELECT COUNT(*) FROM pragma_table_info('{shadow}') \
+                 WHERE name = 'vector_json'"
+            ),
             [],
             |r| r.get(0),
         )
@@ -1036,6 +1122,23 @@ async fn describe_raw_with(
     )
     .await
     .unwrap()
+}
+
+/// The SQLite table `table`'s vector index `index` is stored in: the encoded
+/// name every table created from 1.9.0 on gives it.
+fn vix_table(table: &str, index: &str) -> String {
+    dynoxide::storage_backend::sql_builders::encoded_index_name(table, IndexKind::Vector, index)
+}
+
+/// The SQLite table `table`'s items are stored in, from its metadata.
+fn data_table(storage: &Storage, table: &str) -> String {
+    let meta = storage.get_table_metadata(table).unwrap().unwrap();
+    meta.data_table().name().to_string()
+}
+
+/// How many items `table` holds.
+fn base_row_count(storage: &Storage, table: &str) -> i64 {
+    shadow_row_count(storage, &data_table(storage, table))
 }
 
 fn shadow_row_count(storage: &Storage, shadow_table: &str) -> i64 {
@@ -1127,11 +1230,14 @@ async fn update_table_creates_vector_index_and_backfills_only_valid_items() {
     assert_eq!(vixs[0].index_status, "CREATING");
 
     // Only the valid item was backfilled, with its f32 copy stored.
-    assert_eq!(shadow_row_count(&storage, "VecFill::vector::vix"), 1);
+    assert_eq!(shadow_row_count(&storage, &vix_table("VecFill", "vix")), 1);
     let (table_pk, vector_json): (String, String) = storage
         .conn()
         .query_row(
-            "SELECT table_pk, vector_json FROM \"VecFill::vector::vix\"",
+            &format!(
+                "SELECT table_pk, vector_json FROM \"{}\"",
+                vix_table("VecFill", "vix")
+            ),
             [],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
@@ -1238,12 +1344,14 @@ async fn update_table_backfill_skips_hash_values_a_live_write_would_reject() {
     .await
     .unwrap();
 
-    assert_eq!(shadow_row_count(&storage, "VecHash::vector::vix"), 1);
+    assert_eq!(shadow_row_count(&storage, &vix_table("VecHash", "vix")), 1);
     let hash_value: String = storage
         .conn()
-        .query_row("SELECT hash_value FROM \"VecHash::vector::vix\"", [], |r| {
-            r.get(0)
-        })
+        .query_row(
+            &format!("SELECT hash_value FROM \"{}\"", vix_table("VecHash", "vix")),
+            [],
+            |r| r.get(0),
+        )
         .unwrap();
     assert_eq!(hash_value, "S:acme");
 }
@@ -1289,7 +1397,10 @@ async fn update_table_backfill_keys_only_projection_stores_exact_item() {
     let item_json: String = storage
         .conn()
         .query_row(
-            "SELECT item_json FROM \"VecProjKeys::vector::vix\"",
+            &format!(
+                "SELECT item_json FROM \"{}\"",
+                vix_table("VecProjKeys", "vix")
+            ),
             [],
             |r| r.get(0),
         )
@@ -1344,7 +1455,10 @@ async fn update_table_backfill_include_projection_stores_exact_item() {
     let item_json: String = storage
         .conn()
         .query_row(
-            "SELECT item_json FROM \"VecProjInc::vector::vix\"",
+            &format!(
+                "SELECT item_json FROM \"{}\"",
+                vix_table("VecProjInc", "vix")
+            ),
             [],
             |r| r.get(0),
         )
@@ -1358,6 +1472,39 @@ async fn update_table_backfill_include_projection_stores_exact_item() {
             "note": {"S": "kept"},
             "embedding": {"L": [{"N": "1.0"}, {"N": "2.0"}, {"N": "3.0"}]}
         })
+    );
+}
+
+/// UpdateTable still accepts a new vector index whose projection is INCLUDE
+/// with no NonKeyAttributes, where CreateTable now refuses one. DynamoDB's
+/// answer was captured for CreateTable alone, so UpdateTable's is left as it
+/// was. This guards that: the CreateTable check must not reach UpdateTable
+/// until its own answer is captured.
+#[tokio::test(flavor = "current_thread")]
+async fn update_table_still_accepts_an_include_projection_without_non_key_attributes() {
+    let storage = Storage::memory().unwrap();
+    create_plain_ppr_table(&storage, "VecInclUpdate").await;
+
+    update_table_raw(
+        &storage,
+        json!({
+            "TableName": "VecInclUpdate",
+            "VectorIndexUpdates": [{"Create": {
+                "IndexName": "vix",
+                "VectorAttribute": {"AttributeName": "embedding"},
+                "Dimensions": 3,
+                "DistanceFunction": "COSINE",
+                "Projection": {"ProjectionType": "INCLUDE"}
+            }}]
+        }),
+    )
+    .await
+    .unwrap();
+
+    let described = describe_raw(&storage, "VecInclUpdate").await;
+    assert_eq!(
+        serde_json::to_value(&described.table.vector_indexes.unwrap()[0].projection).unwrap(),
+        json!({"ProjectionType": "INCLUDE"})
     );
 }
 
@@ -1414,12 +1561,18 @@ async fn update_table_backfill_stores_inline_filter_values_exactly() {
     // Both items are indexed: an absent INLINE_FILTER attribute does not make
     // the item sparse, and it stays absent from the JSON rather than becoming
     // null.
-    assert_eq!(shadow_row_count(&storage, "VecFilter::vector::vix"), 2);
+    assert_eq!(
+        shadow_row_count(&storage, &vix_table("VecFilter", "vix")),
+        2
+    );
     let filter_for = |pk: &str| -> String {
         storage
             .conn()
             .query_row(
-                "SELECT filter_json FROM \"VecFilter::vector::vix\" WHERE table_pk = ?1",
+                &format!(
+                    "SELECT filter_json FROM \"{}\" WHERE table_pk = ?1",
+                    vix_table("VecFilter", "vix")
+                ),
                 [pk],
                 |r| r.get(0),
             )
@@ -1472,10 +1625,30 @@ async fn update_table_deletes_vector_index_leaving_base_table_and_gsis_untouched
 
     // The shadow table is gone; the base table and the other index families
     // are untouched, physically and in metadata.
-    assert!(!physical_table_exists(&storage, "VecDrop::vector::vix"));
-    assert!(physical_table_exists(&storage, "VecDrop"));
-    assert!(physical_table_exists(&storage, "VecDrop::gsi::gsi1"));
-    assert!(physical_table_exists(&storage, "VecDrop::lsi::lsi1"));
+    assert!(!physical_table_exists(
+        &storage,
+        &vix_table("VecDrop", "vix")
+    ));
+    assert!(physical_table_exists(
+        &storage,
+        &dynoxide::storage_backend::sql_builders::encoded_table_name("VecDrop")
+    ));
+    assert!(physical_table_exists(
+        &storage,
+        &dynoxide::storage_backend::sql_builders::encoded_index_name(
+            "VecDrop",
+            IndexKind::Gsi,
+            "gsi1"
+        )
+    ));
+    assert!(physical_table_exists(
+        &storage,
+        &dynoxide::storage_backend::sql_builders::encoded_index_name(
+            "VecDrop",
+            IndexKind::Lsi,
+            "lsi1"
+        )
+    ));
 
     let desc = describe_raw(&storage, "VecDrop").await;
     assert!(desc.table.vector_indexes.is_none());
@@ -1490,7 +1663,14 @@ async fn update_table_deletes_vector_index_leaving_base_table_and_gsis_untouched
 
     let base_rows: i64 = storage
         .conn()
-        .query_row("SELECT COUNT(*) FROM \"VecDrop\"", [], |r| r.get(0))
+        .query_row(
+            &format!(
+                "SELECT COUNT(*) FROM \"{}\"",
+                data_table(&storage, "VecDrop")
+            ),
+            [],
+            |r| r.get(0),
+        )
         .unwrap();
     assert_eq!(base_rows, 1);
 }
@@ -1750,9 +1930,10 @@ fn vector_create_on_provisioned_table_rejected_with_captured_string() {
 
 #[test]
 fn billing_switch_to_provisioned_rejected_while_vector_indexes_exist() {
-    // The flip gate has its own string, distinct from the create-time
-    // gate's. Captured from real DynamoDB (eu-west-2 and us-east-1,
-    // 2026-08-12).
+    // The flip gate answers with the create-time gate's string (eu-west-2,
+    // 29 November 2026). The capture of 12 August 2026, in eu-west-2 and
+    // us-east-1, recorded a string of its own here: "Tables with vector
+    // indexes must be in PAY_PER_REQUEST mode".
     let db = make_db();
     db.create_table(parse(base_request("VecFlip", json!([vix_json("vix")]))))
         .unwrap();
@@ -1765,16 +1946,19 @@ fn billing_switch_to_provisioned_rejected_while_vector_indexes_exist() {
     let err = db.update_table(req).unwrap_err().to_string();
     assert_eq!(
         err,
-        "One or more parameter values were invalid: Tables with vector indexes must \
-         be in PAY_PER_REQUEST mode"
+        "One or more parameter values were invalid: Vector indexes are only supported \
+         for PAY_PER_REQUEST tables"
     );
 }
 
 #[test]
 fn billing_switch_combined_with_delete_of_last_vector_index_rejected() {
     // The gate reads the stored definitions, so deleting the last vector
-    // index and flipping in the same call is still rejected. Captured from
-    // real DynamoDB (eu-west-2 and us-east-1, 2026-08-12).
+    // index and flipping in the same call is still rejected. That the call
+    // is refused was captured from real DynamoDB (eu-west-2 and us-east-1,
+    // 2026-08-12); the string is the one the gate gave without the delete in
+    // eu-west-2 on 29 November 2026, and this request was not sent again
+    // then.
     let db = make_db();
     db.create_table(parse(base_request("VecFlipDel", json!([vix_json("vix")]))))
         .unwrap();
@@ -1788,8 +1972,61 @@ fn billing_switch_combined_with_delete_of_last_vector_index_rejected() {
     let err = db.update_table(req).unwrap_err().to_string();
     assert_eq!(
         err,
-        "One or more parameter values were invalid: Tables with vector indexes must \
-         be in PAY_PER_REQUEST mode"
+        "One or more parameter values were invalid: Vector indexes are only supported \
+         for PAY_PER_REQUEST tables"
+    );
+}
+
+#[test]
+fn deleting_a_vector_index_answers_with_the_index_deleting() {
+    // The answer to the delete still lists the index, as DELETING, and the
+    // next description has dropped it (eu-west-2, 29 November 2026). The
+    // index kept beside it is described as it was.
+    let db = make_db();
+    db.create_table(parse(base_request(
+        "VecGoing",
+        json!([vix_json("going"), vix_json("staying")]),
+    )))
+    .unwrap();
+    let req: UpdateTableRequest = serde_json::from_value(json!({
+        "TableName": "VecGoing",
+        "VectorIndexUpdates": [{"Delete": {"IndexName": "going"}}]
+    }))
+    .unwrap();
+    let answered = db.update_table(req).unwrap().table_description;
+
+    let statuses = |desc: &dynoxide::actions::TableDescription| -> Vec<(String, String)> {
+        let mut statuses: Vec<(String, String)> = desc
+            .vector_indexes
+            .iter()
+            .flatten()
+            .map(|v| (v.index_name.clone(), v.index_status.clone()))
+            .collect();
+        statuses.sort();
+        statuses
+    };
+    assert_eq!(
+        statuses(&answered),
+        [
+            ("going".to_string(), "DELETING".to_string()),
+            ("staying".to_string(), "ACTIVE".to_string())
+        ]
+    );
+    let going = answered
+        .vector_indexes
+        .iter()
+        .flatten()
+        .find(|v| v.index_name == "going")
+        .unwrap();
+    assert!(going.backfilling.is_none());
+
+    let described = db
+        .describe_table(serde_json::from_value(json!({"TableName": "VecGoing"})).unwrap())
+        .unwrap()
+        .table;
+    assert_eq!(
+        statuses(&described),
+        [("staying".to_string(), "ACTIVE".to_string())]
     );
 }
 
@@ -2083,8 +2320,8 @@ async fn put_item_stores_f32_copy_and_base_keeps_full_precision() {
     )
     .await;
 
-    assert_eq!(shadow_row_count(&storage, "VecLive::vector::vix"), 1);
-    let (hash_value, vector_json, item_json) = shadow_row(&storage, "VecLive::vector::vix");
+    assert_eq!(shadow_row_count(&storage, &vix_table("VecLive", "vix")), 1);
+    let (hash_value, vector_json, item_json) = shadow_row(&storage, &vix_table("VecLive", "vix"));
     assert_eq!(hash_value, "");
     assert_eq!(vector_json, "[16777216.0,1.0,0.0]");
     let item: serde_json::Value = serde_json::from_str(&item_json).unwrap();
@@ -2095,7 +2332,14 @@ async fn put_item_stores_f32_copy_and_base_keeps_full_precision() {
 
     let base_json: String = storage
         .conn()
-        .query_row("SELECT item_json FROM \"VecLive\"", [], |r| r.get(0))
+        .query_row(
+            &format!(
+                "SELECT item_json FROM \"{}\"",
+                data_table(&storage, "VecLive")
+            ),
+            [],
+            |r| r.get(0),
+        )
         .unwrap();
     let base: serde_json::Value = serde_json::from_str(&base_json).unwrap();
     assert_eq!(
@@ -2128,8 +2372,8 @@ async fn put_item_overwrite_replaces_the_shadow_row() {
     )
     .await;
 
-    assert_eq!(shadow_row_count(&storage, "VecOver::vector::vix"), 1);
-    let (_, vector_json, _) = shadow_row(&storage, "VecOver::vector::vix");
+    assert_eq!(shadow_row_count(&storage, &vix_table("VecOver", "vix")), 1);
+    let (_, vector_json, _) = shadow_row(&storage, &vix_table("VecOver", "vix"));
     assert_eq!(vector_json, "[0.0,1.0,0.0]");
 }
 
@@ -2147,7 +2391,7 @@ async fn delete_item_removes_the_shadow_row() {
         }),
     )
     .await;
-    assert_eq!(shadow_row_count(&storage, "VecDel::vector::vix"), 1);
+    assert_eq!(shadow_row_count(&storage, &vix_table("VecDel", "vix")), 1);
 
     let req = serde_json::from_value(json!({
         "TableName": "VecDel",
@@ -2158,8 +2402,8 @@ async fn delete_item_removes_the_shadow_row() {
         .await
         .unwrap();
 
-    assert_eq!(shadow_row_count(&storage, "VecDel::vector::vix"), 0);
-    assert_eq!(shadow_row_count(&storage, "VecDel"), 0);
+    assert_eq!(shadow_row_count(&storage, &vix_table("VecDel", "vix")), 0);
+    assert_eq!(base_row_count(&storage, "VecDel"), 0);
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -2176,7 +2420,7 @@ async fn update_item_remove_deindexes_and_restore_reindexes() {
         }),
     )
     .await;
-    assert_eq!(shadow_row_count(&storage, "VecUpd::vector::vix"), 1);
+    assert_eq!(shadow_row_count(&storage, &vix_table("VecUpd", "vix")), 1);
 
     // REMOVE de-indexes the item; the base item survives without the
     // attribute (captured from real DynamoDB, eu-west-2, 2026-08-11).
@@ -2189,8 +2433,8 @@ async fn update_item_remove_deindexes_and_restore_reindexes() {
     dynoxide::actions::update_item::execute(&storage, remove)
         .await
         .unwrap();
-    assert_eq!(shadow_row_count(&storage, "VecUpd::vector::vix"), 0);
-    assert_eq!(shadow_row_count(&storage, "VecUpd"), 1);
+    assert_eq!(shadow_row_count(&storage, &vix_table("VecUpd", "vix")), 0);
+    assert_eq!(base_row_count(&storage, "VecUpd"), 1);
 
     // Restoring the attribute re-indexes the item.
     let restore = serde_json::from_value(json!({
@@ -2205,8 +2449,8 @@ async fn update_item_remove_deindexes_and_restore_reindexes() {
     dynoxide::actions::update_item::execute(&storage, restore)
         .await
         .unwrap();
-    assert_eq!(shadow_row_count(&storage, "VecUpd::vector::vix"), 1);
-    let (_, vector_json, _) = shadow_row(&storage, "VecUpd::vector::vix");
+    assert_eq!(shadow_row_count(&storage, &vix_table("VecUpd", "vix")), 1);
+    let (_, vector_json, _) = shadow_row(&storage, &vix_table("VecUpd", "vix"));
     assert_eq!(vector_json, "[0.0,0.0,1.0]");
 }
 
@@ -2237,8 +2481,11 @@ async fn items_missing_hash_or_vector_attribute_write_without_rows() {
         }),
     )
     .await;
-    assert_eq!(shadow_row_count(&storage, "VecSparse::vector::vix"), 0);
-    assert_eq!(shadow_row_count(&storage, "VecSparse"), 2);
+    assert_eq!(
+        shadow_row_count(&storage, &vix_table("VecSparse", "vix")),
+        0
+    );
+    assert_eq!(base_row_count(&storage, "VecSparse"), 2);
 
     // Both present: indexed, with the HASH value in its key-string encoding.
     put_raw_item(
@@ -2251,8 +2498,11 @@ async fn items_missing_hash_or_vector_attribute_write_without_rows() {
         }),
     )
     .await;
-    assert_eq!(shadow_row_count(&storage, "VecSparse::vector::vix"), 1);
-    let (hash_value, _, _) = shadow_row(&storage, "VecSparse::vector::vix");
+    assert_eq!(
+        shadow_row_count(&storage, &vix_table("VecSparse", "vix")),
+        1
+    );
+    let (hash_value, _, _) = shadow_row(&storage, &vix_table("VecSparse", "vix"));
     assert_eq!(hash_value, "S:acme");
 }
 
@@ -2298,13 +2548,13 @@ async fn ttl_sweep_deindexes_expired_items() {
         }),
     )
     .await;
-    assert_eq!(shadow_row_count(&storage, "VecTtl::vector::vix"), 2);
+    assert_eq!(shadow_row_count(&storage, &vix_table("VecTtl", "vix")), 2);
 
     let deleted = dynoxide::ttl::sweep_expired_items(&storage).await.unwrap();
     assert_eq!(deleted, 1);
-    assert_eq!(shadow_row_count(&storage, "VecTtl"), 1);
-    assert_eq!(shadow_row_count(&storage, "VecTtl::vector::vix"), 1);
-    let (_, vector_json, _) = shadow_row(&storage, "VecTtl::vector::vix");
+    assert_eq!(base_row_count(&storage, "VecTtl"), 1);
+    assert_eq!(shadow_row_count(&storage, &vix_table("VecTtl", "vix")), 1);
+    let (_, vector_json, _) = shadow_row(&storage, &vix_table("VecTtl", "vix"));
     assert_eq!(vector_json, "[0.0,1.0,0.0]");
 }
 
@@ -2336,8 +2586,8 @@ async fn put_wrong_dimension_count_rejected_with_captured_string() {
         "One or more parameter values were invalid. Invalid size for parameter embedding, \
          Expected: 3, Actual: 2 IndexName: vix"
     );
-    assert_eq!(shadow_row_count(&storage, "VecDims"), 0);
-    assert_eq!(shadow_row_count(&storage, "VecDims::vector::vix"), 0);
+    assert_eq!(base_row_count(&storage, "VecDims"), 0);
+    assert_eq!(shadow_row_count(&storage, &vix_table("VecDims", "vix")), 0);
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -2363,8 +2613,8 @@ async fn put_wrong_element_type_rejected_with_captured_string() {
         "One or more parameter values were invalid. Invalid type for parameter embedding[1], \
          Expected: 32-bit floating point number, Actual: S. IndexName: vix"
     );
-    assert_eq!(shadow_row_count(&storage, "VecElem"), 0);
-    assert_eq!(shadow_row_count(&storage, "VecElem::vector::vix"), 0);
+    assert_eq!(base_row_count(&storage, "VecElem"), 0);
+    assert_eq!(shadow_row_count(&storage, &vix_table("VecElem", "vix")), 0);
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -2390,8 +2640,8 @@ async fn put_non_list_vector_rejected_with_captured_string() {
         "One or more parameter values were invalid. Invalid type for parameter embedding, \
          Expected: 32-bit floating point number list IndexName: vix"
     );
-    assert_eq!(shadow_row_count(&storage, "VecList"), 0);
-    assert_eq!(shadow_row_count(&storage, "VecList::vector::vix"), 0);
+    assert_eq!(base_row_count(&storage, "VecList"), 0);
+    assert_eq!(shadow_row_count(&storage, &vix_table("VecList", "vix")), 0);
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -2418,8 +2668,8 @@ async fn put_out_of_range_element_rejected_with_captured_string() {
         "One or more parameter values were invalid. Invalid value for parameter embedding[0], \
          Value: 1E+39 is outside valid range [-3.4028235E38, 3.4028235E38]. IndexName: vix"
     );
-    assert_eq!(shadow_row_count(&storage, "VecRange"), 0);
-    assert_eq!(shadow_row_count(&storage, "VecRange::vector::vix"), 0);
+    assert_eq!(base_row_count(&storage, "VecRange"), 0);
+    assert_eq!(shadow_row_count(&storage, &vix_table("VecRange", "vix")), 0);
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -2447,8 +2697,11 @@ async fn put_empty_string_hash_value_rejected_with_captured_string() {
          index key is not supported. The AttributeValue for a key attribute cannot \
          contain an empty string value. IndexName: vix, IndexKey: tenant"
     );
-    assert_eq!(shadow_row_count(&storage, "VecEmptyHash"), 0);
-    assert_eq!(shadow_row_count(&storage, "VecEmptyHash::vector::vix"), 0);
+    assert_eq!(base_row_count(&storage, "VecEmptyHash"), 0);
+    assert_eq!(
+        shadow_row_count(&storage, &vix_table("VecEmptyHash", "vix")),
+        0
+    );
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -2475,8 +2728,11 @@ async fn put_type_mismatched_hash_value_rejected_with_captured_string() {
         "One or more parameter values were invalid. Attribute 'tenant' type mismatch. \
          Expected: S, Actual: N. IndexName: vix"
     );
-    assert_eq!(shadow_row_count(&storage, "VecHashType"), 0);
-    assert_eq!(shadow_row_count(&storage, "VecHashType::vector::vix"), 0);
+    assert_eq!(base_row_count(&storage, "VecHashType"), 0);
+    assert_eq!(
+        shadow_row_count(&storage, &vix_table("VecHashType", "vix")),
+        0
+    );
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -2516,14 +2772,21 @@ async fn update_item_setting_invalid_vector_rejected_and_state_unchanged() {
     // The base item and the shadow row both keep their pre-update state.
     let base_json: String = storage
         .conn()
-        .query_row("SELECT item_json FROM \"VecUpdBad\"", [], |r| r.get(0))
+        .query_row(
+            &format!(
+                "SELECT item_json FROM \"{}\"",
+                data_table(&storage, "VecUpdBad")
+            ),
+            [],
+            |r| r.get(0),
+        )
         .unwrap();
     let base: serde_json::Value = serde_json::from_str(&base_json).unwrap();
     assert_eq!(
         base["embedding"],
         json!({"L": [{"N": "1"}, {"N": "0"}, {"N": "0"}]})
     );
-    let (_, vector_json, _) = shadow_row(&storage, "VecUpdBad::vector::vix");
+    let (_, vector_json, _) = shadow_row(&storage, &vix_table("VecUpdBad", "vix"));
     assert_eq!(vector_json, "[1.0,0.0,0.0]");
 }
 
@@ -2554,7 +2817,7 @@ async fn backfill_skipped_item_rejected_when_re_put_while_index_exists() {
     )
     .await
     .unwrap();
-    assert_eq!(shadow_row_count(&storage, "VecAsym::vector::vix"), 0);
+    assert_eq!(shadow_row_count(&storage, &vix_table("VecAsym", "vix")), 0);
 
     // The captured asymmetry: the same item backfill skipped is rejected if
     // re-put while the index exists.
@@ -2576,8 +2839,8 @@ async fn backfill_skipped_item_rejected_when_re_put_while_index_exists() {
     );
 
     // The pre-existing item survives the rejection untouched.
-    assert_eq!(shadow_row_count(&storage, "VecAsym"), 1);
-    assert_eq!(shadow_row_count(&storage, "VecAsym::vector::vix"), 0);
+    assert_eq!(base_row_count(&storage, "VecAsym"), 1);
+    assert_eq!(shadow_row_count(&storage, &vix_table("VecAsym", "vix")), 0);
 }
 
 // ---------------------------------------------------------------------------
@@ -2607,7 +2870,7 @@ async fn batch_write_item_maintains_vector_indexes_like_put_item() {
     dynoxide::actions::batch_write_item::execute(&storage, put_batch)
         .await
         .unwrap();
-    assert_eq!(shadow_row_count(&storage, "VecBatch::vector::vix"), 2);
+    assert_eq!(shadow_row_count(&storage, &vix_table("VecBatch", "vix")), 2);
 
     let delete_batch = serde_json::from_value(json!({
         "RequestItems": {
@@ -2620,8 +2883,8 @@ async fn batch_write_item_maintains_vector_indexes_like_put_item() {
     dynoxide::actions::batch_write_item::execute(&storage, delete_batch)
         .await
         .unwrap();
-    assert_eq!(shadow_row_count(&storage, "VecBatch::vector::vix"), 1);
-    let (_, vector_json, _) = shadow_row(&storage, "VecBatch::vector::vix");
+    assert_eq!(shadow_row_count(&storage, &vix_table("VecBatch", "vix")), 1);
+    let (_, vector_json, _) = shadow_row(&storage, &vix_table("VecBatch", "vix"));
     assert_eq!(vector_json, "[0.0,1.0,0.0]");
 }
 
@@ -2655,8 +2918,11 @@ async fn batch_write_with_invalid_vector_rejects_before_any_write() {
          Expected: 3, Actual: 2 IndexName: vix"
     );
     // Validation runs before any write, so the valid sibling landed nowhere.
-    assert_eq!(shadow_row_count(&storage, "VecBatchBad"), 0);
-    assert_eq!(shadow_row_count(&storage, "VecBatchBad::vector::vix"), 0);
+    assert_eq!(base_row_count(&storage, "VecBatchBad"), 0);
+    assert_eq!(
+        shadow_row_count(&storage, &vix_table("VecBatchBad", "vix")),
+        0
+    );
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -2686,7 +2952,7 @@ async fn transact_write_items_maintains_vector_indexes_like_put_item() {
     dynoxide::actions::transact_write_items::execute(&storage, tx)
         .await
         .unwrap();
-    assert_eq!(shadow_row_count(&storage, "VecTx::vector::vix"), 2);
+    assert_eq!(shadow_row_count(&storage, &vix_table("VecTx", "vix")), 2);
 
     let tx = serde_json::from_value(json!({
         "TransactItems": [
@@ -2700,7 +2966,7 @@ async fn transact_write_items_maintains_vector_indexes_like_put_item() {
     dynoxide::actions::transact_write_items::execute(&storage, tx)
         .await
         .unwrap();
-    assert_eq!(shadow_row_count(&storage, "VecTx::vector::vix"), 1);
+    assert_eq!(shadow_row_count(&storage, &vix_table("VecTx", "vix")), 1);
 }
 
 /// One vector index's arm of a `ConsumedCapacity`, in bytes.
@@ -2947,10 +3213,9 @@ async fn a_lowercase_action_key_does_not_bypass_the_wire_guards() {
 }
 
 /// Query and Scan refuse a vector index by type, as PartiQL does, rather than
-/// reporting an index DescribeTable lists as missing. Captured against
-/// eu-west-2 on 2026-08-19. The two messages are not symmetric: Query's ends
-/// with a full stop and Scan's does not, which is AWS's own inconsistency and
-/// not a transcription slip.
+/// reporting an index DescribeTable lists as missing. Both messages end with
+/// a full stop (captured on DynamoDB in eu-west-2, 2026-11-29). Scan's had
+/// none when first captured, in eu-west-2 on 2026-08-19.
 #[tokio::test(flavor = "current_thread")]
 async fn query_and_scan_refuse_a_vector_index_by_type() {
     let storage = Storage::memory().unwrap();
@@ -2981,7 +3246,7 @@ async fn query_and_scan_refuse_a_vector_index_by_type() {
         .expect_err("a vector index is not scannable");
     assert_eq!(
         err.to_string(),
-        "Scan operation not supported on this index type"
+        "Scan operation not supported on this index type."
     );
 }
 
@@ -3282,7 +3547,7 @@ async fn transact_update_maintains_vector_indexes_like_update_item() {
     dynoxide::actions::transact_write_items::execute(&storage, tx)
         .await
         .unwrap();
-    assert_eq!(shadow_row_count(&storage, "VecTxUpd::vector::vix"), 1);
+    assert_eq!(shadow_row_count(&storage, &vix_table("VecTxUpd", "vix")), 1);
 
     // Removing the vector attribute de-indexes through the same path, leaving
     // the base item in place.
@@ -3299,8 +3564,8 @@ async fn transact_update_maintains_vector_indexes_like_update_item() {
     dynoxide::actions::transact_write_items::execute(&storage, tx)
         .await
         .unwrap();
-    assert_eq!(shadow_row_count(&storage, "VecTxUpd::vector::vix"), 0);
-    assert_eq!(shadow_row_count(&storage, "VecTxUpd"), 1);
+    assert_eq!(shadow_row_count(&storage, &vix_table("VecTxUpd", "vix")), 0);
+    assert_eq!(base_row_count(&storage, "VecTxUpd"), 1);
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -3331,8 +3596,8 @@ async fn transact_rollback_leaves_no_shadow_row() {
     dynoxide::actions::transact_write_items::execute(&storage, tx)
         .await
         .unwrap_err();
-    assert_eq!(shadow_row_count(&storage, "VecTxRb"), 0);
-    assert_eq!(shadow_row_count(&storage, "VecTxRb::vector::vix"), 0);
+    assert_eq!(base_row_count(&storage, "VecTxRb"), 0);
+    assert_eq!(shadow_row_count(&storage, &vix_table("VecTxRb", "vix")), 0);
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -3384,9 +3649,15 @@ async fn write_valid_for_one_index_and_invalid_for_another_rejects_wholesale() {
     );
     // The rejection is wholesale: nothing lands in the base table or in
     // either shadow table, including the index the write was valid for.
-    assert_eq!(shadow_row_count(&storage, "VecMulti"), 0);
-    assert_eq!(shadow_row_count(&storage, "VecMulti::vector::vixa"), 0);
-    assert_eq!(shadow_row_count(&storage, "VecMulti::vector::vixb"), 0);
+    assert_eq!(base_row_count(&storage, "VecMulti"), 0);
+    assert_eq!(
+        shadow_row_count(&storage, &vix_table("VecMulti", "vixa")),
+        0
+    );
+    assert_eq!(
+        shadow_row_count(&storage, &vix_table("VecMulti", "vixb")),
+        0
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -3450,8 +3721,8 @@ async fn partiql_insert_indexes_a_valid_vector() {
     .await
     .unwrap();
 
-    assert_eq!(shadow_row_count(&storage, "VecPqIns::vector::vix"), 1);
-    let (_, vector_json, _) = shadow_row(&storage, "VecPqIns::vector::vix");
+    assert_eq!(shadow_row_count(&storage, &vix_table("VecPqIns", "vix")), 1);
+    let (_, vector_json, _) = shadow_row(&storage, &vix_table("VecPqIns", "vix"));
     assert_eq!(vector_json, "[1.0,0.0,0.0]");
 }
 
@@ -3478,8 +3749,8 @@ async fn partiql_update_refreshes_the_shadow_row() {
     )
     .await
     .unwrap();
-    assert_eq!(shadow_row_count(&storage, "VecPqUpd::vector::vix"), 1);
-    let (_, vector_json, _) = shadow_row(&storage, "VecPqUpd::vector::vix");
+    assert_eq!(shadow_row_count(&storage, &vix_table("VecPqUpd", "vix")), 1);
+    let (_, vector_json, _) = shadow_row(&storage, &vix_table("VecPqUpd", "vix"));
     assert_eq!(vector_json, "[0.0,1.0,0.0]");
 
     // A non-vector change refreshes the ALL-projection item copy too.
@@ -3490,8 +3761,8 @@ async fn partiql_update_refreshes_the_shadow_row() {
     )
     .await
     .unwrap();
-    assert_eq!(shadow_row_count(&storage, "VecPqUpd::vector::vix"), 1);
-    let (_, vector_json, item_json) = shadow_row(&storage, "VecPqUpd::vector::vix");
+    assert_eq!(shadow_row_count(&storage, &vix_table("VecPqUpd", "vix")), 1);
+    let (_, vector_json, item_json) = shadow_row(&storage, &vix_table("VecPqUpd", "vix"));
     assert_eq!(vector_json, "[0.0,1.0,0.0]");
     let item: serde_json::Value = serde_json::from_str(&item_json).unwrap();
     assert_eq!(item["note"], json!({"S": "touched"}));
@@ -3511,14 +3782,14 @@ async fn partiql_delete_removes_the_shadow_row() {
         }),
     )
     .await;
-    assert_eq!(shadow_row_count(&storage, "VecPqDel::vector::vix"), 1);
+    assert_eq!(shadow_row_count(&storage, &vix_table("VecPqDel", "vix")), 1);
 
     exec_partiql(&storage, "DELETE FROM \"VecPqDel\" WHERE pk = 'a'", vec![])
         .await
         .unwrap();
 
-    assert_eq!(shadow_row_count(&storage, "VecPqDel::vector::vix"), 0);
-    assert_eq!(shadow_row_count(&storage, "VecPqDel"), 0);
+    assert_eq!(shadow_row_count(&storage, &vix_table("VecPqDel", "vix")), 0);
+    assert_eq!(base_row_count(&storage, "VecPqDel"), 0);
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -3541,8 +3812,8 @@ async fn partiql_insert_with_invalid_vector_rejected_with_captured_string() {
         "One or more parameter values were invalid. Invalid size for parameter embedding, \
          Expected: 3, Actual: 2 IndexName: vix"
     );
-    assert_eq!(shadow_row_count(&storage, "VecPqBad"), 0);
-    assert_eq!(shadow_row_count(&storage, "VecPqBad::vector::vix"), 0);
+    assert_eq!(base_row_count(&storage, "VecPqBad"), 0);
+    assert_eq!(shadow_row_count(&storage, &vix_table("VecPqBad", "vix")), 0);
 }
 
 // ---------------------------------------------------------------------------
@@ -3573,7 +3844,7 @@ async fn unrelated_update_leaves_backfill_skipped_item_unindexed() {
     )
     .await
     .unwrap();
-    assert_eq!(shadow_row_count(&storage, "VecGate::vector::vix"), 0);
+    assert_eq!(shadow_row_count(&storage, &vix_table("VecGate", "vix")), 0);
 
     // An update that never touches the vector attribute must not re-reject
     // the pre-existing invalid value, and the item stays unindexed.
@@ -3588,10 +3859,17 @@ async fn unrelated_update_leaves_backfill_skipped_item_unindexed() {
         .await
         .unwrap();
 
-    assert_eq!(shadow_row_count(&storage, "VecGate::vector::vix"), 0);
+    assert_eq!(shadow_row_count(&storage, &vix_table("VecGate", "vix")), 0);
     let base_json: String = storage
         .conn()
-        .query_row("SELECT item_json FROM \"VecGate\"", [], |r| r.get(0))
+        .query_row(
+            &format!(
+                "SELECT item_json FROM \"{}\"",
+                data_table(&storage, "VecGate")
+            ),
+            [],
+            |r| r.get(0),
+        )
         .unwrap();
     let base: serde_json::Value = serde_json::from_str(&base_json).unwrap();
     assert_eq!(base["note"], json!({"S": "touched"}));
@@ -3628,13 +3906,15 @@ async fn import_sparse_skips_invalid_vector_values() {
     .unwrap();
     assert_eq!(res.items_imported, 2);
 
-    assert_eq!(shadow_row_count(&storage, "VecImp"), 2);
-    assert_eq!(shadow_row_count(&storage, "VecImp::vector::vix"), 1);
+    assert_eq!(base_row_count(&storage, "VecImp"), 2);
+    assert_eq!(shadow_row_count(&storage, &vix_table("VecImp", "vix")), 1);
     let table_pk: String = storage
         .conn()
-        .query_row("SELECT table_pk FROM \"VecImp::vector::vix\"", [], |r| {
-            r.get(0)
-        })
+        .query_row(
+            &format!("SELECT table_pk FROM \"{}\"", vix_table("VecImp", "vix")),
+            [],
+            |r| r.get(0),
+        )
         .unwrap();
     assert_eq!(table_pk, "S:good");
 }
@@ -3664,11 +3944,21 @@ async fn fresh_import_with_intra_batch_duplicate_leaves_no_ghost_row() {
     .await
     .unwrap();
 
-    assert_eq!(shadow_row_count(&storage, "VecImpDup"), 1);
-    assert_eq!(shadow_row_count(&storage, "VecImpDup::vector::vix"), 0);
+    assert_eq!(base_row_count(&storage, "VecImpDup"), 1);
+    assert_eq!(
+        shadow_row_count(&storage, &vix_table("VecImpDup", "vix")),
+        0
+    );
     let base_json: String = storage
         .conn()
-        .query_row("SELECT item_json FROM \"VecImpDup\"", [], |r| r.get(0))
+        .query_row(
+            &format!(
+                "SELECT item_json FROM \"{}\"",
+                data_table(&storage, "VecImpDup")
+            ),
+            [],
+            |r| r.get(0),
+        )
         .unwrap();
     let base: serde_json::Value = serde_json::from_str(&base_json).unwrap();
     assert!(
@@ -3715,10 +4005,10 @@ async fn update_setting_empty_string_hash_value_rejected_with_captured_string() 
 
     // The shadow row keeps its pre-update state.
     assert_eq!(
-        shadow_row_count(&storage, "VecUpdEmptyHash::vector::vix"),
+        shadow_row_count(&storage, &vix_table("VecUpdEmptyHash", "vix")),
         1
     );
-    let (hash_value, _, _) = shadow_row(&storage, "VecUpdEmptyHash::vector::vix");
+    let (hash_value, _, _) = shadow_row(&storage, &vix_table("VecUpdEmptyHash", "vix"));
     assert_eq!(hash_value, "S:acme");
 }
 
@@ -3775,8 +4065,11 @@ async fn put_empty_binary_hash_value_rejected_with_captured_string() {
          index key is not supported. The AttributeValue for a key attribute cannot \
          contain an empty binary value. IndexName: vix, IndexKey: tenant"
     );
-    assert_eq!(shadow_row_count(&storage, "VecEmptyBin"), 0);
-    assert_eq!(shadow_row_count(&storage, "VecEmptyBin::vector::vix"), 0);
+    assert_eq!(base_row_count(&storage, "VecEmptyBin"), 0);
+    assert_eq!(
+        shadow_row_count(&storage, &vix_table("VecEmptyBin", "vix")),
+        0
+    );
 }
 
 /// A table whose SearchSchema carries a HASH element (`tenant`, declared `S`)
@@ -3834,8 +4127,11 @@ async fn put_type_mismatched_inline_filter_value_rejected_with_captured_string()
         "One or more parameter values were invalid. Attribute 'category' type mismatch. \
          Expected: S, Actual: N. IndexName: vix"
     );
-    assert_eq!(shadow_row_count(&storage, "VecFilterType"), 0);
-    assert_eq!(shadow_row_count(&storage, "VecFilterType::vector::vix"), 0);
+    assert_eq!(base_row_count(&storage, "VecFilterType"), 0);
+    assert_eq!(
+        shadow_row_count(&storage, &vix_table("VecFilterType", "vix")),
+        0
+    );
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -3903,11 +4199,17 @@ async fn update_table_backfill_skips_empty_binary_and_mismatched_filter_values()
     .await
     .unwrap();
 
-    assert_eq!(shadow_row_count(&storage, "VecFillSkips::vector::vix"), 1);
+    assert_eq!(
+        shadow_row_count(&storage, &vix_table("VecFillSkips", "vix")),
+        1
+    );
     let table_pk: String = storage
         .conn()
         .query_row(
-            "SELECT table_pk FROM \"VecFillSkips::vector::vix\"",
+            &format!(
+                "SELECT table_pk FROM \"{}\"",
+                vix_table("VecFillSkips", "vix")
+            ),
             [],
             |r| r.get(0),
         )
@@ -4322,6 +4624,41 @@ fn the_table_cannot_be_deleted_while_its_index_is_creating() {
         "Attempt to change a resource which is still in use: Cannot delete table while \
          indexes are being created, updated, or deleted."
     );
+}
+
+#[test]
+fn a_protected_table_refused_while_its_index_is_creating_keeps_the_index_creating() {
+    // Deletion protection answers first. That refusal must not forget the
+    // creating index, or the next delete, once protection is off, would drop
+    // the table underneath it.
+    let clock = ManualClock::new(ARMED);
+    let db = db_with_manual_clock(&clock);
+    table_with_an_index_added_afterwards(&db, "VecGuarded");
+    let protect = |on: bool| {
+        let req: UpdateTableRequest = serde_json::from_value(json!({
+            "TableName": "VecGuarded",
+            "DeletionProtectionEnabled": on
+        }))
+        .unwrap();
+        db.update_table(req).unwrap();
+    };
+    let delete = || {
+        db.delete_table(DeleteTableRequest {
+            table_name: "VecGuarded".to_string(),
+        })
+        .unwrap_err()
+    };
+    protect(true);
+    assert!(
+        matches!(delete(), dynoxide::DynoxideError::ValidationException(_)),
+        "deletion protection answers first"
+    );
+    protect(false);
+    assert!(matches!(
+        delete(),
+        dynoxide::DynoxideError::ResourceInUseException(_)
+    ));
+    assert_eq!(only_vix(&db, "VecGuarded").index_status, "CREATING");
 }
 
 #[test]

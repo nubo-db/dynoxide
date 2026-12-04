@@ -89,6 +89,9 @@ pub struct ImportReport {
     pub items: usize,
     /// Lines skipped because they did not parse.
     pub skipped: usize,
+    /// Items the import refused and, under `--continue-on-error`, left out.
+    /// Each is also named in a [`ImportConcern::Caution`] notice.
+    pub refused: usize,
     /// Every notice the import raised, in the order it raised them.
     pub notices: Vec<ImportNotice>,
     /// Whether `--accept-exposure` let the run serve despite its exposures.
@@ -149,6 +152,7 @@ impl ImportReport {
             "tables": self.tables,
             "items": self.items,
             "skipped": self.skipped,
+            "refused": self.refused,
             "notice_count": self.notices.len(),
             "exposure_count": self.exposure_count(),
             "exposures_accepted": self.exposures_accepted,
@@ -184,6 +188,17 @@ const RETURN_CONSUMED_CAPACITY: &str = "What consumed capacity to return: TOTAL 
 /// own error rather than a deserialisation failure.
 const RETURN_CONSUMED_CAPACITY_VALUES: [Option<&str>; 4] =
     [Some("INDEXES"), Some("TOTAL"), Some("NONE"), None];
+
+/// What `return_item_collection_metrics` asks for, on the two tools that
+/// write more than one item.
+const RETURN_ITEM_COLLECTION_METRICS: &str = "Whether to return item collection metrics: SIZE \
+    for the size estimate of each item collection the call wrote to, on tables with a local \
+    secondary index, or NONE (the default) for none.";
+
+/// The schema's `enum` for `return_item_collection_metrics`, with null for a
+/// field left out, as `RETURN_CONSUMED_CAPACITY_VALUES` lists it. The field
+/// stays a string, so any other value gets DynamoDB's validation error.
+const RETURN_ITEM_COLLECTION_METRICS_VALUES: [Option<&str>; 3] = [Some("SIZE"), Some("NONE"), None];
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct TableNameParam {
@@ -242,12 +257,12 @@ pub struct CreateTableParams {
     pub sse_specification: Option<serde_json::Value>,
 
     #[schemars(
-        description = "Optional billing mode: PROVISIONED or PAY_PER_REQUEST. Defaults to PROVISIONED."
+        description = "Optional billing mode: PROVISIONED or PAY_PER_REQUEST. Defaults to PAY_PER_REQUEST when provisioned_throughput is omitted too and no index has a throughput with units (an index's 0 and 0 is dropped), and to PROVISIONED when provisioned_throughput is given. A throughput on an index alone is refused, as the table's own is missing."
     )]
     pub billing_mode: Option<String>,
 
     #[schemars(
-        description = "Optional provisioned throughput {read_capacity_units, write_capacity_units}. Required when billing_mode is explicitly PROVISIONED; must be omitted for PAY_PER_REQUEST."
+        description = "Optional provisioned throughput {read_capacity_units, write_capacity_units}. Required when billing_mode is PROVISIONED; must be omitted for PAY_PER_REQUEST."
     )]
     pub provisioned_throughput: Option<serde_json::Value>,
 
@@ -405,7 +420,7 @@ pub struct SearchVectorsParams {
     pub top_k: serde_json::Value,
 
     #[schemars(
-        description = "Optional equality conditions over the index's SearchSchema attributes, e.g. \"tenant = :t\". Equality only, one condition per attribute, and mandatory when the schema declares a HASH element."
+        description = "Optional conditions over the index's SearchSchema attributes, e.g. \"tenant = :t AND price < :p\". The HASH attribute takes a single = joined to the rest by AND, never inside OR, NOT, IN or BETWEEN, and is mandatory when the schema declares a HASH element. An INLINE_FILTER attribute takes =, <>, IN, attribute_exists and attribute_not_exists, combined with OR, NOT and parentheses, and on a Number attribute also <, <=, >, >= and BETWEEN; Number values there compare as doubles. An item without the attribute fails =, ranges, BETWEEN and IN, and passes <>. A comparison sets one attribute against one value. Top-level attributes only; begins_with, contains, attribute_type and size are refused. At most 50 conditions (the HASH one included, an IN counting as one), 300 operators, 100 IN values and 4,096 bytes."
     )]
     pub search_condition_expression: Option<String>,
 
@@ -602,6 +617,13 @@ pub struct BatchWriteItemParams {
     )]
     #[serde(default)]
     pub return_consumed_capacity: Option<String>,
+
+    #[schemars(
+        description = RETURN_ITEM_COLLECTION_METRICS,
+        extend("enum" = RETURN_ITEM_COLLECTION_METRICS_VALUES)
+    )]
+    #[serde(default)]
+    pub return_item_collection_metrics: Option<String>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -622,7 +644,7 @@ pub struct BatchGetItemParams {
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct ExecutePartiqlParams {
     #[schemars(
-        description = "PartiQL statement to execute. Supports SELECT (with LIMIT, nested path projections, and NextToken paging), INSERT (with IF NOT EXISTS, parameter placeholders), UPDATE (with SET arithmetic, REMOVE, nested paths), DELETE. WHERE supports BETWEEN, IN, CONTAINS, IS MISSING, IS NOT MISSING, AND, OR, NOT, parenthesised grouping up to 64 levels deep, and nested paths; AND binds tighter than OR, and a NOT over a group is applied by De Morgan. An index is named in the FROM clause as \"table\".\"index\", which serves the read from that GSI or LSI on SELECT only; a write statement rejects the qualifier."
+        description = "PartiQL statement to execute. Supports SELECT (with nested path projections, and paging through the limit parameter and NextToken; a LIMIT clause in the statement is refused, as DynamoDB refuses it), INSERT (with IF NOT EXISTS, parameter placeholders), UPDATE (with SET arithmetic, REMOVE, nested paths), DELETE. WHERE supports BETWEEN, IN, CONTAINS, IS MISSING, IS NOT MISSING, AND, OR, NOT, parenthesised grouping up to 64 levels deep, and nested paths; AND binds tighter than OR, and a NOT over a group is applied by De Morgan. An index is named in the FROM clause as \"table\".\"index\", which serves the read from that GSI or LSI on SELECT only; a write statement rejects the qualifier."
     )]
     pub statement: String,
 
@@ -755,6 +777,13 @@ pub struct TransactWriteItemsParams {
     )]
     #[serde(default)]
     pub return_consumed_capacity: Option<String>,
+
+    #[schemars(
+        description = RETURN_ITEM_COLLECTION_METRICS,
+        extend("enum" = RETURN_ITEM_COLLECTION_METRICS_VALUES)
+    )]
+    #[serde(default)]
+    pub return_item_collection_metrics: Option<String>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -821,9 +850,241 @@ pub struct DescribeTimeToLiveParams {
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct DescribeContributorInsightsParams {
+    #[schemars(description = "Name of the table")]
+    pub table_name: String,
+
+    #[schemars(description = "A global secondary index of the table, to describe it instead")]
+    pub index_name: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct UpdateContributorInsightsParams {
+    #[schemars(description = "Name of the table")]
+    pub table_name: String,
+
+    #[schemars(description = "A global secondary index of the table, to change it instead")]
+    pub index_name: Option<String>,
+
+    #[schemars(description = "ENABLE or DISABLE")]
+    pub contributor_insights_action: String,
+
+    #[schemars(description = "ACCESSED_AND_THROTTLED_KEYS (the default) or THROTTLED_KEYS")]
+    pub contributor_insights_mode: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct ListContributorInsightsParams {
+    #[schemars(
+        description = "List only this table and those of its indexes with contributor insights on. Without it, every table and index with contributor insights on is listed."
+    )]
+    pub table_name: Option<String>,
+
+    #[schemars(description = "The next_token of the page before, to list the page after it")]
+    pub next_token: Option<String>,
+
+    #[schemars(description = "How many to list on a page, at most 100")]
+    pub max_results: Option<i64>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct PutResourcePolicyParams {
+    #[schemars(
+        description = "ARN of the table (describe_table's TableArn) or of one of its streams (LatestStreamArn)"
+    )]
+    pub resource_arn: String,
+
+    #[schemars(description = "The policy document, as JSON text of at most 20,480 bytes")]
+    pub policy: String,
+
+    #[schemars(
+        description = "Replace only the policy with this revision; NO_POLICY attaches only when the table has none"
+    )]
+    pub expected_revision_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct ResourceArnParams {
+    #[schemars(
+        description = "ARN of the table (describe_table's TableArn) or of one of its streams (LatestStreamArn)"
+    )]
+    pub resource_arn: String,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct DeleteResourcePolicyParams {
+    #[schemars(
+        description = "ARN of the table (describe_table's TableArn) or of one of its streams (LatestStreamArn)"
+    )]
+    pub resource_arn: String,
+
+    #[schemars(
+        description = "Remove only the policy with this revision; NO_POLICY succeeds only when the table has none"
+    )]
+    pub expected_revision_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct CreateBackupParams {
+    #[schemars(description = "Name of the table to back up")]
+    pub table_name: String,
+
+    #[schemars(description = "Name for the backup: 3 to 255 characters from a-z, A-Z, 0-9, _ . -")]
+    pub backup_name: String,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct BackupArnParams {
+    #[schemars(description = "ARN of the backup (from create_backup or list_backups)")]
+    pub backup_arn: String,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct ListBackupsParams {
+    #[schemars(description = "Only this table's backups")]
+    pub table_name: Option<String>,
+
+    #[schemars(description = "At most this many backups, 1 to 100")]
+    pub limit: Option<i64>,
+
+    #[schemars(
+        description = "Start after this backup (the last_evaluated_backup_arn of the page before)"
+    )]
+    pub exclusive_start_backup_arn: Option<String>,
+
+    #[schemars(description = "USER (the default), SYSTEM, AWS_BACKUP or ALL")]
+    pub backup_type: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct RestoreTableFromBackupParams {
+    #[schemars(description = "Name of the table to create; no table of the name may exist")]
+    pub target_table_name: String,
+
+    #[schemars(description = "ARN of the backup to restore")]
+    pub backup_arn: String,
+
+    #[schemars(
+        description = "Optional billing mode for the new table: PROVISIONED or PAY_PER_REQUEST. Defaults to the backup's"
+    )]
+    pub billing_mode_override: Option<String>,
+
+    #[schemars(
+        description = "Optional provisioned throughput {read_capacity_units, write_capacity_units} for the new table, in place of the backup's"
+    )]
+    pub provisioned_throughput_override: Option<serde_json::Value>,
+
+    #[schemars(
+        description = "Optional on-demand throughput ceilings {max_read_request_units, max_write_request_units} for the new table, in place of the backup's"
+    )]
+    pub on_demand_throughput_override: Option<serde_json::Value>,
+
+    #[schemars(
+        description = "Optional list of the backup's global secondary indexes to keep, each as create_table takes one; an empty list keeps none. An index may take another key schema and throughput, and is built on them; another projection, or a warm throughput, is refused"
+    )]
+    pub global_secondary_index_override: Option<serde_json::Value>,
+
+    #[schemars(
+        description = "Optional list of the backup's local secondary indexes to keep, each as create_table takes one; an empty list keeps none. An index may take another key schema; another projection is refused"
+    )]
+    pub local_secondary_index_override: Option<serde_json::Value>,
+
+    #[schemars(
+        description = "Optional list of the backup's vector indexes to keep, each as create_table takes one; an empty list keeps none"
+    )]
+    pub vector_index_override: Option<serde_json::Value>,
+
+    #[schemars(
+        description = "Optional SSE specification. Accepted for compatibility; has no effect in dynoxide."
+    )]
+    pub sse_specification_override: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct DescribeContinuousBackupsParams {
+    #[schemars(description = "Name of the table")]
+    pub table_name: String,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct UpdateContinuousBackupsParams {
+    #[schemars(description = "Name of the table")]
+    pub table_name: String,
+
+    #[schemars(description = "true to turn point-in-time recovery on, false to turn it off")]
+    pub point_in_time_recovery_enabled: bool,
+
+    #[schemars(
+        description = "Optional number of days a restore can reach back, 1 to 35. Defaults to 35"
+    )]
+    pub recovery_period_in_days: Option<u32>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct RestoreTableToPointInTimeParams {
+    #[schemars(
+        description = "Name of the table to restore from; its point-in-time recovery must be on"
+    )]
+    pub source_table_name: String,
+
+    #[schemars(description = "Name of the table to create; no table of the name may exist")]
+    pub target_table_name: String,
+
+    #[schemars(
+        description = "Optional time to restore to, in seconds since the epoch, within the source's restorable window (see describe_continuous_backups). Give this or use_latest_restorable_time"
+    )]
+    pub restore_date_time: Option<f64>,
+
+    #[schemars(
+        description = "Optional: true to restore to the latest restorable time. Give this or restore_date_time"
+    )]
+    pub use_latest_restorable_time: Option<bool>,
+
+    #[schemars(
+        description = "Optional billing mode for the new table: PROVISIONED or PAY_PER_REQUEST. Defaults to the source's"
+    )]
+    pub billing_mode_override: Option<String>,
+
+    #[schemars(
+        description = "Optional provisioned throughput {read_capacity_units, write_capacity_units} for the new table, in place of the source's"
+    )]
+    pub provisioned_throughput_override: Option<serde_json::Value>,
+
+    #[schemars(
+        description = "Optional on-demand throughput ceilings {max_read_request_units, max_write_request_units} for the new table, in place of the source's"
+    )]
+    pub on_demand_throughput_override: Option<serde_json::Value>,
+
+    #[schemars(
+        description = "Optional list of the source's global secondary indexes to keep, each as create_table takes one; an empty list keeps none. An index may take another key schema and throughput, and is built on them; another projection, or a warm throughput, is refused"
+    )]
+    pub global_secondary_index_override: Option<serde_json::Value>,
+
+    #[schemars(
+        description = "Optional list of the source's local secondary indexes to keep, each as create_table takes one; an empty list keeps none. An index may take another key schema; another projection is refused"
+    )]
+    pub local_secondary_index_override: Option<serde_json::Value>,
+
+    #[schemars(
+        description = "Optional list of the source's vector indexes to keep, each as create_table takes one; an empty list keeps none"
+    )]
+    pub vector_index_override: Option<serde_json::Value>,
+
+    #[schemars(
+        description = "Optional SSE specification. Accepted for compatibility; has no effect in dynoxide."
+    )]
+    pub sse_specification_override: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct ListStreamsParams {
     #[schemars(description = "Filter streams by table name")]
     pub table_name: Option<String>,
+
+    #[schemars(
+        description = "ARN of the last stream on the page before, to list the streams after it (the last_evaluated_stream_arn of that page)"
+    )]
+    pub exclusive_start_stream_arn: Option<String>,
 
     /// Passed to the operation's own decoder as given, as the HTTP API reads
     /// it; the schema still advertises an unsigned integer.
@@ -838,6 +1099,11 @@ pub struct ListStreamsParams {
 pub struct DescribeStreamParams {
     #[schemars(description = "ARN of the stream to describe")]
     pub stream_arn: String,
+
+    #[schemars(
+        description = "DescribeStream's ExclusiveStartShardId. A stream here has one shard, which every answer returns, so there is never a later page to ask for"
+    )]
+    pub exclusive_start_shard_id: Option<String>,
 
     /// Passed to the operation's own decoder as given, as the HTTP API reads
     /// it; the schema still advertises an unsigned integer.
@@ -857,14 +1123,19 @@ pub struct GetShardIteratorParams {
     pub shard_id: String,
 
     #[schemars(
-        description = "Iterator type: TRIM_HORIZON, LATEST, AT_SEQUENCE_NUMBER, or AFTER_SEQUENCE_NUMBER"
+        description = "Iterator type: TRIM_HORIZON, LATEST, AT_SEQUENCE_NUMBER, AFTER_SEQUENCE_NUMBER, or AT_TIMESTAMP"
     )]
     pub shard_iterator_type: String,
 
     #[schemars(
-        description = "Sequence number, 21 to 40 digits (required for AT/AFTER_SEQUENCE_NUMBER, refused for TRIM_HORIZON and LATEST)"
+        description = "Sequence number, 21 to 40 digits (required for AT/AFTER_SEQUENCE_NUMBER, refused for the other types)"
     )]
     pub sequence_number: Option<String>,
+
+    #[schemars(
+        description = "Time to start reading at, in seconds since the epoch with a fraction (required for AT_TIMESTAMP, refused for the other types). The iterator starts at the first record written at or after it; a time before the stream's first record starts where TRIM_HORIZON does, and one more than a second ahead of now is refused"
+    )]
+    pub timestamp: Option<f64>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -883,7 +1154,9 @@ pub struct GetRecordsParams {
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct TagResourceParams {
-    #[schemars(description = "ARN of the resource (table ARN)")]
+    #[schemars(
+        description = "ARN of the resource: a table's ARN, or a stream's ARN for the stream's own tags, which are separate from its table's"
+    )]
     pub resource_arn: String,
 
     #[schemars(description = "Array of tags: [{Key: \"env\", Value: \"prod\"}, ...]")]
@@ -892,7 +1165,9 @@ pub struct TagResourceParams {
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct UntagResourceParams {
-    #[schemars(description = "ARN of the resource (table ARN)")]
+    #[schemars(
+        description = "ARN of the resource: a table's ARN, or a stream's ARN for the stream's own tags, which are separate from its table's"
+    )]
     pub resource_arn: String,
 
     #[schemars(description = "Array of tag keys to remove: [\"env\", \"team\"]")]
@@ -901,7 +1176,9 @@ pub struct UntagResourceParams {
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct ListTagsOfResourceParams {
-    #[schemars(description = "ARN of the resource (table ARN)")]
+    #[schemars(
+        description = "ARN of the resource: a table's ARN, or a stream's ARN for the stream's own tags, which are separate from its table's"
+    )]
     pub resource_arn: String,
 }
 
@@ -920,6 +1197,57 @@ pub struct BulkPutItemsParams {
     )]
     #[serde(default)]
     pub record_streams: bool,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct StartBulkPutItemsParams {
+    #[schemars(description = "Name or ARN of the table to load")]
+    pub table_name: String,
+
+    #[schemars(
+        description = "Where to read: {\"S3Bucket\": \"in\", \"S3KeyPrefix\": \"exports/\", \"InputFormat\": \"DYNAMODB_JSON\" or \"ION\", \"InputCompressionType\": \"NONE\", \"GZIP\" or \"ZSTD\"}. The bucket is a folder under the server's --s3-root."
+    )]
+    pub input_s3_configuration: serde_json::Value,
+
+    #[schemars(
+        description = "Where to write the reports: {\"S3Bucket\": \"out\", \"S3KeyPrefix\": \"reports/\", \"OutputType\": [\"ERROR\", \"CONDITION_CHECK_FAILURE\"]}"
+    )]
+    pub output_s3_configuration: serde_json::Value,
+
+    #[schemars(
+        description = "Idempotency token. Sending the same token again within 8 hours returns the same operation. Default: a new token."
+    )]
+    pub client_token: Option<String>,
+
+    #[schemars(description = "STANDARD (the default) or ACCELERATED")]
+    pub performance_tier: Option<String>,
+
+    /// Passed to the operation's own decoder as given, as the HTTP API reads
+    /// it; the schema still advertises an integer.
+    #[schemars(
+        description = "Write rate cap, 1,024 or more. Dynoxide accepts it and does not throttle.",
+        with = "Option<i64>"
+    )]
+    pub max_write_request_units: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct BulkOperationArnParams {
+    #[schemars(description = "ARN of the bulk operation, as start_bulk_put_items returned it")]
+    pub bulk_operation_arn: String,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct ListBulkOperationsParams {
+    /// Passed to the operation's own decoder as given, as on `list_streams`.
+    #[schemars(
+        description = "Most operations to return, 1 to 25. Default: 10.",
+        with = "Option<i64>"
+    )]
+    pub max_results: Option<serde_json::Value>,
+
+    #[schemars(description = "The next_token of the page before, to list the older operations")]
+    pub next_token: Option<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -1132,6 +1460,31 @@ fn wire_member_name(key: &str) -> &str {
         "non_key_attributes" => "NonKeyAttributes",
         other => other,
     }
+}
+
+/// The overrides a restore tool was given, read as a restore request's are.
+/// `values` holds the billing mode, provisioned throughput, on-demand
+/// throughput, global, local and vector index, and SSE overrides, in that
+/// order.
+fn restore_overrides(
+    values: [Option<serde_json::Value>; 7],
+) -> Result<crate::actions::backups::RestoreOverrides, crate::errors::DynoxideError> {
+    const MEMBERS: [&str; 7] = [
+        "BillingModeOverride",
+        "ProvisionedThroughputOverride",
+        "OnDemandThroughputOverride",
+        "GlobalSecondaryIndexOverride",
+        "LocalSecondaryIndexOverride",
+        "VectorIndexOverride",
+        "SSESpecificationOverride",
+    ];
+    let mut wire = serde_json::Map::new();
+    for (member, value) in MEMBERS.into_iter().zip(values) {
+        if let Some(value) = value {
+            wire.insert(member.to_string(), canonicalise_member_names(&value));
+        }
+    }
+    crate::actions::backups::overrides_from_wire(serde_json::Value::Object(wire))
 }
 
 /// Rewrite every member name in an action into its wire spelling, at any depth.
@@ -1522,7 +1875,13 @@ impl McpServer {
             Err(e) => return Ok(e),
         };
 
-        let request = crate::actions::create_table::CreateTableRequest {
+        // DynamoDB refuses a table with neither a billing mode nor a
+        // throughput. The tool makes one on demand instead, by the rule schema
+        // files follow, so an agent asking for a plain table gets one. An index
+        // with units means a provisioned table was meant, so the agent hears
+        // about the table's missing throughput, not about a PAY_PER_REQUEST it
+        // never sent.
+        let mut request = crate::actions::create_table::CreateTableRequest {
             table_name: params.table_name,
             key_schema,
             attribute_definitions,
@@ -1538,6 +1897,7 @@ impl McpServer {
             tags,
             deletion_protection_enabled: params.deletion_protection_enabled,
         };
+        crate::actions::create_table::default_to_on_demand(&mut request);
         match self.db.create_table(request) {
             Ok(resp) => json_result(&resp),
             Err(err) => Ok(to_tool_error(err)),
@@ -1766,7 +2126,7 @@ impl McpServer {
     }
 
     #[tool(
-        description = "[READ] Search a vector index for the nearest entries to a query vector. Exact brute-force KNN over the whole index, so the top-k is the true top-k. COSINE and EUCLIDEAN score as distances, where a self match is 0; DOT_PRODUCT scores as a similarity and can be negative. The vector attribute is excluded from results unless a projection_expression names it and the index projects it. Create the index with create_table's vector_indexes, which is searchable at once. An index added later through update_table refuses with 'Cannot search backfilling vector index' until it settles, for longer than describe_table reports it CREATING, so retry the search rather than waiting for the status."
+        description = "[READ] Search a vector index for the nearest entries to a query vector. Exact brute-force KNN over the whole index, so the top-k is the true top-k. COSINE and EUCLIDEAN score as distances, where a self match is 0; DOT_PRODUCT scores as a similarity and can be negative. The vector attribute is excluded from results unless a projection_expression names it, which returns it whatever the index projects. Create the index with create_table's vector_indexes, which is searchable at once. An index added later through update_table refuses with 'Cannot search backfilling vector index' until it settles, for longer than describe_table reports it CREATING, so retry the search rather than waiting for the status."
     )]
     fn search_vectors(
         &self,
@@ -1989,7 +2349,7 @@ impl McpServer {
     }
 
     #[tool(
-        description = "[WRITE] Write up to 25 put or delete operations across one or more tables in a single call. Accepts both PascalCase (PutRequest/DeleteRequest) and snake_case (put_request/delete_request) keys. Duplicate keys across operations are rejected. ReturnItemCollectionMetrics: SIZE returns partition collection size for tables with LSIs."
+        description = "[WRITE] Write up to 25 put or delete operations across one or more tables in a single call. Accepts both PascalCase (PutRequest/DeleteRequest) and snake_case (put_request/delete_request) keys. Duplicate keys across operations are rejected. return_item_collection_metrics: SIZE returns the item collection size estimate for tables with LSIs."
     )]
     fn batch_write_item(
         &self,
@@ -2015,6 +2375,10 @@ impl McpServer {
                     (
                         "ReturnConsumedCapacity",
                         string_member(params.return_consumed_capacity),
+                    ),
+                    (
+                        "ReturnItemCollectionMetrics",
+                        string_member(params.return_item_collection_metrics),
                     ),
                 ],
             ) {
@@ -2063,7 +2427,7 @@ impl McpServer {
     }
 
     #[tool(
-        description = "Execute a PartiQL statement. Supports SELECT (with LIMIT, nested paths), INSERT (with IF NOT EXISTS, parameter placeholders), UPDATE (with SET arithmetic, REMOVE, nested paths), DELETE. UPDATE and DELETE accept a RETURNING clause, surfaced in the response Items: DELETE allows only RETURNING ALL OLD * (returning the deleted item; other variants are rejected), UPDATE allows all four RETURNING <ALL|MODIFIED> <OLD|NEW> * variants. WHERE supports BETWEEN, IN, CONTAINS, IS MISSING, IS NOT MISSING, AND, OR, NOT, parenthesised grouping up to 64 levels deep, and nested paths; AND binds tighter than OR, and a NOT over a group is applied by De Morgan. An index is named in the FROM clause as \"table\".\"index\", which serves the read from that GSI or LSI on SELECT only; a write statement rejects the qualifier. An UPDATE or DELETE whose WHERE condition fails is a ConditionalCheckFailedException; with return_values_on_condition_check_failure set to ALL_OLD the error carries the item the condition was evaluated against. Write statements are blocked in read-only mode."
+        description = "Execute a PartiQL statement. Supports SELECT (with nested paths; the limit parameter sets the page size, and a LIMIT clause in the statement is refused, as DynamoDB refuses it), INSERT (with IF NOT EXISTS, parameter placeholders), UPDATE (with SET arithmetic, REMOVE, nested paths), DELETE. UPDATE and DELETE accept a RETURNING clause, surfaced in the response Items: DELETE allows only RETURNING ALL OLD * (returning the deleted item; other variants are rejected), UPDATE allows all four RETURNING <ALL|MODIFIED> <OLD|NEW> * variants. WHERE supports BETWEEN, IN, CONTAINS, IS MISSING, IS NOT MISSING, AND, OR, NOT, parenthesised grouping up to 64 levels deep, and nested paths; AND binds tighter than OR, and a NOT over a group is applied by De Morgan. An index is named in the FROM clause as \"table\".\"index\", which serves the read from that GSI or LSI on SELECT only; a write statement rejects the qualifier. An UPDATE or DELETE whose WHERE condition fails is a ConditionalCheckFailedException; with return_values_on_condition_check_failure set to ALL_OLD the error carries the item the condition was evaluated against. Write statements are blocked in read-only mode."
     )]
     fn execute_partiql(
         &self,
@@ -2275,7 +2639,7 @@ impl McpServer {
     // -----------------------------------------------------------------------
 
     #[tool(
-        description = "[WRITE] Update a table: add/remove GSIs, change stream settings, switch BillingMode, ProvisionedThroughput or OnDemandThroughput, change TableClass, or toggle DeletionProtectionEnabled."
+        description = "[WRITE] Update a table: add/remove GSIs, change stream settings, switch BillingMode, ProvisionedThroughput or OnDemandThroughput, change TableClass, or toggle DeletionProtectionEnabled. A GSI added here is ready at once unless the server runs with --strict-timing. With it, the GSI is reported CREATING and can't be queried or scanned until describe_table has been called for the table twice: the first call reports it CREATING and the second ACTIVE. Without describe_table the wait ends only at the eighth other call about the table. Until then no other GSI can be created or deleted and delete_table is refused, and a second ProvisionedThroughput change is refused until describe_table has been called once. With it, TableClass can also change only twice in 30 days; a third change is refused, and no other call lifts that."
     )]
     fn update_table(
         &self,
@@ -2409,7 +2773,7 @@ impl McpServer {
     // -----------------------------------------------------------------------
 
     #[tool(
-        description = "[WRITE] Execute up to 100 write actions (Put, Update, Delete, ConditionCheck) atomically. All succeed or all fail. Response includes ItemCollectionMetrics for tables with LSIs."
+        description = "[WRITE] Execute up to 100 write actions (Put, Update, Delete, ConditionCheck) atomically. All succeed or all fail. return_item_collection_metrics: SIZE adds ItemCollectionMetrics to the response for tables with LSIs."
     )]
     fn transact_write_items(
         &self,
@@ -2427,6 +2791,9 @@ impl McpServer {
         }
         if let Some(mode) = params.return_consumed_capacity {
             wire["ReturnConsumedCapacity"] = mode.into();
+        }
+        if let Some(mode) = params.return_item_collection_metrics {
+            wire["ReturnItemCollectionMetrics"] = mode.into();
         }
         let request: crate::actions::transact_write_items::TransactWriteItemsRequest =
             match parse_json_param(wire, "transact_items") {
@@ -2551,7 +2918,7 @@ impl McpServer {
     // -----------------------------------------------------------------------
 
     #[tool(
-        description = "[WRITE] Enable or disable Time to Live (TTL) on a table. Specify the attribute that holds the expiration timestamp."
+        description = "[WRITE] Enable or disable Time to Live (TTL) on a table. Specify the attribute that holds the expiration timestamp. A call that would change nothing is refused (TTL already enabled or disabled), and a disable has to name the attribute TTL is on. With --strict-timing, a table's TTL can be turned on or off once an hour: a second change inside the hour after one is refused, and no other call shortens the wait."
     )]
     fn update_time_to_live(
         &self,
@@ -2610,7 +2977,7 @@ impl McpServer {
     // Tags
     // -----------------------------------------------------------------------
 
-    #[tool(description = "[WRITE] Add tags to a DynamoDB table.")]
+    #[tool(description = "[WRITE] Add tags to a DynamoDB table, or to one of its streams.")]
     fn tag_resource(
         &self,
         Parameters(params): Parameters<TagResourceParams>,
@@ -2632,7 +2999,7 @@ impl McpServer {
         }
     }
 
-    #[tool(description = "[WRITE] Remove tags from a DynamoDB table.")]
+    #[tool(description = "[WRITE] Remove tags from a DynamoDB table, or from one of its streams.")]
     fn untag_resource(
         &self,
         Parameters(params): Parameters<UntagResourceParams>,
@@ -2650,7 +3017,7 @@ impl McpServer {
         }
     }
 
-    #[tool(description = "List tags for a DynamoDB table.")]
+    #[tool(description = "List tags for a DynamoDB table, or for one of its streams.")]
     fn list_tags_of_resource(
         &self,
         Parameters(params): Parameters<ListTagsOfResourceParams>,
@@ -2665,10 +3032,354 @@ impl McpServer {
     }
 
     // -----------------------------------------------------------------------
+    // Contributor insights
+    // -----------------------------------------------------------------------
+
+    #[tool(
+        description = "Get whether contributor insights is on for a table, or for one of its global secondary indexes (DescribeContributorInsights). Dynoxide keeps the switch and publishes nothing to CloudWatch."
+    )]
+    fn describe_contributor_insights(
+        &self,
+        Parameters(params): Parameters<DescribeContributorInsightsParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let request = crate::actions::contributor_insights::DescribeContributorInsightsRequest {
+            table_name: params.table_name,
+            index_name: params.index_name,
+        };
+        match self.db.describe_contributor_insights(request) {
+            Ok(resp) => json_result(&resp),
+            Err(err) => Ok(to_tool_error(err)),
+        }
+    }
+
+    #[tool(
+        description = "[WRITE] Turn contributor insights on or off for a table, or for one of its global secondary indexes (UpdateContributorInsights). The change takes effect at once."
+    )]
+    fn update_contributor_insights(
+        &self,
+        Parameters(params): Parameters<UpdateContributorInsightsParams>,
+    ) -> Result<CallToolResult, McpError> {
+        if let Some(err) = self.reject_if_read_only("update_contributor_insights") {
+            return Ok(err);
+        }
+        let request = crate::actions::contributor_insights::UpdateContributorInsightsRequest {
+            table_name: params.table_name,
+            index_name: params.index_name,
+            contributor_insights_action: params.contributor_insights_action,
+            contributor_insights_mode: params.contributor_insights_mode,
+        };
+        match self.db.update_contributor_insights(request) {
+            Ok(resp) => json_result(&resp),
+            Err(err) => Ok(to_tool_error(err)),
+        }
+    }
+
+    #[tool(
+        description = "List contributor insights (ListContributorInsights): a table and its global secondary indexes with their status, or, with no table named, every table and index that has it on."
+    )]
+    fn list_contributor_insights(
+        &self,
+        Parameters(params): Parameters<ListContributorInsightsParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let request = crate::actions::contributor_insights::ListContributorInsightsRequest {
+            table_name: params.table_name,
+            next_token: params.next_token,
+            max_results: params.max_results,
+        };
+        match self.db.list_contributor_insights(request) {
+            Ok(resp) => json_result(&resp),
+            Err(err) => Ok(to_tool_error(err)),
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // On-demand backups
+    // -----------------------------------------------------------------------
+
+    #[tool(
+        description = "[WRITE] Back up a table (CreateBackup): copy its items and keep what a restore needs of its schema. Backups outlive their table."
+    )]
+    fn create_backup(
+        &self,
+        Parameters(params): Parameters<CreateBackupParams>,
+    ) -> Result<CallToolResult, McpError> {
+        if let Some(err) = self.reject_if_read_only("create_backup") {
+            return Ok(err);
+        }
+        let request = crate::actions::backups::CreateBackupRequest {
+            table_name: params.table_name,
+            backup_name: params.backup_name,
+        };
+        match self.db.create_backup(request) {
+            Ok(resp) => json_result(&resp),
+            Err(err) => Ok(to_tool_error(err)),
+        }
+    }
+
+    #[tool(
+        description = "Describe a backup, the table it was made from and that table's indexes, stream and TTL setting (DescribeBackup)."
+    )]
+    fn describe_backup(
+        &self,
+        Parameters(params): Parameters<BackupArnParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let request = crate::actions::backups::DescribeBackupRequest {
+            backup_arn: params.backup_arn,
+        };
+        match self.db.describe_backup(request) {
+            Ok(resp) => json_result(&resp),
+            Err(err) => Ok(to_tool_error(err)),
+        }
+    }
+
+    #[tool(
+        description = "List backups in the order they were made, optionally for one table (ListBackups)."
+    )]
+    fn list_backups(
+        &self,
+        Parameters(params): Parameters<ListBackupsParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let request = crate::actions::backups::ListBackupsRequest {
+            table_name: params.table_name,
+            limit: params.limit,
+            exclusive_start_backup_arn: params.exclusive_start_backup_arn,
+            backup_type: params.backup_type,
+            ..Default::default()
+        };
+        match self.db.list_backups(request) {
+            Ok(resp) => json_result(&resp),
+            Err(err) => Ok(to_tool_error(err)),
+        }
+    }
+
+    #[tool(description = "[WRITE] Delete a backup (DeleteBackup).")]
+    fn delete_backup(
+        &self,
+        Parameters(params): Parameters<BackupArnParams>,
+    ) -> Result<CallToolResult, McpError> {
+        if let Some(err) = self.reject_if_read_only("delete_backup") {
+            return Ok(err);
+        }
+        let request = crate::actions::backups::DeleteBackupRequest {
+            backup_arn: params.backup_arn,
+        };
+        match self.db.delete_backup(request) {
+            Ok(resp) => json_result(&resp),
+            Err(err) => Ok(to_tool_error(err)),
+        }
+    }
+
+    #[tool(
+        description = "[WRITE] Create a table from a backup (RestoreTableFromBackup): the key schema, attribute definitions, billing mode, throughput, indexes and items it was made with, less anything an override changes. The overrides follow DynamoDB's documentation and are checked as create_table checks a table. Tags, the stream, the TTL setting and deletion protection are not restored."
+    )]
+    fn restore_table_from_backup(
+        &self,
+        Parameters(params): Parameters<RestoreTableFromBackupParams>,
+    ) -> Result<CallToolResult, McpError> {
+        if let Some(err) = self.reject_if_read_only("restore_table_from_backup") {
+            return Ok(err);
+        }
+        let overrides = match restore_overrides([
+            params.billing_mode_override.map(serde_json::Value::from),
+            params.provisioned_throughput_override,
+            params.on_demand_throughput_override,
+            params.global_secondary_index_override,
+            params.local_secondary_index_override,
+            params.vector_index_override,
+            params.sse_specification_override,
+        ]) {
+            Ok(overrides) => overrides,
+            Err(err) => return Ok(to_tool_error(err)),
+        };
+        let request = crate::actions::backups::RestoreTableFromBackupRequest {
+            target_table_name: params.target_table_name,
+            backup_arn: params.backup_arn,
+            overrides,
+        };
+        match self.db.restore_table_from_backup(request) {
+            Ok(resp) => json_result(&resp),
+            Err(err) => Ok(to_tool_error(err)),
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Point-in-time recovery
+    // -----------------------------------------------------------------------
+
+    #[tool(
+        description = "Whether point-in-time recovery is on for a table, its recovery period, and the earliest and latest times a restore can reach (DescribeContinuousBackups)."
+    )]
+    fn describe_continuous_backups(
+        &self,
+        Parameters(params): Parameters<DescribeContinuousBackupsParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let request = crate::actions::continuous_backups::DescribeContinuousBackupsRequest {
+            table_name: params.table_name,
+        };
+        match self.db.describe_continuous_backups(request) {
+            Ok(resp) => json_result(&resp),
+            Err(err) => Ok(to_tool_error(err)),
+        }
+    }
+
+    #[tool(
+        description = "[WRITE] Turn point-in-time recovery on or off for a table, or change its recovery period (UpdateContinuousBackups). While it is on, every write to the table is journalled in the database file so that restore_table_to_point_in_time can undo it; turning it off discards the journal."
+    )]
+    fn update_continuous_backups(
+        &self,
+        Parameters(params): Parameters<UpdateContinuousBackupsParams>,
+    ) -> Result<CallToolResult, McpError> {
+        if let Some(err) = self.reject_if_read_only("update_continuous_backups") {
+            return Ok(err);
+        }
+        let request = crate::actions::continuous_backups::UpdateContinuousBackupsRequest {
+            table_name: params.table_name,
+            point_in_time_recovery_specification:
+                crate::actions::continuous_backups::PointInTimeRecoverySpecification {
+                    point_in_time_recovery_enabled: params.point_in_time_recovery_enabled,
+                    recovery_period_in_days: params.recovery_period_in_days,
+                },
+        };
+        match self.db.update_continuous_backups(request) {
+            Ok(resp) => json_result(&resp),
+            Err(err) => Ok(to_tool_error(err)),
+        }
+    }
+
+    #[tool(
+        description = "[WRITE] Create a table holding a table's items as they were at a time in its restorable window (RestoreTableToPointInTime), with its key schema, attribute definitions, billing mode, throughput and indexes, less anything an override changes. The overrides follow DynamoDB's documentation and are checked as create_table checks a table. The new table has point-in-time recovery off."
+    )]
+    fn restore_table_to_point_in_time(
+        &self,
+        Parameters(params): Parameters<RestoreTableToPointInTimeParams>,
+    ) -> Result<CallToolResult, McpError> {
+        if let Some(err) = self.reject_if_read_only("restore_table_to_point_in_time") {
+            return Ok(err);
+        }
+        let overrides = match restore_overrides([
+            params.billing_mode_override.map(serde_json::Value::from),
+            params.provisioned_throughput_override,
+            params.on_demand_throughput_override,
+            params.global_secondary_index_override,
+            params.local_secondary_index_override,
+            params.vector_index_override,
+            params.sse_specification_override,
+        ]) {
+            Ok(overrides) => overrides,
+            Err(err) => return Ok(to_tool_error(err)),
+        };
+        let request = crate::actions::continuous_backups::RestoreTableToPointInTimeRequest {
+            source_table_name: Some(params.source_table_name),
+            target_table_name: params.target_table_name,
+            restore_date_time: params.restore_date_time,
+            use_latest_restorable_time: params.use_latest_restorable_time,
+            overrides,
+            ..Default::default()
+        };
+        match self.db.restore_table_to_point_in_time(request) {
+            Ok(resp) => json_result(&resp),
+            Err(err) => Ok(to_tool_error(err)),
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Resource policies
+    // -----------------------------------------------------------------------
+
+    #[tool(
+        description = "[WRITE] Attach a resource-based policy to a table or a stream, or replace the one it has (PutResourcePolicy). Returns the new revision; putting the attached document again returns its revision. Dynoxide keeps the policy and enforces nothing."
+    )]
+    fn put_resource_policy(
+        &self,
+        Parameters(params): Parameters<PutResourcePolicyParams>,
+    ) -> Result<CallToolResult, McpError> {
+        if let Some(err) = self.reject_if_read_only("put_resource_policy") {
+            return Ok(err);
+        }
+        let request = crate::actions::resource_policy::PutResourcePolicyRequest {
+            resource_arn: params.resource_arn,
+            policy: params.policy,
+            expected_revision_id: params.expected_revision_id,
+            confirm_remove_self_resource_access: None,
+        };
+        match self.db.put_resource_policy(request) {
+            Ok(resp) => json_result(&resp),
+            Err(err) => Ok(to_tool_error(err)),
+        }
+    }
+
+    #[tool(
+        description = "Get the resource-based policy attached to a table or a stream, and its revision (GetResourcePolicy). One with none answers PolicyNotFoundException."
+    )]
+    fn get_resource_policy(
+        &self,
+        Parameters(params): Parameters<ResourceArnParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let request = crate::actions::resource_policy::GetResourcePolicyRequest {
+            resource_arn: params.resource_arn,
+        };
+        match self.db.get_resource_policy(request) {
+            Ok(resp) => json_result(&resp),
+            Err(err) => Ok(to_tool_error(err)),
+        }
+    }
+
+    #[tool(
+        description = "[WRITE] Remove the resource-based policy attached to a table or a stream (DeleteResourcePolicy). Returns the revision removed, or none when it had no policy."
+    )]
+    fn delete_resource_policy(
+        &self,
+        Parameters(params): Parameters<DeleteResourcePolicyParams>,
+    ) -> Result<CallToolResult, McpError> {
+        if let Some(err) = self.reject_if_read_only("delete_resource_policy") {
+            return Ok(err);
+        }
+        let request = crate::actions::resource_policy::DeleteResourcePolicyRequest {
+            resource_arn: params.resource_arn,
+            expected_revision_id: params.expected_revision_id,
+        };
+        match self.db.delete_resource_policy(request) {
+            Ok(resp) => json_result(&resp),
+            Err(err) => Ok(to_tool_error(err)),
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Account
+    // -----------------------------------------------------------------------
+
+    #[tool(
+        description = "Get the account's capacity quotas (DescribeLimits): DynamoDB's initial default per-table and per-account read and write capacity units. Nothing in Dynoxide is held to them."
+    )]
+    fn describe_limits(&self) -> Result<CallToolResult, McpError> {
+        match self
+            .db
+            .describe_limits(crate::actions::describe_limits::DescribeLimitsRequest::default())
+        {
+            Ok(resp) => json_result(&resp),
+            Err(err) => Ok(to_tool_error(err)),
+        }
+    }
+
+    #[tool(
+        description = "Get the endpoint to send requests to (DescribeEndpoints). Over HTTP Dynoxide answers with the host and port the request came in on; through this tool, which has no request address, it answers localhost."
+    )]
+    fn describe_endpoints(&self) -> Result<CallToolResult, McpError> {
+        match self.db.describe_endpoints(
+            crate::actions::describe_endpoints::DescribeEndpointsRequest::default(),
+        ) {
+            Ok(resp) => json_result(&resp),
+            Err(err) => Ok(to_tool_error(err)),
+        }
+    }
+
+    // -----------------------------------------------------------------------
     // Streams
     // -----------------------------------------------------------------------
 
-    #[tool(description = "List DynamoDB Streams, optionally filtered by table name.")]
+    #[tool(
+        description = "List DynamoDB Streams, optionally filtered by table name. Every stream a table has had is listed, newest first: disabled ones and a deleted table's too; describe_stream says which is enabled."
+    )]
     fn list_streams(
         &self,
         Parameters(params): Parameters<ListStreamsParams>,
@@ -2679,6 +3390,10 @@ impl McpServer {
             "ListStreams",
             vec![
                 ("TableName", string_member(params.table_name)),
+                (
+                    "ExclusiveStartStreamArn",
+                    string_member(params.exclusive_start_stream_arn),
+                ),
                 ("Limit", params.limit),
             ],
         ) {
@@ -2691,7 +3406,9 @@ impl McpServer {
         }
     }
 
-    #[tool(description = "Get details about a DynamoDB Stream including its shards.")]
+    #[tool(
+        description = "Get details about a DynamoDB Stream including its shards. A stream that was disabled is still described, with StreamStatus DISABLED and a closed shard, and its records can still be read."
+    )]
     fn describe_stream(
         &self,
         Parameters(params): Parameters<DescribeStreamParams>,
@@ -2702,6 +3419,10 @@ impl McpServer {
                 "DescribeStream",
                 vec![
                     ("StreamArn", Some(params.stream_arn.into())),
+                    (
+                        "ExclusiveStartShardId",
+                        string_member(params.exclusive_start_shard_id),
+                    ),
                     ("Limit", params.limit),
                 ],
             ) {
@@ -2715,7 +3436,7 @@ impl McpServer {
     }
 
     #[tool(
-        description = "Get a shard iterator for reading stream records. Use TRIM_HORIZON for all records or LATEST for new records only."
+        description = "Get a shard iterator for reading stream records. Use TRIM_HORIZON for all records, LATEST for new records only, or AT_TIMESTAMP with timestamp for the records written from a time on."
     )]
     fn get_shard_iterator(
         &self,
@@ -2726,6 +3447,7 @@ impl McpServer {
             shard_id: params.shard_id,
             shard_iterator_type: params.shard_iterator_type,
             sequence_number: params.sequence_number,
+            timestamp: params.timestamp,
         };
         match self.db.get_shard_iterator(request) {
             Ok(resp) => json_result(&resp),
@@ -2733,7 +3455,9 @@ impl McpServer {
         }
     }
 
-    #[tool(description = "Read stream records using a shard iterator.")]
+    #[tool(
+        description = "Read stream records using a shard iterator. Keep reading with the NextShardIterator each page returns; a page without one is the end of a disabled stream's shard."
+    )]
     fn get_records(
         &self,
         Parameters(params): Parameters<GetRecordsParams>,
@@ -2756,7 +3480,7 @@ impl McpServer {
     }
 
     #[tool(
-        description = "[WRITE] Bulk-insert items into a table. Faster than repeated put_item calls. Maximum 10,000 items per call. Existing items with the same key are overwritten."
+        description = "[WRITE] Bulk-insert items given in the call into a table. Faster than repeated put_item calls. Maximum 10,000 items per call. Existing items with the same key are overwritten. To load files from a folder as DynamoDB's StartBulkPutItems does, use start_bulk_put_items."
     )]
     fn bulk_put_items(
         &self,
@@ -2805,6 +3529,106 @@ impl McpServer {
             Err(err) => Ok(to_tool_error(err)),
         }
     }
+
+    // -----------------------------------------------------------------------
+    // Bulk operations
+    // -----------------------------------------------------------------------
+
+    #[tool(
+        description = "[WRITE] Load the DynamoDB JSON or Ion files under a prefix of a bucket into a table, in the background (StartBulkPutItems). A bucket is a folder under the server's --s3-root. Each record is written as put_item writes it, with its condition if it has one; records that fail are listed in gzip reports in the output bucket. Returns the operation IN_PROGRESS; follow it with describe_bulk_operation. To insert items given in the call instead, use bulk_put_items."
+    )]
+    fn start_bulk_put_items(
+        &self,
+        Parameters(params): Parameters<StartBulkPutItemsParams>,
+    ) -> Result<CallToolResult, McpError> {
+        if let Some(err) = self.reject_if_read_only("start_bulk_put_items") {
+            return Ok(err);
+        }
+        let token = params
+            .client_token
+            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        let request: crate::actions::start_bulk_put_items::StartBulkPutItemsRequest =
+            match decode_wire_request(
+                "StartBulkPutItems",
+                vec![
+                    ("ClientToken", Some(token.into())),
+                    ("TableName", Some(params.table_name.into())),
+                    ("InputS3Configuration", Some(params.input_s3_configuration)),
+                    (
+                        "OutputS3Configuration",
+                        Some(params.output_s3_configuration),
+                    ),
+                    ("PerformanceTier", string_member(params.performance_tier)),
+                    ("MaxWriteRequestUnits", params.max_write_request_units),
+                ],
+            ) {
+                Ok(request) => request,
+                Err(err) => return Ok(err),
+            };
+        match self.db.start_bulk_put_items(request) {
+            Ok(resp) => json_result(&resp),
+            Err(err) => Ok(to_tool_error(err)),
+        }
+    }
+
+    #[tool(
+        description = "Get a bulk operation's status, counts, byte totals and usage (DescribeBulkOperation). Status is IN_PROGRESS or CANCELLING while it runs, then COMPLETED, COMPLETED_WITH_ERRORS, CANCELLED or FAILED with a FailureCode and FailureMessage."
+    )]
+    fn describe_bulk_operation(
+        &self,
+        Parameters(params): Parameters<BulkOperationArnParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let request = crate::actions::describe_bulk_operation::DescribeBulkOperationRequest {
+            bulk_operation_arn: Some(params.bulk_operation_arn),
+        };
+        match self.db.describe_bulk_operation(request) {
+            Ok(resp) => json_result(&resp),
+            Err(err) => Ok(to_tool_error(err)),
+        }
+    }
+
+    #[tool(
+        description = "List the bulk operations started in the last 90 days, newest first (ListBulkOperations), with each one's ARN, status, start time and end time."
+    )]
+    fn list_bulk_operations(
+        &self,
+        Parameters(params): Parameters<ListBulkOperationsParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let request: crate::actions::list_bulk_operations::ListBulkOperationsRequest =
+            match decode_wire_request(
+                "ListBulkOperations",
+                vec![
+                    ("MaxResults", params.max_results),
+                    ("NextToken", string_member(params.next_token)),
+                ],
+            ) {
+                Ok(request) => request,
+                Err(err) => return Ok(err),
+            };
+        match self.db.list_bulk_operations(request) {
+            Ok(resp) => json_result(&resp),
+            Err(err) => Ok(to_tool_error(err)),
+        }
+    }
+
+    #[tool(
+        description = "[WRITE] Ask a running bulk operation to stop (CancelBulkOperation). It answers CANCELLING; the operation stops at its next page and reads CANCELLED, keeping the items already written. An operation that has ended is refused."
+    )]
+    fn cancel_bulk_operation(
+        &self,
+        Parameters(params): Parameters<BulkOperationArnParams>,
+    ) -> Result<CallToolResult, McpError> {
+        if let Some(err) = self.reject_if_read_only("cancel_bulk_operation") {
+            return Ok(err);
+        }
+        let request = crate::actions::cancel_bulk_operation::CancelBulkOperationRequest {
+            bulk_operation_arn: Some(params.bulk_operation_arn),
+        };
+        match self.db.cancel_bulk_operation(request) {
+            Ok(resp) => json_result(&resp),
+            Err(err) => Ok(to_tool_error(err)),
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2845,6 +3669,26 @@ fn tool_operation(tool: &str) -> Option<&'static str> {
         "describe_stream" => "DescribeStream",
         "get_shard_iterator" => "GetShardIterator",
         "get_records" => "GetRecords",
+        "describe_limits" => "DescribeLimits",
+        "describe_endpoints" => "DescribeEndpoints",
+        "describe_contributor_insights" => "DescribeContributorInsights",
+        "update_contributor_insights" => "UpdateContributorInsights",
+        "list_contributor_insights" => "ListContributorInsights",
+        "put_resource_policy" => "PutResourcePolicy",
+        "get_resource_policy" => "GetResourcePolicy",
+        "delete_resource_policy" => "DeleteResourcePolicy",
+        "create_backup" => "CreateBackup",
+        "describe_backup" => "DescribeBackup",
+        "list_backups" => "ListBackups",
+        "delete_backup" => "DeleteBackup",
+        "restore_table_from_backup" => "RestoreTableFromBackup",
+        "describe_continuous_backups" => "DescribeContinuousBackups",
+        "update_continuous_backups" => "UpdateContinuousBackups",
+        "restore_table_to_point_in_time" => "RestoreTableToPointInTime",
+        "start_bulk_put_items" => "StartBulkPutItems",
+        "describe_bulk_operation" => "DescribeBulkOperation",
+        "list_bulk_operations" => "ListBulkOperations",
+        "cancel_bulk_operation" => "CancelBulkOperation",
         _ => return None,
     })
 }
@@ -2906,6 +3750,12 @@ impl ServerHandler for McpServer {
             - Items use DynamoDB JSON format: `{\"pk\": {\"S\": \"value\"}, \"age\": {\"N\": \"30\"}}`\n\
             - Tool names prefixed with `[WRITE]` modify data; `[DESTRUCTIVE]` may cause data loss.\n\
             - In read-only mode (`--read-only`), all write tools return an error.\n\
+            - A new table or GSI is ready at once unless the server was started with \
+            `--strict-timing`. With it, a table from `create_table` and a GSI from `update_table` \
+            are reported `CREATING` until `describe_table` has been called twice for the table, \
+            and a deleted table is reported `DELETING` until then. If a call is refused because \
+            a table or index is being created, call `describe_table` twice and send it again. \
+            Retrying without it gets through only at the eighth call about the table.\n\
             - Batch tools accept both PascalCase and snake_case keys (e.g. `PutRequest` or `put_request`).\n\
             - The item, query, scan, search_vectors, batch_get_item, batch_write_item, \
             transaction and PartiQL tools take `return_consumed_capacity`: TOTAL or INDEXES adds \
@@ -2922,6 +3772,16 @@ impl ServerHandler for McpServer {
             TTL: update_time_to_live, describe_time_to_live, sweep_ttl\n\
             Tags: tag_resource, untag_resource, list_tags_of_resource\n\
             Streams: list_streams, describe_stream, get_shard_iterator, get_records\n\
+            Contributor insights: describe_contributor_insights, update_contributor_insights, \
+            list_contributor_insights\n\
+            Resource policies: put_resource_policy, get_resource_policy, delete_resource_policy\n\
+            Backups: create_backup, describe_backup, list_backups, delete_backup, \
+            restore_table_from_backup\n\
+            Point-in-time recovery: describe_continuous_backups, update_continuous_backups, \
+            restore_table_to_point_in_time\n\
+            Bulk put: start_bulk_put_items, describe_bulk_operation, list_bulk_operations, \
+            cancel_bulk_operation\n\
+            Account: describe_limits, describe_endpoints\n\
             Snapshots: create_snapshot, restore_snapshot, list_snapshots, delete_snapshot\n\
             Info: get_database_info";
 
@@ -3075,6 +3935,11 @@ fn flatten_table_description(desc: &crate::actions::TableDescription) -> serde_j
                         "sort_key": gsi_sk,
                         "projection_type": projection_type,
                         "item_count": gsi.item_count.unwrap_or(0),
+                        // With strict timing on, an index added to a live
+                        // table can't be read until the second describe,
+                        // which is the one that shows it ACTIVE here. Without
+                        // the status the two answers look the same.
+                        "index_status": gsi.index_status,
                     })
                 })
                 .collect()
@@ -3141,7 +4006,13 @@ fn flatten_table_description(desc: &crate::actions::TableDescription) -> serde_j
         })
         .unwrap_or_default();
 
-    let stream_enabled = desc.latest_stream_arn.is_some();
+    // From the stream specification, which a table has only while its
+    // stream is enabled. Its latest stream's ARN stays once the stream is
+    // disabled, so it doesn't say.
+    let stream_enabled = desc
+        .stream_specification
+        .as_ref()
+        .is_some_and(|spec| spec.stream_enabled);
 
     let billing_mode = desc
         .billing_mode_summary
@@ -3273,6 +4144,7 @@ mod tests {
             tables: 1,
             items: 1,
             skipped: 0,
+            refused: 0,
             notices,
             exposures_accepted: accepted,
         }
@@ -3301,6 +4173,7 @@ mod tests {
     #[test]
     fn the_json_counts_agree_with_the_notices() {
         let json = report(1, 2, true).to_json();
+        assert_eq!(json["refused"], 0);
         assert_eq!(json["notice_count"], 3);
         assert_eq!(json["exposure_count"], 1);
         assert_eq!(json["exposures_accepted"], true);
@@ -3369,7 +4242,7 @@ mod tool_operation_tests {
     /// Each tool's operation, spelt as `ValueLayer::for_operation` and the
     /// HTTP dispatch spell it. A misspelt name would read on the current layer
     /// without a word, so the whole map is pinned.
-    const OPERATIONS: [(&str, &str); 28] = [
+    const OPERATIONS: [(&str, &str); 48] = [
         ("list_tables", "ListTables"),
         ("describe_table", "DescribeTable"),
         ("create_table", "CreateTable"),
@@ -3398,12 +4271,37 @@ mod tool_operation_tests {
         ("describe_stream", "DescribeStream"),
         ("get_shard_iterator", "GetShardIterator"),
         ("get_records", "GetRecords"),
+        ("describe_limits", "DescribeLimits"),
+        ("describe_endpoints", "DescribeEndpoints"),
+        (
+            "describe_contributor_insights",
+            "DescribeContributorInsights",
+        ),
+        ("update_contributor_insights", "UpdateContributorInsights"),
+        ("list_contributor_insights", "ListContributorInsights"),
+        ("put_resource_policy", "PutResourcePolicy"),
+        ("get_resource_policy", "GetResourcePolicy"),
+        ("delete_resource_policy", "DeleteResourcePolicy"),
+        ("create_backup", "CreateBackup"),
+        ("describe_backup", "DescribeBackup"),
+        ("list_backups", "ListBackups"),
+        ("delete_backup", "DeleteBackup"),
+        ("restore_table_from_backup", "RestoreTableFromBackup"),
+        ("describe_continuous_backups", "DescribeContinuousBackups"),
+        ("update_continuous_backups", "UpdateContinuousBackups"),
+        (
+            "restore_table_to_point_in_time",
+            "RestoreTableToPointInTime",
+        ),
+        ("start_bulk_put_items", "StartBulkPutItems"),
+        ("describe_bulk_operation", "DescribeBulkOperation"),
+        ("list_bulk_operations", "ListBulkOperations"),
+        ("cancel_bulk_operation", "CancelBulkOperation"),
     ];
 
     /// The tools whose operation reads values on the older layer.
-    const ON_THE_OLDER_LAYER: [&str; 5] = [
+    const ON_THE_OLDER_LAYER: [&str; 4] = [
         "batch_write_item",
-        "transact_get_items",
         "execute_partiql",
         "batch_execute_partiql",
         "execute_transaction_partiql",
@@ -3427,7 +4325,7 @@ mod tool_operation_tests {
     }
 
     #[test]
-    fn the_batch_transaction_and_partiql_tools_read_on_the_older_layer() {
+    fn the_batch_write_and_partiql_tools_read_on_the_older_layer() {
         use crate::validation::ValueLayer;
         for (tool, _) in OPERATIONS {
             let layer = tool_operation(tool).map(ValueLayer::for_operation);

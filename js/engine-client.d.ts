@@ -33,6 +33,12 @@ export interface EngineClientOptions {
   name?: string;
   /** Force an in-memory, non-persistent session. */
   ephemeral?: boolean;
+  /**
+   * Hold tables and indexes in DynamoDB's transient states (a new table is
+   * `CREATING` until it has been described twice, a deleted one lingers as
+   * `DELETING`), as the native build's `--strict-timing` does. Off by default.
+   */
+  strictTiming?: boolean;
 }
 
 /**
@@ -53,6 +59,8 @@ export class EngineClient {
   constructor(options?: EngineClientOptions);
   readonly name: string;
   readonly ephemeral: boolean;
+  /** Whether this session holds tables and indexes in transient states. */
+  readonly strictTiming: boolean;
   /** Boot state, populated once `ready()` resolves; until then `null`. */
   contractVersion: number | null;
   /** Boot state, populated once `ready()` resolves; until then `[]`. */

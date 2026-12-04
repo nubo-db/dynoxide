@@ -93,70 +93,20 @@ impl<'de> serde::Deserialize<'de> for DeleteItemRequest {
                 crate::validation::envelope_message(crate::validation::EMPTY_TABLE_NAME_REJECTION)
             )));
         }
-        let mut errors = crate::validation::item_table_name_errors(raw.table_name.as_deref());
+        let errors = member_errors(
+            raw.table_name.as_deref(),
+            raw.key.is_none(),
+            raw.conditional_operator.as_deref(),
+            &crate::validation::ReturnMembers {
+                consumed_capacity: raw.return_consumed_capacity.as_deref(),
+                values: raw.return_values.as_deref(),
+                item_collection_metrics: raw.return_item_collection_metrics.as_deref(),
+                values_on_condition_check_failure: raw
+                    .return_values_on_condition_check_failure
+                    .as_deref(),
+            },
+        );
         let table_name = raw.table_name.unwrap_or_default();
-
-        // A missing key hands the request to the older layer, which lists a
-        // ConditionalOperator outside its enum just ahead of the key, as
-        // UpdateItem does (captured eu-west-2 and us-east-1, 2026-11-11).
-        if raw.key.is_none() {
-            errors.extend(crate::validation::conditional_operator_rejection(
-                raw.conditional_operator.as_deref(),
-            ));
-            errors.push(
-                "Value null at 'key' failed to satisfy constraint: \
-                 Member must not be null"
-                    .to_string(),
-            );
-        }
-
-        // ReturnConsumedCapacity enum
-        if let Some(msg) = crate::validation::return_consumed_capacity_rejection(
-            raw.return_consumed_capacity.as_deref(),
-        ) {
-            errors.push(msg);
-        }
-
-        // ReturnValues enum
-        if let Some(ref rv) = raw.return_values
-            && !crate::validation::RETURN_VALUES.contains(&rv.as_str())
-        {
-            errors.push(crate::validation::RETURN_VALUES_REJECTION.to_string());
-        }
-
-        // ReturnItemCollectionMetrics enum
-        if let Some(ref ricm) = raw.return_item_collection_metrics
-            && !["SIZE", "NONE"].contains(&ricm.as_str())
-        {
-            errors.push(format!(
-                "Value '{}' at 'returnItemCollectionMetrics' failed to satisfy constraint: \
-                     Member must satisfy enum value set: [SIZE, NONE]",
-                ricm
-            ));
-        }
-
-        // ReturnValuesOnConditionCheckFailure enum, after the others
-        // (captured 2026-10-09).
-        if let Some(msg) = crate::validation::return_values_on_condition_check_failure_rejection(
-            raw.return_values_on_condition_check_failure.as_deref(),
-            "returnValuesOnConditionCheckFailure",
-        ) {
-            errors.push(msg);
-        }
-
-        // DeleteItem honours only NONE and ALL_OLD. Another value the enum
-        // allows is a member error too, joined after the others, and, with a
-        // key to go with it, ahead of every expression check (captured
-        // eu-west-2 and us-east-1, 2026-10-09; a missing key is reported
-        // alone).
-        if raw.key.is_some()
-            && raw
-                .return_values
-                .as_deref()
-                .is_some_and(|rv| ["ALL_NEW", "UPDATED_OLD", "UPDATED_NEW"].contains(&rv))
-        {
-            errors.push(RETURN_VALUES_NOT_HONOURED.to_string());
-        }
 
         if let Some(msg) = format_validation_errors(&errors) {
             return Err(serde::de::Error::custom(format!("VALIDATION:{}", msg)));
@@ -179,6 +129,61 @@ impl<'de> serde::Deserialize<'de> for DeleteItemRequest {
     }
 }
 
+/// DeleteItem's member errors once an empty table name is ruled out, in the
+/// order the request decoder lists them. The decoder and [`execute_inner`]
+/// both ask here, so a request built in Rust is refused in the same words and
+/// order as the same request read from a body.
+pub(crate) fn member_errors(
+    table_name: Option<&str>,
+    key_missing: bool,
+    conditional_operator: Option<&str>,
+    members: &crate::validation::ReturnMembers<'_>,
+) -> Vec<String> {
+    let mut errors = crate::validation::item_table_name_errors(table_name);
+    // A missing key hands the request to the older layer, which lists a
+    // ConditionalOperator outside its enum just ahead of the key, as
+    // UpdateItem does (captured eu-west-2 and us-east-1, 2026-11-11).
+    if key_missing {
+        errors.extend(crate::validation::conditional_operator_rejection(
+            conditional_operator,
+        ));
+        errors.push(
+            "Value null at 'key' failed to satisfy constraint: Member must not be null".to_string(),
+        );
+    }
+    // The enums, ReturnValuesOnConditionCheckFailure after the others
+    // (captured 2026-10-09).
+    errors.extend(crate::validation::return_consumed_capacity_rejection(
+        members.consumed_capacity,
+    ));
+    if let Some(rv) = members.values
+        && !crate::validation::RETURN_VALUES.contains(&rv)
+    {
+        errors.push(crate::validation::RETURN_VALUES_REJECTION.to_string());
+    }
+    errors.extend(crate::validation::return_item_collection_metrics_rejection(
+        members.item_collection_metrics,
+    ));
+    errors.extend(
+        crate::validation::return_values_on_condition_check_failure_rejection(
+            members.values_on_condition_check_failure,
+            "returnValuesOnConditionCheckFailure",
+        ),
+    );
+    // DeleteItem honours only NONE and ALL_OLD. Another value the enum
+    // allows is a member error too, joined after the others, and, with a key
+    // to go with it, ahead of every expression check (captured eu-west-2 and
+    // us-east-1, 2026-10-09; a missing key is reported alone).
+    if !key_missing
+        && members
+            .values
+            .is_some_and(|rv| ["ALL_NEW", "UPDATED_OLD", "UPDATED_NEW"].contains(&rv))
+    {
+        errors.push(RETURN_VALUES_NOT_HONOURED.to_string());
+    }
+    errors
+}
+
 #[derive(Debug, Default, Serialize)]
 pub struct DeleteItemResponse {
     #[serde(rename = "Attributes", skip_serializing_if = "Option::is_none")]
@@ -196,16 +201,22 @@ pub struct DeleteItemResponse {
 
 pub async fn execute<S: StorageBackend>(
     storage: &S,
-    request: DeleteItemRequest,
+    mut request: DeleteItemRequest,
 ) -> Result<DeleteItemResponse> {
+    // A table named by its ARN is worked on by its bare name from here, and
+    // named in the answer's ConsumedCapacity the way the request named it.
+    let spelling =
+        crate::table_arn::resolve(&mut request.table_name, crate::table_arn::Plane::Data)?;
     // Apply the request-validation envelope exactly once at the operation
     // boundary, as PutItem and UpdateItem do, so every early return inside is
     // covered and the tagged variant never escapes.
     // A request read on the older layer never gets the envelope.
     let layer = crate::validation::single_write_layer(request.expected.as_ref());
-    execute_inner(storage, request, layer)
+    let mut response = execute_inner(storage, request, layer)
         .await
-        .map_err(|e| crate::validation::resolve_for_layer(layer, e))
+        .map_err(|e| crate::validation::resolve_for_layer(layer, e))?;
+    spelling.echo(&mut response.consumed_capacity);
+    Ok(response)
 }
 
 async fn execute_inner<S: StorageBackend>(
@@ -213,8 +224,27 @@ async fn execute_inner<S: StorageBackend>(
     mut request: DeleteItemRequest,
     layer: crate::validation::ValueLayer,
 ) -> Result<DeleteItemResponse> {
-    // Validate table name format before checking existence (DynamoDB validates input first)
-    crate::validation::validate_item_table_name(&request.table_name)?;
+    // The table name and the Return members, before the table is looked up
+    // (DynamoDB validates input first), as the request decoder checks them.
+    // An unhonoured ReturnValues on its own is left to the check below, which
+    // gives it the envelope only on the current layer, as the wire does.
+    crate::validation::refuse_empty_table_name(&request.table_name)?;
+    let errors = member_errors(
+        Some(&request.table_name),
+        false,
+        None,
+        &crate::validation::ReturnMembers::of(
+            &request.return_consumed_capacity,
+            &request.return_values,
+            &request.return_item_collection_metrics,
+            &request.return_values_on_condition_check_failure,
+        ),
+    );
+    if errors != [RETURN_VALUES_NOT_HONOURED]
+        && let Some(msg) = crate::validation::format_validation_errors(&errors)
+    {
+        return Err(DynoxideError::ValidationException(msg));
+    }
 
     // A ReturnValues DeleteItem does not honour is a request member error, so
     // it is refused ahead of the expressions, as a decoded request is.
@@ -260,12 +290,13 @@ async fn execute_inner<S: StorageBackend>(
             expression_attribute_values: &request.expression_attribute_values,
             expression_attribute_values_raw: &request.expression_attribute_values_raw,
             layer,
+            oversized_expression: helpers::any_oversized([request.condition_expression.as_deref()]),
         };
         // DeleteItem wraps the request-validation families in the envelope, as
         // PutItem and UpdateItem do: the nesting rejection, mixing expression
         // and non-expression parameters, either map without an expression and
         // either map empty (us-east-1 and eu-west-2, 2026-10-09).
-        if let Some(parsed_eav) = helpers::validate_expression_params(&ctx)
+        if let Some(parsed_eav) = helpers::validate_write_expression_params(&ctx)
             .map_err(crate::validation::ClassifiedValidationError::into_tagged)?
         {
             request.expression_attribute_values = Some(parsed_eav);
@@ -320,7 +351,11 @@ async fn execute_inner<S: StorageBackend>(
             &parsed,
             &request.expression_attribute_values,
         )
-        .map_err(|e| DynoxideError::ValidationException(crate::validation::envelope_message(&e)))?;
+        .map_err(|e| {
+            DynoxideError::ValidationException(crate::validation::envelope_message(&format!(
+                "Invalid ConditionExpression: {e}"
+            )))
+        })?;
         crate::expressions::condition::validate_operand_semantics(
             &parsed,
             &request.expression_attribute_names,
@@ -351,6 +386,9 @@ async fn execute_inner<S: StorageBackend>(
         })?;
     }
 
+    // A condition present from here on with none in the request was written
+    // from `Expected`, and is read without an expression's limits.
+    let generated_condition = request.condition_expression.is_none();
     // Validate the legacy Expected parameter BEFORE checking table existence,
     // then convert it to a ConditionExpression. Both steps read the same map,
     // so it is deserialised once rather than once per step.
@@ -402,9 +440,26 @@ async fn execute_inner<S: StorageBackend>(
     // Pre-register all expression references statically so check_unused sees
     // every :value and #name, even those in short-circuited AND/OR branches.
     if let Some(ref cond_expr) = request.condition_expression
-        && let Ok(parsed) = crate::expressions::condition::parse(cond_expr)
+        && let Ok(parsed) =
+            crate::expressions::condition::parse_text(cond_expr, generated_condition)
     {
         tracker.track_condition_expr(&parsed);
+        // The operand rules added later are applied to the caller's own
+        // condition here, where it is about to be evaluated, whatever the
+        // table holds (see `validate_operand_rules`).
+        if !generated_condition {
+            crate::expressions::condition::validate_operand_rules(
+                cond_expr,
+                &parsed,
+                &request.expression_attribute_names,
+                &request.expression_attribute_values,
+            )
+            .map_err(|e| {
+                DynoxideError::ValidationException(crate::validation::envelope_message(&format!(
+                    "Invalid ConditionExpression: {e}"
+                )))
+            })?;
+        }
     }
 
     // Wrap the condition check, base delete and the GSI/LSI fan-out in a single
@@ -415,14 +470,15 @@ async fn execute_inner<S: StorageBackend>(
         helpers::with_write_transaction(storage, async {
             // Evaluate ConditionExpression against existing item
             if let Some(ref cond_expr) = request.condition_expression {
-                let existing_json = storage.get_item(&request.table_name, &pk, &sk).await?;
+                let existing_json = storage.get_item(meta.data_table(), &pk, &sk).await?;
                 let existing_item: HashMap<String, AttributeValue> = existing_json
                     .as_ref()
                     .and_then(|j| serde_json::from_str(j).ok())
                     .unwrap_or_default();
 
-                let parsed = crate::expressions::condition::parse(cond_expr)
-                    .map_err(DynoxideError::ValidationException)?;
+                let parsed =
+                    crate::expressions::condition::parse_text(cond_expr, generated_condition)
+                        .map_err(DynoxideError::ValidationException)?;
                 let result =
                     crate::expressions::condition::evaluate(&parsed, &existing_item, &tracker)
                         .map_err(DynoxideError::ValidationException)?;
@@ -446,7 +502,7 @@ async fn execute_inner<S: StorageBackend>(
             tracker.check_unused()?;
 
             // Delete item (returns old item_json)
-            let old_json = storage.delete_item(&request.table_name, &pk, &sk).await?;
+            let old_json = storage.delete_item(meta.data_table(), &pk, &sk).await?;
 
             // Parse the old item once, here, for the index capacity delta, the
             // stream record and the response.
@@ -454,7 +510,7 @@ async fn execute_inner<S: StorageBackend>(
                 old_json.as_ref().and_then(|j| serde_json::from_str(j).ok());
 
             let target = super::gsi::IndexWrite {
-                table_name: &request.table_name,
+                meta: &meta,
                 pk: &pk,
                 sk: &sk,
                 pk_attr: &key_schema.partition_key,
@@ -498,7 +554,6 @@ async fn execute_inner<S: StorageBackend>(
     let item_collection_metrics = helpers::build_item_collection_metrics(
         storage,
         &meta,
-        &request.table_name,
         &pk,
         &key_schema.partition_key,
         pk_value
@@ -541,6 +596,7 @@ mod tests {
     fn seed_two_gsi_table_with_item(storage: &Storage) {
         let create = serde_json::from_value(serde_json::json!({
             "TableName": "Orders",
+            "BillingMode": "PAY_PER_REQUEST",
             "KeySchema": [{"AttributeName": "UserId", "KeyType": "HASH"}],
             "AttributeDefinitions": [
                 {"AttributeName": "UserId", "AttributeType": "S"},
@@ -571,7 +627,14 @@ mod tests {
         seed_two_gsi_table_with_item(&storage);
 
         // Break the second GSI's fan-out by dropping its physical table.
-        storage.drop_gsi_table("Orders", "PriorityIndex").unwrap();
+        let meta = storage.get_table_metadata("Orders").unwrap().unwrap();
+        storage
+            .drop_gsi_table(
+                &meta
+                    .index_table(crate::storage_backend::IndexKind::Gsi, "PriorityIndex")
+                    .unwrap(),
+            )
+            .unwrap();
 
         let del = serde_json::from_value(serde_json::json!({
             "TableName": "Orders",
@@ -585,9 +648,11 @@ mod tests {
         );
 
         // The base delete must roll back: the item is still present.
-        let count =
-            pollster::block_on(<Storage as StorageBackend>::count_items(&storage, "Orders"))
-                .unwrap();
+        let count = pollster::block_on(<Storage as StorageBackend>::count_items(
+            &storage,
+            meta.data_table(),
+        ))
+        .unwrap();
         assert_eq!(count, 1, "base delete must roll back when fan-out fails");
     }
 }

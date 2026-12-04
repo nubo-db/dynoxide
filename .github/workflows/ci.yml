@@ -39,6 +39,14 @@ jobs:
           # there too.
           - name: library-expected
             flags: "--no-default-features --features native-sqlite --test expected_library_build"
+          # Bulk put without the servers, the way a library user turns it on.
+          # The plain build is the check that matters: unit tests compile
+          # every test-only path into the library, which hides a helper the
+          # feature needs but whose gate leaves it out.
+          - name: bulk-put-library
+            flags: "--no-default-features --features native-sqlite,bulk-put --lib"
+          - name: bulk-put-ion-library
+            flags: "--no-default-features --features native-sqlite,bulk-put-ion --lib"
 
     steps:
       - uses: actions/checkout@v5
@@ -490,6 +498,8 @@ jobs:
             --no-default-features --features wasm-sqlite,import
           must_fail_on_guard "the _has-encryption arm" \
             --no-default-features --features wasm-sqlite,_has-encryption
+          must_fail_on_guard "the bulk-put arm" \
+            --no-default-features --features wasm-sqlite,bulk-put
 
       - name: wasm-sqlite on its own must build
         run: cargo check --no-default-features --features wasm-sqlite
@@ -623,6 +633,19 @@ jobs:
       # OPFS - the path the conformance suite (native backend) does not cover.
       - name: Run the browser engine tests
         run: npm run test:browser
+
+      # The specs tagged @harness drive fixtures only a --harness build has,
+      # such as a database an earlier release wrote, so they skip against the
+      # shipping bundle above. Build the harness bundle over it and run just
+      # those. The shipping-only strip test isn't tagged, so it stays out of
+      # this run, and DYNOXIDE_EXPECT_HARNESS turns a skip into a failure.
+      - name: Build the wasm harness bundle
+        run: npm run build:wasm:harness
+
+      - name: Run the harness-gated browser engine tests
+        env:
+          DYNOXIDE_EXPECT_HARNESS: "1"
+        run: npx playwright test --grep @harness
 
   # The npm package's start(), against a binary built here. Node 18 is the
   # oldest the tests run on (node:test); Node 24 also runs the README's AWS SDK

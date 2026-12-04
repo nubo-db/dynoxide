@@ -29,6 +29,7 @@ const NOT_WELL_FORMED: &str = "Statement wasn't well formed, can't be processed:
 fn numeric_table(db: &Database) {
     db.create_table(CreateTableRequest {
         table_name: "Nums".to_string(),
+        billing_mode: Some("PAY_PER_REQUEST".to_string()),
         key_schema: vec![KeySchemaElement {
             attribute_name: "pk".to_string(),
             key_type: KeyType::HASH,
@@ -286,6 +287,7 @@ fn an_order_by_cannot_carry_a_where_clause_after_it() {
 fn sorted_table(db: &Database) {
     db.create_table(CreateTableRequest {
         table_name: "Sorted".to_string(),
+        billing_mode: Some("PAY_PER_REQUEST".to_string()),
         key_schema: vec![
             KeySchemaElement {
                 attribute_name: "pk".to_string(),
@@ -902,6 +904,7 @@ fn ordered_table() -> Database {
     let db = Database::memory().unwrap();
     let req = serde_json::json!({
         "TableName": "Ordered",
+        "BillingMode": "PAY_PER_REQUEST",
         "KeySchema": [
             {"AttributeName": "pk", "KeyType": "HASH"},
             {"AttributeName": "sk", "KeyType": "RANGE"}
@@ -2775,6 +2778,7 @@ fn strings_table() -> Database {
     let db = Database::memory().unwrap();
     let req = serde_json::json!({
         "TableName": "Strings",
+        "BillingMode": "PAY_PER_REQUEST",
         "KeySchema": [
             {"AttributeName": "pk", "KeyType": "HASH"},
             {"AttributeName": "sk", "KeyType": "RANGE"}

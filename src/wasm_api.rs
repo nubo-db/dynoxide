@@ -29,7 +29,7 @@
 //!
 //! [`CONTRACT_VERSION`] stamps the envelope shape. Adding an op is non-breaking
 //! and does not bump it; changing the request/response/error envelope shape
-//! does. The client validates the version on boot (U2/U4) and fails loudly on
+//! does. The client validates the version on boot and fails loudly on
 //! mismatch rather than mis-parsing a newer engine.
 
 use crate::actions;
@@ -63,19 +63,48 @@ pub const SUPPORTED_OPS: &[&str] = &[
     "BatchExecuteStatement",
     "ExecuteTransaction",
     "SearchVectors",
+    "TransactWriteItems",
+    "TagResource",
+    "UntagResource",
+    "ListTagsOfResource",
+    "DescribeLimits",
+    "DescribeEndpoints",
+    "DescribeContributorInsights",
+    "UpdateContributorInsights",
+    "ListContributorInsights",
+    "PutResourcePolicy",
+    "GetResourcePolicy",
+    "DeleteResourcePolicy",
+    "CreateBackup",
+    "DescribeBackup",
+    "ListBackups",
+    "DeleteBackup",
+    "RestoreTableFromBackup",
+    "DescribeContinuousBackups",
+    "UpdateContinuousBackups",
+    "RestoreTableToPointInTime",
+    "UpdateTimeToLive",
+    "DescribeTimeToLive",
+    "ListStreams",
+    "DescribeStream",
+    "GetShardIterator",
+    "GetRecords",
 ];
 
 /// The session state a dispatch reads: the idempotency caches that honour
 /// `ClientRequestToken`, and the vector index creation lifecycle.
 ///
 /// Borrowed rather than owned, so one engine's state outlives any single
-/// dispatch. Carries the whole set of caches rather than the one in use today,
-/// so adding the remaining transactional operation is a routing change instead
-/// of a signature change.
+/// dispatch. Carries the whole set of caches: `TransactWriteItems` and
+/// `ExecuteTransaction` each read their own.
 pub struct DispatchContext<'a> {
     tokens: &'a crate::TokenCaches,
     vector_lifecycle: &'a crate::actions::vector_lifecycle::VectorIndexLifecycle,
+    pending_changes: Option<&'a PendingChangesHandle>,
 }
+
+/// An engine's pending changes, shared the way the engine holds them.
+type PendingChangesHandle = std::sync::Arc<crate::actions::pending_changes::PendingChanges>;
 
 impl<'a> DispatchContext<'a> {
     /// Borrow an engine's caches and vector index lifecycle for the span of one
@@ -91,7 +120,30 @@ impl<'a> DispatchContext<'a> {
         Self {
             tokens,
             vector_lifecycle,
+            pending_changes: None,
         }
+    }
+
+    /// Borrow the engine's pending changes too. If strict timing is on for
+    /// them, a new table, a deleted table and an index added through
+    /// `UpdateTable` are held in their transient state until the table has
+    /// been described twice or asked about eight times, as on the native
+    /// build. A context without them,
+    /// or with strict timing off, finishes every change inside the request
+    /// that makes it.
+    pub fn with_pending_changes(
+        mut self,
+        pending_changes: &'a std::sync::Arc<crate::actions::pending_changes::PendingChanges>,
+    ) -> Self {
+        self.pending_changes = Some(pending_changes);
+        self
+    }
+
+    /// Run `request` with this context's pending changes as the ones its
+    /// handlers read and arm. Set around every poll, since this thread
+    /// answers other requests between them.
+    async fn scoped<F: std::future::Future>(&self, request: F) -> F::Output {
+        crate::actions::pending_changes::scope_async(self.pending_changes.cloned(), request).await
     }
 }
 
@@ -156,18 +208,31 @@ pub async fn dispatch_http<S: StorageBackend>(
     body: &str,
     auth: crate::auth_material::AuthMaterial<'_>,
 ) -> HttpOutcome {
+    // The request is answered for the region it was signed for, which every
+    // ARN in the answer names, as on the native server.
+    let region = auth.signing_region().map(str::to_string);
     // A number token JSON doesn't allow is read as DynamoDB reads it, as on
-    // the native server (see `number_tokens`). The table is set around every
-    // poll, since this thread answers other requests between them.
+    // the native server (see `number_tokens`). The table and the region are
+    // set around every poll, since this thread answers other requests between
+    // them.
     match crate::number_tokens::stand_in_malformed_numbers(body) {
         Some((body, stand_ins)) => {
-            crate::number_tokens::with_stand_ins_async(
-                Some(stand_ins),
-                answer_http(backend, ctx, target, &body, auth),
+            crate::region::with_region_async(
+                region,
+                crate::number_tokens::with_stand_ins_async(
+                    Some(stand_ins),
+                    ctx.scoped(answer_http(backend, ctx, target, &body, auth)),
+                ),
             )
             .await
         }
-        None => answer_http(backend, ctx, target, body, auth).await,
+        None => {
+            crate::region::with_region_async(
+                region,
+                ctx.scoped(answer_http(backend, ctx, target, body, auth)),
+            )
+            .await
+        }
     }
 }
 
@@ -312,10 +377,10 @@ pub async fn dispatch<S: StorageBackend>(
     let Some((request_json, stand_ins)) =
         crate::number_tokens::stand_in_malformed_numbers(request_json)
     else {
-        return answer(backend, ctx, op, request_json).await;
+        return ctx.scoped(answer(backend, ctx, op, request_json)).await;
     };
     crate::number_tokens::with_stand_ins_async(Some(stand_ins), async {
-        answer(backend, ctx, op, &request_json)
+        ctx.scoped(answer(backend, ctx, op, &request_json))
             .await
             .map_err(|json| {
                 if crate::number_tokens::error_quotes_stand_in(&json) {
@@ -408,11 +473,14 @@ async fn route<S: StorageBackend>(
         crate::types::with_value_layer(layer, || crate::serde_errors::deserialize(json))
     }
     macro_rules! run {
-        ($module:ident, $body:expr) => {{
+        ($module:ident, $body:expr) => {
+            run!($module::execute, $body)
+        };
+        ($module:ident :: $handler:ident, $body:expr) => {{
             match read(layer, $body) {
                 Ok(request) => match crate::types::with_value_layer_async(
                     layer,
-                    actions::$module::execute(backend, request),
+                    actions::$module::$handler(backend, request),
                 )
                 .await
                 {
@@ -422,6 +490,20 @@ async fn route<S: StorageBackend>(
                 },
                 Err(e) => Err(e),
             }
+        }};
+    }
+
+    // An operation that reads no storage: its handler takes the request
+    // alone.
+    macro_rules! run_stateless {
+        ($module:ident, $body:expr) => {{
+            read(layer, $body).and_then(|request| {
+                crate::types::with_value_layer(layer, || actions::$module::execute(request))
+                    .and_then(|response| {
+                        serde_json::to_string(&response)
+                            .map_err(|e| DynoxideError::InternalServerError(e.to_string()))
+                    })
+            })
         }};
     }
 
@@ -471,6 +553,34 @@ async fn route<S: StorageBackend>(
                 "BatchExecuteStatement" => run!(batch_execute_statement, body),
                 "ExecuteTransaction" => execute_transaction(backend, ctx, body).await,
                 "SearchVectors" => run_lifecycle!(search_vectors, body),
+                "TransactWriteItems" => transact_write_items(backend, ctx, layer, body).await,
+                "TagResource" => run!(tag_resource, body),
+                "UntagResource" => run!(untag_resource, body),
+                "ListTagsOfResource" => run!(list_tags_of_resource, body),
+                "DescribeLimits" => run_stateless!(describe_limits, body),
+                "DescribeEndpoints" => run_stateless!(describe_endpoints, body),
+                "DescribeContributorInsights" => run!(contributor_insights::describe, body),
+                "UpdateContributorInsights" => run!(contributor_insights::update, body),
+                "ListContributorInsights" => run!(contributor_insights::list, body),
+                "PutResourcePolicy" => run!(resource_policy::put, body),
+                "GetResourcePolicy" => run!(resource_policy::get, body),
+                "DeleteResourcePolicy" => run!(resource_policy::delete, body),
+                "CreateBackup" => run!(backups::create, body),
+                "DescribeBackup" => run!(backups::describe, body),
+                "ListBackups" => run!(backups::list, body),
+                "DeleteBackup" => run!(backups::delete, body),
+                "RestoreTableFromBackup" => run!(backups::restore, body),
+                "DescribeContinuousBackups" => run!(continuous_backups::describe, body),
+                "UpdateContinuousBackups" => run!(continuous_backups::update, body),
+                "RestoreTableToPointInTime" => {
+                    run!(continuous_backups::restore_to_point_in_time, body)
+                }
+                "UpdateTimeToLive" => run!(update_time_to_live, body),
+                "DescribeTimeToLive" => run!(describe_time_to_live, body),
+                "ListStreams" => run!(list_streams, body),
+                "DescribeStream" => run!(describe_stream, body),
+                "GetShardIterator" => run!(get_shard_iterator, body),
+                "GetRecords" => run!(get_records, body),
                 other => Err(DynoxideError::InternalServerError(format!(
                     "route reached with operation '{other}', which is absent from SUPPORTED_OPS"
                 ))),
@@ -490,11 +600,11 @@ async fn route<S: StorageBackend>(
 
 /// `ExecuteTransaction`, which cannot use the `run!` macro because it needs the
 /// request twice: once as idempotency key material and once to execute. The
-/// statements are cloned rather than borrowed, because the driver takes an
-/// already-built future and executing it consumes the request.
+/// key material is built before the request is moved, because the driver
+/// takes an already-built future and executing it consumes the request.
 ///
-/// Hashes the statements only, never `ReturnConsumedCapacity`, so a same-token
-/// call differing only in the capacity mode replays rather than mismatching.
+/// The material is the statements and `ReturnConsumedCapacity`, as the native
+/// build matches them (see `execute_transaction::token_material`).
 async fn execute_transaction<S: StorageBackend>(
     backend: &S,
     ctx: &DispatchContext<'_>,
@@ -502,19 +612,20 @@ async fn execute_transaction<S: StorageBackend>(
 ) -> crate::Result<String> {
     let request: actions::execute_transaction::ExecuteTransactionRequest =
         crate::serde_errors::deserialize(request_json)?;
-    let statements = request.transact_statements.clone();
     let token = request.client_request_token.clone();
     let capacity_mode = request.return_consumed_capacity.clone();
     // Ahead of the cache, not only inside the work: a replayed token skips the
-    // work entirely, and the token is keyed on the statements alone, so a replay
-    // may carry a capacity mode or token the first call never did. The token,
-    // statements and mode are refused together, listed.
+    // work entirely, so a request the cache would answer still has its members
+    // checked. The token, statements and mode are refused together, listed.
     actions::execute_transaction::check_members(&request)?;
+    let token_material = token
+        .as_ref()
+        .map(|_| actions::execute_transaction::token_material(&request));
 
     let response = crate::run_idempotent_async(
         ctx.tokens.execute_transaction(),
         token.as_deref(),
-        &actions::execute_transaction::token_statements(&statements),
+        &token_material,
         actions::execute_transaction::execute_cached(backend, request),
         |cached| actions::execute_transaction::replay_response(cached, &capacity_mode),
     )
@@ -522,6 +633,43 @@ async fn execute_transaction<S: StorageBackend>(
     .response;
 
     serde_json::to_string(&response).map_err(|e| DynoxideError::InternalServerError(e.to_string()))
+}
+
+/// `TransactWriteItems`, which cannot use the `run!` macro for the reason
+/// `ExecuteTransaction` cannot: the request is key material as well as the
+/// work. Its members are checked ahead of the cache, as on the native
+/// build, so a request the cache would answer is still checked. A replay
+/// bills the image sizes the first call recorded and takes its return
+/// options from the first call (see `transact_write_items::replay_response`).
+async fn transact_write_items<S: StorageBackend>(
+    backend: &S,
+    ctx: &DispatchContext<'_>,
+    layer: crate::validation::ValueLayer,
+    request_json: &str,
+) -> crate::Result<String> {
+    crate::types::with_value_layer_async(layer, async {
+        let request: actions::transact_write_items::TransactWriteItemsRequest =
+            crate::types::with_value_layer(layer, || {
+                crate::serde_errors::deserialize(request_json)
+            })?;
+        actions::transact_write_items::check_request(&request)?;
+        let token_material = request
+            .client_request_token
+            .as_ref()
+            .map(|_| actions::transact_write_items::token_material(&request));
+        let response = crate::run_idempotent_async(
+            ctx.tokens.transact_write(),
+            request.client_request_token.as_deref(),
+            &token_material,
+            actions::transact_write_items::execute_cached(backend, request.clone()),
+            |cached| actions::transact_write_items::replay_response(cached, &request),
+        )
+        .await?
+        .response;
+        serde_json::to_string(&response)
+            .map_err(|e| DynoxideError::InternalServerError(e.to_string()))
+    })
+    .await
 }
 
 // ---------------------------------------------------------------------------
@@ -568,11 +716,19 @@ mod engine {
 
     /// Open (or reopen) the engine's database under `name`, persisted to OPFS
     /// where available. When `ephemeral` is true, force an in-memory session
-    /// that does not persist. Replaces any previously opened database in this
-    /// Worker. Resolves with the boot descriptor
+    /// that does not persist. When `strict_timing` is true, tables and
+    /// indexes pass through DynamoDB's transient states, as
+    /// `Database::with_strict_timing` describes; off, every change is
+    /// finished inside the request that makes it. Replaces any previously
+    /// opened database in this Worker, and the new one has the setting this
+    /// call gives. Resolves with the boot descriptor
     /// (`{ contractVersion, capabilities, persistenceMode }`).
     #[wasm_bindgen]
-    pub async fn open(name: String, ephemeral: bool) -> Result<String, String> {
+    pub async fn open(
+        name: String,
+        ephemeral: bool,
+        strict_timing: bool,
+    ) -> Result<String, String> {
         // Open the new database before tearing down the old one, so a failed
         // open (e.g. a busy OPFS lock) leaves the previous session intact. Once
         // the new one is live, swap it in and close the old connection; the
@@ -580,7 +736,8 @@ mod engine {
         // Best-effort: a close failure must not fail the re-open.
         let db = WasmDatabase::open_with(&name, ephemeral)
             .await
-            .map_err(|e| e.to_json())?;
+            .map_err(|e| e.to_json())?
+            .with_strict_timing(strict_timing);
         let persistence_mode = db.persistence_mode().await;
         let previous = ENGINE.with(|cell| cell.borrow_mut().replace(db));
         if let Some(previous) = previous {
@@ -602,7 +759,8 @@ mod engine {
         let backend = db.backend().await;
         dispatch(
             &*backend,
-            &DispatchContext::new(db.token_caches(), db.vector_lifecycle()),
+            &DispatchContext::new(db.token_caches(), db.vector_lifecycle())
+                .with_pending_changes(db.pending_changes()),
             &op,
             &request_json,
         )
@@ -638,7 +796,8 @@ mod engine {
         };
         let outcome = super::dispatch_http(
             &*backend,
-            &DispatchContext::new(db.token_caches(), db.vector_lifecycle()),
+            &DispatchContext::new(db.token_caches(), db.vector_lifecycle())
+                .with_pending_changes(db.pending_changes()),
             target.as_deref(),
             &body,
             auth,
@@ -678,11 +837,13 @@ mod tests {
     struct EngineState {
         tokens: crate::TokenCaches,
         vector_lifecycle: crate::actions::vector_lifecycle::VectorIndexLifecycle,
+        pending_changes: std::sync::Arc<crate::actions::pending_changes::PendingChanges>,
     }
 
     impl EngineState {
         fn ctx(&self) -> DispatchContext<'_> {
             DispatchContext::new(&self.tokens, &self.vector_lifecycle)
+                .with_pending_changes(&self.pending_changes)
         }
     }
 
@@ -945,6 +1106,112 @@ mod tests {
     }
 
     #[test]
+    fn transact_write_items_cancels_on_a_failed_condition_and_replays_a_token() {
+        let backend = Storage::memory().unwrap();
+        let engine = EngineState::default();
+        run_with(&backend, &engine, "CreateTable", CREATE_MUSIC).unwrap();
+
+        let put = |song: &str, condition: Option<&str>| {
+            let mut put = serde_json::json!({
+                "TableName": "Music",
+                "Item": {"artist": {"S": "a"}, "song": {"S": song}},
+            });
+            if let Some(condition) = condition {
+                put["ConditionExpression"] = serde_json::json!(condition);
+            }
+            serde_json::json!({ "Put": put })
+        };
+
+        // The second action's condition fails, so neither write lands.
+        let refused = serde_json::json!({
+            "TransactItems": [put("s1", None), put("s2", Some("attribute_exists(song)"))],
+        });
+        let err = run_with(
+            &backend,
+            &engine,
+            "TransactWriteItems",
+            &refused.to_string(),
+        )
+        .unwrap_err();
+        let v: serde_json::Value = serde_json::from_str(&err).unwrap();
+        assert_eq!(
+            v["__type"],
+            "com.amazonaws.dynamodb.v20120810#TransactionCanceledException"
+        );
+        assert_eq!(
+            v["CancellationReasons"][1]["Code"],
+            "ConditionalCheckFailed"
+        );
+        let scan = run_with(&backend, &engine, "Scan", r#"{"TableName":"Music"}"#).unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&scan).unwrap()["Count"],
+            0
+        );
+
+        // A token replays: the item deleted between the calls stays deleted.
+        let tokened = serde_json::json!({
+            "TransactItems": [put("s1", None)],
+            "ClientRequestToken": "token-1",
+        })
+        .to_string();
+        run_with(&backend, &engine, "TransactWriteItems", &tokened).unwrap();
+        run_with(
+            &backend,
+            &engine,
+            "DeleteItem",
+            r#"{"TableName":"Music","Key":{"artist":{"S":"a"},"song":{"S":"s1"}}}"#,
+        )
+        .unwrap();
+        run_with(&backend, &engine, "TransactWriteItems", &tokened).unwrap();
+        let scan = run_with(&backend, &engine, "Scan", r#"{"TableName":"Music"}"#).unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&scan).unwrap()["Count"],
+            0
+        );
+
+        // The same token with other items is a mismatch.
+        let other = serde_json::json!({
+            "TransactItems": [put("s9", None)],
+            "ClientRequestToken": "token-1",
+        });
+        let err =
+            run_with(&backend, &engine, "TransactWriteItems", &other.to_string()).unwrap_err();
+        assert!(
+            err.contains("IdempotentParameterMismatchException"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn create_table_takes_tags_and_the_tag_operations_change_them() {
+        let backend = Storage::memory().unwrap();
+        let mut create: serde_json::Value = serde_json::from_str(CREATE_MUSIC).unwrap();
+        create["Tags"] = serde_json::json!([{"Key": "team", "Value": "a"}]);
+        let created = run(&backend, "CreateTable", &create.to_string()).unwrap();
+        let arn = serde_json::from_str::<serde_json::Value>(&created).unwrap()["TableDescription"]
+            ["TableArn"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let tag = serde_json::json!({"ResourceArn": arn, "Tags": [{"Key": "env", "Value": "dev"}]});
+        run(&backend, "TagResource", &tag.to_string()).unwrap();
+        let untag = serde_json::json!({"ResourceArn": arn, "TagKeys": ["team"]});
+        run(&backend, "UntagResource", &untag.to_string()).unwrap();
+        let listed = run(
+            &backend,
+            "ListTagsOfResource",
+            &serde_json::json!({ "ResourceArn": arn }).to_string(),
+        )
+        .unwrap();
+        let v: serde_json::Value = serde_json::from_str(&listed).unwrap();
+        assert_eq!(
+            v["Tags"],
+            serde_json::json!([{"Key": "env", "Value": "dev"}])
+        );
+    }
+
+    #[test]
     fn unknown_op_returns_envelope_not_panic() {
         let backend = Storage::memory().unwrap();
         let err = run(&backend, "FlyToTheMoon", "{}").unwrap_err();
@@ -956,7 +1223,7 @@ mod tests {
     #[test]
     fn unsupported_op_returns_envelope() {
         let backend = Storage::memory().unwrap();
-        let err = run(&backend, "UpdateTimeToLive", "{}").unwrap_err();
+        let err = run(&backend, "StartBulkPutItems", "{}").unwrap_err();
         let v: serde_json::Value = serde_json::from_str(&err).unwrap();
         assert_eq!(v["__type"], "com.dynoxide.wasm#UnsupportedOperation");
         assert!(v["message"].as_str().unwrap().contains("not supported"));
@@ -1330,6 +1597,121 @@ mod tests {
         assert!(SUPPORTED_OPS.contains(&"UpdateTable"));
     }
 
+    #[test]
+    fn an_engine_with_strict_timing_holds_a_new_gsi_as_creating_until_two_describes() {
+        let backend = Storage::memory().unwrap();
+        seed_music(&backend);
+
+        let update = r#"{
+            "TableName": "Music",
+            "AttributeDefinitions": [
+                {"AttributeName": "artist", "AttributeType": "S"},
+                {"AttributeName": "song", "AttributeType": "S"},
+                {"AttributeName": "genre", "AttributeType": "S"}
+            ],
+            "GlobalSecondaryIndexUpdates": [
+                {"Create": {
+                    "IndexName": "GenreIndex",
+                    "KeySchema": [{"AttributeName": "genre", "KeyType": "HASH"}],
+                    "Projection": {"ProjectionType": "ALL"}
+                }}
+            ]
+        }"#;
+        // One engine across the calls, as a browser session has. With strict
+        // timing on, the index is held as still being created until the table
+        // has been described twice.
+        let engine = EngineState::default();
+        engine.pending_changes.set_strict_timing(true);
+        let resp: serde_json::Value =
+            serde_json::from_str(&run_with(&backend, &engine, "UpdateTable", update).unwrap())
+                .unwrap();
+        let announced = &resp["TableDescription"];
+        assert_eq!(announced["TableStatus"], "UPDATING");
+        assert_eq!(
+            announced["GlobalSecondaryIndexes"][0]["IndexName"],
+            "GenreIndex"
+        );
+        assert_eq!(
+            announced["GlobalSecondaryIndexes"][0]["IndexStatus"],
+            "CREATING"
+        );
+        assert_eq!(announced["GlobalSecondaryIndexes"][0]["Backfilling"], false);
+
+        let q = r#"{"TableName":"Music","IndexName":"GenreIndex","KeyConditionExpression":"genre = :g","ExpressionAttributeValues":{":g":{"S":"rock"}}}"#;
+        let refused = run_with(&backend, &engine, "Query", q).unwrap_err();
+        assert!(
+            refused.contains("The table does not have the specified index: GenreIndex"),
+            "{refused}"
+        );
+
+        let describe = || -> serde_json::Value {
+            serde_json::from_str(
+                &run_with(
+                    &backend,
+                    &engine,
+                    "DescribeTable",
+                    r#"{"TableName":"Music"}"#,
+                )
+                .unwrap(),
+            )
+            .unwrap()
+        };
+        let described = describe();
+        assert_eq!(described["Table"]["TableStatus"], "UPDATING");
+        assert_eq!(
+            described["Table"]["GlobalSecondaryIndexes"][0]["IndexStatus"],
+            "CREATING"
+        );
+        assert!(run_with(&backend, &engine, "Query", q).is_err());
+
+        let described = describe();
+        assert_eq!(described["Table"]["TableStatus"], "ACTIVE");
+        assert_eq!(
+            described["Table"]["GlobalSecondaryIndexes"][0]["IndexStatus"],
+            "ACTIVE"
+        );
+
+        // The pre-existing rows were backfilled: a query on the new index returns
+        // the two rock rows.
+        let qv: serde_json::Value =
+            serde_json::from_str(&run_with(&backend, &engine, "Query", q).unwrap()).unwrap();
+        assert_eq!(qv["Count"], 2);
+    }
+
+    #[test]
+    fn a_context_without_pending_changes_finishes_an_index_inside_the_request() {
+        let backend = Storage::memory().unwrap();
+        seed_music(&backend);
+        let tokens = crate::TokenCaches::default();
+        let lifecycle = crate::actions::vector_lifecycle::VectorIndexLifecycle::default();
+        let ctx = DispatchContext::new(&tokens, &lifecycle);
+
+        let update = r#"{
+            "TableName": "Music",
+            "AttributeDefinitions": [{"AttributeName": "genre", "AttributeType": "S"}],
+            "GlobalSecondaryIndexUpdates": [{"Create": {
+                "IndexName": "GenreIndex",
+                "KeySchema": [{"AttributeName": "genre", "KeyType": "HASH"}],
+                "Projection": {"ProjectionType": "ALL"}
+            }}]
+        }"#;
+        let resp: serde_json::Value = serde_json::from_str(
+            &pollster::block_on(dispatch(&backend, &ctx, "UpdateTable", update)).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            resp["TableDescription"]["GlobalSecondaryIndexes"][0]["IndexStatus"],
+            "ACTIVE"
+        );
+
+        let q = r#"{"TableName":"Music","IndexName":"GenreIndex","KeyConditionExpression":"genre = :g","ExpressionAttributeValues":{":g":{"S":"rock"}}}"#;
+        let qv: serde_json::Value = serde_json::from_str(
+            &pollster::block_on(dispatch(&backend, &ctx, "Query", q)).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(qv["Count"], 2);
+    }
+
     // --- HTTP envelope -----------------------------------------------------
     //
     // These pin the wire behaviour the conformance suite sees through the
@@ -1643,12 +2025,10 @@ mod tests {
             }
         }
         println!("{rows} captured rows: {over_http} sent over HTTP, {over_rpc} over RPC");
-        // Every row in the fixture is read. 18 name an operation the engine
-        // doesn't serve (TransactWriteItems, UpdateTimeToLive, TagResource,
-        // UpdateContinuousBackups and a made-up one) and go over neither
-        // entry point. 3 more have a body that isn't JSON (empty, or cut
-        // short), which the RPC entry point can't be given.
-        assert_eq!((rows, over_http, over_rpc), (288, 270, 267));
+        // Every row in the fixture is read. 3 name an operation that doesn't
+        // exist and go over neither entry point. 3 more have a body that isn't
+        // JSON (empty, or cut short), which the RPC entry point can't be given.
+        assert_eq!((rows, over_http, over_rpc), (288, 285, 282));
         assert!(
             wrong.is_empty(),
             "{} answers differ:\n{}",
@@ -1693,12 +2073,42 @@ mod tests {
 
     #[test]
     fn http_accepts_the_streams_target_prefix() {
-        // The streams ops are not in SUPPORTED_OPS, so this resolves the target
-        // and then reports the op unsupported rather than rejecting the prefix.
         let backend = Storage::memory().unwrap();
         let out = http(&backend, Some("DynamoDBStreams_20120810.ListStreams"), "{}");
-        assert_eq!(out.status, 501);
-        assert!(is_unsupported_fault(out.status, &out.body));
+        assert_eq!(out.status, 200, "{}", out.body);
+        assert_eq!(out.body, r#"{"Streams":[]}"#);
+    }
+
+    #[test]
+    fn http_names_the_signed_region_in_every_arn() {
+        let backend = Storage::memory().unwrap();
+        let mut create: serde_json::Value = serde_json::from_str(CREATE_MUSIC).unwrap();
+        create["StreamSpecification"] =
+            serde_json::json!({"StreamEnabled": true, "StreamViewType": "KEYS_ONLY"});
+        let out = http(
+            &backend,
+            Some("DynamoDB_20120810.CreateTable"),
+            &create.to_string(),
+        );
+        assert_eq!(out.status, 200, "{}", out.body);
+        let v: serde_json::Value = serde_json::from_str(&out.body).unwrap();
+        let table_arn = v["TableDescription"]["TableArn"].as_str().unwrap();
+        let stream_arn = v["TableDescription"]["LatestStreamArn"].as_str().unwrap();
+        assert!(
+            table_arn.starts_with("arn:aws:dynamodb:eu-west-2:"),
+            "{table_arn}"
+        );
+        assert!(
+            stream_arn.starts_with("arn:aws:dynamodb:eu-west-2:"),
+            "{stream_arn}"
+        );
+
+        // The RPC entry point carries no signature, and answers for the local
+        // region, as the typed API does.
+        let described = run(&backend, "DescribeTable", r#"{"TableName":"Music"}"#).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&described).unwrap();
+        let local = format!("arn:aws:dynamodb:{}:", crate::streams::LOCAL_REGION);
+        assert!(v["Table"]["TableArn"].as_str().unwrap().starts_with(&local));
     }
 
     #[test]
@@ -1710,22 +2120,16 @@ mod tests {
     }
 
     /// Every real DynamoDB operation the wasm build does not implement must reach
-    /// the suite as a skip. This is the case the plan calls load-bearing: if
-    /// these land in the failed column the published row misrepresents the
-    /// wasm build.
+    /// the suite as a skip: if these land in the failed column the published
+    /// row misrepresents the wasm build.
     #[test]
     fn http_classifies_every_unimplemented_operation_as_a_skip() {
         let backend = Storage::memory().unwrap();
-        // The unimplemented surface listed below, plus the streams ops.
         for op in [
-            "UpdateTimeToLive",
-            "DescribeTimeToLive",
-            "TransactWriteItems",
-            "TagResource",
-            "UntagResource",
-            "ListTagsOfResource",
-            "DescribeLimits",
-            "ListStreams",
+            "StartBulkPutItems",
+            "DescribeBulkOperation",
+            "ListBulkOperations",
+            "CancelBulkOperation",
         ] {
             let target = format!("DynamoDB_20120810.{op}");
             let out = http(&backend, Some(&target), "{}");
@@ -2277,10 +2681,14 @@ mod tests {
             error_type(&err).contains("IdempotentParameterMismatchException"),
             "{err}"
         );
+        assert_eq!(
+            message(&err),
+            "Specified idempotent token was used with different request parameters within the idempotency window"
+        );
     }
 
     #[test]
-    fn execute_transaction_replays_when_only_the_capacity_mode_differs() {
+    fn execute_transaction_matches_the_capacity_mode_with_left_out_as_none() {
         let backend = Storage::memory().unwrap();
         let engine = EngineState::default();
         run(&backend, "CreateTable", CREATE_MUSIC).unwrap();
@@ -2302,22 +2710,30 @@ mod tests {
             body.to_string()
         };
 
-        let first = run_with(&backend, &engine, "ExecuteTransaction", &with_mode(None)).unwrap();
+        // As the native build matches it: a mode left out and NONE are the
+        // same request, and TOTAL is another.
+        run_with(&backend, &engine, "ExecuteTransaction", &with_mode(None)).unwrap();
         let replay = run_with(
+            &backend,
+            &engine,
+            "ExecuteTransaction",
+            &with_mode(Some("NONE")),
+        )
+        .unwrap();
+        let replay: serde_json::Value = serde_json::from_str(&replay).unwrap();
+        assert!(replay.get("ConsumedCapacity").is_none(), "{replay}");
+        let err = run_with(
             &backend,
             &engine,
             "ExecuteTransaction",
             &with_mode(Some("TOTAL")),
         )
-        .unwrap();
-
+        .unwrap_err();
+        assert!(
+            error_type(&err).contains("IdempotentParameterMismatchException"),
+            "{err}"
+        );
         assert_eq!(plays(&backend, "s1"), Some(1));
-        // Each call honours its own mode: the first asked for nothing and gets
-        // nothing back, the replay asks for TOTAL and gets it.
-        let first: serde_json::Value = serde_json::from_str(&first).unwrap();
-        assert!(first.get("ConsumedCapacity").is_none(), "{first}");
-        let replay: serde_json::Value = serde_json::from_str(&replay).unwrap();
-        assert_eq!(replay["ConsumedCapacity"][0]["TableName"], "Music");
     }
 
     #[test]
@@ -2459,7 +2875,7 @@ mod tests {
     }
 
     #[test]
-    fn http_serves_partiql_and_still_refuses_transact_write_items() {
+    fn http_serves_partiql_and_transact_write_items() {
         let backend = Storage::memory().unwrap();
         http(
             &backend,
@@ -2490,11 +2906,11 @@ mod tests {
             assert!(!is_unsupported_fault(out.status, &out.body));
         }
 
-        // The rest of the transactional surface is still out of scope, and must
-        // keep reaching the suite as a skip rather than a failure.
+        // TransactWriteItems is served too, so a malformed one is refused as
+        // DynamoDB refuses it rather than reported out of scope.
         let refused = http(&backend, Some("DynamoDB_20120810.TransactWriteItems"), "{}");
-        assert_eq!(refused.status, 501);
-        assert!(is_unsupported_fault(refused.status, &refused.body));
+        assert_eq!(refused.status, 400, "{}", refused.body);
+        assert!(!is_unsupported_fault(refused.status, &refused.body));
     }
 
     #[test]
@@ -2553,6 +2969,31 @@ mod tests {
     }
 
     #[test]
+    fn the_engine_serves_every_known_operation_but_bulk_put() {
+        let known = crate::dynamo_ops::KNOWN_OPERATIONS;
+        assert_eq!((known.len(), SUPPORTED_OPS.len()), (48, 44));
+        let unknown: Vec<_> = SUPPORTED_OPS
+            .iter()
+            .filter(|op| !known.contains(op))
+            .collect();
+        assert!(unknown.is_empty(), "{unknown:?}");
+        let unserved: Vec<_> = known
+            .iter()
+            .filter(|op| !SUPPORTED_OPS.contains(op))
+            .copied()
+            .collect();
+        assert_eq!(
+            unserved,
+            [
+                "StartBulkPutItems",
+                "DescribeBulkOperation",
+                "ListBulkOperations",
+                "CancelBulkOperation"
+            ]
+        );
+    }
+
+    #[test]
     fn supported_ops_matches_the_routing_table() {
         // `dispatch` gates on SUPPORTED_OPS before routing, so a drift between
         // the two would silently report a routed op as unsupported. Every
@@ -2563,7 +3004,7 @@ mod tests {
         for op in SUPPORTED_OPS {
             if let Err(err) = run(&backend, op, "{}") {
                 assert!(
-                    !err.contains(UNSUPPORTED_TYPE),
+                    !err.contains(UNSUPPORTED_TYPE) && !err.contains("absent from SUPPORTED_OPS"),
                     "{op} is in SUPPORTED_OPS but did not route: {err}"
                 );
             }

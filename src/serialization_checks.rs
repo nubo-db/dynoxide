@@ -51,6 +51,7 @@ pub(crate) fn pre_check_and_read_layer<'a>(
             .map_err(|e| crate::DynoxideError::SerializationException(e.to_string()))
     };
     let json = read(body)?;
+    let body_by_position = json.is_array();
     let (body, json) = match positional::rewrite(operation, body) {
         Some(rewritten) => {
             let json = read(&rewritten)?;
@@ -74,6 +75,19 @@ pub(crate) fn pre_check_and_read_layer<'a>(
         }
     }
     check_types(operation, &json)?;
+    // A BatchWriteItem body that gives an empty `RequestItems` by position
+    // keeps the answer captured for it, which is no longer the object form's.
+    // It is given here, where the body is still known to be positional, and
+    // after the type checks, which come ahead of an empty map in either form.
+    if operation == "BatchWriteItem"
+        && body_by_position
+        && json
+            .get("RequestItems")
+            .and_then(serde_json::Value::as_object)
+            .is_some_and(serde_json::Map::is_empty)
+    {
+        return Err(crate::actions::batch_write_item::empty_request_items_by_position());
+    }
     let layer = if crate::types::reads_on_older_layer(&json) {
         crate::validation::ValueLayer::Older
     } else {
@@ -637,6 +651,51 @@ fn check_types(operation: &str, json: &serde_json::Value) -> crate::Result<()> {
         "TagResource" => {
             check_field_is_list(obj, "Tags")?;
             check_list_elements_are_structs(obj, "Tags")?;
+        }
+        // Timestamp is a date, sent as a JSON number of epoch seconds. Any
+        // other JSON type is refused as it is decoded, whatever the iterator
+        // type (eu-west-2 and us-west-2, 2 December 2026; `false` by the
+        // pattern of `true`, not captured).
+        "GetShardIterator" => check_field_is_integer_typed(obj, "Timestamp", "Date")?,
+        // The two S3 configurations are structures, and the output's report
+        // types a list of strings. Not captured: the messages are the ones
+        // these checks give every other structure, list and string.
+        "StartBulkPutItems" => {
+            check_field_is_struct(obj, "InputS3Configuration")?;
+            check_field_is_struct(obj, "OutputS3Configuration")?;
+            for member in ["InputS3Configuration", "OutputS3Configuration"] {
+                if let Some(serde_json::Value::Object(config)) = obj.get(member) {
+                    for field in [
+                        "S3BucketOwner",
+                        "S3Bucket",
+                        "S3KeyPrefix",
+                        "InputFormat",
+                        "InputCompressionType",
+                        "S3SseAlgorithm",
+                        "S3SseKmsKeyId",
+                    ] {
+                        check_field_is_string(config, field)?;
+                    }
+                    check_field_is_list(config, "OutputType")?;
+                    if let Some(serde_json::Value::Array(types)) = config.get("OutputType")
+                        && types.iter().any(|t| !t.is_string() && !t.is_null())
+                    {
+                        return Err(crate::DynoxideError::SerializationException(
+                            "Unexpected field type".to_string(),
+                        ));
+                    }
+                }
+            }
+            check_field_is_string(obj, "ClientToken")?;
+            check_field_is_integer(obj, "MaxWriteRequestUnits")?;
+            check_field_is_string(obj, "PerformanceTier")?;
+        }
+        "DescribeBulkOperation" | "CancelBulkOperation" => {
+            check_field_is_string(obj, "BulkOperationArn")?;
+        }
+        "ListBulkOperations" => {
+            check_field_is_int(obj, "MaxResults")?;
+            check_field_is_string(obj, "NextToken")?;
         }
         "UpdateTimeToLive"
         | "BatchExecuteStatement"

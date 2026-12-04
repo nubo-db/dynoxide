@@ -672,6 +672,7 @@ mod tests {
         let db = Database::memory().unwrap();
         db.create_table(crate::actions::create_table::CreateTableRequest {
             table_name: "Test".to_string(),
+            billing_mode: Some("PAY_PER_REQUEST".to_string()),
             key_schema: vec![crate::types::KeySchemaElement {
                 attribute_name: "pk".to_string(),
                 key_type: crate::types::KeyType::HASH,
@@ -724,6 +725,7 @@ mod tests {
         let db = Database::memory().unwrap();
         db.create_table(crate::actions::create_table::CreateTableRequest {
             table_name: "AutoTest".to_string(),
+            billing_mode: Some("PAY_PER_REQUEST".to_string()),
             key_schema: vec![crate::types::KeySchemaElement {
                 attribute_name: "pk".to_string(),
                 key_type: crate::types::KeyType::HASH,
@@ -752,6 +754,7 @@ mod tests {
 
         db.create_table(crate::actions::create_table::CreateTableRequest {
             table_name: "Items".to_string(),
+            billing_mode: Some("PAY_PER_REQUEST".to_string()),
             key_schema: vec![crate::types::KeySchemaElement {
                 attribute_name: "pk".to_string(),
                 key_type: crate::types::KeyType::HASH,
@@ -800,6 +803,7 @@ mod tests {
 
         db.create_table(crate::actions::create_table::CreateTableRequest {
             table_name: "LimitTest".to_string(),
+            billing_mode: Some("PAY_PER_REQUEST".to_string()),
             key_schema: vec![crate::types::KeySchemaElement {
                 attribute_name: "pk".to_string(),
                 key_type: crate::types::KeyType::HASH,

@@ -14,7 +14,7 @@ use crate::partiql::parser::{
     WhereCondition, WrittenClause,
 };
 use crate::partiql::{PathSegment, names_attribute, split_path_segments};
-use crate::storage_backend::StorageBackend;
+use crate::storage_backend::{DataTable, IndexKind, IndexTable, StorageBackend};
 use crate::types::{AttributeValue, Item, ScalarAttributeType};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -68,7 +68,8 @@ fn statement_where_clause(stmt: &Statement) -> Option<&WhereClause> {
     match stmt {
         Statement::Select { where_clause, .. }
         | Statement::Update { where_clause, .. }
-        | Statement::Delete { where_clause, .. } => where_clause.as_ref(),
+        | Statement::Delete { where_clause, .. }
+        | Statement::Exists { where_clause, .. } => where_clause.as_ref(),
         Statement::Insert { .. } => None,
     }
 }
@@ -322,18 +323,26 @@ fn reject_negated_key_filters(
     };
 
     // The groups joined to the rest of the clause by AND: each OR, and each
-    // AND under a `NOT`, with whether a `NOT` is written above it.
-    fn groups(clause: &WrittenClause, under_not: bool) -> Vec<(&[WrittenClause], bool)> {
-        match clause {
-            WrittenClause::And(terms) if !under_not => {
-                terms.iter().flat_map(|term| groups(term, false)).collect()
+    // AND under a `NOT`, with whether a `NOT` is written above it. Like the
+    // other walks of a clause here, it keeps what is still to be read in a
+    // list rather than in one call per level.
+    fn groups(clause: &WrittenClause) -> Vec<(&[WrittenClause], bool)> {
+        let mut out = Vec::new();
+        // The clauses still to be read, the next one last.
+        let mut todo = vec![(clause, false)];
+        while let Some((clause, under_not)) = todo.pop() {
+            match clause {
+                WrittenClause::And(terms) if !under_not => {
+                    todo.extend(terms.iter().rev().map(|term| (term, false)))
+                }
+                WrittenClause::And(branches) | WrittenClause::Or(branches) => {
+                    out.push((branches.as_slice(), under_not))
+                }
+                WrittenClause::Not(inner) => todo.push((inner, true)),
+                WrittenClause::Leaf(_) | WrittenClause::Operand(_) => {}
             }
-            WrittenClause::And(branches) | WrittenClause::Or(branches) => {
-                vec![(branches.as_slice(), under_not)]
-            }
-            WrittenClause::Not(inner) => groups(inner, true),
-            WrittenClause::Leaf(_) | WrittenClause::Operand(_) => Vec::new(),
         }
+        out
     }
     // Each condition in a clause, with whether a `NOT` is written over it or
     // in it.
@@ -342,30 +351,33 @@ fn reject_negated_key_filters(
         under_not: bool,
         out: &mut Vec<(&'a WhereCondition, bool)>,
     ) {
-        match clause {
-            WrittenClause::Leaf(cond) => {
-                let spelt_with_not = matches!(
-                    **cond,
-                    WhereCondition::NotComparison(_)
-                        | WhereCondition::NotBeginsWith(..)
-                        | WhereCondition::NotBetween(..)
-                        | WhereCondition::NotContains(..)
-                        | WhereCondition::IsNotMissing(_)
-                        | WhereCondition::IsNotType(..)
-                        | WhereCondition::Not(_)
-                );
-                out.push((cond, under_not || spelt_with_not));
+        let mut todo = vec![(clause, under_not)];
+        while let Some((clause, under_not)) = todo.pop() {
+            match clause {
+                WrittenClause::Leaf(cond) => {
+                    let spelt_with_not = matches!(
+                        **cond,
+                        WhereCondition::NotComparison(_)
+                            | WhereCondition::NotBeginsWith(..)
+                            | WhereCondition::NotBetween(..)
+                            | WhereCondition::NotContains(..)
+                            | WhereCondition::IsNotMissing(_)
+                            | WhereCondition::IsNotType(..)
+                            | WhereCondition::Not(_)
+                    );
+                    out.push((cond, under_not || spelt_with_not));
+                }
+                WrittenClause::And(terms) | WrittenClause::Or(terms) => {
+                    todo.extend(terms.iter().rev().map(|term| (term, under_not)))
+                }
+                WrittenClause::Not(inner) => todo.push((inner, true)),
+                // Only a clause refused before it runs holds one.
+                WrittenClause::Operand(_) => {}
             }
-            WrittenClause::And(terms) | WrittenClause::Or(terms) => {
-                terms.iter().for_each(|term| leaves(term, under_not, out))
-            }
-            WrittenClause::Not(inner) => leaves(inner, true, out),
-            // Only a clause refused before it runs holds one.
-            WrittenClause::Operand(_) => {}
         }
     }
 
-    for (branches, negated) in groups(&wc.written, false) {
+    for (branches, negated) in groups(&wc.written) {
         let branch_leaves: Vec<Vec<(&WhereCondition, bool)>> = branches
             .iter()
             .map(|branch| {
@@ -415,11 +427,17 @@ fn partition_key_given(wc: &WhereClause, read_pk: &str) -> bool {
 /// The conditions joined to the rest of a clause as written by AND alone,
 /// outside any OR or NOT. Brackets leave no node, so they don't matter.
 fn top_level_conditions(written: &WrittenClause) -> Vec<&Arc<WhereCondition>> {
-    match written {
-        WrittenClause::Leaf(condition) => vec![condition],
-        WrittenClause::And(terms) => terms.iter().flat_map(top_level_conditions).collect(),
-        WrittenClause::Or(_) | WrittenClause::Not(_) | WrittenClause::Operand(_) => Vec::new(),
+    let mut out = Vec::new();
+    // The clauses still to be read, the next one last.
+    let mut todo = vec![written];
+    while let Some(written) = todo.pop() {
+        match written {
+            WrittenClause::Leaf(condition) => out.push(condition),
+            WrittenClause::And(terms) => todo.extend(terms.iter().rev()),
+            WrittenClause::Or(_) | WrittenClause::Not(_) | WrittenClause::Operand(_) => {}
+        }
     }
+    out
 }
 
 /// Whether a read is planned on the partition key as the clause is written:
@@ -469,18 +487,27 @@ fn partition_key_read(wc: &WhereClause, read_pk: &str, parameters: &[AttributeVa
 /// OR n = 5)` runs, and `NOT NOT pk = 'a' ORDER BY sk` is refused for having no
 /// partition key condition).
 fn read_planned_by_key(wc: &WhereClause, read_pk: &str, parameters: &[AttributeValue]) -> bool {
-    fn names_key(written: &WrittenClause, read_pk: &str, in_or: bool) -> bool {
-        match written {
-            WrittenClause::Leaf(condition) => {
-                in_or
-                    && condition_paths(condition)
-                        .into_iter()
-                        .any(|path| names_attribute(path, read_pk))
+    fn names_key(written: &WrittenClause, read_pk: &str) -> bool {
+        // The clauses still to be read, the next one last, with whether an
+        // OR is written above each.
+        let mut todo = vec![(written, false)];
+        while let Some((written, in_or)) = todo.pop() {
+            match written {
+                WrittenClause::Leaf(condition) => {
+                    if in_or
+                        && condition_paths(condition)
+                            .into_iter()
+                            .any(|path| names_attribute(path, read_pk))
+                    {
+                        return true;
+                    }
+                }
+                WrittenClause::And(terms) => todo.extend(terms.iter().rev().map(|t| (t, in_or))),
+                WrittenClause::Or(terms) => todo.extend(terms.iter().rev().map(|t| (t, true))),
+                WrittenClause::Not(_) | WrittenClause::Operand(_) => {}
             }
-            WrittenClause::And(terms) => terms.iter().any(|t| names_key(t, read_pk, in_or)),
-            WrittenClause::Or(terms) => terms.iter().any(|t| names_key(t, read_pk, true)),
-            WrittenClause::Not(_) | WrittenClause::Operand(_) => false,
         }
+        false
     }
     let at_top = top_level_conditions(&wc.written)
         .into_iter()
@@ -492,7 +519,7 @@ fn read_planned_by_key(wc: &WhereClause, read_pk: &str, parameters: &[AttributeV
     if at_top {
         partition_key_read(wc, read_pk, parameters)
     } else {
-        names_key(&wc.written, read_pk, false)
+        names_key(&wc.written, read_pk)
     }
 }
 
@@ -724,7 +751,8 @@ pub(crate) fn reject_overlapping_select(
 
 /// Refuse the key value of an UPDATE or DELETE that DynamoDB refuses, as
 /// [`typed_key`] words it: what a transaction checks of a write's key before
-/// it runs anything.
+/// it runs anything. An EXISTS names its item the same way and is taken to
+/// be checked the same way; that is not captured.
 pub(crate) fn write_key_fault(
     stmt: &Statement,
     parameters: &[AttributeValue],
@@ -735,6 +763,10 @@ pub(crate) fn write_key_fault(
         ..
     }
     | Statement::Delete {
+        where_clause: Some(wc),
+        ..
+    }
+    | Statement::Exists {
         where_clause: Some(wc),
         ..
     }) = stmt
@@ -795,6 +827,38 @@ pub(crate) fn delete_has_condition(stmt: &Statement, resolved: &ResolvedTable) -
     else {
         return false;
     };
+    asks_more_than_the_key(wc, resolved)
+}
+
+/// DynamoDB's refusal of an `EXISTS(SELECT ...)` that is not a check of one
+/// item: one naming the key and nothing more (captured eu-west-2, us-east-1,
+/// eu-west-1 and us-west-2, October 2026).
+pub(crate) const EXISTS_NOT_ONE_ITEM: &str =
+    "EXISTS() must contain a single item read with additional condition";
+
+/// Whether an EXISTS is the check DynamoDB accepts: a read of one item, named
+/// by an equality on each key attribute as an UPDATE or DELETE names its
+/// item, with a further condition on it. One that names less than the whole
+/// key, or has no WHERE clause, is taken to be refused as the key-only one
+/// is: only that one is captured.
+pub(crate) fn exists_checks_one_item(
+    stmt: &Statement,
+    parameters: &[AttributeValue],
+    resolved: &ResolvedTable,
+) -> bool {
+    let Statement::Exists {
+        where_clause: Some(wc),
+        ..
+    } = stmt
+    else {
+        return false;
+    };
+    statement_key(stmt, parameters, &resolved.key_schema).is_some()
+        && asks_more_than_the_key(wc, resolved)
+}
+
+/// Whether a WHERE clause asks anything of an item beyond naming its key.
+fn asks_more_than_the_key(wc: &WhereClause, resolved: &ResolvedTable) -> bool {
     let schema = &resolved.key_schema;
     let is_key = |path: &str| {
         names_attribute(path, &schema.partition_key)
@@ -881,9 +945,14 @@ fn reject_overlapping_key_conditions(
         Ok(keys)
     };
 
-    let groups = key_groups(wc, read_pk, read_sk)?;
-    let mut branches = Vec::with_capacity(groups.len());
-    for group in &groups {
+    /// What one OR branch gives the check.
+    enum Branch {
+        /// Something in the branch ends the check: nothing is refused.
+        Ends,
+        /// The partitions it names and the atoms of its sort key condition.
+        Ranges(Vec<String>, Vec<SortKeyAtom>),
+    }
+    let branch_of = |group: &[Arc<WhereCondition>]| -> Result<Branch> {
         let mut partitions: Option<Vec<String>> = None;
         let mut narrow = |keys: Vec<String>| {
             partitions = Some(match partitions.take() {
@@ -926,7 +995,7 @@ fn reject_overlapping_key_conditions(
                             CompOp::Gt => add(vec![SortKeyAtom::Above(v, false)]),
                             CompOp::Ge => add(vec![SortKeyAtom::Above(v, true)]),
                             // Like a negated sort key condition, below.
-                            CompOp::Ne => return Ok(()),
+                            CompOp::Ne => return Ok(Branch::Ends),
                         }
                     }
                 }
@@ -957,7 +1026,7 @@ fn reject_overlapping_key_conditions(
                 WhereCondition::NotBetween(path, _, _)
                     if read_sk.is_some_and(|sk| names_attribute(path, sk)) =>
                 {
-                    return Ok(());
+                    return Ok(Branch::Ends);
                 }
                 // Captured eu-west-2 and us-east-1, 2026-10-09: a negated or
                 // `<>` sort key condition in any branch stops the check, as
@@ -967,12 +1036,12 @@ fn reject_overlapping_key_conditions(
                 WhereCondition::NotComparison(c)
                     if read_sk.is_some_and(|sk| names_attribute(&c.path, sk)) =>
                 {
-                    return Ok(());
+                    return Ok(Branch::Ends);
                 }
                 WhereCondition::NotBeginsWith(path, _)
                     if read_sk.is_some_and(|sk| names_attribute(path, sk)) =>
                 {
-                    return Ok(());
+                    return Ok(Branch::Ends);
                 }
                 // A path set against the sort key is a condition on it with no
                 // range of its own: `<>` stops the check as a literal `<>`
@@ -987,21 +1056,50 @@ fn reject_overlapping_key_conditions(
                             if read_sk.is_some_and(|sk| names_attribute(path, sk)))
                     }) =>
                 {
-                    return Ok(());
+                    return Ok(Branch::Ends);
                 }
                 _ => {}
             }
         }
         if conditions.len() > 1 {
-            return Ok(());
+            return Ok(Branch::Ends);
         }
         let atoms = conditions.into_iter().next().unwrap_or_default();
         // A branch that doesn't pin the partition key is a scan, and so is the
         // read as a whole.
         let Some(partitions) = partitions else {
-            return Ok(());
+            return Ok(Branch::Ends);
         };
-        branches.push((partitions, atoms));
+        Ok(Branch::Ranges(partitions, atoms))
+    };
+
+    let groups = match key_groups(wc, read_pk, read_sk) {
+        Ok(groups) => groups,
+        // A clause whose key conditions are too many to flatten is still
+        // decided by an early branch when one ends the check or is refused:
+        // nine ANDed `(sk = 's0' OR x = 0)` pairs run, as two do, because
+        // their first branch puts more than one condition on the sort key
+        // (captured eu-west-2 and us-east-1, 3 to 5 November 2026). The
+        // branches are looked through in the order flattening gives them,
+        // and the clause is refused as before when none of them decides it.
+        Err(too_complex) => {
+            let decided =
+                crate::partiql::parser::find_in_dnf(&key_tree(wc, read_pk, read_sk), |group| {
+                    match branch_of(group) {
+                        Ok(Branch::Ranges(..)) => None,
+                        Ok(Branch::Ends) => Some(Ok(())),
+                        Err(refusal) => Some(Err(refusal)),
+                    }
+                });
+            return decided.unwrap_or(Err(too_complex));
+        }
+    };
+    let mut branches = Vec::with_capacity(groups.len());
+    for group in &groups {
+        match branch_of(group)? {
+            Branch::Ends => return Ok(()),
+            Branch::Ranges(partitions, atoms) => branches.push((partitions, atoms)),
+        }
     }
 
     for (i, (partitions, atoms)) in branches.iter().enumerate() {
@@ -1027,6 +1125,23 @@ fn key_groups(
     read_pk: &str,
     read_sk: Option<&str>,
 ) -> Result<Vec<Vec<Arc<WhereCondition>>>> {
+    // Reuse the parser's allocation bounds. Large non-key filters disappear
+    // before expansion; a key-only explosion is refused rather than silently
+    // skipping validation or allocating its exponential product.
+    crate::partiql::parser::to_dnf(&key_tree(wc, read_pk, read_sk)).map_err(|message| {
+        DynoxideError::ValidationException(
+            crate::partiql::parser::ParseError::Syntax(message).into_message(),
+        )
+    })
+}
+
+/// A clause's tree with only its conditions on a key attribute left in it,
+/// which [`key_groups`] flattens.
+fn key_tree(
+    wc: &WhereClause,
+    read_pk: &str,
+    read_sk: Option<&str>,
+) -> crate::partiql::parser::ConditionTree {
     use crate::partiql::parser::ConditionTree;
     // A test of whether a key is there, or of its type, narrows no range and
     // stays in the filter: `pk = 'a' AND (attribute_not_exists(sk) OR x = 1)`
@@ -1054,37 +1169,79 @@ fn key_groups(
             ) && condition_path(cond).is_some_and(keyed)
         }
     };
+    // Both walks keep what is still to be read in a list rather than in one
+    // call per level, so a deeply nested clause doesn't run out of stack.
     fn mentions_key(tree: &ConditionTree, is_key: &dyn Fn(&WhereCondition) -> bool) -> bool {
-        match tree {
-            ConditionTree::Leaf(cond) => is_key(cond),
-            ConditionTree::And(terms) | ConditionTree::Or(terms) => {
-                terms.iter().any(|t| mentions_key(t, is_key))
+        let mut todo = vec![tree];
+        while let Some(tree) = todo.pop() {
+            match tree {
+                ConditionTree::Leaf(cond) => {
+                    if is_key(cond) {
+                        return true;
+                    }
+                }
+                ConditionTree::And(terms) | ConditionTree::Or(terms) => todo.extend(terms),
             }
         }
+        false
     }
     fn project(tree: &ConditionTree, is_key: &dyn Fn(&WhereCondition) -> bool) -> ConditionTree {
-        match tree {
-            ConditionTree::Leaf(cond) if is_key(cond) => ConditionTree::Leaf(cond.clone()),
-            ConditionTree::Leaf(_) => ConditionTree::And(Vec::new()),
-            // Keep the branch structure when any alternative names a key.
-            // An empty alternative then still represents a scan branch.
-            ConditionTree::Or(terms) if terms.iter().any(|t| mentions_key(t, is_key)) => {
-                ConditionTree::Or(terms.iter().map(|t| project(t, is_key)).collect())
+        /// An AND or an OR being projected: its terms still to do and those
+        /// done.
+        struct Open<'a> {
+            or: bool,
+            terms: std::slice::Iter<'a, ConditionTree>,
+            built: Vec<ConditionTree>,
+        }
+        let mut open: Vec<Open> = Vec::new();
+        let mut next = Some(tree);
+        loop {
+            let mut done = None;
+            if let Some(tree) = next.take() {
+                match tree {
+                    ConditionTree::Leaf(cond) if is_key(cond) => {
+                        done = Some(ConditionTree::Leaf(cond.clone()))
+                    }
+                    ConditionTree::Leaf(_) => done = Some(ConditionTree::And(Vec::new())),
+                    // Keep the branch structure when any alternative names a
+                    // key. An empty alternative then still represents a scan
+                    // branch.
+                    ConditionTree::Or(terms) if terms.iter().any(|t| mentions_key(t, is_key)) => {
+                        open.push(Open {
+                            or: true,
+                            terms: terms.iter(),
+                            built: Vec::with_capacity(terms.len()),
+                        })
+                    }
+                    ConditionTree::Or(_) => done = Some(ConditionTree::And(Vec::new())),
+                    ConditionTree::And(terms) => open.push(Open {
+                        or: false,
+                        terms: terms.iter(),
+                        built: Vec::with_capacity(terms.len()),
+                    }),
+                }
             }
-            ConditionTree::Or(_) => ConditionTree::And(Vec::new()),
-            ConditionTree::And(terms) => {
-                ConditionTree::And(terms.iter().map(|t| project(t, is_key)).collect())
+            loop {
+                let Some(top) = open.last_mut() else {
+                    return done.expect("the tree is finished");
+                };
+                if let Some(term) = done.take() {
+                    top.built.push(term);
+                }
+                if let Some(term) = top.terms.next() {
+                    next = Some(term);
+                    break;
+                }
+                let Open { or, built, .. } = open.pop().expect("an AND or an OR is open");
+                done = Some(if or {
+                    ConditionTree::Or(built)
+                } else {
+                    ConditionTree::And(built)
+                });
             }
         }
     }
-    // Reuse the parser's allocation bounds. Large non-key filters disappear
-    // before expansion; a key-only explosion is refused rather than silently
-    // skipping validation or allocating its exponential product.
-    crate::partiql::parser::to_dnf(&project(&wc.tree, &is_key)).map_err(|message| {
-        DynoxideError::ValidationException(
-            crate::partiql::parser::ParseError::Syntax(message).into_message(),
-        )
-    })
+    project(&wc.tree, &is_key)
 }
 
 /// The atoms of one sort key condition as bytes, equal exactly when the atoms
@@ -1285,6 +1442,12 @@ fn plan_order(
     if !read_planned_by_key(wc, read_pk, parameters) {
         return Err(no_partition());
     }
+    // ANDed pairs that each name the sort key are a scan of the whole table,
+    // whatever partition key is beside them (captured eu-west-2 and
+    // us-west-2, 30 November 2026).
+    if scan_shape(wc, read_pk, read_sk) == Some(ScanShape::Pairs) {
+        return Err(no_partition());
+    }
     let mut partition_values = Vec::new();
     for group in &wc.groups {
         let pinned: Vec<Vec<&PartiqlValue>> = group
@@ -1346,10 +1509,11 @@ fn plan_order(
 #[allow(clippy::too_many_arguments)]
 async fn read_in_order<S: StorageBackend>(
     storage: &S,
-    table_name: &str,
+    table: DataTable<'_>,
     index: Option<&ResolvedIndex>,
     sort_keys: &SortKeyPlan,
     cursor: Option<&Cursor>,
+    cursor_tie_hash: Option<&str>,
     limit: Option<usize>,
     plan: &OrderPlan,
 ) -> Result<Vec<(String, String, String)>> {
@@ -1379,19 +1543,12 @@ async fn read_in_order<S: StorageBackend>(
             exclusive_start_sk: resume.map(|c| c.sk.as_str()),
             exclusive_start_base_pk: resume.and_then(|c| c.base_pk.as_deref()),
             exclusive_start_base_sk: resume.and_then(|c| c.base_sk.as_deref()),
+            exclusive_start_tie_hash: resume.and(cursor_tie_hash),
         };
         let page = match index {
-            Some(idx) if idx.is_lsi => {
-                storage
-                    .query_lsi_items(table_name, idx.name(), pk_str, &params)
-                    .await?
-            }
-            Some(idx) => {
-                storage
-                    .query_gsi_items(table_name, idx.name(), pk_str, &params)
-                    .await?
-            }
-            None => storage.query_items(table_name, pk_str, &params).await?,
+            Some(idx) if idx.is_lsi => storage.query_lsi_items(&idx.table, pk_str, &params).await?,
+            Some(idx) => storage.query_gsi_items(&idx.table, pk_str, &params).await?,
+            None => storage.query_items(table, pk_str, &params).await?,
         };
         rows.extend(page);
     }
@@ -1743,15 +1900,22 @@ fn validate_operand_types(
 
     // The clause as written, through AND, OR, NOT and brackets, so the first
     // fault written is the one reported (captured eu-west-2, 2026-11-11).
+    // What is still to be read is kept in a list rather than in one call per
+    // level, so a deeply nested clause doesn't run out of stack.
     fn walk(clause: &WrittenClause, parameters: &[AttributeValue]) -> Result<()> {
-        match clause {
-            WrittenClause::Leaf(condition) => check(condition, parameters),
-            WrittenClause::And(terms) | WrittenClause::Or(terms) => {
-                terms.iter().try_for_each(|term| walk(term, parameters))
+        // The clauses still to be read, the next one last.
+        let mut todo = vec![clause];
+        while let Some(clause) = todo.pop() {
+            match clause {
+                WrittenClause::Leaf(condition) => check(condition, parameters)?,
+                WrittenClause::And(terms) | WrittenClause::Or(terms) => {
+                    todo.extend(terms.iter().rev())
+                }
+                WrittenClause::Not(inner) => todo.push(inner),
+                WrittenClause::Operand(operand) => check_operand(operand, parameters)?,
             }
-            WrittenClause::Not(inner) => walk(inner, parameters),
-            WrittenClause::Operand(operand) => check_operand(operand, parameters),
         }
+        Ok(())
     }
 
     match where_clause {
@@ -1804,13 +1968,31 @@ pub(crate) async fn checked_statement<S: StorageBackend>(
     let refuse = |message: String| {
         CheckFailure::Refused(ParseFailure::Statement(ParseError::Validation(message)))
     };
-    let parsed = crate::partiql::parser::parse_statement(input).map_err(CheckFailure::Refused)?;
+    // Only a transaction reads `EXISTS(SELECT ...)` as a statement.
+    let parsed = if source == StatementSource::TransactionMember {
+        crate::partiql::parser::parse_transaction_statement(input)
+    } else {
+        crate::partiql::parser::parse_statement(input)
+    }
+    .map_err(CheckFailure::Refused)?;
     let stmt = parsed.statement;
+    // A statement holds its table to the table-name rules, so it takes no
+    // ARN: the colons and the slash break them, quoted or not (captured on
+    // SELECT, INSERT, UPDATE and DELETE, with and without an index, in
+    // eu-west-2 and us-west-2, 2026-11-29). Where this falls among the other
+    // checks is not captured; it is made first.
+    if crate::partiql::parser::table_name(&stmt)
+        .is_some_and(|name| !crate::validation::statement_table_name_is_valid(name))
+    {
+        return Err(refuse(
+            crate::validation::STATEMENT_TABLE_NAME_REJECTION.to_string(),
+        ));
+    }
     // A write naming an index is refused before its table is resolved, so a
     // qualified UPDATE against a table that does not exist reports the index
     // (captured eu-west-2 2026-08-15), and ahead of its WHERE clause's
     // operands (captured eu-west-2, 2026-11-11).
-    if !matches!(stmt, Statement::Select { .. })
+    if !matches!(stmt, Statement::Select { .. } | Statement::Exists { .. })
         && crate::partiql::parser::index_name(&stmt).is_some()
     {
         return Err(refuse(WRITE_ON_INDEX_REFUSAL.to_string()));
@@ -1881,8 +2063,77 @@ fn statement_refusal(error: DynoxideError) -> CheckFailure {
     }
 }
 
+/// DynamoDB's refusal of a statement that used to run, where the statement
+/// DynamoDB refused had nothing else wrong with it:
+///
+/// - an INSERT that is not well formed, for a table name in single quotes or
+///   a keyword as an attribute name, or that holds a key that isn't a string
+///   or a name as a value in a list;
+/// - a SELECT list naming two paths that come back under one name, `SELECT
+///   m.a.b, m.l[0].b`, which is `Duplicate identifiers in select clause: b`;
+/// - a SELECT list where one path leads into another, `SELECT a, a.b`. A list
+///   holding both faults gets the duplicate, which was not captured.
+///
+/// All run on DynamoDB in eu-west-2, 2026-11-29 and 2026-11-30, and the
+/// SELECT lists in us-west-2 too on 2026-11-30. Which refusal DynamoDB
+/// reports when the statement holds another fault was not run. So the
+/// statement is run as it always was, and whatever it was refused for it
+/// still is; this refusal is made in place of the answer of a statement that
+/// would have been carried out, and nothing it wrote is kept. ExecuteStatement
+/// reports it as the statement's error, a batch as its member's, and a
+/// transaction against the statement's index once no statement is cancelled.
+/// An `EXISTS(SELECT ...)` returns nothing under any name, so its list is
+/// not looked at.
+pub(crate) fn held_refusal(stmt: &Statement) -> Option<String> {
+    match stmt {
+        Statement::Insert {
+            refusal: Some(refusal),
+            ..
+        } => Some(refusal.clone().into_message()),
+        Statement::Select { projections, .. } => duplicate_identifier(projections)
+            .map(|name| format!("Duplicate identifiers in select clause: {name}"))
+            .or_else(|| overlapping_paths(projections)),
+        _ => None,
+    }
+}
+
 /// DynamoDB's refusal of an UPDATE or DELETE naming an index.
 const WRITE_ON_INDEX_REFUSAL: &str = "This operation is not supported on an index";
+
+/// Where an INSERT or UPDATE puts its refusal for one of two size limits when
+/// the caller wants it kept apart from the statement's other faults, in place
+/// of failing with it. The statement then writes nothing and reports a write
+/// of nothing.
+///
+/// The limits are taken from the item operations, where DynamoDB was captured
+/// holding them in eu-west-2 on 2026-11-29: an item's entries in the table's
+/// local secondary indexes count towards its 400KB, and a secondary index key
+/// value is held to the size of a key. Where they sit among the other faults
+/// of a transaction's statements was not captured, so ExecuteTransaction
+/// reports one only when no statement cancelled the transaction for anything
+/// else, which takes knowing it from the rest.
+pub(crate) type HeldBack<'a> = Option<&'a mut Option<DynoxideError>>;
+
+/// Fail with a size refusal, or hand it to the caller holding it back.
+fn refuse_or_hold(
+    refusal: DynoxideError,
+    held_back: HeldBack<'_>,
+    table_name: &str,
+) -> Result<WriteCapacity> {
+    match held_back {
+        Some(slot) => {
+            *slot = Some(refusal);
+            Ok(WriteCapacity::new(
+                table_name,
+                None,
+                None,
+                HashMap::new(),
+                HashMap::new(),
+            ))
+        }
+        None => Err(refusal),
+    }
+}
 
 /// Run one page of a parsed statement, `written` being its text as the
 /// request carried it. A continuation token is bound to that text exactly as
@@ -1897,6 +2148,12 @@ const WRITE_ON_INDEX_REFUSAL: &str = "This operation is not supported on an inde
 /// exists then fails carrying that item, as DynamoDB's does on all three
 /// PartiQL operations. A missing item never carries one (captured eu-west-2
 /// and us-east-1, 2026-10-10).
+///
+/// `item_fault`, when the caller passes one, is set when an UPDATE read its
+/// item and was refused for what the item holds, to the kind of refusal.
+///
+/// `held_back`, when the caller passes one, takes an INSERT's or UPDATE's
+/// refusal for a size limit in place of failing with it: see [`HeldBack`].
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn execute_written_page<S: StorageBackend>(
     storage: &S,
@@ -1909,6 +2166,8 @@ pub(crate) async fn execute_written_page<S: StorageBackend>(
     capacity_mode: Option<&str>,
     resolved: Option<&ResolvedTable>,
     old_on_condition_failure: bool,
+    item_fault: Option<&mut Option<ItemFault>>,
+    held_back: HeldBack<'_>,
 ) -> Result<StatementPage> {
     // A write takes a NextToken and runs as it would without one; only a
     // SELECT reads it (captured eu-west-2, 2026-11-11, for UPDATE, DELETE and
@@ -1921,7 +2180,7 @@ pub(crate) async fn execute_written_page<S: StorageBackend>(
     // checked again here.
     debug_assert!(validate_operand_types(statement_where_clause(stmt), parameters).is_ok());
     debug_assert!(
-        matches!(stmt, Statement::Select { .. })
+        matches!(stmt, Statement::Select { .. } | Statement::Exists { .. })
             || crate::partiql::parser::index_name(stmt).is_none()
     );
 
@@ -1956,6 +2215,7 @@ pub(crate) async fn execute_written_page<S: StorageBackend>(
                 limit,
                 next_token,
                 consistent_read,
+                crate::types::capacity_wanted(capacity_mode),
                 resolved,
             )
             .await?;
@@ -1976,6 +2236,7 @@ pub(crate) async fn execute_written_page<S: StorageBackend>(
             table_name,
             item,
             if_not_exists,
+            ..
         } => {
             let capacity = execute_insert(
                 storage,
@@ -1985,6 +2246,7 @@ pub(crate) async fn execute_written_page<S: StorageBackend>(
                 *if_not_exists,
                 capacity_mode,
                 resolved,
+                held_back,
             )
             .await?;
             Ok(StatementPage {
@@ -2015,6 +2277,8 @@ pub(crate) async fn execute_written_page<S: StorageBackend>(
                 capacity_mode,
                 resolved,
                 old_on_condition_failure,
+                item_fault,
+                held_back,
             )
             .await?;
             // RETURNING surfaces the requested projection of the updated item;
@@ -2081,6 +2345,27 @@ pub(crate) async fn execute_written_page<S: StorageBackend>(
                 ..Default::default()
             })
         }
+        Statement::Exists {
+            table_name,
+            where_clause,
+            ..
+        } => {
+            let capacity = execute_exists(
+                storage,
+                table_name,
+                where_clause.as_ref(),
+                parameters,
+                resolved,
+            )
+            .await?;
+            Ok(StatementPage {
+                items: None,
+                // A check is measured on the item it read.
+                size: capacity.old_size.unwrap_or(0),
+                capacity: Some(capacity),
+                ..Default::default()
+            })
+        }
     }
 }
 
@@ -2091,6 +2376,61 @@ pub(crate) async fn execute_written_page<S: StorageBackend>(
 /// nested structure. For simple paths and array index paths, the key is used as-is.
 fn insert_nested_projection(result: &mut Item, path: &str, val: AttributeValue) {
     result.insert(projection_key(path), val);
+}
+
+/// The first name two of a SELECT list's paths would both come back under.
+///
+/// Captured: `m.a.b` beside `m.l[0].b` (eu-west-2, 2026-11-29), and `a, a`,
+/// `a, "a"`, `a.b, c.b` and `l[0], l[0]` (eu-west-2 and us-west-2,
+/// 2026-11-30). A path ending in a list index comes back under its last name
+/// with the index, so `l[0]` is the name repeated there. Any other two paths
+/// that come back under one name are taken to be refused the same way.
+fn duplicate_identifier(projections: &[String]) -> Option<String> {
+    // See `held_refusal` for when the refusal is made.
+    let mut seen = std::collections::HashSet::new();
+    projections
+        .iter()
+        .map(|path| projection_key(path))
+        .find(|name| !seen.insert(name.clone()))
+}
+
+/// DynamoDB's refusal of a SELECT list where one path leads into another,
+/// `a, a.b`. The later of the two is named first, whichever is longer:
+/// `a, a.b` names `[a, b]` then `[a]`, `a.b, a` names `[a]` then `[a, b]`, and
+/// `l, l[0]` names `[l, [0]]` then `[l]` (captured eu-west-2 and us-west-2,
+/// 2026-11-30). With more than two paths, the first later path that overlaps
+/// an earlier one is named, beside the first earlier one it overlaps; that
+/// order was not captured.
+fn overlapping_paths(projections: &[String]) -> Option<String> {
+    // See `held_refusal` for when the refusal is made.
+    let paths: Vec<Option<Vec<PathSegment>>> = projections
+        .iter()
+        .map(|path| split_path_segments(path))
+        .collect();
+    let shown = |path: &[PathSegment]| {
+        let steps: Vec<String> = path
+            .iter()
+            .map(|segment| match segment {
+                PathSegment::Key(name) => name.to_string(),
+                PathSegment::Index(index) => format!("[{index}]"),
+            })
+            .collect();
+        format!("[{}]", steps.join(", "))
+    };
+    for (index, later) in paths.iter().enumerate() {
+        let Some(later) = later else { continue };
+        for earlier in paths[..index].iter().flatten() {
+            if later != earlier && (later.starts_with(earlier) || earlier.starts_with(later)) {
+                return Some(format!(
+                    "Two document paths overlap with each other; must remove or rewrite one \
+                     of these paths; path one: {}, path two: {}",
+                    shown(later),
+                    shown(earlier)
+                ));
+            }
+        }
+    }
+    None
 }
 
 /// The key a projected path is returned under: its last name, with any list
@@ -2130,6 +2470,7 @@ async fn execute_select<S: StorageBackend>(
     limit: Option<usize>,
     next_token: Option<&str>,
     consistent_read: bool,
+    capacity_wanted: bool,
     resolved: Option<&ResolvedTable>,
 ) -> Result<SelectOutcome> {
     // The table is resolved before the index: a qualified SELECT against a
@@ -2233,16 +2574,23 @@ async fn execute_select<S: StorageBackend>(
                 .filter(|attr| !idx.projects(attr, table_key_schema))
                 .collect();
             if !missing.is_empty() {
+                // The list follows neither the statement nor the alphabet:
+                // `nonproj, lsiSk` and `lsiSk, nonproj` both come back as
+                // `[nonproj, lsiSk]` (captured eu-west-2 and us-east-1,
+                // 2026-11-14). That is the order a Java hash set of the two
+                // names iterates in, which is taken to be the rule; one pair
+                // of names does not prove it.
+                let names: Vec<&str> = missing.iter().map(String::as_str).collect();
                 return Err(DynoxideError::ValidationException(format!(
                     "One or more parameter values were invalid: Global secondary index {} \
                      does not project [{}]",
                     idx.name(),
-                    missing.join(", ")
+                    crate::validation::java_hash_order(&names, false).join(", ")
                 )));
             }
         }
 
-        if keys_index(where_clause, read_pk, parameters) {
+        if keys_index(where_clause, read_pk, parameters, idx.is_lsi) {
             let missing: Vec<String> = where_attributes(where_clause)
                 .into_iter()
                 .filter(|attr| !idx.projects(attr, table_key_schema))
@@ -2302,30 +2650,175 @@ async fn execute_select<S: StorageBackend>(
                 .any(|p| !idx.projects(&root_attribute(p), table_key_schema))
     });
 
-    let window = evaluate_window(
-        storage,
-        table_name,
-        index.as_ref(),
-        where_clause,
-        parameters,
-        read_pk,
-        read_sk,
-        table_key_schema,
-        cursor.as_ref(),
-        limit,
-        reach_back,
-        consistent_read,
-        order.as_ref(),
-        &vector_defs,
-    )
-    .await?;
+    // See `evaluate_window`. A list or map can't be the key either, but
+    // nothing captured shows how DynamoDB pages one, and a statement with one
+    // as a parameter is never resumed, so paging it would hand out a token its
+    // next page refuses. It is read in one page, as it was.
+    let walk_whole_table = order.is_none()
+        && where_clause.is_some_and(|wc| {
+            scanned_by_dynamodb(wc, read_pk, read_sk)
+                && pk_in_every_group(wc, read_pk, parameters).is_some_and(|value| {
+                    resolve_value(value, parameters).is_ok_and(|value| {
+                        !matches!(value, AttributeValue::L(_) | AttributeValue::M(_))
+                            && typed_key(&value, read_pk, declared(read_pk).as_ref()).is_err()
+                    })
+                })
+        });
+    // OR branches that name more than one partition are read a partition at
+    // a time (see `read_partitions`). A table with no sort key is read as it
+    // was, by a scan, since nothing captured shows how DynamoDB reads one.
+    let partitions = if order.is_none() && (read_sk.is_some() || index.is_some()) {
+        partition_reads(where_clause, read_pk, read_sk, parameters)
+    } else {
+        None
+    };
+    let window = match partitions {
+        Some(mut partitions) => {
+            // On a global index, a branch filtered on an attribute the index
+            // doesn't project is refused, but only once the other branches
+            // have been read, and at once when no other branch is left
+            // (captured eu-west-2 and us-west-2, 30 November 2026).
+            let deferred = match index.as_ref() {
+                Some(idx) if !idx.is_lsi => {
+                    let unprojected = |group: &Vec<Arc<WhereCondition>>| {
+                        group
+                            .iter()
+                            .flat_map(|c| condition_paths(c))
+                            .any(|path| !idx.projects(&root_attribute(path), table_key_schema))
+                    };
+                    let before = partitions.len();
+                    partitions.retain(|part| !part.groups.iter().any(unprojected));
+                    (partitions.len() < before).then(|| {
+                        let missing: Vec<String> = where_attributes(where_clause)
+                            .into_iter()
+                            .filter(|attr| !idx.projects(attr, table_key_schema))
+                            .collect();
+                        format!(
+                            "One or more parameter values were invalid: Secondary index {} \
+                             does not project one or more filter attributes: [{}]",
+                            idx.name(),
+                            missing.join(", ")
+                        )
+                    })
+                }
+                _ => None,
+            };
+            if let Some(refusal) = deferred.as_ref()
+                && partitions.is_empty()
+            {
+                return Err(DynoxideError::ValidationException(refusal.clone()));
+            }
+            read_partitions(
+                storage,
+                meta.data_table(),
+                index.as_ref(),
+                &partitions,
+                where_clause,
+                parameters,
+                read_sk,
+                table_key_schema,
+                cursor.as_ref(),
+                limit,
+                reach_back,
+                consistent_read,
+                &vector_defs,
+                deferred.as_deref(),
+            )
+            .await?
+        }
+        None => {
+            evaluate_window(
+                storage,
+                meta.data_table(),
+                index.as_ref(),
+                where_clause,
+                parameters,
+                read_pk,
+                read_sk,
+                table_key_schema,
+                cursor.as_ref(),
+                limit,
+                reach_back,
+                consistent_read,
+                order.as_ref(),
+                &vector_defs,
+                walk_whole_table,
+                // Only a first page's charge looks at the partitions.
+                capacity_wanted && cursor.is_none(),
+            )
+            .await?
+        }
+    };
 
     let token = match &window.last_evaluated {
         Some(stop) if window.continues => Some(encode_next_token(table_name, fingerprint, stop)),
         _ => None,
     };
 
-    let base_read_units = window.base_read_units;
+    let mut base_read_units = window.base_read_units;
+    let first_page = capacity_wanted && order.is_none() && cursor.is_none();
+    let whole_statement = first_page && !window.continues;
+    // A SELECT of a table or of a local index that names no partition is a
+    // scan of it, and DynamoDB answers the statements `scanned_by_dynamodb`
+    // names with a scan of the whole table too. Read in one page, each costs
+    // what that scan costs, as Scan does, and a filter doesn't change it: a
+    // SELECT of the table with a filter matching one row or none cost what one
+    // with no filter cost (captured eu-west-2, 15 and 16 August 2026).
+    // Under a Limit the first page costs what it read from each partition,
+    // and a unit for each partition it read nothing from, and each later page
+    // what it read: a SELECT of three rows under Limit 1 costs 4, 1, 1 and 1
+    // consistently, and `pk = true` beside a closed range pages the same with
+    // every page empty (captured eu-west-2 and us-west-2, 30 November 2026).
+    // The first page's partitions are an inference: on three rows they can't
+    // be told from the whole table. ANDed pairs beside a partition key a row
+    // can have page the same way. A range beside one, read by key, keeps the
+    // charge of a keyed read on a page that doesn't finish it: nothing
+    // captured shows what that page costs.
+    //
+    // A local index is read in its table's partitions. When the read fetches
+    // from the table, the table is charged a unit for each partition the index
+    // held nothing in, as a Scan of the index is; that is inferred. A global
+    // index with no key condition is still charged on the entries it read,
+    // rounded once, as a Scan of one is.
+    let table_scan =
+        window.scanned && (index.as_ref().is_none_or(|idx| idx.is_lsi) || walk_whole_table);
+    let scan_shaped =
+        table_scan || where_clause.is_some_and(|wc| scanned_by_dynamodb(wc, read_pk, read_sk));
+    let first_page_by_partition = table_scan
+        || where_clause
+            .is_some_and(|wc| scan_shape(wc, read_pk, read_sk) == Some(ScanShape::Pairs));
+    let read_units = match where_clause {
+        _ if whole_statement && scan_shaped => {
+            let tally =
+                whole_read_tally(storage, index.as_ref(), meta, read_pk, &vector_defs).await?;
+            if reach_back && table_scan && index.as_ref().is_some_and(|idx| idx.is_lsi) {
+                let scale = if consistent_read { 1.0 } else { 0.5 };
+                base_read_units += f64::from(tally.untouched()) * scale;
+            }
+            tally.units()
+        }
+        _ if first_page && first_page_by_partition => {
+            let mut tally = partition_tally(meta, index.as_ref());
+            for (key, bytes) in &window.walked {
+                tally.add(key.as_ref(), *bytes);
+            }
+            tally.units()
+        }
+        // A clause whose key conditions are too many to flatten is read as
+        // the whole partition. Flattened, each of its branches would cost at
+        // least one read, and a clause one condition narrower, which can be
+        // flattened, costs at most `MAX_OR_GROUPS` of those and the rows it
+        // read. The wide clause is charged that much, so widening a clause
+        // never makes it cheaper. Not captured.
+        Some(wc)
+            if whole_statement
+                && !wc.fully_expanded
+                && key_groups(wc, read_pk, read_sk).is_err() =>
+        {
+            window.read_units + crate::partiql::parser::MAX_OR_GROUPS as f64
+        }
+        _ => window.read_units,
+    };
 
     // Projections run last, so one that drops the key cannot break the
     // continuation: the cursor comes from the row as it was read.
@@ -2350,7 +2843,7 @@ async fn execute_select<S: StorageBackend>(
     Ok(SelectOutcome {
         items,
         evaluated_bytes: window.evaluated_bytes,
-        read_units: window.read_units,
+        read_units,
         next_token: token,
         index,
         base_read_units,
@@ -2393,6 +2886,204 @@ struct Window {
     /// What an LSI reach-back cost on the base table, in read units, summed over
     /// every row walked rather than every row kept.
     base_read_units: f64,
+    /// Each row walked: its partition key and what it weighed, for a charge
+    /// that depends on the partitions the rows came from. Kept only for a
+    /// first page whose cost was asked for.
+    walked: Vec<(Option<AttributeValue>, usize)>,
+    /// Whether the read was a scan of the whole table or index rather than a
+    /// read of chosen partitions.
+    scanned: bool,
+}
+
+/// Whether DynamoDB answers a SELECT with a scan of the whole table, with the
+/// clause as the scan's filter, though the clause pins the partition key. It
+/// then costs what a scan of the table costs, whatever it returns.
+///
+/// Two shapes are captured, each a partition key equality ANDed with:
+///
+/// - a sort-key range written as two comparisons, `sk >= 'a' AND sk <= 'b'`,
+///   or an OR of two or three of them. It costs a scan for a partition key
+///   with rows in the range, with none, one that doesn't exist, and `true` or
+///   `1` on a string key (eu-west-2 and us-east-1, 5 November 2026), on
+///   tables of 4, 100 and 1,000 rows (6 November) and on a provisioned one
+///   (13 November). `BETWEEN`, and a single bound beside a filter, are read
+///   by key.
+/// - two or nine pairs that each OR an equality on the sort key with a
+///   condition on another attribute, `(sk = 's0' OR x = 0) AND (sk = 's1' OR
+///   x = 1)` (5 and 13 November 2026).
+///
+/// Taken to be the same and not captured: a strict bound in the range, any
+/// other number of ranges or pairs, a further condition on other attributes
+/// beside one range, and the pairs beside a partition key value that can't
+/// be the key. Other clauses DynamoDB scans (the 13 November captures name
+/// `contains(sk, ...)` and `size(sk) = 5` beside the partition key) are still
+/// charged by key here.
+fn scanned_by_dynamodb(wc: &WhereClause, read_pk: &str, read_sk: Option<&str>) -> bool {
+    scan_shape(wc, read_pk, read_sk).is_some()
+}
+
+/// Which of the shapes `scanned_by_dynamodb` names a clause is.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ScanShape {
+    /// A sort-key range written as two comparisons, or an OR of them.
+    Range,
+    /// ANDed pairs that each OR a sort-key equality with another condition.
+    Pairs,
+}
+
+fn scan_shape(wc: &WhereClause, read_pk: &str, read_sk: Option<&str>) -> Option<ScanShape> {
+    use crate::partiql::parser::ConditionTree;
+    let read_sk = read_sk?;
+    // The terms an AND joins, through any ANDs nested in it, in the order
+    // written. What is still to be read is kept in a list rather than in one
+    // call per level.
+    fn terms<'a>(tree: &'a ConditionTree, out: &mut Vec<&'a ConditionTree>) {
+        let mut todo = vec![tree];
+        while let Some(tree) = todo.pop() {
+            match tree {
+                ConditionTree::And(inner) => todo.extend(inner.iter().rev()),
+                other => out.push(other),
+            }
+        }
+    }
+    let leaf = |tree: &'_ ConditionTree| match tree {
+        ConditionTree::Leaf(cond) => Some(Arc::clone(cond)),
+        _ => None,
+    };
+    let pins = |cond: &WhereCondition| {
+        matches!(cond, WhereCondition::Comparison(c)
+            if c.op == CompOp::Eq && names_attribute(&c.path, read_pk))
+    };
+    let off_key = |cond: &WhereCondition| {
+        let paths = condition_paths(cond);
+        !paths.is_empty()
+            && paths.iter().all(|path| {
+                let root = root_attribute(path);
+                root != read_pk && root != read_sk
+            })
+    };
+    // Whether a sort-key comparison bounds it from below, when it is one.
+    let bound = |cond: &WhereCondition| match cond {
+        WhereCondition::Comparison(c) if names_attribute(&c.path, read_sk) => match c.op {
+            CompOp::Gt | CompOp::Ge => Some(true),
+            CompOp::Lt | CompOp::Le => Some(false),
+            _ => None,
+        },
+        _ => None,
+    };
+    // A lower and an upper bound on the sort key, and nothing else.
+    let closed_range = |tree: &ConditionTree| {
+        let mut parts = Vec::new();
+        terms(tree, &mut parts);
+        let bounds: Option<Vec<bool>> = parts
+            .iter()
+            .map(|part| leaf(part).and_then(|cond| bound(&cond)))
+            .collect();
+        matches!(bounds.as_deref(), Some([true, false] | [false, true]))
+    };
+    // An equality on the sort key ORed with a condition on another attribute.
+    let pair = |tree: &ConditionTree| {
+        let ConditionTree::Or(arms) = tree else {
+            return false;
+        };
+        let [Some(a), Some(b)] = [arms.first().and_then(leaf), arms.get(1).and_then(leaf)] else {
+            return false;
+        };
+        let equals_sort_key = |cond: &WhereCondition| {
+            matches!(cond, WhereCondition::Comparison(c)
+                if c.op == CompOp::Eq && names_attribute(&c.path, read_sk))
+        };
+        arms.len() == 2
+            && ((equals_sort_key(&a) && off_key(&b)) || (equals_sort_key(&b) && off_key(&a)))
+    };
+
+    let mut all = Vec::new();
+    terms(&wc.tree, &mut all);
+    let (pinning, rest): (Vec<_>, Vec<_>) = all
+        .into_iter()
+        .partition(|term| leaf(term).is_some_and(|cond| pins(&cond)));
+    if pinning.len() != 1 || rest.is_empty() {
+        return None;
+    }
+    // One range, with or without conditions on other attributes beside it.
+    let bounds: Vec<bool> = rest
+        .iter()
+        .filter_map(|term| leaf(term).and_then(|cond| bound(&cond)))
+        .collect();
+    if matches!(bounds.as_slice(), [true, false] | [false, true])
+        && rest
+            .iter()
+            .all(|term| leaf(term).is_some_and(|cond| bound(&cond).is_some() || off_key(&cond)))
+    {
+        return Some(ScanShape::Range);
+    }
+    // An OR of ranges.
+    if let [ConditionTree::Or(arms)] = rest.as_slice()
+        && arms.len() >= 2
+        && arms.iter().all(closed_range)
+    {
+        return Some(ScanShape::Range);
+    }
+    // Pairs.
+    (rest.len() >= 2 && rest.iter().all(|term| pair(term))).then_some(ScanShape::Pairs)
+}
+
+/// A scan of a whole table or index, tallied by partition. Its `units()` are
+/// what the scan costs in strongly consistent read units: each partition
+/// DynamoDB keeps it in rounds what it holds up to 4 KB by itself, and costs
+/// one unit when it holds nothing (see `actions::partitions`). The whole table
+/// is read in one go however large it is.
+async fn whole_read_tally<S: StorageBackend>(
+    storage: &S,
+    index: Option<&ResolvedIndex>,
+    meta: &crate::storage::TableMetadata,
+    read_pk: &str,
+    vector_defs: &[crate::types::VectorIndex],
+) -> Result<crate::actions::partitions::PartitionTally> {
+    let mut tally = partition_tally(meta, index);
+    let params = crate::storage::ScanParams::default();
+    // Each row is placed by the digest it stores.
+    let rows = match index {
+        Some(idx) if idx.is_lsi => {
+            storage
+                .scan_lsi_items_by_digest(&idx.table, &params)
+                .await?
+        }
+        Some(idx) => {
+            storage
+                .scan_gsi_items_by_digest(&idx.table, &params)
+                .await?
+        }
+        None => {
+            storage
+                .scan_items_by_digest(meta.data_table(), &params)
+                .await?
+        }
+    };
+    for (_, _, json, digest) in rows {
+        let item: Item = serde_json::from_str(&json).map_err(|e| {
+            DynoxideError::InternalServerError(format!("Bad item JSON in storage: {e}"))
+        })?;
+        let bytes = if index.is_none() {
+            crate::types::billed_item_size(&item, vector_defs)
+        } else {
+            crate::types::item_size(&item)
+        };
+        tally.add_stored(&digest, item.get(read_pk), bytes);
+    }
+    Ok(tally)
+}
+
+/// The partitions DynamoDB keeps a table or index in, with nothing read from
+/// them yet. A local index lives in its table's.
+fn partition_tally(
+    meta: &crate::storage::TableMetadata,
+    index: Option<&ResolvedIndex>,
+) -> crate::actions::partitions::PartitionTally {
+    let gsi = index.filter(|idx| !idx.is_lsi).map(|idx| idx.name());
+    crate::actions::partitions::PartitionTally::new(crate::actions::partitions::partition_count(
+        meta, gsi,
+    ))
 }
 
 /// Read up to `limit` rows starting after `cursor`, and keep the ones the WHERE
@@ -2405,7 +3096,7 @@ struct Window {
 #[allow(clippy::too_many_arguments)]
 async fn evaluate_window<S: StorageBackend>(
     storage: &S,
-    table_name: &str,
+    table: DataTable<'_>,
     index: Option<&ResolvedIndex>,
     where_clause: Option<&WhereClause>,
     parameters: &[AttributeValue],
@@ -2418,6 +3109,8 @@ async fn evaluate_window<S: StorageBackend>(
     consistent_read: bool,
     order: Option<&OrderPlan>,
     vector_defs: &[crate::types::VectorIndex],
+    walk_whole_table: bool,
+    tally_rows: bool,
 ) -> Result<Window> {
     // A keyed read needs an equality on the partition key. An index whose key
     // has more than one attribute never gets here: its reads are refused first
@@ -2463,6 +3156,14 @@ async fn evaluate_window<S: StorageBackend>(
         }
         None => None,
     };
+    // A clause DynamoDB answers with a scan of the whole table, beside a
+    // partition key value no key can have, is walked as that scan with the
+    // clause as the filter: under a Limit, `pk = true` or `pk = 1` on a string
+    // key beside a closed range pages as a SELECT of the whole table does,
+    // every page empty (captured eu-west-2 and us-west-2, 30 November 2026).
+    // Beside a partition key a row can have, nothing captured shows how it
+    // pages, and the partition is read by key as before.
+    let pk_key = if walk_whole_table { None } else { pk_key };
 
     // A read of one partition that bounds its sort key reads one row past its
     // limit, so it knows whether a page ending where no branch can hold a
@@ -2486,9 +3187,37 @@ async fn evaluate_window<S: StorageBackend>(
     let peek = limit.is_some() && (keyed_branches || to_last_row);
     let read_limit = limit.map(|lim| if peek { lim.saturating_add(1) } else { lim });
 
+    // An index returns rows sharing an index key in the order of a digest of
+    // the base key, so its cursor needs the digest of the key it stopped on.
+    // It is worked out from that key rather than carried in the token.
+    let cursor_tie_hash = match (index, cursor) {
+        (Some(idx), Some(c)) => {
+            c.base_pk
+                .as_deref()
+                .zip(c.base_sk.as_deref())
+                .map(|(base_pk, base_sk)| {
+                    idx.def.tie_hash(
+                        &table_key_schema.partition_key,
+                        table_key_schema.sort_key.as_deref(),
+                        base_pk,
+                        base_sk,
+                    )
+                })
+        }
+        _ => None,
+    };
+
+    let scanned = order.is_none() && pk_key.is_none();
     let mut rows: Vec<(String, String, String)> = if let Some(plan) = order {
         read_in_order(
-            storage, table_name, index, &sort_keys, cursor, read_limit, plan,
+            storage,
+            table,
+            index,
+            &sort_keys,
+            cursor,
+            cursor_tie_hash.as_deref(),
+            read_limit,
+            plan,
         )
         .await?
     } else if let Some(None) = pk_key {
@@ -2506,42 +3235,53 @@ async fn evaluate_window<S: StorageBackend>(
             exclusive_start_sk: cursor.map(|c| c.sk.as_str()),
             exclusive_start_base_pk: cursor.and_then(|c| c.base_pk.as_deref()),
             exclusive_start_base_sk: cursor.and_then(|c| c.base_sk.as_deref()),
+            exclusive_start_tie_hash: cursor_tie_hash.as_deref(),
         };
         match index {
             Some(idx) if idx.is_lsi => {
                 storage
-                    .query_lsi_items(table_name, idx.name(), &pk_str, &params)
+                    .query_lsi_items(&idx.table, &pk_str, &params)
                     .await?
             }
             Some(idx) => {
                 storage
-                    .query_gsi_items(table_name, idx.name(), &pk_str, &params)
+                    .query_gsi_items(&idx.table, &pk_str, &params)
                     .await?
             }
-            None => storage.query_items(table_name, &pk_str, &params).await?,
+            None => storage.query_items(table, &pk_str, &params).await?,
         }
     } else {
+        // A read of the whole table or index walks it as a Scan does, in the
+        // order of the digest of each row's partition key, worked out for the
+        // cursor from its key string as a write of the row stores it.
+        let cursor_digest = cursor.map(|c| match index {
+            Some(idx) => idx.def.partition_hash(&c.pk),
+            None => crate::storage::base_row_digest(&c.pk),
+        });
         let params = crate::storage::ScanParams {
             limit,
             exclusive_start_pk: cursor.map(|c| c.pk.as_str()),
             exclusive_start_sk: cursor.map(|c| c.sk.as_str()),
             exclusive_start_base_pk: cursor.and_then(|c| c.base_pk.as_deref()),
             exclusive_start_base_sk: cursor.and_then(|c| c.base_sk.as_deref()),
+            exclusive_start_tie_hash: cursor_tie_hash.as_deref(),
+            exclusive_start_digest: cursor_digest.as_deref(),
             ..Default::default()
         };
-        match index {
+        let rows = match index {
             Some(idx) if idx.is_lsi => {
                 storage
-                    .scan_lsi_items(table_name, idx.name(), &params)
+                    .scan_lsi_items_by_digest(&idx.table, &params)
                     .await?
             }
             Some(idx) => {
                 storage
-                    .scan_gsi_items(table_name, idx.name(), &params)
+                    .scan_gsi_items_by_digest(&idx.table, &params)
                     .await?
             }
-            None => storage.scan_items(table_name, &params).await?,
-        }
+            None => storage.scan_items_by_digest(table, &params).await?,
+        };
+        crate::storage_backend::without_digests(rows)
     };
 
     let more_rows = match limit {
@@ -2590,6 +3330,7 @@ async fn evaluate_window<S: StorageBackend>(
     let mut evaluated_bytes = 0usize;
     let mut base_read_units = 0f64;
     let mut matched = Vec::new();
+    let mut walked = Vec::new();
 
     // A continuation is owed whenever the read stopped because it hit the
     // limit, whether or not anything in the window matched. That is why a page
@@ -2639,6 +3380,9 @@ async fn evaluate_window<S: StorageBackend>(
             crate::types::item_size(&item)
         };
         evaluated_bytes += bytes;
+        if tally_rows {
+            walked.push((item.get(read_pk).cloned(), bytes));
+        }
         if let Some(charge) = charge.as_mut() {
             charge.record(&sk, bytes);
         }
@@ -2656,7 +3400,7 @@ async fn evaluate_window<S: StorageBackend>(
         // report 3.5 for the 9KB case, which is what the same rows cost read
         // straight from the table; the reach-back rounds per row instead.
         let full = if reach_back {
-            fetch_base_item(storage, table_name, table_key_schema, &item).await?
+            fetch_base_item(storage, table, table_key_schema, &item).await?
         } else {
             None
         };
@@ -2693,6 +3437,8 @@ async fn evaluate_window<S: StorageBackend>(
         evaluated_bytes,
         read_units,
         base_read_units,
+        walked,
+        scanned,
     })
 }
 
@@ -2704,7 +3450,7 @@ async fn evaluate_window<S: StorageBackend>(
 /// storage fault and is reported, the same way the index row itself is.
 async fn fetch_base_item<S: StorageBackend>(
     storage: &S,
-    table_name: &str,
+    table: DataTable<'_>,
     table_key_schema: &crate::actions::helpers::KeySchema,
     index_row: &Item,
 ) -> Result<Option<Item>> {
@@ -2719,11 +3465,304 @@ async fn fetch_base_item<S: StorageBackend>(
             .unwrap_or_default(),
         None => String::new(),
     };
-    match storage.get_item(table_name, &pk, &sk).await? {
+    match storage.get_item(table, &pk, &sk).await? {
         Some(json) => Ok(Some(serde_json::from_str::<Item>(&json).map_err(|e| {
             DynoxideError::InternalServerError(format!("Bad item JSON in storage: {e}"))
         })?)),
         None => Ok(None),
+    }
+}
+
+/// One partition of a read whose OR branches name more than one partition
+/// key: its stored key, and the groups of the clause that name it.
+struct PartitionRead {
+    key: String,
+    groups: Vec<Vec<Arc<WhereCondition>>>,
+}
+
+/// The partitions a clause's OR branches name between them, in the order of
+/// their stored keys, when every branch pins the partition key with one `=`
+/// or `IN` and they name more than one partition. `None` otherwise.
+///
+/// DynamoDB reads such a clause a partition at a time, each by the sort keys
+/// its branches name: `(pk = 'z' AND sk = 'row-1') OR (pk = '0' AND sk =
+/// 'row-1')` returns `0`'s row first, whatever order the branches are written
+/// in, and `pk IN [...] AND sk = 'row-1'` reads the same keys the same way
+/// (captured eu-west-2 and us-west-2, 30 November 2026).
+fn partition_reads(
+    where_clause: Option<&WhereClause>,
+    read_pk: &str,
+    read_sk: Option<&str>,
+    parameters: &[AttributeValue],
+) -> Option<Vec<PartitionRead>> {
+    let wc = where_clause?;
+    let groups = match read_sk {
+        Some(sk) => read_groups(wc, read_pk, sk)?,
+        None if wc.fully_expanded => std::borrow::Cow::Borrowed(wc.groups.as_slice()),
+        None => std::borrow::Cow::Owned(key_groups(wc, read_pk, None).ok()?),
+    };
+    let mut by_key: std::collections::BTreeMap<String, Vec<Vec<Arc<WhereCondition>>>> =
+        std::collections::BTreeMap::new();
+    for group in groups.iter() {
+        let mut pinning = group.iter().filter_map(|c| match &**c {
+            WhereCondition::Comparison(cond)
+                if names_attribute(&cond.path, read_pk) && cond.op == CompOp::Eq =>
+            {
+                Some(std::slice::from_ref(&cond.value))
+            }
+            WhereCondition::In(path, values) if names_attribute(path, read_pk) => {
+                Some(values.as_slice())
+            }
+            _ => None,
+        });
+        let values = pinning.next()?;
+        if pinning.next().is_some() {
+            return None;
+        }
+        let mut keys = values
+            .iter()
+            .map(|v| resolve_value(v, parameters).ok()?.to_key_string())
+            .collect::<Option<Vec<_>>>()?;
+        keys.sort();
+        keys.dedup();
+        for key in keys {
+            by_key.entry(key).or_default().push(group.clone());
+        }
+    }
+    (by_key.len() > 1).then(|| {
+        by_key
+            .into_iter()
+            .map(|(key, groups)| PartitionRead { key, groups })
+            .collect()
+    })
+}
+
+/// Read the partitions a clause's OR branches name, in order, each by the
+/// sort keys its branches name, and keep the rows the whole clause accepts.
+///
+/// `limit` counts the rows read, and a key that finds nothing reads none: two
+/// missing keys come back as one empty page with no token even under Limit 1.
+/// A page that reaches its limit hands back a token while a row or a
+/// partition is left to read, so the last key's page has none, and a missing
+/// key in a later partition keeps it for one empty page. Each partition is
+/// charged as a read of its own, its branches as a keyed read of one partition
+/// charges them: a key costs half a unit, or one under ConsistentRead, found
+/// or not, and a range what it found (captured eu-west-2 and us-west-2, 30
+/// November 2026). A partition a page resumes in is charged only for what that
+/// page reads from it.
+///
+/// `deferred` is the refusal of branches a global index can't read, because
+/// they filter on an attribute it doesn't project. The other branches are
+/// read first, the page that reaches their end hands back a token whatever
+/// the limit, and the request that uses it is refused (captured eu-west-2 and
+/// us-west-2, 30 November 2026).
+#[allow(clippy::too_many_arguments)]
+async fn read_partitions<S: StorageBackend>(
+    storage: &S,
+    table: DataTable<'_>,
+    index: Option<&ResolvedIndex>,
+    partitions: &[PartitionRead],
+    where_clause: Option<&WhereClause>,
+    parameters: &[AttributeValue],
+    read_sk: Option<&str>,
+    table_key_schema: &crate::actions::helpers::KeySchema,
+    cursor: Option<&Cursor>,
+    limit: Option<usize>,
+    reach_back: bool,
+    consistent_read: bool,
+    vector_defs: &[crate::types::VectorIndex],
+    deferred: Option<&str>,
+) -> Result<Window> {
+    let from = cursor.map(|c| c.pk.as_str());
+    // The digest of the base key an index read stopped on, as `execute_select`
+    // works it out for a read of one partition.
+    let cursor_tie_hash = index.zip(cursor).and_then(|(idx, c)| {
+        c.base_pk
+            .as_deref()
+            .zip(c.base_sk.as_deref())
+            .map(|(base_pk, base_sk)| {
+                idx.def.tie_hash(
+                    &table_key_schema.partition_key,
+                    table_key_schema.sort_key.as_deref(),
+                    base_pk,
+                    base_sk,
+                )
+            })
+    });
+    let todo: Vec<&PartitionRead> = partitions
+        .iter()
+        .filter(|part| from.is_none_or(|from| part.key.as_str() >= from))
+        .collect();
+    let mut remaining = limit;
+    let mut matched = Vec::new();
+    let mut read_any = false;
+    let mut evaluated_bytes = 0usize;
+    let mut base_read_units = 0f64;
+    let mut read_units = 0f64;
+    let mut last_evaluated: Option<Cursor> = None;
+    let mut continues = false;
+    for (at, part) in todo.iter().enumerate() {
+        let resumes = cursor.filter(|c| c.pk == part.key && !c.at_partition_start());
+        let plan = match read_sk {
+            Some(sk) => sort_key_plan_of(&part.groups, sk, parameters),
+            None => SortKeyPlan::default(),
+        };
+        let sk_params: Vec<&str> = plan.params.iter().map(String::as_str).collect();
+        let params = crate::storage::QueryParams {
+            sk_condition: plan.sql.as_deref(),
+            sk_params: &sk_params,
+            forward: true,
+            // One row past the limit, to know whether the partition has more.
+            limit: remaining.map(|r| r.saturating_add(1)),
+            exclusive_start_sk: resumes.map(|c| c.sk.as_str()),
+            exclusive_start_base_pk: resumes.and_then(|c| c.base_pk.as_deref()),
+            exclusive_start_base_sk: resumes.and_then(|c| c.base_sk.as_deref()),
+            exclusive_start_tie_hash: resumes.and(cursor_tie_hash.as_deref()),
+        };
+        let mut rows = match index {
+            Some(idx) if idx.is_lsi => {
+                storage
+                    .query_lsi_items(&idx.table, &part.key, &params)
+                    .await?
+            }
+            Some(idx) => {
+                storage
+                    .query_gsi_items(&idx.table, &part.key, &params)
+                    .await?
+            }
+            None => storage.query_items(table, &part.key, &params).await?,
+        };
+        let more_here = remaining.is_some_and(|r| rows.len() > r);
+        if let Some(r) = remaining {
+            rows.truncate(r);
+        }
+        let mut charge = BranchCharge::new(&plan.branches);
+        let mut bytes_here = 0usize;
+        for (pk, sk, json) in &rows {
+            let item: Item = serde_json::from_str(json).map_err(|e| {
+                DynoxideError::InternalServerError(format!("Bad item JSON in storage: {e}"))
+            })?;
+            let bytes = if index.is_none() {
+                crate::types::billed_item_size(&item, vector_defs)
+            } else {
+                crate::types::item_size(&item)
+            };
+            evaluated_bytes += bytes;
+            bytes_here += bytes;
+            read_any = true;
+            charge.record(sk, bytes);
+            last_evaluated = Some(cursor_at(pk, sk, &item, index.is_some(), table_key_schema));
+            let full = if reach_back {
+                fetch_base_item(storage, table, table_key_schema, &item).await?
+            } else {
+                None
+            };
+            if let Some(ref full) = full {
+                base_read_units += crate::types::read_capacity_units_with_consistency(
+                    crate::types::billed_item_size(full, vector_defs),
+                    consistent_read,
+                );
+            }
+            if matches_where(&item, where_clause, parameters) {
+                matched.push(full.unwrap_or(item));
+            }
+        }
+        let stop = last_evaluated.as_ref().filter(|_| more_here);
+        let units = if plan.branches.is_empty() {
+            if bytes_here > 0 {
+                crate::types::read_capacity_units(bytes_here)
+            } else {
+                0.0
+            }
+        } else {
+            charge.units_read(resumes, stop, true)
+        };
+        // A partition read from its start costs at least a unit.
+        read_units += if resumes.is_some() {
+            units
+        } else {
+            units.max(1.0)
+        };
+        if let Some(r) = remaining.as_mut() {
+            *r -= rows.len();
+            if *r == 0 {
+                if more_here {
+                    continues = true;
+                } else if let Some(next) = todo.get(at + 1) {
+                    // The partition is done: the next page starts at the next.
+                    continues = true;
+                    last_evaluated = Some(partition_start(&next.key, index.is_some()));
+                }
+                break;
+            }
+        }
+    }
+    // Every branch the index can read has been read.
+    if let Some(refusal) = deferred
+        && !continues
+    {
+        if cursor.is_some() && !read_any {
+            return Err(DynoxideError::ValidationException(refusal.to_string()));
+        }
+        continues = true;
+        if last_evaluated.is_none() {
+            let last = partitions.last().map_or("", |part| part.key.as_str());
+            last_evaluated = Some(partition_start(last, index.is_some()));
+        }
+    }
+    Ok(Window {
+        matched,
+        last_evaluated,
+        continues,
+        evaluated_bytes,
+        read_units: read_units.max(1.0),
+        base_read_units,
+        walked: Vec::new(),
+        scanned: false,
+    })
+}
+
+/// Where a read stopped: the row at `pk` and `sk`, with the base table key
+/// when the read is of an index. An index entry always carries the base key,
+/// whatever it projects; a hash-only base table stores the empty-string
+/// default as the entry's table sort key.
+fn cursor_at(
+    pk: &str,
+    sk: &str,
+    item: &Item,
+    index: bool,
+    table_key_schema: &crate::actions::helpers::KeySchema,
+) -> Cursor {
+    let (base_pk, base_sk) = if index {
+        let base_pk = item
+            .get(&table_key_schema.partition_key)
+            .and_then(|v| v.to_key_string());
+        let base_sk = match table_key_schema.sort_key.as_deref() {
+            Some(name) => item.get(name).and_then(|v| v.to_key_string()),
+            None => Some(String::new()),
+        };
+        (base_pk, base_sk)
+    } else {
+        (None, None)
+    };
+    Cursor {
+        pk: pk.to_string(),
+        sk: sk.to_string(),
+        base_pk,
+        base_sk,
+    }
+}
+
+/// A cursor at the start of the partition stored under `key`, which no stored
+/// row can sit at: a table row read this way has a sort key, and an empty one
+/// is refused, and an index row carries its table's partition key, which can't
+/// be empty either.
+fn partition_start(key: &str, index: bool) -> Cursor {
+    Cursor {
+        pk: key.to_string(),
+        sk: String::new(),
+        base_pk: index.then(String::new),
+        base_sk: index.then(String::new),
     }
 }
 
@@ -2738,6 +3777,13 @@ struct Cursor {
     sk: String,
     base_pk: Option<String>,
     base_sk: Option<String>,
+}
+
+impl Cursor {
+    /// Whether this is a [`partition_start`] rather than a row.
+    fn at_partition_start(&self) -> bool {
+        self.sk.is_empty() && self.base_pk.as_deref().is_none_or(str::is_empty)
+    }
 }
 
 /// DynamoDB's refusal of a PartiQL read of a global secondary index whose key
@@ -2786,6 +3832,8 @@ struct ResolvedIndex {
     /// field by field, so the projection rule stays in one place.
     def: crate::actions::gsi::IndexDef,
     is_lsi: bool,
+    /// The SQLite table the index's entries are stored in.
+    table: IndexTable<'static>,
 }
 
 impl ResolvedIndex {
@@ -2919,18 +3967,21 @@ fn resolve_index(meta: &crate::storage::TableMetadata, index_name: &str) -> Resu
         .into_iter()
         .find(|l| l.index_name == index_name)
     {
+        let table = meta.index_table(IndexKind::Lsi, index_name)?.into_owned();
         return Ok(ResolvedIndex {
             def: lsi,
             is_lsi: true,
+            table,
         });
     }
-    if let Some(gsi) = crate::actions::gsi::parse_gsi_defs(meta)?
-        .into_iter()
-        .find(|g| g.index_name == index_name)
-    {
+    // An index that is still being created reads as one the table does not
+    // have, as it does to Query and Scan, and falls through to that answer.
+    if let Some(gsi) = crate::actions::gsi::find_readable_gsi(meta, index_name)? {
+        let table = meta.index_table(IndexKind::Gsi, index_name)?.into_owned();
         return Ok(ResolvedIndex {
             def: gsi,
             is_lsi: false,
+            table,
         });
     }
     // A vector index exists but no PartiQL read can address it, and DynamoDB
@@ -3141,14 +4192,24 @@ fn sort_key_plan(
     let (Some(wc), Some(sk)) = (where_clause, sk_name) else {
         return SortKeyPlan::default();
     };
-    let groups = read_groups(wc, pk_name, sk)
-        .and_then(|groups| expand_sort_key_ins(&groups, sk))
-        .and_then(|groups| {
-            groups
-                .iter()
-                .map(|group| translate_sk_conditions(group, sk, parameters))
-                .collect::<Option<Vec<_>>>()
-        });
+    match read_groups(wc, pk_name, sk) {
+        Some(groups) => sort_key_plan_of(&groups, sk, parameters),
+        None => SortKeyPlan::default(),
+    }
+}
+
+/// [`sort_key_plan`] for the groups a read of one partition is given.
+fn sort_key_plan_of(
+    groups: &[Vec<Arc<WhereCondition>>],
+    sk: &str,
+    parameters: &[AttributeValue],
+) -> SortKeyPlan {
+    let groups = expand_sort_key_ins(groups, sk).and_then(|groups| {
+        groups
+            .iter()
+            .map(|group| translate_sk_conditions(group, sk, parameters))
+            .collect::<Option<Vec<_>>>()
+    });
     let Some(groups) =
         groups.filter(|groups| !groups.is_empty() && groups.iter().all(|g| !g.is_empty()))
     else {
@@ -3237,11 +4298,15 @@ fn ends_on_last_row(
 
 /// Whether a clause as written holds a `NOT` anywhere.
 fn written_with_not(written: &WrittenClause) -> bool {
-    match written {
-        WrittenClause::Not(_) => true,
-        WrittenClause::And(terms) | WrittenClause::Or(terms) => terms.iter().any(written_with_not),
-        WrittenClause::Leaf(_) | WrittenClause::Operand(_) => false,
+    let mut todo = vec![written];
+    while let Some(written) = todo.pop() {
+        match written {
+            WrittenClause::Not(_) => return true,
+            WrittenClause::And(terms) | WrittenClause::Or(terms) => todo.extend(terms),
+            WrittenClause::Leaf(_) | WrittenClause::Operand(_) => {}
+        }
     }
+    false
 }
 
 /// Split each group's multi-value `IN` on the sort key into one group per
@@ -3368,6 +4433,12 @@ impl<'a> BranchCharge<'a> {
     /// Strongly consistent units for a page read after `cursor`, ending at
     /// `stop` when it continues.
     fn units(&self, cursor: Option<&Cursor>, stop: Option<&Cursor>, forward: bool) -> f64 {
+        self.units_read(cursor, stop, forward).max(1.0)
+    }
+
+    /// [`Self::units`] without the one unit a read costs however little it
+    /// finds: zero when the page found nothing and reached no branch.
+    fn units_read(&self, cursor: Option<&Cursor>, stop: Option<&Cursor>, forward: bool) -> f64 {
         let reached = |branch: &SortKeyBranch| {
             cursor.is_none_or(|c| !branch.starts_by(&c.sk, forward))
                 && stop.is_none_or(|stop| branch.starts_by(&stop.sk, forward))
@@ -3391,7 +4462,7 @@ impl<'a> BranchCharge<'a> {
         } else {
             0.0
         };
-        (units + stray).max(1.0)
+        units + stray
     }
 }
 
@@ -3500,17 +4571,47 @@ fn translate_sk_conditions(
 /// captured in eu-west-2 and us-east-1 on 2026-10-23 (#272), and a shared
 /// multi-value `IN` on 2026-11-03 (`g IN ['k', 'a'] AND (x = 1 OR x = 2)` is
 /// refused as `g IN ['k', 'a'] AND x = 1` is).
+///
+/// In each of those the partition key is pinned beside the OR, joined to it
+/// by AND. On a local index, pinned only inside the branches it is not a key
+/// condition beside the filter, and the filter is not refused:
+/// `(pk = 'P' AND lsk = 1 AND x = 'a') OR (pk = 'P' AND lsk = 3 AND y = 'b')`
+/// runs on a local index that does not carry `x`. The first branch is tested
+/// against the index's copy of the row, where `x` is absent, and matches
+/// nothing though the table's item holds `x = 'a'` (run on DynamoDB in
+/// eu-west-2, 2026-11-29). Every other clause that pins a local index's
+/// partition key only inside its branches is taken to follow, and none was
+/// run: both branches filtering on what the index lacks, three branches, a
+/// range on the index's sort key in a branch, an OR nested in a branch, and a
+/// test that passes for an absent attribute (`attribute_not_exists(x)`,
+/// `x IS MISSING`, `x <> 'a'`), which then returns the row.
+///
+/// On a global index neither answer was captured for the branches-only
+/// clause, and it is refused as it always was.
 fn keys_index(
     where_clause: Option<&WhereClause>,
     pk_name: &str,
     parameters: &[AttributeValue],
+    is_lsi: bool,
 ) -> bool {
     let Some(wc) = where_clause else {
         return false;
     };
     if wc.groups.len() != 1 {
-        return pk_in_every_group(wc, pk_name, parameters).is_some()
-            || same_partitions_in_every_group(wc, pk_name, parameters);
+        let pinned_beside_the_or = || {
+            top_level_conditions(&wc.written)
+                .into_iter()
+                .any(|c| match &**c {
+                    WhereCondition::Comparison(cond) => {
+                        names_attribute(&cond.path, pk_name) && cond.op == CompOp::Eq
+                    }
+                    WhereCondition::In(path, _) => names_attribute(path, pk_name),
+                    _ => false,
+                })
+        };
+        return (pk_in_every_group(wc, pk_name, parameters).is_some()
+            || same_partitions_in_every_group(wc, pk_name, parameters))
+            && (!is_lsi || pinned_beside_the_or());
     }
     wc.groups[0].iter().any(|c| match &**c {
         WhereCondition::Comparison(cond) => {
@@ -3744,9 +4845,11 @@ fn statement_key(
             item.get(name)
                 .and_then(|v| resolve_value(v, parameters).ok())
         }),
-        Statement::Update { where_clause, .. } | Statement::Delete { where_clause, .. } => {
-            from_top_level(where_clause)
-        }
+        // An EXISTS checks one item, named as a write names the item it
+        // writes.
+        Statement::Update { where_clause, .. }
+        | Statement::Delete { where_clause, .. }
+        | Statement::Exists { where_clause, .. } => from_top_level(where_clause),
         // A SELECT resolves only when its WHERE pins every key attribute; one
         // spanning a partition yields nothing and takes no part in the check.
         Statement::Select { where_clause, .. } => from_where(where_clause),
@@ -3776,6 +4879,7 @@ fn resolve_insert_item(
 
 /// Returns what the insert consumed. An `if_not_exists` duplicate makes it a
 /// no-op, which carries no images and no index units.
+#[allow(clippy::too_many_arguments)]
 async fn execute_insert<S: StorageBackend>(
     storage: &S,
     table_name: &str,
@@ -3784,6 +4888,7 @@ async fn execute_insert<S: StorageBackend>(
     if_not_exists: bool,
     capacity_mode: Option<&str>,
     resolved: Option<&ResolvedTable>,
+    held_back: HeldBack<'_>,
 ) -> Result<WriteCapacity> {
     let mut item = resolve_insert_item(item_template, parameters)?;
 
@@ -3842,7 +4947,7 @@ async fn execute_insert<S: StorageBackend>(
     let (pk, sk) = crate::actions::helpers::extract_key_strings(&item, key_schema)?;
 
     // PartiQL INSERT must reject duplicates (unlike PutItem which overwrites)
-    let existing = storage.get_item(table_name, &pk, &sk).await?;
+    let existing = storage.get_item(meta.data_table(), &pk, &sk).await?;
     if existing.is_some() {
         if if_not_exists {
             // Silently succeed, writing nothing and touching no index. The
@@ -3870,28 +4975,44 @@ async fn execute_insert<S: StorageBackend>(
     // An INSERT is held to the same flat limit as PutItem, and reports it in the
     // same words. Captured against eu-west-2, where the ceiling is 409,600 on
     // the item itself.
-    if crate::types::item_size(&item) > crate::types::MAX_ITEM_SIZE {
+    let flat_size = crate::types::item_size(&item);
+    if flat_size > crate::types::MAX_ITEM_SIZE {
         return Err(DynoxideError::ValidationException(
             "Item size has exceeded the maximum allowed size".to_string(),
         ));
+    }
+    // Two limits taken from PutItem and BatchWriteItem, where DynamoDB was
+    // captured holding them in eu-west-2 on 2026-11-29; an INSERT was not
+    // captured. Both are checked last, once nothing else is wrong with the
+    // statement, and before it writes anything: the item's entries in the
+    // table's local secondary indexes count towards its 400KB, in the words
+    // of an INSERT over 400KB, and a secondary index key value is held to the
+    // size of a key.
+    let over_a_limit = if crate::actions::helpers::over_limit_with_local_index_entries(
+        &item, flat_size, meta, key_schema,
+    )? {
+        Some(DynoxideError::ValidationException(
+            "Item size has exceeded the maximum allowed size".to_string(),
+        ))
+    } else {
+        crate::actions::helpers::refuse_oversized_index_keys(&item, meta, key_schema, None).err()
+    };
+    if let Some(refusal) = over_a_limit {
+        return refuse_or_hold(refusal, held_back, table_name);
     }
     // What the row records and the write is charged: the billed size, with a
     // vector attribute at 4 bytes per dimension.
     let vector_defs = crate::actions::vector_index::parse_vector_defs(meta)?;
     let item_size = crate::types::billed_item_size(&item, &vector_defs);
 
-    let hash_prefix = item
-        .get(&key_schema.partition_key)
-        .map(crate::storage::compute_hash_prefix)
-        .unwrap_or_default();
     let old_json = storage
-        .put_item_with_hash(table_name, &pk, &sk, &item_json, item_size, &hash_prefix)
+        .put_item(meta.data_table(), &pk, &sk, &item_json, item_size)
         .await?;
 
     let old_item: Option<Item> = old_json.as_ref().and_then(|j| serde_json::from_str(j).ok());
 
     let target = crate::actions::gsi::IndexWrite {
-        table_name,
+        meta,
         pk: &pk,
         sk: &sk,
         pk_attr: &key_schema.partition_key,
@@ -3944,6 +5065,8 @@ async fn execute_update<S: StorageBackend>(
     capacity_mode: Option<&str>,
     resolved: Option<&ResolvedTable>,
     old_on_condition_failure: bool,
+    item_fault: Option<&mut Option<ItemFault>>,
+    held_back: HeldBack<'_>,
 ) -> Result<(Option<Item>, WriteCapacity)> {
     // Resolved by the caller when a preparation pass already did it, which is
     // what stops a batch reading the same table's metadata and parsing the same
@@ -3992,7 +5115,9 @@ async fn execute_update<S: StorageBackend>(
     reject_overlapping_paths(set_clauses, remove_paths)?;
 
     // Get existing item
-    let existing_json = storage.get_item(table_name, &pk_str, &sk_str).await?;
+    let existing_json = storage
+        .get_item(meta.data_table(), &pk_str, &sk_str)
+        .await?;
     let mut item: Item = existing_json
         .as_ref()
         .and_then(|j| serde_json::from_str(j).ok())
@@ -4036,45 +5161,60 @@ async fn execute_update<S: StorageBackend>(
     for clause in set_clauses {
         check_fixed_value(&clause.value, parameters)?;
     }
-    let mut overflow = None;
-    let mut writes = Vec::with_capacity(set_clauses.len());
-    for clause in set_clauses {
-        writes.push((
-            element_path(&clause.path),
-            &clause.path,
-            resolve_set_value(&clause.value, &before_item, parameters, &mut overflow)?,
-        ));
-    }
-    if let Some(overflow) = overflow {
-        return Err(overflow);
-    }
-    writes.sort_by(|(a, _, _), (b, _, _)| crate::expressions::update::compare_paths(a, b));
-    let mut removals = Vec::with_capacity(remove_paths.len());
-    for (elements, path, value) in writes {
-        match value {
-            Some(val) => set_nested_value(&mut item, path, val)?,
-            None => removals.push((elements, path)),
+    // From here the statement is applied to the item it read. A refusal for
+    // what the item holds is noted for the caller by its kind.
+    let mut fault = None;
+    let applied = (|| -> Result<()> {
+        let mut found = SetFindings::default();
+        let mut writes = Vec::with_capacity(set_clauses.len());
+        for clause in set_clauses {
+            let value = resolve_set_value(&clause.value, &before_item, parameters, &mut found);
+            if value.is_err() && found.mistyped {
+                fault = Some(ItemFault::Operand);
+            }
+            writes.push((element_path(&clause.path), &clause.path, value?));
         }
-    }
+        if let Some(overflow) = found.overflow {
+            return Err(overflow);
+        }
+        writes.sort_by(|(a, _, _), (b, _, _)| crate::expressions::update::compare_paths(a, b));
+        // Every refusal past this point is of a path the item can't be
+        // followed along.
+        fault = Some(ItemFault::Path);
+        let mut removals = Vec::with_capacity(remove_paths.len());
+        for (elements, path, value) in writes {
+            match value {
+                Some(val) => set_nested_value(&mut item, path, val)?,
+                None => removals.push((elements, path)),
+            }
+        }
 
-    // REMOVE goes last, highest path first, so that taking out `l[0]` does not
-    // move the element that `l[1]` names. A path the item did not have is left
-    // alone, even where a SET past the end has since put an element there; its
-    // parent must still be one the item had.
-    for path in remove_paths {
-        let elements = element_path(path);
-        if elements.is_empty()
-            || crate::expressions::resolve_path(&before_item, &elements).is_some()
-        {
-            removals.push((elements, path));
-        } else {
-            crate::expressions::check_update_parent(&before_item, &elements)
-                .map_err(DynoxideError::ValidationException)?;
+        // REMOVE goes last, highest path first, so that taking out `l[0]` does
+        // not move the element that `l[1]` names. A path the item did not have
+        // is left alone, even where a SET past the end has since put an
+        // element there; its parent must still be one the item had.
+        for path in remove_paths {
+            let elements = element_path(path);
+            if elements.is_empty()
+                || crate::expressions::resolve_path(&before_item, &elements).is_some()
+            {
+                removals.push((elements, path));
+            } else {
+                crate::expressions::check_update_parent(&before_item, &elements)
+                    .map_err(DynoxideError::ValidationException)?;
+            }
         }
-    }
-    removals.sort_by(|(a, _), (b, _)| crate::expressions::update::compare_paths(b, a));
-    for (_, path) in removals {
-        remove_nested_value(&mut item, path)?;
+        removals.sort_by(|(a, _), (b, _)| crate::expressions::update::compare_paths(b, a));
+        for (_, path) in removals {
+            remove_nested_value(&mut item, path)?;
+        }
+        Ok(())
+    })();
+    if let Err(refusal) = applied {
+        if let Some(slot) = item_fault {
+            *slot = fault;
+        }
+        return Err(refusal);
     }
 
     // Ensure keys are present
@@ -4091,38 +5231,67 @@ async fn execute_update<S: StorageBackend>(
     crate::validation::normalize_item_sets(&mut item);
 
     // Reject an index key this update set to an invalid value (see helpers).
-    crate::actions::helpers::validate_updated_index_keys(&before_item, &item, meta)?;
+    let written = set_clauses
+        .iter()
+        .map(|clause| &clause.path)
+        .chain(remove_paths)
+        .map(|path| root_attribute(path).into_owned())
+        .collect();
+    crate::actions::helpers::validate_updated_index_keys(&before_item, &item, &written, meta)?;
 
     let item_json = serde_json::to_string(&item)
         .map_err(|e| DynoxideError::InternalServerError(e.to_string()))?;
 
     // A PartiQL UPDATE is measured flat against the resulting item, the same as
-    // an INSERT, and unlike the standalone UpdateItem, which is also charged for
-    // what its request carries. Captured against eu-west-2: an update this
-    // surface accepts at 409,600 is refused by UpdateItem at the same key. Only
-    // the wording is shared with UpdateItem.
-    if crate::types::item_size(&item) > crate::types::MAX_ITEM_SIZE {
+    // an INSERT: eu-west-2 accepts one of exactly 409,600 (captured again on
+    // 2026-11-21). The standalone UpdateItem is also held to a figure worked
+    // out from its statement, which nothing captured applies here; the two
+    // share the finished-item limit and the wording.
+    let flat_size = crate::types::item_size(&item);
+    if flat_size > crate::types::MAX_ITEM_SIZE {
         return Err(DynoxideError::ValidationException(
             "Item size to update has exceeded the maximum allowed size".to_string(),
         ));
+    }
+    // Two limits taken from UpdateItem, where DynamoDB was captured holding
+    // them in eu-west-2 on 2026-11-29; an UPDATE was not captured. Both are
+    // checked last, once nothing else is wrong with the statement, and before
+    // it writes anything: the item's entries in the table's local secondary
+    // indexes count towards its 400KB, in the words of an UPDATE over 400KB,
+    // and a secondary index key value is held to the size of a key when a SET
+    // names it.
+    let names_it = |attribute: &str| {
+        set_clauses.iter().any(|clause| {
+            matches!(
+                element_path(&clause.path).as_slice(),
+                [crate::expressions::PathElement::Attribute(name)] if name == attribute
+            )
+        })
+    };
+    let over_a_limit = if crate::actions::helpers::over_limit_with_local_index_entries(
+        &item, flat_size, meta, key_schema,
+    )? {
+        Some(DynoxideError::ValidationException(
+            "Item size to update has exceeded the maximum allowed size".to_string(),
+        ))
+    } else {
+        crate::actions::helpers::refuse_oversized_index_keys(
+            &item,
+            meta,
+            key_schema,
+            Some(&names_it),
+        )
+        .err()
+    };
+    if let Some(refusal) = over_a_limit {
+        return refuse_or_hold(refusal, held_back, table_name).map(|capacity| (None, capacity));
     }
     // What the row records and the write is charged: the billed size.
     let vector_defs = crate::actions::vector_index::parse_vector_defs(meta)?;
     let item_size = crate::types::billed_item_size(&item, &vector_defs);
 
-    let hash_prefix = item
-        .get(&key_schema.partition_key)
-        .map(crate::storage::compute_hash_prefix)
-        .unwrap_or_default();
     storage
-        .put_item_with_hash(
-            table_name,
-            &pk_str,
-            &sk_str,
-            &item_json,
-            item_size,
-            &hash_prefix,
-        )
+        .put_item(meta.data_table(), &pk_str, &sk_str, &item_json, item_size)
         .await?;
 
     // `old_item` carries injected key attributes on a create-through-update, so
@@ -4130,7 +5299,7 @@ async fn execute_update<S: StorageBackend>(
     let old_ref = existing_json.is_some().then_some(&old_item);
 
     let target = crate::actions::gsi::IndexWrite {
-        table_name,
+        meta,
         pk: &pk_str,
         sk: &sk_str,
         pk_attr: &key_schema.partition_key,
@@ -4329,7 +5498,10 @@ async fn execute_delete<S: StorageBackend>(
     // no-op (the condition is never evaluated). Re-running the full WHERE via
     // matches_where covers both the key equality (always true for the fetched
     // item) and any extra predicates.
-    if let Some(json) = storage.get_item(table_name, &pk_str, &sk_str).await? {
+    if let Some(json) = storage
+        .get_item(meta.data_table(), &pk_str, &sk_str)
+        .await?
+    {
         let existing: Item = serde_json::from_str(&json)
             .map_err(|e| DynoxideError::InternalServerError(format!("Bad item JSON: {e}")))?;
         if !matches_where(&existing, where_clause, parameters) {
@@ -4340,11 +5512,13 @@ async fn execute_delete<S: StorageBackend>(
         }
     }
 
-    let old_json = storage.delete_item(table_name, &pk_str, &sk_str).await?;
+    let old_json = storage
+        .delete_item(meta.data_table(), &pk_str, &sk_str)
+        .await?;
     let old_item: Option<Item> = old_json.as_ref().and_then(|j| serde_json::from_str(j).ok());
 
     let target = crate::actions::gsi::IndexWrite {
-        table_name,
+        meta,
         pk: &pk_str,
         sk: &sk_str,
         pk_attr: &key_schema.partition_key,
@@ -4381,6 +5555,63 @@ async fn execute_delete<S: StorageBackend>(
     )
     .with_vector_bytes(vector_bytes);
     Ok((old_item, capacity))
+}
+
+/// Run an `EXISTS(SELECT ...)`: read the one item its key names and hold it
+/// to the WHERE clause. It fails as a condition does when the item does not
+/// meet the clause (run on DynamoDB in eu-west-2, 2026-11-29). It fails the
+/// same way when there is no such item, which is taken from what the
+/// statement asks and is not captured.
+///
+/// The failure never carries the item, whatever
+/// `ReturnValuesOnConditionCheckFailure` the statement asks for: with
+/// `ALL_OLD` and the item there, DynamoDB's reason held a code and a message
+/// and no `Item` (captured eu-west-2 and us-east-1, 2026-10-10). So the mode
+/// is not passed in.
+///
+/// It writes nothing, so it leaves no index entry and no stream record, and
+/// is charged as a TransactWriteItems ConditionCheck is, on the item it read;
+/// DynamoDB's charge for one is not captured.
+async fn execute_exists<S: StorageBackend>(
+    storage: &S,
+    table_name: &str,
+    where_clause: Option<&WhereClause>,
+    parameters: &[AttributeValue],
+    resolved: Option<&ResolvedTable>,
+) -> Result<WriteCapacity> {
+    let owned;
+    let resolved = match resolved {
+        Some(r) => r,
+        None => {
+            owned = ResolvedTable::load(storage, table_name).await?;
+            &owned
+        }
+    };
+    let wc = where_clause
+        .ok_or_else(|| DynoxideError::ValidationException(EXISTS_NOT_ONE_ITEM.to_string()))?;
+    let (pk_str, sk_str) = single_item_key(wc, &resolved.key_schema, parameters)?;
+    let failed = || {
+        DynoxideError::ConditionalCheckFailedException(
+            "The conditional request failed".to_string(),
+            None,
+        )
+    };
+    let Some(json) = storage
+        .get_item(resolved.meta.data_table(), &pk_str, &sk_str)
+        .await?
+    else {
+        return Err(failed());
+    };
+    let existing: Item = serde_json::from_str(&json)
+        .map_err(|e| DynoxideError::InternalServerError(format!("Bad item JSON: {e}")))?;
+    if !matches_where(&existing, where_clause, parameters) {
+        return Err(failed());
+    }
+    Ok(WriteCapacity::condition_check(
+        table_name,
+        Some(&existing),
+        &crate::actions::vector_index::parse_vector_defs(&resolved.meta)?,
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -4537,7 +5768,7 @@ fn resolve_set_value(
     val: &SetValue,
     item: &Item,
     parameters: &[AttributeValue],
-    overflow: &mut Option<DynoxideError>,
+    found: &mut SetFindings,
 ) -> Result<Option<AttributeValue>> {
     if let SetValue::SetCall {
         delete,
@@ -4546,9 +5777,9 @@ fn resolve_set_value(
         refusal_at,
     } = val
     {
-        return resolve_set_call(*delete, path, members, refusal_at, item, parameters);
+        return resolve_set_call(*delete, path, members, refusal_at, item, parameters, found);
     }
-    resolve_set_operand(val, item, parameters, overflow).map(Some)
+    resolve_set_operand(val, item, parameters, found).map(Some)
 }
 
 /// `set_add` or `set_delete` against the set stored at `path`.
@@ -4566,6 +5797,7 @@ fn resolve_set_call(
     refusal_at: &str,
     item: &Item,
     parameters: &[AttributeValue],
+    found: &mut SetFindings,
 ) -> Result<Option<AttributeValue>> {
     let name = if delete { "SET_DELETE" } else { "SET_ADD" };
     let members = resolve_value(members, parameters)?;
@@ -4578,11 +5810,6 @@ fn resolve_set_call(
         )));
     }
     crate::validation::validate_parameter_value(&members)?;
-    let wrong_type = || {
-        DynoxideError::ValidationException(
-            "An operand in the update expression has an incorrect data type".to_string(),
-        )
-    };
     let result = match (resolve_nested_path(item, path), &members) {
         (None, _) => return Ok((!delete).then_some(members)),
         (Some(AttributeValue::SS(held)), AttributeValue::SS(change)) => {
@@ -4596,7 +5823,7 @@ fn resolve_set_call(
         (Some(AttributeValue::BS(held)), AttributeValue::BS(change)) => {
             AttributeValue::BS(combine_set_members(held, change, delete, Vec::clone))
         }
-        _ => return Err(wrong_type()),
+        _ => return Err(found.mistyped_operand()),
     };
     let empty = match &result {
         AttributeValue::SS(m) | AttributeValue::NS(m) => m.is_empty(),
@@ -4643,12 +5870,12 @@ fn resolve_set_operand(
     val: &SetValue,
     item: &Item,
     parameters: &[AttributeValue],
-    overflow: &mut Option<DynoxideError>,
+    found: &mut SetFindings,
 ) -> Result<AttributeValue> {
     match val {
         SetValue::SetCall { .. } => unreachable!("resolve_set_value handles a set call"),
-        SetValue::Simple(term) => term_value(term, item, parameters, overflow),
-        SetValue::Sum(terms) => arithmetic(terms, item, parameters, overflow),
+        SetValue::Simple(term) => term_value(term, item, parameters, found),
+        SetValue::Sum(terms) => arithmetic(terms, item, parameters, found),
     }
 }
 
@@ -4705,22 +5932,20 @@ fn term_value(
     term: &SetTerm,
     item: &Item,
     parameters: &[AttributeValue],
-    overflow: &mut Option<DynoxideError>,
+    found: &mut SetFindings,
 ) -> Result<AttributeValue> {
     match term {
         SetTerm::Value(value) => resolve_value(value, parameters),
-        SetTerm::Path(_) => attribute_of(term, item, |_| true),
-        SetTerm::ListAppend(first, second) => {
-            list_append(first, second, item, parameters, overflow)
-        }
+        SetTerm::Path(_) => attribute_of(term, item, |_| true, found),
+        SetTerm::ListAppend(first, second) => list_append(first, second, item, parameters, found),
         // The value is resolved even when the attribute is there, so one that
         // reads an attribute the item lacks is refused either way (captured
         // eu-west-2, 12 November 2026: `if_not_exists(n, nope)` with `n` held).
         SetTerm::IfNotExists(path, value) => {
-            let value = term_value(value, item, parameters, overflow)?;
+            let value = term_value(value, item, parameters, found)?;
             Ok(resolve_nested_path(item, path).cloned().unwrap_or(value))
         }
-        SetTerm::Sum(terms) => arithmetic(terms, item, parameters, overflow),
+        SetTerm::Sum(terms) => arithmetic(terms, item, parameters, found),
     }
 }
 
@@ -4732,17 +5957,17 @@ fn list_append(
     second: &SetTerm,
     item: &Item,
     parameters: &[AttributeValue],
-    overflow: &mut Option<DynoxideError>,
+    found: &mut SetFindings,
 ) -> Result<AttributeValue> {
     let static_first = fixed_of(first, parameters, "list_append", is_list)?;
     let static_second = fixed_of(second, parameters, "list_append", is_list)?;
     let list_a = match static_first {
         Some(list) => list,
-        None => read_of(first, item, parameters, is_list, overflow)?,
+        None => read_of(first, item, parameters, is_list, found)?,
     };
     let list_b = match static_second {
         Some(list) => list,
-        None => read_of(second, item, parameters, is_list, overflow)?,
+        None => read_of(second, item, parameters, is_list, found)?,
     };
     match (list_a, list_b) {
         (AttributeValue::L(mut la), AttributeValue::L(lb)) => {
@@ -4802,18 +6027,16 @@ fn read_of(
     item: &Item,
     parameters: &[AttributeValue],
     fits: fn(&AttributeValue) -> bool,
-    overflow: &mut Option<DynoxideError>,
+    found: &mut SetFindings,
 ) -> Result<AttributeValue> {
     let value = match term {
-        SetTerm::Path(_) => return attribute_of(term, item, fits),
-        _ => term_value(term, item, parameters, overflow)?,
+        SetTerm::Path(_) => return attribute_of(term, item, fits, found),
+        _ => term_value(term, item, parameters, found)?,
     };
     if fits(&value) {
         Ok(value)
     } else {
-        Err(DynoxideError::ValidationException(
-            crate::expressions::OPERAND_TYPE.to_string(),
-        ))
+        Err(found.mistyped_operand())
     }
 }
 
@@ -4823,6 +6046,7 @@ fn attribute_of(
     term: &SetTerm,
     item: &Item,
     fits: fn(&AttributeValue) -> bool,
+    found: &mut SetFindings,
 ) -> Result<AttributeValue> {
     let SetTerm::Path(path) = term else {
         unreachable!("only a path is read from the item here");
@@ -4832,10 +6056,40 @@ fn attribute_of(
             crate::expressions::MISSING_ATTRIBUTE.to_string(),
         )),
         Some(value) if fits(value) => Ok(value.clone()),
-        Some(_) => Err(DynoxideError::ValidationException(
-            crate::expressions::OPERAND_TYPE.to_string(),
-        )),
+        Some(_) => Err(found.mistyped_operand()),
     }
+}
+
+/// What resolving an UPDATE's SET values against its item turns up beside the
+/// values themselves.
+#[derive(Default)]
+struct SetFindings {
+    /// The first sum past what a number holds, refused once every SET has
+    /// been resolved.
+    overflow: Option<DynoxideError>,
+    /// Whether a value read from the item was refused for its type.
+    mistyped: bool,
+}
+
+impl SetFindings {
+    /// The refusal of an operand the item decides, an attribute or a call on
+    /// one, that is not of the type its operator or function takes.
+    fn mistyped_operand(&mut self) -> DynoxideError {
+        self.mistyped = true;
+        DynoxideError::ValidationException(crate::expressions::OPERAND_TYPE.to_string())
+    }
+}
+
+/// Why an UPDATE that read its item was refused for what the item holds.
+/// BatchExecuteStatement names the table on such a member (see there).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ItemFault {
+    /// A value read from the item is not of the type the operator or function
+    /// applied to it takes: `SET s = s + 1` where `s` holds a string.
+    Operand,
+    /// A SET or REMOVE path can't be followed through the item: `SET m.x.y =
+    /// 1` where `m.x` holds a number.
+    Path,
 }
 
 /// Terms added and subtracted, on numbers only. A term whose type is known
@@ -4855,7 +6109,7 @@ fn arithmetic(
     terms: &[SumTerm],
     item: &Item,
     parameters: &[AttributeValue],
-    overflow: &mut Option<DynoxideError>,
+    found: &mut SetFindings,
 ) -> Result<AttributeValue> {
     use bigdecimal::BigDecimal;
     use std::str::FromStr;
@@ -4876,7 +6130,7 @@ fn arithmetic(
     for (term, value) in terms.iter().zip(fixed) {
         let value = match value {
             Some(value) => value,
-            None => read_of(&term.term, item, parameters, is_number, overflow)?,
+            None => read_of(&term.term, item, parameters, is_number, found)?,
         };
         let AttributeValue::N(n) = value else {
             unreachable!("each operand was checked to be a number");
@@ -4886,10 +6140,10 @@ fn arithmetic(
             SetSign::Plus => total + n,
             SetSign::Minus => total - n,
         };
-        if overflow.is_none()
+        if found.overflow.is_none()
             && let Err(fault) = sum_in_range(&total)
         {
-            *overflow = Some(fault);
+            found.overflow = Some(fault);
         }
     }
     Ok(AttributeValue::N(format_bigdecimal(&total)))
@@ -5088,22 +6342,60 @@ fn matches_where(
     {
         return false;
     }
+    // An AND stops at its first term that fails and an OR at its first that
+    // holds, the terms read in the order written. The ANDs and ORs open are
+    // kept in a list rather than in one call each, so the stack this uses
+    // doesn't grow with the nesting.
     fn matches_tree(
         item: &Item,
         tree: &crate::partiql::parser::ConditionTree,
         parameters: &[AttributeValue],
     ) -> bool {
         use crate::partiql::parser::ConditionTree;
-        match tree {
-            ConditionTree::Leaf(condition) => {
-                matches_conditions(item, std::slice::from_ref(condition), parameters)
+        let leaf = |condition: &Arc<WhereCondition>| {
+            matches_conditions(item, std::slice::from_ref(condition), parameters)
+        };
+        if let ConditionTree::Leaf(condition) = tree {
+            return leaf(condition);
+        }
+        /// An AND or an OR being decided, with its terms still to read.
+        struct Open<'a> {
+            and: bool,
+            terms: std::slice::Iter<'a, ConditionTree>,
+        }
+        let mut open: Vec<Open> = Vec::new();
+        let mut next = Some(tree);
+        loop {
+            let mut decided = None;
+            if let Some(tree) = next.take() {
+                match tree {
+                    ConditionTree::Leaf(condition) => decided = Some(leaf(condition)),
+                    ConditionTree::And(terms) | ConditionTree::Or(terms) => open.push(Open {
+                        and: matches!(tree, ConditionTree::And(_)),
+                        terms: terms.iter(),
+                    }),
+                }
             }
-            ConditionTree::And(terms) => terms
-                .iter()
-                .all(|term| matches_tree(item, term, parameters)),
-            ConditionTree::Or(terms) => terms
-                .iter()
-                .any(|term| matches_tree(item, term, parameters)),
+            loop {
+                let Some(top) = open.last_mut() else {
+                    return decided.expect("the tree is decided");
+                };
+                // A term that fails an AND, or holds for an OR, decides it.
+                if let Some(holds) = decided
+                    && holds != top.and
+                {
+                    open.pop();
+                    continue;
+                }
+                if let Some(term) = top.terms.next() {
+                    next = Some(term);
+                    break;
+                }
+                // Every term read without one deciding it: an AND holds and
+                // an OR fails, with no terms as with many.
+                decided = Some(top.and);
+                open.pop();
+            }
         }
     }
     matches_tree(item, &wc.tree, parameters)

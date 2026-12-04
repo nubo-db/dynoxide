@@ -177,6 +177,47 @@ test("no ready line within the timeout fails, with stderr, and the child is stop
   assert.strictEqual(alive(Number(fs.readFileSync(record, "utf8"))), false);
 });
 
+// What the engine writes to stderr before it upgrades a database an older
+// Dynoxide wrote (src/storage_backend/schema.rs, `upgrading_line`).
+const UPGRADING =
+  "Dynoxide is upgrading this database into the layout this " +
+  "version reads. A large database can take a while, and nothing else can use it until this is done.";
+
+test("a server that says it is upgrading its database is waited for past the timeout", async () => {
+  const started = Date.now();
+  const server = await fake("ready", {
+    env: { FAKE_STDERR: UPGRADING, FAKE_DELAY_MS: "1500" },
+    options: { readyTimeoutMs: 500 },
+  });
+  try {
+    assert.ok(Date.now() - started >= 1500);
+    assert.match(server.endpoint, /^http:\/\/127\.0\.0\.1:\d+$/);
+  } finally {
+    await server.stop();
+  }
+});
+
+test("only a line that starts that way stops the timeout", async () => {
+  await assert.rejects(
+    fake("ready", {
+      env: { FAKE_STDERR: `note: ${UPGRADING}`, FAKE_DELAY_MS: "1500" },
+      options: { readyTimeoutMs: 500 },
+    }),
+    { code: "DYNOXIDE_TIMEOUT" }
+  );
+});
+
+test("a server that exits while upgrading fails as one that exited", async () => {
+  await assert.rejects(
+    fake("exit-127", { env: { FAKE_STDERR: UPGRADING, FAKE_DELAY_MS: "800" }, options: { readyTimeoutMs: 300 } }),
+    (err) => {
+      assert.strictEqual(err.code, "DYNOXIDE_EXITED");
+      assert.match(err.message, /Dynoxide is upgrading this database/);
+      return true;
+    }
+  );
+});
+
 test("a server that ignores stdin is stopped with SIGTERM", { skip: !unix && "SIGTERM is a kill on Windows" }, async () => {
   const marker = path.join(tmp(), "marker");
   const server = await fake("ignore-stdin", { env: { FAKE_MARKER: marker }, graceMs: 500 });
@@ -262,6 +303,19 @@ test("the arguments are the contract's, with --db-path and --schema as single ar
     "--db-path=-odd name.db",
     "--schema=-schema.json",
   ]);
+});
+
+test("strictTiming passes --strict-timing, and false or leaving it out passes nothing", async () => {
+  const args = async (options) => {
+    const record = path.join(tmp(), "record");
+    const server = await fake("ready", { env: { FAKE_RECORD: record }, options });
+    await server.stop();
+    return JSON.parse(fs.readFileSync(record, "utf8")).args;
+  };
+  const plain = ["serve", "--port", "0", "--ready-json", "--exit-with-parent"];
+  assert.deepStrictEqual(await args({ strictTiming: true }), [...plain, "--strict-timing"]);
+  assert.deepStrictEqual(await args({ strictTiming: false }), plain);
+  assert.deepStrictEqual(await args({}), plain);
 });
 
 test("a port option is passed after serve, and leaving it out passes 0", { timeout: 20000 }, async () => {
@@ -423,6 +477,40 @@ realTest("the real binary starts, answers ListTables and stops", async () => {
   assert.strictEqual(server.binarySource, "env");
   assert.deepStrictEqual(await dynamo(server.endpoint, "ListTables", {}), { TableNames: [] });
   assert.strictEqual((await server.stop()).code, 0);
+});
+
+const TABLE = {
+  TableName: "made",
+  KeySchema: [{ AttributeName: "pk", KeyType: "HASH" }],
+  AttributeDefinitions: [{ AttributeName: "pk", AttributeType: "S" }],
+  BillingMode: "PAY_PER_REQUEST",
+};
+
+realTest("the real binary holds a new table as CREATING only with strictTiming", async () => {
+  const { start } = require("..");
+  const put = (server) => dynamo(server.endpoint, "PutItem", { TableName: "made", Item: { pk: { S: "a" } } });
+  const status = async (server) =>
+    (await dynamo(server.endpoint, "DescribeTable", { TableName: "made" })).Table.TableStatus;
+
+  const strict = await start({ strictTiming: true });
+  try {
+    await dynamo(strict.endpoint, "CreateTable", TABLE);
+    await assert.rejects(put(strict), /ResourceNotFoundException/);
+    assert.strictEqual(await status(strict), "CREATING");
+    assert.strictEqual(await status(strict), "ACTIVE");
+    await put(strict);
+  } finally {
+    await strict.stop();
+  }
+
+  const plain = await start();
+  try {
+    await dynamo(plain.endpoint, "CreateTable", TABLE);
+    await put(plain);
+    assert.strictEqual(await status(plain), "ACTIVE");
+  } finally {
+    await plain.stop();
+  }
 });
 
 // A port that was free a moment ago. Another process can take it before the

@@ -54,9 +54,15 @@ pub async fn execute<S: StorageBackend>(
     storage: &S,
     request: DescribeTimeToLiveRequest,
 ) -> Result<DescribeTimeToLiveResponse> {
+    // A table named by its ARN is worked on by its bare name from here.
+    let mut request = request;
+    crate::table_arn::resolve(&mut request.table_name, crate::table_arn::Plane::Control)?;
     // The checks the body was read with, for a request built in code.
     crate::validation::validate_control_table_name(&request.table_name)?;
 
+    // With strict timing on, the request is served as on an active table, so a
+    // table still being created is not reported CREATING again.
+    crate::actions::pending_changes::served(&request.table_name);
     let meta = storage
         .get_table_metadata(&request.table_name)
         .await?

@@ -13,7 +13,17 @@
 //!
 //! The fixture holds four rows of a little over 3KB, so the four together cross
 //! two 4KB read units and one row on its own does not. That gap is what makes a
-//! charge on returned bytes visible: it reports 0.5 where the whole read is 1.5.
+//! charge on returned bytes visible: it reports 0.5 where the whole partition
+//! is 1.5.
+//!
+//! A Scan of the whole table, and a PartiQL SELECT that names no partition,
+//! cost what each of the table's partitions holds rounded up to 4 KB by
+//! itself, and a unit for each partition that holds nothing (captured
+//! eu-west-2 and us-east-1, 13 November 2026, and eu-west-2 and us-west-2, 30
+//! November 2026). On demand that is four partitions, so these four rows under
+//! one key cost 3 units and three empty partitions cost 3 more: 3.0,
+//! eventually consistent. That figure follows from the captures rather than
+//! being captured on this fixture.
 
 use dynoxide::Database;
 
@@ -94,13 +104,17 @@ fn scan(db: &Database, extra: serde_json::Value) -> f64 {
 fn an_unkeyed_select_is_charged_on_every_row_it_walked() {
     let db = table();
     let all = statement(&db, &format!("SELECT * FROM \"{TABLE}\""));
-    assert_eq!(all, 1.5, "four rows of ~3KB span three read units");
+    assert_eq!(
+        all, 3.0,
+        "four rows of ~3KB span three read units, and three partitions hold nothing"
+    );
 }
 
 #[test]
 fn a_filter_does_not_reduce_what_an_unkeyed_select_costs() {
     let db = table();
-    let all = statement(&db, &format!("SELECT * FROM \"{TABLE}\""));
+    let all = scan(&db, serde_json::json!({}));
+    assert_eq!(all, 3.0);
 
     let one = statement(&db, &format!("SELECT * FROM \"{TABLE}\" WHERE tag='one'"));
     assert_eq!(
@@ -215,7 +229,10 @@ fn consistent_read_doubles_the_charge_on_the_evaluated_bytes() {
         .consumed_capacity
         .expect("TOTAL mode reports capacity")
         .capacity_units;
-    assert_eq!(units, 3.0, "three units, undiscounted");
+    assert_eq!(
+        units, 6.0,
+        "three units, and one for each of three empty partitions, undiscounted"
+    );
 }
 
 #[test]
@@ -232,9 +249,11 @@ fn a_limit_bounds_the_rows_evaluated_and_so_the_charge() {
         .consumed_capacity
         .expect("TOTAL mode reports capacity")
         .capacity_units;
+    // The first page of a scan is charged by partition: the row it read, and
+    // a unit for each partition it read nothing from.
     assert_eq!(
-        units, 0.5,
-        "one row read, none matched, and one row is still charged for"
+        units, 2.0,
+        "one row read, none matched, and the row and three empty partitions are charged for"
     );
 }
 
@@ -246,7 +265,7 @@ fn a_limit_bounds_the_rows_evaluated_and_so_the_charge() {
 fn a_filter_does_not_reduce_what_a_scan_costs() {
     let db = table();
     let all = scan(&db, serde_json::json!({}));
-    assert_eq!(all, 1.5);
+    assert_eq!(all, 3.0);
 
     let filtered = scan(
         &db,
@@ -264,4 +283,32 @@ fn a_projection_does_not_reduce_what_a_scan_costs() {
     let all = scan(&db, serde_json::json!({}));
     let projected = scan(&db, serde_json::json!({"ProjectionExpression": "sk"}));
     assert_eq!(projected, all, "a scan is sized before its projection runs");
+}
+
+#[test]
+fn a_whole_scan_is_charged_by_partition_whichever_way_its_capacity_is_reported() {
+    let db = table();
+    let scan_with = |mode: &str| {
+        db.scan(
+            serde_json::from_value(serde_json::json!({
+                "TableName": TABLE,
+                "ReturnConsumedCapacity": mode
+            }))
+            .unwrap(),
+        )
+        .unwrap()
+        .consumed_capacity
+    };
+
+    let indexes = scan_with("INDEXES").expect("INDEXES mode reports capacity");
+    assert_eq!(indexes.capacity_units, 3.0);
+    assert_eq!(
+        indexes
+            .table
+            .expect("INDEXES mode names the table")
+            .capacity_units,
+        3.0,
+        "the table's own share is the whole charge"
+    );
+    assert!(scan_with("NONE").is_none());
 }

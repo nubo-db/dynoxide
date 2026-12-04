@@ -1,7 +1,9 @@
+use crate::actions::setting_changes::SettingChanges;
 use crate::actions::vector_lifecycle::VectorIndexLifecycle;
-use crate::actions::{TableDescription, build_table_description};
+use crate::actions::{TableDescription, build_table_description, pending_changes};
 use crate::errors::{DynoxideError, Result};
-use crate::storage_backend::{BackendError, StorageBackend};
+use crate::storage::TableMetadata;
+use crate::storage_backend::{BackendError, IndexKind, StorageBackend};
 use crate::types::ProjectionType;
 use serde::{Deserialize, Serialize};
 
@@ -52,9 +54,9 @@ const TABLE_SIZE_OVERHEAD_PER_ITEM: i64 = 0;
 /// hours; they are reported live here. `None` for both if the query fails.
 pub(crate) async fn item_count_and_size<S: StorageBackend>(
     storage: &S,
-    table_name: &str,
+    meta: &TableMetadata,
 ) -> (Option<i64>, Option<i64>) {
-    match storage.item_count_and_size(table_name).await {
+    match storage.item_count_and_size(meta.data_table()).await {
         Ok((count, bytes)) => (
             Some(count),
             Some(bytes + count * TABLE_SIZE_OVERHEAD_PER_ITEM),
@@ -68,7 +70,8 @@ pub(crate) async fn item_count_and_size<S: StorageBackend>(
 /// the plain sum of their projected item sizes, with no per-entry overhead: the
 /// figures DynamoDB reported in eu-west-2 on 9 October 2026 for an ALL GSI, a
 /// KEYS_ONLY GSI and a KEYS_ONLY LSI over the same four items. An index whose
-/// figures can't be read reports neither.
+/// figures can't be read, `meta` naming no table for it included, reports
+/// neither.
 ///
 /// A vector index reports its entries and the billable size each write stored
 /// with its entry: the vector at 4 bytes per dimension, its attribute's name,
@@ -77,6 +80,7 @@ pub(crate) async fn item_count_and_size<S: StorageBackend>(
 /// under KEYS_ONLY, not the projected items' own sizes.
 pub(crate) async fn fill_index_figures<S: StorageBackend>(
     storage: &S,
+    meta: &TableMetadata,
     desc: &mut TableDescription,
 ) {
     fn read(result: std::result::Result<(i64, i64), BackendError>) -> (Option<i64>, Option<i64>) {
@@ -85,7 +89,6 @@ pub(crate) async fn fill_index_figures<S: StorageBackend>(
             Err(_) => (None, None),
         }
     }
-    let table_name = desc.table_name.clone();
     // An ALL index's entries are whole base items, whose stored size the base
     // rows already hold, so the figures can come from a join. On a table with
     // vector indexes the stored size is the billed one, vector at 4 bytes per
@@ -94,29 +97,40 @@ pub(crate) async fn fill_index_figures<S: StorageBackend>(
     // us-east-1, 2026-10-09), so there every entry is sized from its own JSON.
     let stored_size_fits = desc.vector_indexes.as_ref().is_none_or(Vec::is_empty);
     for gsi in desc.global_secondary_indexes.iter_mut().flatten() {
+        // An index still being created reports nothing backfilled, whatever
+        // its table already holds (eu-west-2, 29 November 2026).
+        if gsi.index_status == "CREATING" {
+            continue;
+        }
         let whole_items = stored_size_fits
             && gsi.projection.projection_type.clone().unwrap_or_default() == ProjectionType::ALL;
+        let Ok(index) = meta.index_table(IndexKind::Gsi, &gsi.index_name) else {
+            continue;
+        };
         (gsi.item_count, gsi.index_size_bytes) = read(
             storage
-                .gsi_item_count_and_size(&table_name, &gsi.index_name, whole_items)
+                .gsi_item_count_and_size(meta.data_table(), &index, whole_items)
                 .await,
         );
     }
     for lsi in desc.local_secondary_indexes.iter_mut().flatten() {
         let whole_items = stored_size_fits
             && lsi.projection.projection_type.clone().unwrap_or_default() == ProjectionType::ALL;
+        let Ok(index) = meta.index_table(IndexKind::Lsi, &lsi.index_name) else {
+            continue;
+        };
         (lsi.item_count, lsi.index_size_bytes) = read(
             storage
-                .lsi_item_count_and_size(&table_name, &lsi.index_name, whole_items)
+                .lsi_item_count_and_size(meta.data_table(), &index, whole_items)
                 .await,
         );
     }
     for vix in desc.vector_indexes.iter_mut().flatten() {
-        (vix.item_count, vix.index_size_bytes) = read(
-            storage
-                .vector_item_count_and_size(&table_name, &vix.index_name)
-                .await,
-        );
+        let Ok(index) = meta.index_table(IndexKind::Vector, &vix.index_name) else {
+            continue;
+        };
+        (vix.item_count, vix.index_size_bytes) =
+            read(storage.vector_item_count_and_size(&index).await);
     }
 }
 
@@ -131,24 +145,46 @@ pub async fn execute<S: StorageBackend>(
     request: DescribeTableRequest,
     lifecycle: &VectorIndexLifecycle,
 ) -> Result<DescribeTableResponse> {
+    // A table named by its ARN is worked on by its bare name from here, and
+    // described by that name in the answer.
+    let mut request = request;
+    crate::table_arn::resolve(&mut request.table_name, crate::table_arn::Plane::Control)?;
     // Validate table name format before checking existence (DynamoDB validates input first)
     crate::validation::validate_control_table_name(&request.table_name)?;
 
-    let meta = storage
-        .get_table_metadata(&request.table_name)
-        .await?
-        .ok_or_else(|| {
-            DynoxideError::ResourceNotFoundException(format!(
-                "Requested resource not found: Table: {} not found",
-                request.table_name
-            ))
-        })?;
+    let Some(meta) = storage.get_table_metadata(&request.table_name).await? else {
+        // With strict timing on, a table that has just been deleted is still
+        // described, as DELETING, until its name is let go (eu-west-2, 29
+        // November 2026). The answer is the one DeleteTable gave: the table
+        // itself is gone.
+        if let Some(table) = pending_changes::count_describe_of_deleted(&request.table_name) {
+            return Ok(DescribeTableResponse { table });
+        }
+        return Err(DynoxideError::ResourceNotFoundException(format!(
+            "Requested resource not found: Table: {} not found",
+            request.table_name
+        )));
+    };
 
-    let (item_count, table_size_bytes) = item_count_and_size(storage, &request.table_name).await;
+    let (item_count, table_size_bytes) = item_count_and_size(storage, &meta).await;
 
     let vector_phases = lifecycle.phases_armed_on(storage, &request.table_name);
-    let mut desc = build_table_description(&meta, item_count, table_size_bytes, &vector_phases);
-    fill_index_figures(storage, &mut desc).await;
+    // Describing the table is what brings a pending change nearer to
+    // finished, and a change this describe is the last for is reported as
+    // finished here. Only this handler counts: every other one that builds a
+    // description reads what is pending and leaves it as it was.
+    let pending = pending_changes::count_describe(&meta);
+    let changes = SettingChanges::load(storage, &meta).await?;
+    let mut desc = build_table_description(
+        &meta,
+        item_count,
+        table_size_bytes,
+        &vector_phases,
+        &pending,
+        &changes,
+    );
+    fill_index_figures(storage, &meta, &mut desc).await;
+    desc.restore_summary = super::restore::summary(storage, &meta, &pending).await?;
 
     Ok(DescribeTableResponse { table: desc })
 }
@@ -630,9 +666,13 @@ mod tests {
         let storage = Storage::memory().unwrap();
         create_indexed_table(&storage, false);
         put_captured_items(&storage);
+        let meta = storage.get_table_metadata("Sized").unwrap().unwrap();
+        let gsi = meta
+            .index_table(crate::storage_backend::IndexKind::Gsi, "gsiKeys")
+            .unwrap();
         storage
             .conn()
-            .execute_batch(r#"DROP TABLE "Sized::gsi::gsiKeys""#)
+            .execute_batch(&format!("DROP TABLE \"{}\"", gsi.name()))
             .unwrap();
 
         let figures = index_figures(&storage);

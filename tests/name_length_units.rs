@@ -28,7 +28,9 @@
 //! Every row is sent, in order, to one server with no tables, and each answer
 //! is compared with DynamoDB's as JSON, along with the HTTP status. A row in
 //! `LEFT_OUT` is still sent, and must give the answer it gives today, which
-//! differs from DynamoDB's, for the reason given there.
+//! differs from DynamoDB's, for the reason given there. The twelve
+//! BatchWriteItem rows are left out: eu-west-2 has echoed the request in
+//! another form since they were captured.
 
 #![cfg(feature = "http-server")]
 
@@ -223,10 +225,92 @@ fn the_regions_differ_only_in_fault_order() {
 }
 
 /// Rows sent, rows compared, compared rows holding two orders, rows left out.
-const COUNTS: (usize, usize, usize, usize) = (216, 216, 3, 0);
+const COUNTS: (usize, usize, usize, usize) = (216, 204, 3, 12);
+
+/// Why the BatchWriteItem rows are left out. On 12 November 2026 both regions
+/// echoed the request as JSON for a table name that breaks its constraints.
+/// On 29 November 2026 eu-west-2 echoed it in its Java model's form, for a put
+/// of an empty item to the name `ab`, and Dynoxide follows the later answer.
+/// None of these twelve requests was sent again, so the answers below are
+/// Dynoxide's own, in that form, and not captured ones. The faults listed, and
+/// so the unit the name is counted in, are the same in both forms.
+const JAVA_ECHO: &str = "eu-west-2 echoed the request in its Java model's form on 29 November 2026";
 
 /// The rows left out of the comparison.
-const LEFT_OUT: &[LeftOut] = &[];
+const LEFT_OUT: &[LeftOut] = &[
+    LeftOut {
+        position: "BatchWriteItem",
+        name: "e2",
+        reason: JAVA_ECHO,
+        today: r#"{"__type":"com.amazon.coral.validate#ValidationException","message":"1 validation error detected: Value '{éé=[WriteRequest(putRequest=PutRequest(item={pk=AttributeValue(s=a, n=null, b=null, iNT=null, dECIMAL=null, dOUBLE=null, sS=null, nS=null, bS=null, iNTSET=null, dECIMALSET=null, dOUBLESET=null, m=null, l=null, nULL=null, bOOL=null)}, workloadProfileName=null), deleteRequest=null)]}' at 'requestItems' failed to satisfy constraint: Map keys must satisfy constraint: [Member must have length less than or equal to 255, Member must have length greater than or equal to 3, Member must satisfy regular expression pattern: [a-zA-Z0-9_.-]+]"}"#,
+    },
+    LeftOut {
+        position: "BatchWriteItem",
+        name: "e200",
+        reason: JAVA_ECHO,
+        today: r#"{"__type":"com.amazon.coral.validate#ValidationException","message":"1 validation error detected: Value '{<e200>=[WriteRequest(putRequest=PutRequest(item={pk=AttributeValue(s=a, n=null, b=null, iNT=null, dECIMAL=null, dOUBLE=null, sS=null, nS=null, bS=null, iNTSET=null, dECIMALSET=null, dOUBLESET=null, m=null, l=null, nULL=null, bOOL=null)}, workloadProfileName=null), deleteRequest=null)]}' at 'requestItems' failed to satisfy constraint: Map keys must satisfy constraint: [Member must have length less than or equal to 255, Member must have length greater than or equal to 3, Member must satisfy regular expression pattern: [a-zA-Z0-9_.-]+]"}"#,
+    },
+    LeftOut {
+        position: "BatchWriteItem",
+        name: "e255",
+        reason: JAVA_ECHO,
+        today: r#"{"__type":"com.amazon.coral.validate#ValidationException","message":"1 validation error detected: Value '{<e255>=[WriteRequest(putRequest=PutRequest(item={pk=AttributeValue(s=a, n=null, b=null, iNT=null, dECIMAL=null, dOUBLE=null, sS=null, nS=null, bS=null, iNTSET=null, dECIMALSET=null, dOUBLESET=null, m=null, l=null, nULL=null, bOOL=null)}, workloadProfileName=null), deleteRequest=null)]}' at 'requestItems' failed to satisfy constraint: Map keys must satisfy constraint: [Member must have length less than or equal to 255, Member must have length greater than or equal to 3, Member must satisfy regular expression pattern: [a-zA-Z0-9_.-]+]"}"#,
+    },
+    LeftOut {
+        position: "BatchWriteItem",
+        name: "e256",
+        reason: JAVA_ECHO,
+        today: r#"{"__type":"com.amazon.coral.validate#ValidationException","message":"1 validation error detected: Value '{<e256>=[WriteRequest(putRequest=PutRequest(item={pk=AttributeValue(s=a, n=null, b=null, iNT=null, dECIMAL=null, dOUBLE=null, sS=null, nS=null, bS=null, iNTSET=null, dECIMALSET=null, dOUBLESET=null, m=null, l=null, nULL=null, bOOL=null)}, workloadProfileName=null), deleteRequest=null)]}' at 'requestItems' failed to satisfy constraint: Map keys must satisfy constraint: [Member must have length less than or equal to 255, Member must have length greater than or equal to 3, Member must satisfy regular expression pattern: [a-zA-Z0-9_.-]+]"}"#,
+    },
+    LeftOut {
+        position: "BatchWriteItem",
+        name: "m2",
+        reason: JAVA_ECHO,
+        today: r#"{"__type":"com.amazon.coral.validate#ValidationException","message":"1 validation error detected: Value '{😀😀=[WriteRequest(putRequest=PutRequest(item={pk=AttributeValue(s=a, n=null, b=null, iNT=null, dECIMAL=null, dOUBLE=null, sS=null, nS=null, bS=null, iNTSET=null, dECIMALSET=null, dOUBLESET=null, m=null, l=null, nULL=null, bOOL=null)}, workloadProfileName=null), deleteRequest=null)]}' at 'requestItems' failed to satisfy constraint: Map keys must satisfy constraint: [Member must have length less than or equal to 255, Member must have length greater than or equal to 3, Member must satisfy regular expression pattern: [a-zA-Z0-9_.-]+]"}"#,
+    },
+    LeftOut {
+        position: "BatchWriteItem",
+        name: "m127",
+        reason: JAVA_ECHO,
+        today: r#"{"__type":"com.amazon.coral.validate#ValidationException","message":"1 validation error detected: Value '{<m127>=[WriteRequest(putRequest=PutRequest(item={pk=AttributeValue(s=a, n=null, b=null, iNT=null, dECIMAL=null, dOUBLE=null, sS=null, nS=null, bS=null, iNTSET=null, dECIMALSET=null, dOUBLESET=null, m=null, l=null, nULL=null, bOOL=null)}, workloadProfileName=null), deleteRequest=null)]}' at 'requestItems' failed to satisfy constraint: Map keys must satisfy constraint: [Member must have length less than or equal to 255, Member must have length greater than or equal to 3, Member must satisfy regular expression pattern: [a-zA-Z0-9_.-]+]"}"#,
+    },
+    LeftOut {
+        position: "BatchWriteItem",
+        name: "m128",
+        reason: JAVA_ECHO,
+        today: r#"{"__type":"com.amazon.coral.validate#ValidationException","message":"1 validation error detected: Value '{<m128>=[WriteRequest(putRequest=PutRequest(item={pk=AttributeValue(s=a, n=null, b=null, iNT=null, dECIMAL=null, dOUBLE=null, sS=null, nS=null, bS=null, iNTSET=null, dECIMALSET=null, dOUBLESET=null, m=null, l=null, nULL=null, bOOL=null)}, workloadProfileName=null), deleteRequest=null)]}' at 'requestItems' failed to satisfy constraint: Map keys must satisfy constraint: [Member must have length less than or equal to 255, Member must have length greater than or equal to 3, Member must satisfy regular expression pattern: [a-zA-Z0-9_.-]+]"}"#,
+    },
+    LeftOut {
+        position: "BatchWriteItem",
+        name: "m255",
+        reason: JAVA_ECHO,
+        today: r#"{"__type":"com.amazon.coral.validate#ValidationException","message":"1 validation error detected: Value '{<m255>=[WriteRequest(putRequest=PutRequest(item={pk=AttributeValue(s=a, n=null, b=null, iNT=null, dECIMAL=null, dOUBLE=null, sS=null, nS=null, bS=null, iNTSET=null, dECIMALSET=null, dOUBLESET=null, m=null, l=null, nULL=null, bOOL=null)}, workloadProfileName=null), deleteRequest=null)]}' at 'requestItems' failed to satisfy constraint: Map keys must satisfy constraint: [Member must have length less than or equal to 255, Member must have length greater than or equal to 3, Member must satisfy regular expression pattern: [a-zA-Z0-9_.-]+]"}"#,
+    },
+    LeftOut {
+        position: "BatchWriteItem",
+        name: "m256",
+        reason: JAVA_ECHO,
+        today: r#"{"__type":"com.amazon.coral.validate#ValidationException","message":"1 validation error detected: Value '{<m256>=[WriteRequest(putRequest=PutRequest(item={pk=AttributeValue(s=a, n=null, b=null, iNT=null, dECIMAL=null, dOUBLE=null, sS=null, nS=null, bS=null, iNTSET=null, dECIMALSET=null, dOUBLESET=null, m=null, l=null, nULL=null, bOOL=null)}, workloadProfileName=null), deleteRequest=null)]}' at 'requestItems' failed to satisfy constraint: Map keys must satisfy constraint: [Member must have length less than or equal to 255, Member must have length greater than or equal to 3, Member must satisfy regular expression pattern: [a-zA-Z0-9_.-]+]"}"#,
+    },
+    LeftOut {
+        position: "BatchWriteItem",
+        name: "ae",
+        reason: JAVA_ECHO,
+        today: r#"{"__type":"com.amazon.coral.validate#ValidationException","message":"1 validation error detected: Value '{aé=[WriteRequest(putRequest=PutRequest(item={pk=AttributeValue(s=a, n=null, b=null, iNT=null, dECIMAL=null, dOUBLE=null, sS=null, nS=null, bS=null, iNTSET=null, dECIMALSET=null, dOUBLESET=null, m=null, l=null, nULL=null, bOOL=null)}, workloadProfileName=null), deleteRequest=null)]}' at 'requestItems' failed to satisfy constraint: Map keys must satisfy constraint: [Member must have length less than or equal to 255, Member must have length greater than or equal to 3, Member must satisfy regular expression pattern: [a-zA-Z0-9_.-]+]"}"#,
+    },
+    LeftOut {
+        position: "BatchWriteItem",
+        name: "a2",
+        reason: JAVA_ECHO,
+        today: r#"{"__type":"com.amazon.coral.validate#ValidationException","message":"1 validation error detected: Value '{ab=[WriteRequest(putRequest=PutRequest(item={pk=AttributeValue(s=a, n=null, b=null, iNT=null, dECIMAL=null, dOUBLE=null, sS=null, nS=null, bS=null, iNTSET=null, dECIMALSET=null, dOUBLESET=null, m=null, l=null, nULL=null, bOOL=null)}, workloadProfileName=null), deleteRequest=null)]}' at 'requestItems' failed to satisfy constraint: Map keys must satisfy constraint: [Member must have length less than or equal to 255, Member must have length greater than or equal to 3, Member must satisfy regular expression pattern: [a-zA-Z0-9_.-]+]"}"#,
+    },
+    LeftOut {
+        position: "BatchWriteItem",
+        name: "a256",
+        reason: JAVA_ECHO,
+        today: r#"{"__type":"com.amazon.coral.validate#ValidationException","message":"1 validation error detected: Value '{<a256>=[WriteRequest(putRequest=PutRequest(item={pk=AttributeValue(s=a, n=null, b=null, iNT=null, dECIMAL=null, dOUBLE=null, sS=null, nS=null, bS=null, iNTSET=null, dECIMALSET=null, dOUBLESET=null, m=null, l=null, nULL=null, bOOL=null)}, workloadProfileName=null), deleteRequest=null)]}' at 'requestItems' failed to satisfy constraint: Map keys must satisfy constraint: [Member must have length less than or equal to 255, Member must have length greater than or equal to 3, Member must satisfy regular expression pattern: [a-zA-Z0-9_.-]+]"}"#,
+    },
+];
 
 /// Twelve names in eighteen positions, in the order they were sent.
 const ROWS: &[Row] = &[

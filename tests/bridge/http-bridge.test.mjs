@@ -197,7 +197,7 @@ test("a search against a table with no vector index is a validation error, not a
 test("an unimplemented operation is a 501 the suite scores as a skip", async () => {
   // The load-bearing case: without this the preview's whole unimplemented
   // surface lands in the failed column instead of being reported as scope.
-  const out = await call("DynamoDB_20120810.UpdateTimeToLive");
+  const out = await call("DynamoDB_20120810.StartBulkPutItems");
   assert.equal(out.status, 501);
   assert.match(
     out.body.message,
@@ -206,63 +206,62 @@ test("an unimplemented operation is a 501 the suite scores as a skip", async () 
   );
 });
 
-test("a stream-enabled CreateTable is refused before the table exists", async () => {
-  // The refusal must come before anything is created. A refusal after the
-  // create would half-apply: the SDK retries the error, the retry finds the
-  // table, and the caller sees ResourceInUseException where the real answer
-  // is a capability gap - exactly how the conformance suite's streams probe
-  // used to land in the failed column.
+test("a stream-enabled CreateTable records writes, named for the signed region", async () => {
   const spec = {
     TableName: "Streamed",
     KeySchema: [{ AttributeName: "pk", KeyType: "HASH" }],
     AttributeDefinitions: [{ AttributeName: "pk", AttributeType: "S" }],
     BillingMode: "PAY_PER_REQUEST",
+    StreamSpecification: { StreamEnabled: true, StreamViewType: "NEW_AND_OLD_IMAGES" },
   };
-  const refused = await call(
-    "DynamoDB_20120810.CreateTable",
-    JSON.stringify({
-      ...spec,
-      StreamSpecification: { StreamEnabled: true, StreamViewType: "NEW_AND_OLD_IMAGES" },
-    }),
-  );
-  assert.equal(refused.status, 501);
-  assert.equal(refused.body.__type, "com.dynoxide.wasm#UnsupportedOperation");
-  assert.match(
-    refused.body.message,
-    /unknown operation|not implemented|unsupported operation|is not supported/i,
-    "message must match the conformance suite's isUnsupportedFault regex",
+  const created = await call("DynamoDB_20120810.CreateTable", JSON.stringify(spec));
+  assert.equal(created.status, 200);
+  const arn = created.body.TableDescription.LatestStreamArn;
+  assert.match(arn, /^arn:aws:dynamodb:eu-west-2:/);
+  await call(
+    "DynamoDB_20120810.PutItem",
+    JSON.stringify({ TableName: spec.TableName, Item: { pk: { S: "a" } } }),
   );
 
-  // A retry of the refused request gets the same answer, and the same name
-  // without the stream succeeds: nothing was created by the refusal.
-  const retried = await call(
-    "DynamoDB_20120810.CreateTable",
-    JSON.stringify({
-      ...spec,
-      StreamSpecification: { StreamEnabled: true, StreamViewType: "NEW_AND_OLD_IMAGES" },
-    }),
+  // The streams operations take their own target prefix.
+  const described = await call("DynamoDBStreams_20120810.DescribeStream", JSON.stringify({ StreamArn: arn }));
+  assert.equal(described.status, 200);
+  const shard = described.body.StreamDescription.Shards[0].ShardId;
+  const iterator = await call(
+    "DynamoDBStreams_20120810.GetShardIterator",
+    JSON.stringify({ StreamArn: arn, ShardId: shard, ShardIteratorType: "TRIM_HORIZON" }),
   );
-  assert.equal(retried.status, 501);
-  const plain = await call("DynamoDB_20120810.CreateTable", JSON.stringify(spec));
-  assert.equal(plain.status, 200);
+  assert.equal(iterator.status, 200);
+  const records = await call(
+    "DynamoDBStreams_20120810.GetRecords",
+    JSON.stringify({ ShardIterator: iterator.body.ShardIterator }),
+  );
+  assert.equal(records.status, 200);
+  assert.deepEqual(
+    records.body.Records.map((r) => [r.eventName, r.awsRegion]),
+    [["INSERT", "eu-west-2"]],
+  );
   await call("DynamoDB_20120810.DeleteTable", JSON.stringify({ TableName: spec.TableName }));
 });
 
-test("a tagged CreateTable is refused whole, not created untagged", async () => {
+test("a tagged CreateTable keeps its tags", async () => {
   const spec = {
     TableName: "Tagged",
     KeySchema: [{ AttributeName: "pk", KeyType: "HASH" }],
     AttributeDefinitions: [{ AttributeName: "pk", AttributeType: "S" }],
     BillingMode: "PAY_PER_REQUEST",
   };
-  const refused = await call(
+  const created = await call(
     "DynamoDB_20120810.CreateTable",
     JSON.stringify({ ...spec, Tags: [{ Key: "team", Value: "data" }] }),
   );
-  assert.equal(refused.status, 501);
-  assert.equal(refused.body.__type, "com.dynoxide.wasm#UnsupportedOperation");
-  const plain = await call("DynamoDB_20120810.CreateTable", JSON.stringify(spec));
-  assert.equal(plain.status, 200);
+  assert.equal(created.status, 200);
+  const listed = await call(
+    "DynamoDB_20120810.ListTagsOfResource",
+    JSON.stringify({ ResourceArn: created.body.TableDescription.TableArn }),
+  );
+  assert.equal(listed.status, 200);
+  assert.deepEqual(listed.body.Tags, [{ Key: "team", Value: "data" }]);
   await call("DynamoDB_20120810.DeleteTable", JSON.stringify({ TableName: spec.TableName }));
 });
 

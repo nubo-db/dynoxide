@@ -1,7 +1,7 @@
 use crate::actions::helpers;
 use crate::errors::{DynoxideError, Result};
 use crate::expressions;
-use crate::storage_backend::StorageBackend;
+use crate::storage_backend::{IndexKind, StorageBackend};
 use crate::types::{AttributeValue, Item};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -108,6 +108,19 @@ pub(crate) fn select_rejection(select: &str) -> Option<String> {
          enum value set: [SPECIFIC_ATTRIBUTES, COUNT, ALL_ATTRIBUTES, ALL_PROJECTED_ATTRIBUTES]"
     ))
 }
+
+/// An `AttributesToGet` list with nothing in it. Dynoxide accepted it and
+/// returned each item with no attributes. Captured on a Query of a global
+/// secondary index through `KeyConditions` on DynamoDB in eu-west-2,
+/// 2026-11-29, in a request with nothing else wrong; a Query of the table is
+/// answered the same by inference.
+///
+/// Where it sits among a request's other faults was not captured, so every
+/// fault a Query refused before this check existed is still the one it
+/// reports: the list is checked once the request has passed all of them,
+/// just ahead of the read.
+const EMPTY_ATTRIBUTES_TO_GET: &str = "Value at 'AttributesToGet' failed to satisfy constraint: \
+     Member must have length greater than or equal to 1";
 
 impl<'de> serde::Deserialize<'de> for QueryRequest {
     fn deserialize<D: serde::Deserializer<'de>>(
@@ -287,6 +300,19 @@ pub async fn execute<S: StorageBackend>(
     storage: &S,
     mut request: QueryRequest,
 ) -> Result<QueryResponse> {
+    // A table named by its ARN is worked on by its bare name from here, and
+    // named in the answer's ConsumedCapacity the way the request named it.
+    let spelling =
+        crate::table_arn::resolve(&mut request.table_name, crate::table_arn::Plane::Data)?;
+    let mut response = execute_by_name(storage, request).await?;
+    spelling.echo(&mut response.consumed_capacity);
+    Ok(response)
+}
+
+async fn execute_by_name<S: StorageBackend>(
+    storage: &S,
+    mut request: QueryRequest,
+) -> Result<QueryResponse> {
     // A Limit of 0 and an empty table name come first and together, Limit
     // first, then any other table-name error, as the wire path reports them
     // when it reads the body; a request built in code gets the same answer.
@@ -311,6 +337,11 @@ pub async fn execute<S: StorageBackend>(
             .as_deref()
             .and_then(crate::validation::first_index_name_error),
     );
+    // An unrecognised ReturnConsumedCapacity joins them, as the wire path
+    // lists it when it reads the body.
+    name_errors.extend(crate::validation::return_consumed_capacity_rejection(
+        request.return_consumed_capacity.as_deref(),
+    ));
     if let Some(msg) = crate::validation::format_validation_errors(&name_errors) {
         return Err(DynoxideError::ValidationException(msg));
     }
@@ -388,6 +419,11 @@ pub async fn execute<S: StorageBackend>(
             expression_attribute_values: &request.expression_attribute_values,
             expression_attribute_values_raw: &no_raw_eav,
             layer: crate::validation::ValueLayer::Current,
+            oversized_expression: helpers::any_oversized([
+                request.key_condition_expression.as_deref(),
+                request.filter_expression.as_deref(),
+                request.projection_expression.as_deref(),
+            ]),
         };
         helpers::validate_expression_params(&ctx)?;
     }
@@ -475,15 +511,14 @@ pub async fn execute<S: StorageBackend>(
                     "Invalid FilterExpression: {e}"
                 )));
             }
-            if let Err(e) = expressions::condition::validate_operand_semantics(
+            expressions::condition::validate_operand_semantics(
                 &parsed_fe,
                 &request.expression_attribute_names,
                 &request.expression_attribute_values,
-            ) {
-                return Err(DynoxideError::ValidationException(format!(
-                    "Invalid FilterExpression: {e}"
-                )));
-            }
+            )
+            .map_err(|e| {
+                DynoxideError::ValidationException(format!("Invalid FilterExpression: {e}"))
+            })?;
         }
     }
     if let Some(ref pe) = request.projection_expression
@@ -530,8 +565,26 @@ pub async fn execute<S: StorageBackend>(
             filter: request.filter_expression.as_deref(),
             key_condition: request.key_condition_expression.as_deref(),
             projection: request.projection_expression.as_deref(),
+            ..Default::default()
         },
     )?;
+
+    // A request with neither a KeyConditionExpression nor KeyConditions is
+    // refused for that ahead of another account's table ARN (captured
+    // eu-west-2 and us-west-2, 2026-11-30). Where it falls against a table of
+    // the caller's own that doesn't exist wasn't captured, so that still
+    // answers ResourceNotFoundException from the lookup, and the check below
+    // refuses it for a table that does. A KeyConditions map is read against
+    // the table's keys below, and one that comes to nothing is refused there.
+    if request.key_condition_expression.is_none()
+        && request
+            .key_conditions
+            .as_ref()
+            .is_none_or(serde_json::Value::is_null)
+        && crate::table_arn::refuse_another_account(&request.table_name).is_err()
+    {
+        return Err(missing_key_condition());
+    }
 
     let meta = helpers::require_table_for_item_op(storage, &request.table_name).await?;
     let table_key_schema = helpers::parse_key_schema(&meta)?;
@@ -588,6 +641,9 @@ pub async fn execute<S: StorageBackend>(
         expr_names.extend(converted.attribute_names);
     }
 
+    // A filter present from here on with none in the request was written
+    // from `QueryFilter`, and is read without an expression's limits.
+    let generated_filter = request.filter_expression.is_none();
     // Convert legacy QueryFilter to FilterExpression if no expression is set
     let query_filter: Option<HashMap<String, helpers::FilterCondition>> =
         match request.query_filter.as_ref() {
@@ -631,12 +687,10 @@ pub async fn execute<S: StorageBackend>(
     };
 
     // Ensure KeyConditionExpression is present (required)
-    let key_condition_expression = request.key_condition_expression.as_deref().ok_or_else(|| {
-        DynoxideError::ValidationException(
-            "Either the KeyConditions or KeyConditionExpression parameter must be specified in the request."
-                .to_string(),
-        )
-    })?;
+    let key_condition_expression = request
+        .key_condition_expression
+        .as_deref()
+        .ok_or_else(missing_key_condition)?;
     let key_condition_expression = key_condition_expression.to_string();
 
     // Determine effective key schema (GSI, LSI, or base table)
@@ -653,18 +707,16 @@ pub async fn execute<S: StorageBackend>(
         ));
     }
 
-    // Parse full index definition to get projection type
-    let index_projection_type = if let Some(ref index_name) = request.index_name {
+    // Parse the full index definition, for what the index projects
+    let index_def = if let Some(ref index_name) = request.index_name {
         if is_lsi {
             super::lsi::parse_lsi_defs(&meta)?
                 .into_iter()
                 .find(|l| l.index_name == *index_name)
-                .map(|l| l.projection_type)
         } else {
             super::gsi::parse_gsi_defs(&meta)?
                 .into_iter()
                 .find(|g| g.index_name == *index_name)
-                .map(|g| g.projection_type)
         }
     } else {
         None
@@ -739,8 +791,20 @@ pub async fn execute<S: StorageBackend>(
         },
         &tracker,
     )
-    .map_err(DynoxideError::ValidationException)?;
+    .map_err(|e| {
+        partition_key_type_mismatch(
+            &key_cond,
+            &key_hash,
+            &request.expression_attribute_values,
+            &meta,
+        )
+        .filter(|_| e == "Query key condition not supported")
+        .unwrap_or(DynoxideError::ValidationException(e))
+    })?;
     check_key_condition_types(&bound, &meta)?;
+    if request.index_name.is_none() {
+        check_key_condition_values_not_empty(&bound)?;
+    }
 
     // Get pk string
     let pk_str = bound.partition_key_string().ok_or_else(|| {
@@ -780,6 +844,7 @@ pub async fn execute<S: StorageBackend>(
 
     // Check FilterExpression for key attribute references (only for user-supplied expressions,
     // not those converted from QueryFilter - QueryFilter is checked separately above)
+    let mut filter_attrs = Vec::new();
     if request.query_filter.is_none()
         && let Some(ref fe) = request.filter_expression
         && let Ok(parsed_fe) = expressions::condition::parse(fe)
@@ -830,6 +895,7 @@ pub async fn execute<S: StorageBackend>(
                          list random access '[]' and map lookup '.' are not allowed: {prefix}: {attr}"
             )));
         }
+        filter_attrs = top_attrs;
     }
 
     let is_index_query = request.index_name.is_some();
@@ -865,7 +931,8 @@ pub async fn execute<S: StorageBackend>(
             // keeps its full width and disambiguates tied index keys by table_pk.
             // Leaving it None collapses query_gsi_items to the 1-column gsi_sk
             // cursor, which cannot advance past rows sharing the same index key
-            // and silently drops them. See scan.rs for the Scan-path counterpart.
+            // and silently drops them, as leaving out the tie digest below
+            // does. See scan.rs for the Scan-path counterpart.
             let base_sk = if let Some(sk_name) = table_key_schema.sort_key.as_ref() {
                 esk.get(sk_name).and_then(|v| v.to_key_string())
             } else {
@@ -879,6 +946,21 @@ pub async fn execute<S: StorageBackend>(
         (None, None)
     };
 
+    // An index returns rows sharing an index key in the order of a digest of
+    // the base key, so the cursor carries the starting key's digest too. It is
+    // worked out from the key itself, so it holds after the item the key
+    // names is deleted.
+    let start_tie_hash = match (&start_base_pk, &start_base_sk) {
+        (Some(base_pk), Some(base_sk)) => Some(super::gsi::tie_hash_for_index_keys(
+            |attr| key_hash.iter().chain(&key_range).any(|k| k == attr),
+            &table_key_schema.partition_key,
+            table_key_schema.sort_key.as_deref(),
+            base_pk,
+            base_sk,
+        )),
+        _ => None,
+    };
+
     // Validate Select=ALL_ATTRIBUTES against index projection type.
     // For GSI with non-ALL projection, DynamoDB rejects ALL_ATTRIBUTES.
     let is_select_all_attributes = request
@@ -886,8 +968,8 @@ pub async fn execute<S: StorageBackend>(
         .as_deref()
         .map(|s| s.eq_ignore_ascii_case("ALL_ATTRIBUTES"))
         .unwrap_or(false);
-    let fetch_from_base_table = if is_select_all_attributes {
-        if let Some(ref proj_type) = index_projection_type {
+    let mut fetch_from_base_table = if is_select_all_attributes {
+        if let Some(proj_type) = index_def.as_ref().map(|index| &index.projection_type) {
             if *proj_type != crate::types::ProjectionType::ALL {
                 if !is_lsi {
                     return Err(DynoxideError::ValidationException(format!(
@@ -908,6 +990,82 @@ pub async fn execute<S: StorageBackend>(
     } else {
         false
     };
+
+    // What an index does not hold, a Query may not always name (captured
+    // eu-west-2, 2026-11-29):
+    //
+    //   - A ProjectionExpression or AttributesToGet naming such an attribute
+    //     is refused on a global secondary index. A local one reads each item
+    //     from the table instead.
+    //   - A FilterExpression naming one is refused on either kind, even when
+    //     a local index Query fetches that attribute from the table, because
+    //     a ProjectionExpression names it or Select is ALL_ATTRIBUTES: the
+    //     filter runs on what the index holds (captured eu-west-2 and
+    //     us-west-2, 30 November 2026). A Scan accepts the same filter.
+    //
+    // Not captured, and answered as follows until it is:
+    //
+    //   - A legacy QueryFilter naming such an attribute. It is never refused
+    //     and reads what the Query read: the entry, matching nothing, when
+    //     the index answers alone, and the fetched item when an
+    //     AttributesToGet or Select ALL_ATTRIBUTES makes a local index fetch.
+    //     The AttributesToGet case used to match nothing.
+    //   - Where the two refusals fall among the other checks. They come
+    //     after the starting key's checks, the key condition's, the refusal
+    //     of a filter on a key and of ConsistentRead on a global index, and
+    //     before any entry is read, so an empty partition gets them too. A
+    //     request owed both gets the projection's.
+    //   - The order of a list of two or more. A projection's keeps the order
+    //     asked for. A filter's is alphabetical, where a PartiQL statement's
+    //     follows the statement. DynamoDB's refusal of a PartiQL projection
+    //     naming two followed neither the statement nor the alphabet
+    //     (captured eu-west-2 and us-east-1, 2026-11-14), so neither order
+    //     here is likely to be DynamoDB's for every pair.
+    if let Some(ref index) = index_def {
+        let table_pk = table_key_schema.partition_key.as_str();
+        let table_sk = table_key_schema.sort_key.as_deref();
+        let named = helpers::named_attributes(
+            projection_expr.as_ref(),
+            request.attributes_to_get.as_ref(),
+            &request.expression_attribute_names,
+        );
+        let missing = index.unprojected(&named, table_pk, table_sk);
+        if !missing.is_empty() {
+            if !is_lsi {
+                return Err(index.unprojected_refusal(&missing));
+            }
+            fetch_from_base_table = true;
+        }
+        let missing = index.unprojected(&filter_attrs, table_pk, table_sk);
+        if !missing.is_empty() {
+            // "Secondary index", with no Global or Local in front of it, on
+            // both kinds.
+            return Err(DynoxideError::ValidationException(format!(
+                "One or more parameter values were invalid: Secondary index {} \
+                 does not project one or more filter attributes: [{}]",
+                index.index_name,
+                missing.join(", ")
+            )));
+        }
+    }
+
+    // Two rules newer than everything above, checked once all of it has
+    // passed: a function name not written in lower case in the key condition
+    // (see `wrongly_cased_function`), then an empty `AttributesToGet`.
+    if let Some(fault) = expressions::condition::wrongly_cased_function(&key_condition_expression) {
+        return Err(DynoxideError::ValidationException(format!(
+            "Invalid KeyConditionExpression: {fault}"
+        )));
+    }
+    if request
+        .attributes_to_get
+        .as_ref()
+        .is_some_and(Vec::is_empty)
+    {
+        return Err(DynoxideError::ValidationException(
+            crate::validation::envelope_message(EMPTY_ATTRIBUTES_TO_GET),
+        ));
+    }
 
     let fetch_limit = request.limit;
     // A read that ends on its last matching row reads one row past its limit,
@@ -932,20 +1090,29 @@ pub async fn execute<S: StorageBackend>(
         exclusive_start_sk: start_sk.as_deref(),
         exclusive_start_base_pk: start_base_pk.as_deref(),
         exclusive_start_base_sk: start_base_sk.as_deref(),
+        exclusive_start_tie_hash: start_tie_hash.as_deref(),
     };
     let mut rows = if let Some(ref index_name) = request.index_name {
         if is_lsi {
             storage
-                .query_lsi_items(&request.table_name, index_name, &pk_str, &query_params)
+                .query_lsi_items(
+                    &meta.index_table(IndexKind::Lsi, index_name)?,
+                    &pk_str,
+                    &query_params,
+                )
                 .await?
         } else {
             storage
-                .query_gsi_items(&request.table_name, index_name, &pk_str, &query_params)
+                .query_gsi_items(
+                    &meta.index_table(IndexKind::Gsi, index_name)?,
+                    &pk_str,
+                    &query_params,
+                )
                 .await?
         }
     } else {
         storage
-            .query_items(&request.table_name, &pk_str, &query_params)
+            .query_items(meta.data_table(), &pk_str, &query_params)
             .await?
     };
     // The row read ahead is taken off before the page is walked, so it counts
@@ -962,9 +1129,23 @@ pub async fn execute<S: StorageBackend>(
     let filter_expr = request
         .filter_expression
         .as_ref()
-        .map(|expr| expressions::condition::parse(expr))
+        .map(|expr| expressions::condition::parse_text(expr, generated_filter))
         .transpose()
         .map_err(DynoxideError::ValidationException)?;
+    // BETWEEN's bounds and the operand rules added with them are applied to
+    // the caller's own filter here, where it is about to be run over the
+    // items, however many there are (see `validate_filter_operands`).
+    if let Some(ref filter) = filter_expr
+        && !generated_filter
+        && let Some(ref text) = request.filter_expression
+    {
+        helpers::validate_filter_operands(
+            text,
+            filter,
+            &request.expression_attribute_names,
+            &request.expression_attribute_values,
+        )?;
+    }
 
     // The ProjectionExpression checked before the lookup, or the legacy
     // AttributesToGet.
@@ -1007,9 +1188,19 @@ pub async fn execute<S: StorageBackend>(
     let mut last_evaluated_item: Option<Item> = None;
     let mut truncated_by_size = false;
 
-    // Track sizes separately for ALL_ATTRIBUTES LSI queries where both
-    // index reads and base table reads contribute to ConsumedCapacity.
-    let mut base_table_cumulative_size = 0usize;
+    // Track the two reads separately for an LSI query that fetches from the
+    // table, where both contribute to ConsumedCapacity. Each item fetched is
+    // charged rounded up to 4KB on its own, at the request's consistency:
+    // items of 1,024, 5,120 and 9,216 bytes cost the table 1 + 2 + 3 units,
+    // not the 4 their summed bytes come to (captured eu-west-2, 2026-11-29).
+    // The index entries are still added up and rounded once.
+    //
+    // A fetched item also counts at its own size toward the 1MB page, whether
+    // the fetch is by Select ALL_ATTRIBUTES or by name, so a page of small
+    // entries is cut by the items behind them. Where that cut falls was not
+    // captured.
+    let consistent = request.consistent_read.unwrap_or(false);
+    let mut base_table_units = 0f64;
     let mut index_cumulative_size = 0usize;
 
     // A read of the table itself is charged on its items' billed size, a vector
@@ -1020,13 +1211,24 @@ pub async fn execute<S: StorageBackend>(
     let mut billed_cumulative_size = 0usize;
 
     for (_pk, _sk, item_json) in &rows {
+        // The page ends on the item that took the data read to 1MB, as
+        // DynamoDB's does: a run of exactly 1,048,576 bytes ended the page
+        // there (captured eu-west-2 and us-west-2, 2026-11-29). The row
+        // behind it stops the walk before it is read, so it counts toward
+        // neither ScannedCount nor the charge, and a page whose last row is
+        // the one that reached 1MB is not cut at all.
+        if cumulative_size >= MAX_RESPONSE_SIZE {
+            truncated_by_size = true;
+            break;
+        }
+
         let index_item: Item = serde_json::from_str(item_json).map_err(|e| {
             DynoxideError::InternalServerError(format!("Bad item JSON in storage: {e}"))
         })?;
 
-        // If Select=ALL_ATTRIBUTES on LSI with non-ALL projection, fetch full
-        // item from the base table for the response while using the index item
-        // for cursor tracking.
+        // If an LSI is asked for more than it projects, by Select=ALL_ATTRIBUTES
+        // or by name, fetch the full item from the base table for the response
+        // while using the index item for cursor tracking.
         index_cumulative_size += crate::types::item_size(&index_item);
         let item = if fetch_from_base_table {
             let base_pk = index_item
@@ -1040,14 +1242,16 @@ pub async fn execute<S: StorageBackend>(
                 .and_then(|v| v.to_key_string())
                 .unwrap_or_default();
             if let Some(full_json) = storage
-                .get_item(&request.table_name, &base_pk, &base_sk)
+                .get_item(meta.data_table(), &base_pk, &base_sk)
                 .await?
             {
                 let full_item: Item = serde_json::from_str(&full_json).map_err(|e| {
                     DynoxideError::InternalServerError(format!("Bad item JSON: {e}"))
                 })?;
-                base_table_cumulative_size +=
-                    crate::types::billed_item_size(&full_item, &vector_defs);
+                base_table_units += crate::types::read_capacity_units_with_consistency(
+                    crate::types::billed_item_size(&full_item, &vector_defs),
+                    consistent,
+                );
                 full_item
             } else {
                 index_item.clone()
@@ -1058,14 +1262,9 @@ pub async fn execute<S: StorageBackend>(
 
         scanned_count += 1;
 
-        // Check 1MB limit BEFORE filtering - DynamoDB counts all evaluated data
-        // towards the 1MB response size limit, not just items that pass the filter.
-        let item_size = crate::types::item_size(&item);
-        if cumulative_size + item_size > MAX_RESPONSE_SIZE && scanned_count > 1 {
-            truncated_by_size = true;
-            break;
-        }
-        cumulative_size += item_size;
+        // Sized BEFORE filtering - DynamoDB counts all evaluated data towards
+        // the 1MB page limit, not just items that pass the filter.
+        cumulative_size += crate::types::item_size(&item);
         if request.index_name.is_none() {
             billed_cumulative_size += crate::types::billed_item_size(&item, &vector_defs);
         }
@@ -1105,8 +1304,12 @@ pub async fn execute<S: StorageBackend>(
     };
 
     // Determine LastEvaluatedKey
-    // We return LEK if: we hit the 1MB limit, or we hit the Limit and, for a
-    // read that looked one row ahead, that row exists. A table with no sort
+    // We return LEK if: the page reached 1MB with a row still behind it, or we
+    // hit the Limit and, for a read that looked one row ahead, that row
+    // exists. When the item that reached 1MB was the read's last, DynamoDB
+    // handed back a key for some partitions and none for others; eu-west-2
+    // gave none for most, so there is none here (captured eu-west-2 and
+    // us-west-2, 2026-11-29). A table with no sort
     // key never gets one: a partition of such a table holds at most one item,
     // so the read is already complete (captured on DynamoDB in eu-west-2 and
     // us-east-1 on 14 November 2026).
@@ -1152,7 +1355,6 @@ pub async fn execute<S: StorageBackend>(
 
     // Attribute read capacity to the index if querying one
     let is_gsi = is_gsi_query;
-    let consistent = request.consistent_read.unwrap_or(false);
     let consumed_capacity = if is_gsi {
         let mut gsi_units = std::collections::HashMap::new();
         gsi_units.insert(
@@ -1166,18 +1368,14 @@ pub async fn execute<S: StorageBackend>(
             &request.return_consumed_capacity,
         )
     } else if is_lsi {
-        // When fetching from the base table (ALL_ATTRIBUTES on non-ALL LSI),
-        // split capacity between the index read and the table read.
+        // When fetching from the base table, split capacity between the
+        // index read and the table reads.
         let (table_cap, lsi_cap) = if fetch_from_base_table {
-            let table_rcu = crate::types::read_capacity_units_with_consistency(
-                base_table_cumulative_size,
-                consistent,
-            );
             let lsi_rcu = crate::types::read_capacity_units_with_consistency(
                 index_cumulative_size,
                 consistent,
             );
-            (table_rcu, lsi_rcu)
+            (base_table_units, lsi_rcu)
         } else {
             (
                 0.0,
@@ -1287,9 +1485,9 @@ fn check_key_condition_types(
 
 /// Refuse a read against a vector index by type.
 ///
-/// The wording differs between the two operations, full stop included: AWS
-/// ends Query's with one where the other has none. Captured eu-west-2,
-/// 2026-08-19.
+/// The message ends with a full stop, as Scan's does (captured eu-west-2,
+/// 2026-11-29). When Query's was first captured, in eu-west-2 on 2026-08-19,
+/// Scan's had none.
 fn reject_vector_index(
     meta: &crate::storage::TableMetadata,
     index_name: &str,
@@ -1305,20 +1503,103 @@ fn reject_vector_index(
     Ok(())
 }
 
+/// The refusal for a Query with no key condition.
+fn missing_key_condition() -> DynoxideError {
+    DynoxideError::ValidationException(
+        "Either the KeyConditions or KeyConditionExpression parameter must be specified in the \
+         request."
+            .to_string(),
+    )
+}
+
 /// A KeyConditionExpression parse failure as DynamoDB reports it. DynamoDB
 /// reads the expression with the general expression grammar before applying
 /// the key condition's own rules, so when the text breaks that grammar the
 /// error is its `Syntax error; token: ..., near: ...` (or an unknown function
-/// name). Size and redundant-parenthesis errors come first and keep their
-/// wording, as does every failure of the key condition's own rules.
+/// name, or a reserved word), and when the grammar reads something a key
+/// condition may not hold the error names that: a nested operation for
+/// `size()`, an invalid operator for OR, `<>` and the other functions. Size
+/// and redundant-parenthesis errors come first and keep their wording, as does
+/// every other failure of the key condition's own rules.
+///
+/// A `#name` the request doesn't define, met before anything a key condition
+/// may not hold, is still the fault reported (`pk = :p AND #u <> :s` names
+/// `#u`). Each of those messages was captured as the only fault in its
+/// expression, so nothing says which DynamoDB reports of the two. A `:value`
+/// nobody defined is looked for only once the text has been read through, so
+/// `pk = :u AND sk <> :s` names the operator.
 fn key_condition_error(expr: &str, err: String) -> String {
     if err.contains("Expression size has exceeded") || err.contains("redundant parentheses") {
         return err;
     }
-    match expressions::condition::syntax_error(expr) {
-        Some(syntax) => format!("Invalid KeyConditionExpression: {syntax}"),
-        None => err,
+    let grammar = |fault: &str| {
+        fault.starts_with("Syntax error; ") || fault.starts_with("Invalid function name;")
+    };
+    match expressions::condition::key_condition_fault(expr) {
+        Some(fault) if grammar(&fault) || !err.contains(" is not defined; attribute ") => {
+            format!("Invalid KeyConditionExpression: {fault}")
+        }
+        _ => err,
     }
+}
+
+/// A partition key takes an equality and nothing else, but a range comparison
+/// whose value is not the key's type is reported for the type first: `pk <= :v`
+/// with a number against a string key is a schema type mismatch, and with a
+/// string it is a key condition DynamoDB doesn't support (captured on a table
+/// with no sort key on DynamoDB in eu-west-2, 2026-11-29; a table with a sort
+/// key and an index's partition key are answered the same by inference).
+fn partition_key_type_mismatch(
+    condition: &expressions::key_condition::KeyCondition,
+    partition_keys: &[String],
+    values: &Option<HashMap<String, AttributeValue>>,
+    meta: &crate::storage::TableMetadata,
+) -> Option<DynoxideError> {
+    use expressions::key_condition::SortKeyCondition as Clause;
+    let defs: Vec<crate::types::AttributeDefinition> =
+        serde_json::from_str(&meta.attribute_definitions).ok()?;
+    let values = values.as_ref()?;
+    condition
+        .clauses
+        .iter()
+        .filter_map(|clause| match clause {
+            Clause::Lt(name, value)
+            | Clause::Le(name, value)
+            | Clause::Gt(name, value)
+            | Clause::Ge(name, value) => Some((name, value)),
+            _ => None,
+        })
+        .filter(|(name, _)| partition_keys.contains(name))
+        .find_map(|(name, value)| {
+            let def = defs.iter().find(|d| &d.attribute_name == name)?;
+            let value = values.get(value)?;
+            (!helpers::attr_value_matches_scalar_type(value, &def.attribute_type)).then(|| {
+                DynoxideError::ValidationException(
+                    "One or more parameter values were invalid: Condition parameter type does \
+                     not match schema type"
+                        .to_string(),
+                )
+            })
+        })
+}
+
+/// An equality on a table's own key with an empty string for its value is
+/// refused, naming the key. Dynoxide ran the Query and found nothing, since
+/// no item can have that key (captured for the partition key and the sort key
+/// in a KeyConditionExpression on DynamoDB in eu-west-2, 2026-11-29; the same
+/// key given through legacy `KeyConditions` is refused by inference).
+fn check_key_condition_values_not_empty(
+    bound: &expressions::key_condition::BoundKeyCondition,
+) -> Result<()> {
+    for (name, value) in bound.hash.iter().chain(&bound.range_eq) {
+        if matches!(value, AttributeValue::S(s) if s.is_empty()) {
+            return Err(DynoxideError::KeyEmptyValueValidation(format!(
+                "One or more parameter values are not valid. The AttributeValue for a key \
+                 attribute cannot contain an empty string value. Key: {name}"
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// A Query answers a starting key that doesn't fit the key schema with this

@@ -672,7 +672,7 @@ fn h_a_batch_across_two_tables_reports_one_entry_each() {
 }
 
 #[test]
-fn u2_a_failed_statement_is_charged_on_the_item_already_stored() {
+fn a_failed_statement_is_charged_on_the_item_already_stored() {
     // Capture U2: three failing inserts alongside one success report total 7
     // against arms summing to 2. Two failures name tiny items and cost 1 each;
     // the third also names a tiny item, but the row already at that key is 3KB,

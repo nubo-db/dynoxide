@@ -11,6 +11,7 @@ fn create_test_table(db: &Database) {
     use dynoxide::actions::create_table::*;
     db.create_table(CreateTableRequest {
         table_name: "Users".to_string(),
+        billing_mode: Some("PAY_PER_REQUEST".to_string()),
         key_schema: vec![
             KeySchemaElement {
                 attribute_name: "pk".to_string(),

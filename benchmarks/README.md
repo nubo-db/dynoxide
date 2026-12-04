@@ -55,7 +55,7 @@ For Floci that means mounting the Docker socket, which its CLI also does by defa
 
 ## Results: Local Development (Apple Silicon)
 
-Results from a Mac Studio (M-series). These reflect the experience of a developer running Dynoxide locally as a dev server or running tests directly.
+Results from a Mac Studio (M-series), measured between March and November 2026, before 1.9.0; the CI results below are from 1.9.0. These reflect the experience of a developer running Dynoxide locally as a dev server or running tests directly.
 
 ### Cold Startup
 
@@ -112,18 +112,18 @@ Results from a Mac Studio (M-series). These reflect the experience of a develope
 
 ## Results: CI (GitHub Actions)
 
-Results from `ubuntu-latest` (<!-- prose:ci_runner_hardware -->4-core AMD EPYC 7763, 16GB RAM<!-- /bench -->). Commit <!-- bench:ci_commit_link_benchmarks -->[`74b9474`](../../../commit/74b947497c35cae049e45ad7050d0e3f823cf6e3)<!-- /bench -->. Absolute wall-clock numbers vary between runners; ratios are stable across runs. Emulator images measured: <!-- bench:ci_image_versions -->DynamoDB Local `6ada631ec7aa`, LocalStack `f94401988db4`, Floci 2.4.0, MiniStack 1.5.38<!-- /bench -->.
+Results from `ubuntu-latest` (<!-- prose:ci_runner_hardware -->4-core AMD EPYC 9V74, 16GB RAM<!-- /bench -->). Commit <!-- bench:ci_commit_link_benchmarks -->[`56143ab`](../../../commit/56143ab97a9985471f52da78afea58afef679542)<!-- /bench -->. Absolute wall-clock numbers vary between runners; ratios are stable across runs. Emulator images measured: <!-- bench:ci_image_versions -->DynamoDB Local `6ada631ec7aa`, LocalStack `6d30142d1c8e`, Floci 2.6.0, MiniStack 1.5.46<!-- /bench -->.
 
 ### Cold Startup
 
 | Target | Mean | Stddev | vs DynamoDB Local |
 |--------|------|--------|-------------------|
-| Dynoxide Embedded | <!-- bench:ci_startup_embedded_mean -->0.3ms<!-- /bench --> | <!-- bench:ci_startup_embedded_stddev -->±0.2ms<!-- /bench --> | <!-- bench:ci_startup_embedded_ratio -->**~5,507x faster**<!-- /bench --> |
-| Dynoxide HTTP | <!-- bench:ci_startup_http_mean -->2.1ms<!-- /bench --> | <!-- bench:ci_startup_http_stddev -->±2.5ms<!-- /bench --> | <!-- bench:ci_startup_http_ratio -->**~802x faster**<!-- /bench --> |
-| DynamoDB Local | <!-- bench:ci_startup_ddb_local_mean -->1,714ms<!-- /bench --> | <!-- bench:ci_startup_ddb_local_stddev -->±12ms<!-- /bench --> | - |
-| LocalStack | <!-- bench:ci_startup_localstack_mean -->12,431ms<!-- /bench --> | <!-- bench:ci_startup_localstack_stddev -->±519ms<!-- /bench --> | <!-- bench:ci_startup_localstack_ratio -->4.7x slower<!-- /bench --> |
-| Floci | <!-- bench:ci_startup_floci_mean -->271ms<!-- /bench --> | <!-- bench:ci_startup_floci_stddev -->±11ms<!-- /bench --> | <!-- bench:ci_startup_floci_ratio -->6.3x faster<!-- /bench --> |
-| MiniStack | <!-- bench:ci_startup_ministack_mean -->2,438ms<!-- /bench --> | <!-- bench:ci_startup_ministack_stddev -->±10ms<!-- /bench --> | <!-- bench:ci_startup_ministack_ratio -->1.4x slower<!-- /bench --> |
+| Dynoxide Embedded | <!-- bench:ci_startup_embedded_mean -->0.4ms<!-- /bench --> | <!-- bench:ci_startup_embedded_stddev -->±0.2ms<!-- /bench --> | <!-- bench:ci_startup_embedded_ratio -->**~4,064x faster**<!-- /bench --> |
+| Dynoxide HTTP | <!-- bench:ci_startup_http_mean -->2.2ms<!-- /bench --> | <!-- bench:ci_startup_http_stddev -->±2.5ms<!-- /bench --> | <!-- bench:ci_startup_http_ratio -->**~705x faster**<!-- /bench --> |
+| DynamoDB Local | <!-- bench:ci_startup_ddb_local_mean -->1,564ms<!-- /bench --> | <!-- bench:ci_startup_ddb_local_stddev -->±121ms<!-- /bench --> | - |
+| LocalStack | <!-- bench:ci_startup_localstack_mean -->10,097ms<!-- /bench --> | <!-- bench:ci_startup_localstack_stddev -->±379ms<!-- /bench --> | <!-- bench:ci_startup_localstack_ratio -->6.5x slower<!-- /bench --> |
+| Floci | <!-- bench:ci_startup_floci_mean -->364ms<!-- /bench --> | <!-- bench:ci_startup_floci_stddev -->±91ms<!-- /bench --> | <!-- bench:ci_startup_floci_ratio -->4.3x faster<!-- /bench --> |
+| MiniStack | <!-- bench:ci_startup_ministack_mean -->2,147ms<!-- /bench --> | <!-- bench:ci_startup_ministack_stddev -->±95ms<!-- /bench --> | <!-- bench:ci_startup_ministack_ratio -->1.4x slower<!-- /bench --> |
 
 DynamoDB Local warm start (after JVM JIT): ~2ms. The cold start cost is what CI pipelines actually pay.
 
@@ -131,19 +131,19 @@ DynamoDB Local warm start (after JVM JIT): ~2ms. The cold start cost is what CI 
 
 | Operation | Dynoxide HTTP (p50) | DynamoDB Local (p50) | Speedup |
 |-----------|-------------------|---------------------|---------|
-| CreateTable | <!-- bench:ci_op_CreateTable_http -->0.62ms<!-- /bench --> | <!-- bench:ci_op_CreateTable_ddb -->24.8ms<!-- /bench --> | <!-- bench:ci_op_CreateTable_ratio -->**40x**<!-- /bench --> |
-| GetItem | <!-- bench:ci_op_GetItem_http -->0.30ms<!-- /bench --> | <!-- bench:ci_op_GetItem_ddb -->0.75ms<!-- /bench --> | <!-- bench:ci_op_GetItem_ratio -->**2.5x**<!-- /bench --> |
-| PutItem | <!-- bench:ci_op_PutItem_http -->0.37ms<!-- /bench --> | <!-- bench:ci_op_PutItem_ddb -->0.92ms<!-- /bench --> | <!-- bench:ci_op_PutItem_ratio -->**2.5x**<!-- /bench --> |
-| Query (base) | <!-- bench:ci_op_Query_http -->0.31ms<!-- /bench --> | <!-- bench:ci_op_Query_ddb -->1.5ms<!-- /bench --> | <!-- bench:ci_op_Query_ratio -->**4.7x**<!-- /bench --> |
-| Query (GSI) | <!-- bench:ci_op_QueryGSI_http -->0.34ms<!-- /bench --> | <!-- bench:ci_op_QueryGSI_ddb -->1.2ms<!-- /bench --> | <!-- bench:ci_op_QueryGSI_ratio -->**3.4x**<!-- /bench --> |
-| Query (paginated) | <!-- bench:ci_op_QueryPaginated_http -->2.8ms<!-- /bench --> | <!-- bench:ci_op_QueryPaginated_ddb -->6.8ms<!-- /bench --> | <!-- bench:ci_op_QueryPaginated_ratio -->**2.5x**<!-- /bench --> |
-| Scan (full table) | <!-- bench:ci_op_Scan_http -->74.6ms<!-- /bench --> | <!-- bench:ci_op_Scan_ddb -->241.7ms<!-- /bench --> | <!-- bench:ci_op_Scan_ratio -->**3.2x**<!-- /bench --> |
-| UpdateItem | <!-- bench:ci_op_UpdateItem_http -->0.40ms<!-- /bench --> | <!-- bench:ci_op_UpdateItem_ddb -->1.5ms<!-- /bench --> | <!-- bench:ci_op_UpdateItem_ratio -->**3.8x**<!-- /bench --> |
-| TransactWriteItems | <!-- bench:ci_op_TransactWriteItems_http -->0.70ms<!-- /bench --> | <!-- bench:ci_op_TransactWriteItems_ddb -->5.7ms<!-- /bench --> | <!-- bench:ci_op_TransactWriteItems_ratio -->**8.2x**<!-- /bench --> |
-| BatchGetItem (100 keys) | <!-- bench:ci_op_BatchGetItem_http -->3.2ms<!-- /bench --> | <!-- bench:ci_op_BatchGetItem_ddb -->12.3ms<!-- /bench --> | <!-- bench:ci_op_BatchGetItem_ratio -->**3.9x**<!-- /bench --> |
-| BatchWriteItem (25 items) | <!-- bench:ci_op_BatchWriteItem_http -->2.5ms<!-- /bench --> | <!-- bench:ci_op_BatchWriteItem_ddb -->8.0ms<!-- /bench --> | <!-- bench:ci_op_BatchWriteItem_ratio -->**3.2x**<!-- /bench --> |
-| DeleteItem | <!-- bench:ci_op_DeleteItem_http -->0.31ms<!-- /bench --> | <!-- bench:ci_op_DeleteItem_ddb -->0.92ms<!-- /bench --> | <!-- bench:ci_op_DeleteItem_ratio -->**2.9x**<!-- /bench --> |
-| **Total workload** | <!-- bench:ci_workload_http -->**2.9s**<!-- /bench --> | <!-- bench:ci_workload_ddb -->**11.6s**<!-- /bench --> | <!-- bench:ci_workload_ratio -->**4.0x**<!-- /bench --> |
+| CreateTable | <!-- bench:ci_op_CreateTable_http -->0.64ms<!-- /bench --> | <!-- bench:ci_op_CreateTable_ddb -->19.8ms<!-- /bench --> | <!-- bench:ci_op_CreateTable_ratio -->**31x**<!-- /bench --> |
+| GetItem | <!-- bench:ci_op_GetItem_http -->0.24ms<!-- /bench --> | <!-- bench:ci_op_GetItem_ddb -->0.64ms<!-- /bench --> | <!-- bench:ci_op_GetItem_ratio -->**2.7x**<!-- /bench --> |
+| PutItem | <!-- bench:ci_op_PutItem_http -->0.29ms<!-- /bench --> | <!-- bench:ci_op_PutItem_ddb -->0.66ms<!-- /bench --> | <!-- bench:ci_op_PutItem_ratio -->**2.3x**<!-- /bench --> |
+| Query (base) | <!-- bench:ci_op_Query_http -->0.27ms<!-- /bench --> | <!-- bench:ci_op_Query_ddb -->1.2ms<!-- /bench --> | <!-- bench:ci_op_Query_ratio -->**4.3x**<!-- /bench --> |
+| Query (GSI) | <!-- bench:ci_op_QueryGSI_http -->0.29ms<!-- /bench --> | <!-- bench:ci_op_QueryGSI_ddb -->0.79ms<!-- /bench --> | <!-- bench:ci_op_QueryGSI_ratio -->**2.7x**<!-- /bench --> |
+| Query (paginated) | <!-- bench:ci_op_QueryPaginated_http -->2.1ms<!-- /bench --> | <!-- bench:ci_op_QueryPaginated_ddb -->4.5ms<!-- /bench --> | <!-- bench:ci_op_QueryPaginated_ratio -->**2.2x**<!-- /bench --> |
+| Scan (full table) | <!-- bench:ci_op_Scan_http -->72.5ms<!-- /bench --> | <!-- bench:ci_op_Scan_ddb -->232.8ms<!-- /bench --> | <!-- bench:ci_op_Scan_ratio -->**3.2x**<!-- /bench --> |
+| UpdateItem | <!-- bench:ci_op_UpdateItem_http -->0.35ms<!-- /bench --> | <!-- bench:ci_op_UpdateItem_ddb -->0.94ms<!-- /bench --> | <!-- bench:ci_op_UpdateItem_ratio -->**2.6x**<!-- /bench --> |
+| TransactWriteItems | <!-- bench:ci_op_TransactWriteItems_http -->0.70ms<!-- /bench --> | <!-- bench:ci_op_TransactWriteItems_ddb -->3.4ms<!-- /bench --> | <!-- bench:ci_op_TransactWriteItems_ratio -->**4.8x**<!-- /bench --> |
+| BatchGetItem (100 keys) | <!-- bench:ci_op_BatchGetItem_http -->2.3ms<!-- /bench --> | <!-- bench:ci_op_BatchGetItem_ddb -->7.2ms<!-- /bench --> | <!-- bench:ci_op_BatchGetItem_ratio -->**3.1x**<!-- /bench --> |
+| BatchWriteItem (25 items) | <!-- bench:ci_op_BatchWriteItem_http -->1.9ms<!-- /bench --> | <!-- bench:ci_op_BatchWriteItem_ddb -->7.0ms<!-- /bench --> | <!-- bench:ci_op_BatchWriteItem_ratio -->**3.7x**<!-- /bench --> |
+| DeleteItem | <!-- bench:ci_op_DeleteItem_http -->0.24ms<!-- /bench --> | <!-- bench:ci_op_DeleteItem_ddb -->0.65ms<!-- /bench --> | <!-- bench:ci_op_DeleteItem_ratio -->**2.7x**<!-- /bench --> |
+| **Total workload** | <!-- bench:ci_workload_http -->**2.3s**<!-- /bench --> | <!-- bench:ci_workload_ddb -->**8.5s**<!-- /bench --> | <!-- bench:ci_workload_ratio -->**3.7x**<!-- /bench --> |
 
 The gap is widest on CreateTable and TransactWriteItems. Single-item reads and writes (GetItem, PutItem, DeleteItem) show the smallest speedup on CI runners, though still a clear one.
 
@@ -151,14 +151,14 @@ The gap is widest on CreateTable and TransactWriteItems. Single-item reads and w
 
 | Mode | Wall Clock | Speedup vs DDB Local |
 |------|-----------|---------------------|
-| Dynoxide Embedded (sequential) | <!-- bench:ci_suite_embedded_seq -->789ms<!-- /bench --> | <!-- bench:ci_suite_embedded_seq_ratio -->**3.2x**<!-- /bench --> |
-| Dynoxide Embedded (4x parallel) | <!-- bench:ci_suite_embedded_par -->465ms<!-- /bench --> | <!-- bench:ci_suite_embedded_par_ratio -->**4.6x**<!-- /bench --> |
-| Dynoxide HTTP (sequential) | <!-- bench:ci_suite_http_seq -->764ms<!-- /bench --> | <!-- bench:ci_suite_http_seq_ratio -->**3.3x**<!-- /bench --> |
-| Dynoxide HTTP (4x parallel) | <!-- bench:ci_suite_http_par -->446ms<!-- /bench --> | <!-- bench:ci_suite_http_par_ratio -->**4.8x**<!-- /bench --> |
-| DynamoDB Local (sequential) | <!-- bench:ci_suite_ddb_seq -->2,494ms<!-- /bench --> | - |
-| DynamoDB Local (4x parallel) | <!-- bench:ci_suite_ddb_par -->2,134ms<!-- /bench --> | - |
+| Dynoxide Embedded (sequential) | <!-- bench:ci_suite_embedded_seq -->702ms<!-- /bench --> | <!-- bench:ci_suite_embedded_seq_ratio -->**2.6x**<!-- /bench --> |
+| Dynoxide Embedded (4x parallel) | <!-- bench:ci_suite_embedded_par -->330ms<!-- /bench --> | <!-- bench:ci_suite_embedded_par_ratio -->**4.3x**<!-- /bench --> |
+| Dynoxide HTTP (sequential) | <!-- bench:ci_suite_http_seq -->626ms<!-- /bench --> | <!-- bench:ci_suite_http_seq_ratio -->**3.0x**<!-- /bench --> |
+| Dynoxide HTTP (4x parallel) | <!-- bench:ci_suite_http_par -->366ms<!-- /bench --> | <!-- bench:ci_suite_http_par_ratio -->**3.9x**<!-- /bench --> |
+| DynamoDB Local (sequential) | <!-- bench:ci_suite_ddb_seq -->1,853ms<!-- /bench --> | - |
+| DynamoDB Local (4x parallel) | <!-- bench:ci_suite_ddb_par -->1,429ms<!-- /bench --> | - |
 
-DynamoDB Local barely benefits from parallelism (<!-- bench:ci_suite_ddb_seq_prose -->2,494ms<!-- /bench --> → <!-- bench:ci_suite_ddb_par_prose -->2,134ms<!-- /bench -->). Under concurrent load, individual tests take 3-4x longer because of JVM contention. On some tests, setup times spike to 200-1,000ms as `CreateTable` calls queue behind the JVM's single-threaded SQLite access. Dynoxide embedded scales better because each test gets its own isolated `Database::memory()` with no shared state.
+DynamoDB Local barely benefits from parallelism (<!-- bench:ci_suite_ddb_seq_prose -->1,853ms<!-- /bench --> → <!-- bench:ci_suite_ddb_par_prose -->1,429ms<!-- /bench -->). Under concurrent load, individual tests take 3-4x longer because of JVM contention. On some tests, setup times spike to 200-1,000ms as `CreateTable` calls queue behind the JVM's single-threaded SQLite access. Dynoxide embedded scales better because each test gets its own isolated `Database::memory()` with no shared state.
 
 ### Embedded Micro-benchmarks (criterion)
 
@@ -166,16 +166,16 @@ These measure Dynoxide's embedded API directly, with no HTTP or serialisation in
 
 | Operation | Latency |
 |-----------|---------|
-| GetItem | <!-- bench:ci_criterion_get_item -->16µs<!-- /bench --> |
-| PutItem (small / medium / large) | <!-- bench:ci_criterion_put_item_small -->27µs<!-- /bench --> / <!-- bench:ci_criterion_put_item_medium -->47µs<!-- /bench --> / <!-- bench:ci_criterion_put_item_large -->226µs<!-- /bench --> |
-| Query (base, ~50 hits) | <!-- bench:ci_criterion_query_base -->1.1ms<!-- /bench --> |
-| Query (GSI) | <!-- bench:ci_criterion_query_gsi -->31µs<!-- /bench --> |
-| Scan (filter, 1K items) | <!-- bench:ci_criterion_scan -->8.6ms<!-- /bench --> |
-| UpdateItem | <!-- bench:ci_criterion_update_item -->183µs<!-- /bench --> |
-| DeleteItem | <!-- bench:ci_criterion_delete_item -->54µs<!-- /bench --> |
-| BatchWrite (25) | <!-- bench:ci_criterion_batch_write -->1.1ms<!-- /bench --> |
-| BatchGet (100) | <!-- bench:ci_criterion_batch_get -->1.5ms<!-- /bench --> |
-| TransactWrite (4) | <!-- bench:ci_criterion_transact_write -->282µs<!-- /bench --> |
+| GetItem | <!-- bench:ci_criterion_get_item -->11µs<!-- /bench --> |
+| PutItem (small / medium / large) | <!-- bench:ci_criterion_put_item_small -->10µs<!-- /bench --> / <!-- bench:ci_criterion_put_item_medium -->25µs<!-- /bench --> / <!-- bench:ci_criterion_put_item_large -->199µs<!-- /bench --> |
+| Query (base, ~50 hits) | <!-- bench:ci_criterion_query_base -->1.0ms<!-- /bench --> |
+| Query (GSI) | <!-- bench:ci_criterion_query_gsi -->23µs<!-- /bench --> |
+| Scan (filter, 1K items) | <!-- bench:ci_criterion_scan -->8.4ms<!-- /bench --> |
+| UpdateItem | <!-- bench:ci_criterion_update_item -->242µs<!-- /bench --> |
+| DeleteItem | <!-- bench:ci_criterion_delete_item -->53µs<!-- /bench --> |
+| BatchWrite (25) | <!-- bench:ci_criterion_batch_write -->694µs<!-- /bench --> |
+| BatchGet (100) | <!-- bench:ci_criterion_batch_get -->1.1ms<!-- /bench --> |
+| TransactWrite (4) | <!-- bench:ci_criterion_transact_write -->184µs<!-- /bench --> |
 
 <!-- Criterion generates detailed charts for each benchmark (PDF distributions,
 regression plots, violin plots). These are available in the CI artifacts under
@@ -190,18 +190,18 @@ the GetItem PDF (shows the tight distribution). To include them:
 
 | Metric | In-Memory | File-Backed | DynamoDB Local (Docker) | LocalStack (Docker) | Floci (Docker) | MiniStack (Docker) |
 |--------|-----------|-------------|------------------------|---------------------|----------------|--------------------|
-| Idle | <!-- bench:ci_mem_memory_idle -->7.7 MB<!-- /bench --> RSS | <!-- bench:ci_mem_file_idle -->48.5 MB<!-- /bench --> RSS | <!-- bench:ci_mem_ddb_local_idle -->142.5 MB<!-- /bench --> RSS | <!-- bench:ci_mem_localstack_idle -->389.9 MB<!-- /bench --> RSS | <!-- bench:ci_mem_floci_idle -->25.9 MB<!-- /bench --> RSS | <!-- bench:ci_mem_ministack_idle -->43.3 MB<!-- /bench --> RSS |
-| After 10K items (~1KB each) | <!-- bench:ci_mem_memory_loaded -->48.6 MB<!-- /bench --> RSS | <!-- bench:ci_mem_file_loaded -->48.5 MB<!-- /bench --> RSS | - | - | - | - |
-| Disk (10K items) | - | <!-- bench:ci_disk_file_loaded -->15.6 MB<!-- /bench --> | - | - | - | - |
-| Disk (empty table) | - | <!-- bench:ci_disk_file_empty -->104 KB<!-- /bench --> | - | - | - | - |
+| Idle | <!-- bench:ci_mem_memory_idle -->8.2 MB<!-- /bench --> RSS | <!-- bench:ci_mem_file_idle -->54.8 MB<!-- /bench --> RSS | <!-- bench:ci_mem_ddb_local_idle -->134.9 MB<!-- /bench --> RSS | <!-- bench:ci_mem_localstack_idle -->409.0 MB<!-- /bench --> RSS | <!-- bench:ci_mem_floci_idle -->36.4 MB<!-- /bench --> RSS | <!-- bench:ci_mem_ministack_idle -->43.3 MB<!-- /bench --> RSS |
+| After 10K items (~1KB each) | <!-- bench:ci_mem_memory_loaded -->54.7 MB<!-- /bench --> RSS | <!-- bench:ci_mem_file_loaded -->54.8 MB<!-- /bench --> RSS | - | - | - | - |
+| Disk (10K items) | - | <!-- bench:ci_disk_file_loaded -->20.2 MB<!-- /bench --> | - | - | - | - |
+| Disk (empty table) | - | <!-- bench:ci_disk_file_empty -->137 KB<!-- /bench --> | - | - | - | - |
 
-File-backed mode shows higher RSS at creation because SQLite memory-maps the file. Both modes converge at 10K items. At 10K items the in-memory RSS is <!-- bench:ci_mem_memory_loaded -->48.6 MB<!-- /bench -->, several times the ~10 MB of raw item data. The extra covers SQLite structures, indexes and the GSI.
+File-backed mode shows higher RSS at creation because SQLite memory-maps the file. Both modes converge at 10K items. At 10K items the in-memory RSS is <!-- bench:ci_mem_memory_loaded -->54.7 MB<!-- /bench -->, several times the ~10 MB of raw item data. The extra covers SQLite structures, indexes and the GSI.
 
 Docker idle memory is the mean of 3 samples taken 10s apart, 30s after the first successful ListTables, no requests served.
 
 ## Why the Numbers Differ Between Local and CI
 
-For the embedded CI pipeline on four threads, local development (Apple Silicon) shows a <!-- bench:local_ci_embedded_par_ratio -->**5.9x**<!-- /bench --> speedup and GitHub Actions shows <!-- bench:ci_suite_embedded_par_ratio -->**4.6x**<!-- /bench -->. The difference is expected:
+For the embedded CI pipeline on four threads, local development (Apple Silicon) shows a <!-- bench:local_ci_embedded_par_ratio -->**5.9x**<!-- /bench --> speedup and GitHub Actions shows <!-- bench:ci_suite_embedded_par_ratio -->**4.3x**<!-- /bench -->. The difference is expected:
 
 - Apple Silicon has significantly faster single-thread performance than the shared CI runner
 - Dynoxide is CPU-bound (native code, in-process SQLite), so it scales roughly linearly with CPU speed
@@ -290,7 +290,7 @@ We publish relative claims ("6.9x faster"), never absolute CI wall-clock numbers
 ### What Dynoxide Does Better
 - **Startup time**: No JVM or Docker, and embedded initialisation takes microseconds
 - **CI pipeline speed**: Zero-cost per-test isolation in embedded mode
-- **Resource usage**: a <!-- prose:dynoxide_binary_size -->~4 MB<!-- /bench --> download (<!-- bench:ci_binary_size -->8 MB<!-- /bench --> on disk) against DynamoDB Local's <!-- prose:ci_image_ddb_local_download -->~240 MB<!-- /bench --> image (<!-- bench:ci_image_ddb_local -->230 MB<!-- /bench --> on disk), and <!-- bench:ci_mem_memory_idle -->7.7 MB<!-- /bench --> idle RSS against <!-- bench:ci_mem_ddb_local_idle -->142.5 MB<!-- /bench -->
+- **Resource usage**: a <!-- prose:dynoxide_binary_size -->~5 MB<!-- /bench --> download (<!-- bench:ci_binary_size -->10 MB<!-- /bench --> on disk) against DynamoDB Local's <!-- prose:ci_image_ddb_local_download -->~240 MB<!-- /bench --> image (<!-- bench:ci_image_ddb_local -->230 MB<!-- /bench --> on disk), and <!-- bench:ci_mem_memory_idle -->8.2 MB<!-- /bench --> idle RSS against <!-- bench:ci_mem_ddb_local_idle -->134.9 MB<!-- /bench -->
 - **Embedded mode**: Eliminates HTTP overhead entirely for Rust and iOS consumers
 - **Predictable latency**: No JVM GC pauses, no JIT warmup effects
 

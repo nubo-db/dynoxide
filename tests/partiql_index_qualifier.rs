@@ -282,6 +282,24 @@ fn a_gsi_rejects_a_projection_it_does_not_carry() {
 }
 
 #[test]
+fn a_gsi_lists_the_projections_it_does_not_carry_in_one_order_however_they_are_written() {
+    // Captured eu-west-2 and us-east-1, 2026-11-14: the list follows neither
+    // the statement nor the alphabet, and both statement orders give this one.
+    let db = seeded();
+    for columns in ["nonproj, lsiSk", "lsiSk, nonproj"] {
+        assert_eq!(
+            error(
+                &db,
+                &format!("SELECT {columns} FROM \"{TABLE}\".\"gsi-keys\" WHERE gsiPk2 = 'k'")
+            ),
+            "One or more parameter values were invalid: \
+             Global secondary index gsi-keys does not project [nonproj, lsiSk]",
+            "{columns}"
+        );
+    }
+}
+
+#[test]
 fn a_gsi_accepts_a_projection_it_does_carry() {
     let db = seeded();
     assert_eq!(

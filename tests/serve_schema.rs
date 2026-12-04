@@ -20,6 +20,7 @@ fn write_schema_file(path: &std::path::Path, table_name: &str) {
     let schema = serde_json::json!([{
         "Table": {
             "TableName": table_name,
+            "BillingModeSummary": {"BillingMode": "PAY_PER_REQUEST"},
             "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
             "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}]
         }
@@ -209,6 +210,113 @@ fn log_quiet_suppresses_startup_and_shutdown_messages() {
     }
 }
 
+/// A schema table with no billing mode, summary or throughput is made on
+/// demand at startup, though CreateTable refuses one with neither.
+#[tokio::test]
+async fn serve_schema_makes_a_table_with_no_billing_mode_on_demand() {
+    let tmp = tempfile::tempdir().unwrap();
+    let schema_file = tmp.path().join("schema.json");
+    let schema = serde_json::json!([{
+        "Table": {
+            "TableName": "Unbilled",
+            "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
+            "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}]
+        }
+    }]);
+    std::fs::write(&schema_file, serde_json::to_string_pretty(&schema).unwrap()).unwrap();
+
+    let server = Server::spawn(dynoxide(&[
+        "serve",
+        "--port",
+        "0",
+        "--schema",
+        schema_file.to_str().unwrap(),
+    ]));
+    let scaffolded = server
+        .wait_for_line(
+            |line| line.contains("Scaffolded 1 table(s) from schema"),
+            Duration::from_secs(10),
+        )
+        .is_ok();
+    assert!(
+        scaffolded,
+        "server did not scaffold the table: {}",
+        server.stderr()
+    );
+
+    let port = server.port(Listener::Http);
+    let body = describe_table(port, "Unbilled")
+        .await
+        .unwrap_or_else(|e| panic!("DescribeTable failed ({e}); stderr:\n{}", server.stderr()));
+    drop(server);
+    assert_eq!(
+        body["Table"]["BillingModeSummary"]["BillingMode"], "PAY_PER_REQUEST",
+        "{body}"
+    );
+}
+
+/// A table already in the `--db-path` file is skipped before its schema is
+/// checked, so the server starts with a schema file CreateTable would now
+/// refuse, here one with neither a billing mode nor a throughput whose index
+/// has a throughput, as an earlier release made such a table.
+#[tokio::test]
+async fn serve_schema_starts_with_a_table_already_in_the_database() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db_path = tmp.path().join("data.db");
+    {
+        let db = dynoxide::Database::new(db_path.to_str().unwrap()).unwrap();
+        db.create_table(
+            serde_json::from_value(serde_json::json!({
+                "TableName": "Old",
+                "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
+                "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}],
+                "BillingMode": "PAY_PER_REQUEST"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    }
+    let schema_file = tmp.path().join("schema.json");
+    let schema = serde_json::json!([{
+        "Table": {
+            "TableName": "Old",
+            "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
+            "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}],
+            "GlobalSecondaryIndexes": [{
+                "IndexName": "byPk",
+                "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
+                "Projection": {"ProjectionType": "ALL"},
+                "ProvisionedThroughput": {"ReadCapacityUnits": 1, "WriteCapacityUnits": 1}
+            }]
+        }
+    }]);
+    std::fs::write(&schema_file, serde_json::to_string_pretty(&schema).unwrap()).unwrap();
+
+    let server = Server::spawn(dynoxide(&[
+        "serve",
+        "--port",
+        "0",
+        "--db-path",
+        db_path.to_str().unwrap(),
+        "--schema",
+        schema_file.to_str().unwrap(),
+    ]));
+    let scaffolded = server
+        .wait_for_line(
+            |line| line.contains("Scaffolded 0 table(s) from schema"),
+            Duration::from_secs(10),
+        )
+        .is_ok();
+    assert!(scaffolded, "server did not start: {}", server.stderr());
+
+    let port = server.port(Listener::Http);
+    let body = describe_table(port, "Old")
+        .await
+        .unwrap_or_else(|e| panic!("DescribeTable failed ({e}); stderr:\n{}", server.stderr()));
+    drop(server);
+    assert_eq!(body["Table"]["TableName"], "Old", "{body}");
+}
+
 /// Regression test: `created_at` is used only by the LSI's sort key, not by
 /// the table's own key schema or any other index. A hand-parsed
 /// `CreateTableRequest` that drops `LocalSecondaryIndexes` leaves this
@@ -220,6 +328,7 @@ async fn serve_schema_scaffolds_lsi_with_orphaned_attribute() {
     let schema = serde_json::json!([{
         "Table": {
             "TableName": "Orders",
+            "BillingModeSummary": {"BillingMode": "PAY_PER_REQUEST"},
             "KeySchema": [
                 {"AttributeName": "pk", "KeyType": "HASH"},
                 {"AttributeName": "sk", "KeyType": "RANGE"}

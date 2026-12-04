@@ -147,6 +147,21 @@ pub fn apply(
         resolved_paths.push(resolve_path_elements(raw_path, tracker)?);
     }
 
+    collect_paths(item, resolved_paths, &mut result);
+    Ok(result)
+}
+
+/// Copy the values at `resolved_paths` out of `item` into `result`, rebuilding
+/// only as much of each document as the paths name. A path that does not
+/// resolve in `item` contributes nothing.
+///
+/// A ProjectionExpression is read this way, and so are the target paths of an
+/// update for `ReturnValues` UPDATED_OLD and UPDATED_NEW.
+pub(crate) fn collect_paths(
+    item: &HashMap<String, AttributeValue>,
+    mut resolved_paths: Vec<Vec<PathElement>>,
+    result: &mut HashMap<String, AttributeValue>,
+) {
     // DynamoDB returns projected list elements compacted and in ascending index
     // order regardless of request order (`l[2], l[0]` yields `[l0, l2]`). Sort and
     // dedup the resolved paths before insertion; only list order is affected,
@@ -163,12 +178,10 @@ pub fn apply(
     for resolved in &resolved_paths {
         if let Some(val) = resolve_path(item, resolved) {
             let common = prev.map_or(0, |p| common_prefix_len(p, resolved));
-            insert_at_path_merging(&mut result, resolved, val, common);
+            insert_at_path_merging(result, resolved, val, common);
             prev = Some(resolved);
         }
     }
-
-    Ok(result)
 }
 
 /// Order resolved paths so a list's requested indices sort ascending. Attribute
@@ -255,23 +268,9 @@ fn default_for_next(next: &PathElement) -> AttributeValue {
     }
 }
 
-/// Insert a value at the path location in the result map.
-/// For simple top-level attributes, this is a direct insert.
-/// For nested paths, we build the necessary intermediate structure.
-///
-/// Each call is independent: no list element is reused (a common prefix of
-/// zero). Projection reconstruction, which coalesces several paths that share a
-/// list index, goes through `insert_at_path_merging` instead.
-pub(crate) fn insert_at_path(
-    result: &mut HashMap<String, AttributeValue>,
-    path: &[PathElement],
-    value: AttributeValue,
-) {
-    insert_at_path_merging(result, path, value, 0);
-}
-
-/// Insert a value at the path location, reusing already-built list elements
-/// within the first `common` path elements. `common` is the length of the
+/// Insert a value at the path location in the result map, building the
+/// intermediate structure a nested path needs and reusing already-built list
+/// elements within the first `common` path elements. `common` is the length of the
 /// prefix this path shares with the previously inserted path; because paths are
 /// inserted in sorted order, a shared prefix means the previous path already
 /// created the list element for each index inside it, so this path merges into

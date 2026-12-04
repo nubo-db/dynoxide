@@ -216,6 +216,10 @@ fn a_table_name_follows_the_enums_except_in_a_write_which_lists_them_together() 
 
     // BatchWriteItem lists a refused table name with a bad enum, the name
     // first (captured eu-west-2, 2026-11-13, beside ReturnConsumedCapacity).
+    // The request is echoed as JSON here and in its Java model's form when
+    // the name is the only fault, each the last answer captured for its
+    // shape. Not captured as a rule: no capture shows the echo's form
+    // depending on the enum.
     let err = db
         .batch_write_item(request(serde_json::json!({
             "RequestItems": {"bad!name": [{"PutRequest": {"Item": {"pk": {"S": "x"}}}}]},
@@ -275,6 +279,119 @@ fn a_table_name_follows_the_enums_except_in_a_write_which_lists_them_together() 
     assert_eq!(validation_message(err), one(RCC), "TransactGetItems");
 }
 
+/// One request list over 25, as the request's only fault, is reported once
+/// for the map with the request echoed. Captured on 2026-11-29 for the first
+/// request below under another table name, 26 puts to one table: us-west-2
+/// gave this text in full, and eu-west-2 the same form, of which the end was
+/// recorded, with each attribute value printed as an object identity where
+/// us-west-2 printed its fields.
+///
+/// A request with another fault that is reported with or ahead of a list's
+/// length (a second list at fault, an enum, a table name) keeps the answer
+/// eu-west-2 gave on 2026-11-13, which names the table and echoes nothing. A
+/// fault checked after the length, such as a duplicate key, was never
+/// reported for such a request and doesn't change the form. Not captured, and
+/// not pinned here.
+#[test]
+fn batch_write_echoes_the_request_for_one_list_over_25_and_nothing_else() {
+    const MAP_VALUE: &str = "Map value must satisfy constraint: [Member must have length less \
+                             than or equal to 25, Member must have length greater than or equal \
+                             to 1]";
+    let db = setup();
+    let write = |value: serde_json::Value| {
+        validation_message(db.batch_write_item(request(value)).unwrap_err())
+    };
+    let puts = |n: usize| -> Vec<serde_json::Value> {
+        (0..n)
+            .map(|i| serde_json::json!({"PutRequest": {"Item": {"pk": {"S": format!("bw-over-{i:03}")}}}}))
+            .collect()
+    };
+    let echoed = |n: usize| -> String {
+        (0..n)
+            .map(|i| {
+                format!(
+                    "WriteRequest(putRequest=PutRequest(item={{pk=AttributeValue(s=bw-over-{i:03}, \
+                     n=null, b=null, iNT=null, dECIMAL=null, dOUBLE=null, sS=null, nS=null, \
+                     bS=null, iNTSET=null, dECIMALSET=null, dOUBLESET=null, m=null, l=null, \
+                     nULL=null, bOOL=null)}}, workloadProfileName=null), deleteRequest=null)"
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let over = |table: &str| {
+        format!(
+            "Value at 'RequestItems.{table}.member' failed to satisfy constraint: Member must \
+             have length less than or equal to 25"
+        )
+    };
+
+    assert_eq!(
+        write(serde_json::json!({"RequestItems": {"TestTable": puts(26)}})),
+        one(&format!(
+            "Value '{{TestTable=[{}]}}' at 'requestItems' failed to satisfy constraint: {MAP_VALUE}",
+            echoed(26)
+        )),
+        "26 puts to one table"
+    );
+    assert!(!stored(&db, "bw-over-000"), "nothing is written");
+
+    // Not captured: a second table with nothing wrong with it. It is echoed
+    // too, tables in order of name.
+    assert_eq!(
+        write(serde_json::json!({"RequestItems": {"TestTable": puts(26), "Other": puts(1)}})),
+        one(&format!(
+            "Value '{{Other=[{}], TestTable=[{}]}}' at 'requestItems' failed to satisfy \
+             constraint: {MAP_VALUE}",
+            echoed(1),
+            echoed(26)
+        )),
+        "26 puts to one table and one to another"
+    );
+
+    // Not captured since 2026-11-13: the list beside another fault. Each
+    // keeps that day's answer from eu-west-2.
+    assert_eq!(
+        write(serde_json::json!({
+            "RequestItems": {"TestTable": puts(26)},
+            "ReturnItemCollectionMetrics": "BOGUS2"
+        })),
+        one(&over("TestTable")),
+        "26 puts beside a bad enum"
+    );
+    assert_eq!(
+        write(serde_json::json!({"RequestItems": {"bad!name": puts(26)}})),
+        one(&over("bad!name")),
+        "26 puts to a malformed table name"
+    );
+    assert_eq!(
+        write(serde_json::json!({"RequestItems": {"TestTable": puts(26), "ab": puts(1)}})),
+        one(&over("TestTable")),
+        "26 puts beside a malformed table name"
+    );
+    let two =
+        write(serde_json::json!({"RequestItems": {"TestTable": puts(26), "Other": puts(26)}}));
+    assert!(
+        two.starts_with("2 validation errors detected: ")
+            && two.contains(&over("TestTable"))
+            && two.contains(&over("Other"))
+            && !two.contains("WriteRequest("),
+        "two lists over 25: {two}"
+    );
+    let with_empty =
+        write(serde_json::json!({"RequestItems": {"TestTable": puts(26), "Other": []}}));
+    assert!(
+        with_empty.starts_with("2 validation errors detected: ")
+            && with_empty.contains(&over("TestTable"))
+            && with_empty.contains(
+                "Value at 'RequestItems.Other.member' failed to satisfy constraint: Member must \
+                 have length greater than or equal to 1"
+            )
+            && !with_empty.contains("WriteRequest("),
+        "a list over 25 and an empty one: {with_empty}"
+    );
+}
+
 #[test]
 fn batch_write_reports_dynamodbs_messages_for_its_request_items() {
     let db = setup();
@@ -286,7 +403,7 @@ fn batch_write_reports_dynamodbs_messages_for_its_request_items() {
     };
 
     // One fault for the table and no echo, as eu-west-2 answered on
-    // 2026-11-13; us-east-1 still echoed the map.
+    // 2026-11-13; us-east-1 still echoed the map. Not captured since.
     assert_eq!(
         write(serde_json::json!({"TestTable": []})),
         one(EMPTY_LIST),
@@ -301,23 +418,70 @@ fn batch_write_reports_dynamodbs_messages_for_its_request_items() {
         "an empty request list wins over a malformed table name"
     );
 
+    // A table name that breaks its constraints, as the only fault, echoes the
+    // request in its Java model's form, as eu-west-2 answered on 2026-11-29
+    // for a put of an empty item to the name `ab`. That request is the first
+    // below, and the others follow its form with text that wasn't captured
+    // that day. On 2026-11-13 eu-west-2 echoed the request as JSON and
+    // us-east-1 echoed the Java model. Beside a bad enum the echo is still
+    // JSON, see
+    // `a_table_name_follows_the_enums_except_in_a_write_which_lists_them_together`.
+    // Not captured as a rule: no capture shows the form depending on the
+    // enum, only the last answer to each shape.
+    assert_eq!(
+        write(serde_json::json!({"ab": [{"PutRequest": {"Item": {}}}]})),
+        one(&format!(
+            "Value '{{ab=[WriteRequest(putRequest=PutRequest(item={{}}, \
+             workloadProfileName=null), deleteRequest=null)]}}' at 'requestItems' failed to \
+             satisfy constraint: {MAP_KEYS}"
+        )),
+        "a table name too short, on a put of an empty item"
+    );
+    let x = "AttributeValue(s=x, n=null, b=null, iNT=null, dECIMAL=null, dOUBLE=null, sS=null, \
+             nS=null, bS=null, iNTSET=null, dECIMALSET=null, dOUBLESET=null, m=null, l=null, \
+             nULL=null, bOOL=null)";
     assert_eq!(
         write(serde_json::json!({"bad!name": [{"PutRequest": {"Item": {"pk": {"S": "x"}}}}]})),
-        // The request echoed as JSON, as eu-west-2 answered on 2026-11-13;
-        // us-east-1 still echoed the Java model.
         one(&format!(
-            "Value '{{\"bad!name\":[{{\"PutRequest\":{{\"Item\":{{\"pk\":{{\"S\":\"x\"}}}}}}}}]}}' \
-             at 'requestItems' failed to satisfy constraint: {MAP_KEYS}"
+            "Value '{{bad!name=[WriteRequest(putRequest=PutRequest(item={{pk={x}}}, \
+             workloadProfileName=null), deleteRequest=null)]}}' at 'requestItems' failed to \
+             satisfy constraint: {MAP_KEYS}"
         )),
         "a malformed table name on a put"
     );
     assert_eq!(
         write(serde_json::json!({"ab": [{"DeleteRequest": {"Key": {"pk": {"S": "x"}}}}]})),
         one(&format!(
-            "Value '{{\"ab\":[{{\"DeleteRequest\":{{\"Key\":{{\"pk\":{{\"S\":\"x\"}}}}}}}}]}}' \
-             at 'requestItems' failed to satisfy constraint: {MAP_KEYS}"
+            "Value '{{ab=[WriteRequest(putRequest=null, deleteRequest=DeleteRequest(key={{pk={x}}}, \
+             workloadProfileName=null))]}}' at 'requestItems' failed to satisfy constraint: \
+             {MAP_KEYS}"
         )),
         "a table name too short, on a delete"
+    );
+    // The whole map is echoed, tables in order of name. Not captured: the
+    // order DynamoDB gives the tables in this form.
+    assert_eq!(
+        write(serde_json::json!({
+            "bad!name": [{"PutRequest": {"Item": {}}}],
+            "TestTable": [{"PutRequest": {"Item": {}}}, {"PutRequest": {"Item": {}}}]
+        })),
+        one(&format!(
+            "Value '{{TestTable=[WriteRequest(putRequest=PutRequest(item={{}}, \
+             workloadProfileName=null), deleteRequest=null), \
+             WriteRequest(putRequest=PutRequest(item={{}}, workloadProfileName=null), \
+             deleteRequest=null)], bad!name=[WriteRequest(putRequest=PutRequest(item={{}}, \
+             workloadProfileName=null), deleteRequest=null)]}}' at 'requestItems' failed to \
+             satisfy constraint: {MAP_KEYS}"
+        )),
+        "two tables, one malformed"
+    );
+
+    // An empty RequestItems is refused in the words of a missing one, with no
+    // envelope (captured eu-west-2, 2026-11-29).
+    assert_eq!(
+        write(serde_json::json!({})),
+        "The requestItems parameter is required for BatchWriteItem",
+        "an empty RequestItems"
     );
 
     assert_eq!(

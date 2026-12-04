@@ -120,6 +120,7 @@ fn db() -> Database {
     db.create_table(
         serde_json::from_value(json!({
             "TableName": "Tbl",
+            "BillingMode": "PAY_PER_REQUEST",
             "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
             "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}],
         }))

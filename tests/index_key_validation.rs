@@ -14,6 +14,7 @@ use serde_json::json;
 fn idx_table() -> serde_json::Value {
     json!({
         "TableName": "IdxT",
+        "BillingMode": "PAY_PER_REQUEST",
         "KeySchema": [
             {"AttributeName": "pk", "KeyType": "HASH"},
             {"AttributeName": "sk", "KeyType": "RANGE"}
@@ -164,6 +165,7 @@ fn put_names_alphabetically_first_index_for_shared_attribute() {
     // Two GSIs on the same attribute, created z-before-a; AWS names the alphabetically first.
     db.create_table(serde_json::from_value(json!({
         "TableName": "MultiIdx",
+        "BillingMode": "PAY_PER_REQUEST",
         "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
         "AttributeDefinitions": [
             {"AttributeName": "pk", "AttributeType": "S"},
@@ -224,6 +226,7 @@ fn gsi_sort_key_validated_when_partition_key_is_the_table_key() {
     // GSI partition key IS the table pk; only its own sort key (gsk) is index-specific.
     db.create_table(serde_json::from_value(json!({
         "TableName": "SparseG",
+        "BillingMode": "PAY_PER_REQUEST",
         "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}, {"AttributeName": "sk", "KeyType": "RANGE"}],
         "AttributeDefinitions": [
             {"AttributeName": "pk", "AttributeType": "S"},
@@ -325,13 +328,18 @@ fn update_remove_index_key_allowed() {
 }
 
 #[test]
-fn update_unrelated_set_does_not_revalidate_legacy_bad_index_key() {
-    // The decisive touched-only case: a row with a pre-existing bad index key value
-    // (here a numeric gk under an S-typed GSI added afterwards) must accept an
-    // unrelated update without re-rejecting the untouched value.
+fn update_unrelated_set_is_refused_for_a_legacy_mistyped_index_key() {
+    // A row with a pre-existing index key of the wrong type (here a numeric gk
+    // under an S-typed GSI added afterwards) is left out of the index, and an
+    // update that doesn't touch gk is refused: the item it would store still
+    // carries the number (eu-west-2, 29 November 2026). This test used to pin
+    // the opposite, as an inference from the touched-only rule the empty
+    // values follow. With strict timing on the update is let through while
+    // the index is being created, which `tests/index_build_window.rs` covers.
     let db = Database::memory().unwrap();
     db.create_table(serde_json::from_value(json!({
         "TableName": "IdxT",
+        "BillingMode": "PAY_PER_REQUEST",
         "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}, {"AttributeName": "sk", "KeyType": "RANGE"}],
         "AttributeDefinitions": [
             {"AttributeName": "pk", "AttributeType": "S"},
@@ -363,11 +371,31 @@ fn update_unrelated_set_does_not_revalidate_legacy_bad_index_key() {
         .unwrap(),
     )
     .unwrap();
-    // Unrelated SET -- gk untouched, so the legacy value is not re-validated.
+    // Unrelated SET -- gk untouched, and still a number.
+    let err = update(
+        &db,
+        json!({"pk": {"S": "p"}, "sk": {"S": "s"}}),
+        "SET other_field = :v",
+        json!({":v": {"S": "x"}}),
+    )
+    .unwrap_err();
+    assert_eq!(
+        err,
+        "The update expression attempted to update the secondary index key to unsupported type"
+    );
+
+    // An update that gives gk a string is accepted, and frees the item.
     update(
         &db,
         json!({"pk": {"S": "p"}, "sk": {"S": "s"}}),
-        "SET custom_field = :v",
+        "SET gk = :v",
+        json!({":v": {"S": "now-a-string"}}),
+    )
+    .unwrap();
+    update(
+        &db,
+        json!({"pk": {"S": "p"}, "sk": {"S": "s"}}),
+        "SET other_field = :v",
         json!({":v": {"S": "x"}}),
     )
     .unwrap();

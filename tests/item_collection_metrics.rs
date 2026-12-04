@@ -14,6 +14,7 @@ fn setup_table_with_lsi() -> Database {
     let db = Database::memory().unwrap();
     let req: serde_json::Value = serde_json::json!({
         "TableName": "Orders",
+        "BillingMode": "PAY_PER_REQUEST",
         "KeySchema": [
             {"AttributeName": "UserId", "KeyType": "HASH"},
             {"AttributeName": "OrderId", "KeyType": "RANGE"}
@@ -44,6 +45,7 @@ fn setup_table_without_lsi() -> Database {
     let db = Database::memory().unwrap();
     db.create_table(CreateTableRequest {
         table_name: "Simple".to_string(),
+        billing_mode: Some("PAY_PER_REQUEST".to_string()),
         key_schema: vec![KeySchemaElement {
             attribute_name: "pk".to_string(),
             key_type: KeyType::HASH,
@@ -250,6 +252,126 @@ fn test_small_item_collection_reports_a_whole_gigabyte_range() {
     assert_eq!(icm.size_estimate_range_gb, vec![0.0, 1.0]);
 }
 
+/// The table with a local secondary index beside one without, in one
+/// database.
+fn setup_tables_with_and_without_lsi() -> Database {
+    let db = setup_table_with_lsi();
+    db.create_table(
+        serde_json::from_value(serde_json::json!({
+            "TableName": "Simple",
+            "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
+            "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}],
+            "BillingMode": "PAY_PER_REQUEST"
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    db
+}
+
+fn simple_put(pk: &str) -> serde_json::Value {
+    serde_json::json!({"PutRequest": {"Item": {"pk": {"S": pk}}}})
+}
+
+fn order_put(user_id: &str) -> serde_json::Value {
+    serde_json::json!({"PutRequest": {"Item": {
+        "UserId": {"S": user_id}, "OrderId": {"S": "o1"}, "Status": {"S": "NEW"}
+    }}})
+}
+
+/// BatchWriteItem with SIZE reports only the tables with a local secondary
+/// index, and an empty map, not none, when the request has no such table.
+/// NONE reports nothing. Captured on DynamoDB in eu-west-2 and us-west-2,
+/// 2026-11-30.
+#[test]
+fn batch_write_with_size_leaves_a_table_without_an_lsi_out_of_a_map_that_is_always_there() {
+    use dynoxide::actions::batch_write_item::BatchWriteItemRequest;
+    let db = setup_tables_with_and_without_lsi();
+    let write = |request_items: serde_json::Value, mode: &str| {
+        let req: BatchWriteItemRequest = serde_json::from_value(serde_json::json!({
+            "RequestItems": request_items,
+            "ReturnItemCollectionMetrics": mode
+        }))
+        .unwrap();
+        db.batch_write_item(req).unwrap().item_collection_metrics
+    };
+
+    let both = write(
+        serde_json::json!({"Orders": [order_put("u1")], "Simple": [simple_put("s1")]}),
+        "SIZE",
+    )
+    .expect("SIZE reports a map");
+    assert_eq!(both.keys().collect::<Vec<_>>(), vec!["Orders"]);
+    assert_eq!(both["Orders"].len(), 1);
+
+    let plain = write(serde_json::json!({"Simple": [simple_put("s2")]}), "SIZE");
+    assert!(plain.as_ref().is_some_and(HashMap::is_empty), "{plain:?}");
+
+    let none = write(serde_json::json!({"Simple": [simple_put("s3")]}), "NONE");
+    assert!(none.is_none(), "{none:?}");
+}
+
+/// The same over HTTP: the empty map is in the body.
+#[cfg(feature = "http-server")]
+#[tokio::test]
+async fn batch_write_with_size_over_http_answers_an_empty_map_for_a_table_without_an_lsi() {
+    let db = setup_tables_with_and_without_lsi();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        dynoxide::server::serve_on(listener, db).await;
+    });
+    let write = |body: serde_json::Value| {
+        let url = url.clone();
+        async move {
+            let resp = reqwest::Client::new()
+                .post(&url)
+                .header("x-amz-target", "DynamoDB_20120810.BatchWriteItem")
+                .header("content-type", "application/x-amz-json-1.0")
+                .header(
+                    "authorization",
+                    "AWS4-HMAC-SHA256 Credential=fakekey/20260101/us-east-1/dynamodb/aws4_request, \
+                     SignedHeaders=host;x-amz-date;x-amz-target, Signature=fakesig",
+                )
+                .header("x-amz-date", "20260101T000000Z")
+                .body(body.to_string())
+                .send()
+                .await
+                .unwrap();
+            let status = resp.status().as_u16();
+            let answer = resp.json::<serde_json::Value>().await.unwrap();
+            assert_eq!(status, 200, "{answer}");
+            answer
+        }
+    };
+
+    let plain = write(serde_json::json!({
+        "RequestItems": {"Simple": [simple_put("h1")]},
+        "ReturnItemCollectionMetrics": "SIZE"
+    }))
+    .await;
+    assert_eq!(
+        plain["ItemCollectionMetrics"],
+        serde_json::json!({}),
+        "{plain}"
+    );
+
+    let both = write(serde_json::json!({
+        "RequestItems": {"Orders": [order_put("h2")], "Simple": [simple_put("h3")]},
+        "ReturnItemCollectionMetrics": "SIZE"
+    }))
+    .await;
+    let metrics = both["ItemCollectionMetrics"].as_object().unwrap();
+    assert_eq!(metrics.keys().collect::<Vec<_>>(), vec!["Orders"], "{both}");
+
+    let none = write(serde_json::json!({
+        "RequestItems": {"Simple": [simple_put("h4")]},
+        "ReturnItemCollectionMetrics": "NONE"
+    }))
+    .await;
+    assert!(none.get("ItemCollectionMetrics").is_none(), "{none}");
+}
+
 // =========================================================================
 // Fix #9: Per-GSI ConsumedCapacity breakdown tests
 // =========================================================================
@@ -259,6 +381,7 @@ fn setup_table_with_gsi() -> Database {
     let db = Database::memory().unwrap();
     db.create_table(CreateTableRequest {
         table_name: "Products".to_string(),
+        billing_mode: Some("PAY_PER_REQUEST".to_string()),
         key_schema: vec![KeySchemaElement {
             attribute_name: "pk".to_string(),
             key_type: KeyType::HASH,

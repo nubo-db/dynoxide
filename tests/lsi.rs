@@ -10,6 +10,7 @@ use std::collections::HashMap;
 fn create_table_with_lsi(db: &Database) {
     let req: serde_json::Value = serde_json::json!({
         "TableName": "Orders",
+        "BillingMode": "PAY_PER_REQUEST",
         "KeySchema": [
             {"AttributeName": "UserId", "KeyType": "HASH"},
             {"AttributeName": "Timestamp", "KeyType": "RANGE"}
@@ -69,6 +70,7 @@ fn test_create_table_with_more_than_5_lsis_fails() {
     let db = Database::memory().unwrap();
     let req: serde_json::Value = serde_json::json!({
         "TableName": "TooManyLSI",
+        "BillingMode": "PAY_PER_REQUEST",
         "KeySchema": [
             {"AttributeName": "pk", "KeyType": "HASH"},
             {"AttributeName": "sk", "KeyType": "RANGE"}
@@ -103,6 +105,7 @@ fn test_create_table_lsi_pk_must_match_table_pk() {
     let db = Database::memory().unwrap();
     let req: serde_json::Value = serde_json::json!({
         "TableName": "BadLSI",
+        "BillingMode": "PAY_PER_REQUEST",
         "KeySchema": [
             {"AttributeName": "pk", "KeyType": "HASH"},
             {"AttributeName": "sk", "KeyType": "RANGE"}
@@ -140,6 +143,7 @@ fn test_create_table_lsi_sk_same_as_table_sk_succeeds() {
     let db = Database::memory().unwrap();
     let req: serde_json::Value = serde_json::json!({
         "TableName": "SameSKLSI",
+        "BillingMode": "PAY_PER_REQUEST",
         "KeySchema": [
             {"AttributeName": "pk", "KeyType": "HASH"},
             {"AttributeName": "sk", "KeyType": "RANGE"}
@@ -266,6 +270,7 @@ fn test_query_lsi_with_keys_only_projection() {
 
     let req: serde_json::Value = serde_json::json!({
         "TableName": "KeysOnlyLSI",
+        "BillingMode": "PAY_PER_REQUEST",
         "KeySchema": [
             {"AttributeName": "pk", "KeyType": "HASH"},
             {"AttributeName": "sk", "KeyType": "RANGE"}
@@ -548,6 +553,7 @@ fn test_create_table_duplicate_index_names_rejected() {
     let db = Database::memory().unwrap();
     let req: serde_json::Value = serde_json::json!({
         "TableName": "DupIdx",
+        "BillingMode": "PAY_PER_REQUEST",
         "KeySchema": [
             {"AttributeName": "pk", "KeyType": "HASH"},
             {"AttributeName": "sk", "KeyType": "RANGE"}

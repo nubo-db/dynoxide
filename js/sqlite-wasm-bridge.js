@@ -48,7 +48,6 @@
  */
 
 import sqlite3InitModule from "@sqlite.org/sqlite-wasm";
-import { fnv1aHash } from "./fnv1a.js";
 
 /** Persistent OPFS-backed session: survives reload. */
 const PERSISTENT = "opfs";
@@ -120,10 +119,10 @@ function isBusyLock(err) {
 }
 
 // FNV-1a (32-bit) over the raw name so two names that sanitise alike (e.g. "a.b"
-// and "a_b") still get distinct pools. Deliberately NOT fnv1aHash from fnv1a.js:
-// this hashes UTF-16 code units and returns base-36 for a filesystem-safe slug.
-// Do not consolidate them - the output feeds every OPFS pool path, so changing
-// the hash would relocate persisted databases and lose their data.
+// and "a_b") still get distinct pools. It hashes UTF-16 code units and returns
+// base-36 for a filesystem-safe slug. Do not change it: the output feeds every
+// OPFS pool path, so changing the hash would relocate persisted databases and
+// lose their data.
 function nameHash(name) {
   let hash = 0x811c9dc5;
   for (let i = 0; i < name.length; i += 1) {
@@ -174,24 +173,10 @@ function opfsSyncAvailable() {
   }
 }
 
-// Register fnv1a_hash for GSI/LSI parallel-scan segment filtering, matching the
-// native scalar function: FNV-1a (32-bit) over the value's UTF-8 bytes. The
-// value is returned as a BigInt so it is stored as an INTEGER, exactly like the
-// native i64 scalar, keeping `fnv1a_hash(col) % total` integer modulo on both
-// backends. fnv1aHash matches the native scalar (src/storage.rs); see fnv1a.js.
-function registerFnv1a(db) {
-  db.createFunction("fnv1a_hash", {
-    xFunc: (_ctxPtr, value) => BigInt(fnv1aHash(value)),
-    arity: 1,
-    deterministic: true,
-  });
-}
-
 // Open an ephemeral in-memory database. Used for the explicit ephemeral path
 // and as the degraded fallback when OPFS is advertised but unusable.
 function openMemory(sqlite3) {
   const db = new sqlite3.oo1.DB(":memory:");
-  registerFnv1a(db);
   return { db, persistenceMode: EPHEMERAL, name: null };
 }
 
@@ -234,20 +219,58 @@ async function getPool(sqlite3, name) {
   return entry;
 }
 
+// The SQL function the restore journal's triggers stamp each row's time with.
+// The engine supplies `journalMs`, which reads its own clock and keeps one time
+// for each write transaction. Innocuous, because a trigger may call only an
+// innocuous function on a connection with trusted_schema off; not
+// deterministic, because the time moves.
+const JOURNAL_FUNCTION = "dynoxide_journal_ms";
+
+// Register the journal function on a connection this module has just opened.
+// A connection without it fails every write to a table with point-in-time
+// recovery on, so a registration that fails closes the connection and fails
+// the open, rather than leaving writes to fail later.
+async function registerJournalFunction(handle, journalMs, release) {
+  try {
+    if (typeof journalMs !== "function") {
+      throw new TypeError("the engine passed no journal time function");
+    }
+    handle.db.createFunction({
+      name: JOURNAL_FUNCTION,
+      arity: 0,
+      innocuous: true,
+      deterministic: false,
+      xFunc: () => journalMs(),
+    });
+  } catch (err) {
+    await release(handle);
+    throw new Error(
+      `could not register ${JOURNAL_FUNCTION}() on the database, so writes to a ` +
+        `table with point-in-time recovery on would fail: ${err?.message ?? err}`,
+      { cause: err },
+    );
+  }
+  return handle;
+}
+
 /**
  * Open (or create) a database under `name`. When `ephemeral` is true, or OPFS
  * sync access handles are unavailable, the session is in-memory and does not
  * persist. Returns an opaque handle (passed back to `exec`/`query`) carrying
  * the active `persistenceMode`.
+ *
+ * `journalMs` is the engine's journal time function, registered on the
+ * connection as `dynoxide_journal_ms()`. Every open registers it, a re-open
+ * included, and an open that can't register it fails.
  */
-export async function open(name, ephemeral = false) {
+export async function open(name, ephemeral = false, journalMs = undefined) {
   const sqlite3 = await moduleHandle();
   if (
     ephemeral ||
     !opfsSyncAvailable() ||
     typeof sqlite3.installOpfsSAHPoolVfs !== "function"
   ) {
-    return openMemory(sqlite3);
+    return registerJournalFunction(openMemory(sqlite3), journalMs, (h) => h.db.close());
   }
 
   let entry;
@@ -269,13 +292,13 @@ export async function open(name, ephemeral = false) {
     // Any other failure means OPFS is advertised but not usable here (private
     // window, quota or security error, transient DOMException). Degrade to
     // memory rather than failing the open.
-    return openMemory(sqlite3);
+    return registerJournalFunction(openMemory(sqlite3), journalMs, (h) => h.db.close());
   }
 
   const db = new entry.poolUtil.OpfsSAHPoolDb(MAIN_DB_PATH);
   entry.refs += 1; // count a live connection on this pool; close releases it
-  registerFnv1a(db);
-  return { db, persistenceMode: PERSISTENT, name };
+  // A failed registration releases the pool's handles too, through close.
+  return registerJournalFunction({ db, persistenceMode: PERSISTENT, name }, journalMs, close);
 }
 
 /**

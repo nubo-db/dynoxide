@@ -308,6 +308,10 @@ pub async fn serve_on(listener: tokio::net::TcpListener, db: Database) {
 ///   connection tasks are detached and keep their clones until they end.
 /// - Dropping the last clone closes SQLite, which may checkpoint the
 ///   write-ahead log, on the runtime thread that drops it.
+/// - A bulk put started through the server keeps running on its own thread,
+///   with its own clone of `db`, after this returns. Call
+///   [`Database::stop_bulk_operations`](crate::Database::stop_bulk_operations)
+///   once it has returned to end them.
 ///
 /// Unlike [`start`], this installs no signal handler: `shutdown` is the only
 /// thing that stops it. A `shutdown` future that panics, or is dropped, stops
@@ -351,6 +355,9 @@ fn build_router(db: Database, origins: OriginPolicy) -> Router {
         .route("/", any(handle_root))
         .fallback(handle_fallback)
         .layer(DefaultBodyLimit::max(MAX_BODY_SIZE))
+        .layer(axum::middleware::map_response(
+            refuse_too_large_as_dynamodb_does,
+        ))
         // Outside every handler, the fallback included, so a page that isn't
         // allowed is refused whatever it asks for. Inside the two layers
         // below, so the refusal still says which server sent it.
@@ -367,6 +374,23 @@ fn build_router(db: Database, origins: OriginPolicy) -> Router {
             HeaderValue::from_static(crate::PRODUCT_VERSION),
         ))
         .with_state(db)
+}
+
+/// A body over [`MAX_BODY_SIZE`] gets the answer DynamoDB gives one: `413
+/// Request Entity Too Large` with no body and no content type, and the
+/// connection closed, since the rest of the body is never read. Any other
+/// response passes through unchanged.
+async fn refuse_too_large_as_dynamodb_does(response: Response) -> Response {
+    if response.status() != StatusCode::PAYLOAD_TOO_LARGE {
+        return response;
+    }
+    let refused = Response::builder()
+        .status(StatusCode::PAYLOAD_TOO_LARGE)
+        .header(axum::http::header::CONTENT_LENGTH, "0")
+        .header(axum::http::header::CONNECTION, "close")
+        .body(Body::empty())
+        .unwrap();
+    crate::net::name_413_as_dynamodb_does(refused).await
 }
 
 /// The 404 body DynamoDB returns for non-POST methods.
@@ -525,8 +549,24 @@ async fn handle_request(
         }
         None => (body, None),
     };
-    crate::number_tokens::with_stand_ins(stand_ins, || {
-        answer(&uri, &db, &headers, body, response_ct)
+    // The request is answered for the region it was signed for, which every
+    // ARN in the answer names. The scope covers the whole answer, the checks
+    // that run before dispatch included, and nothing inside it awaits, so the
+    // region can't reach another request this thread goes on to answer.
+    let region = auth::signing_region(&headers, &uri);
+    // The address the client sent the request to, which DescribeEndpoints
+    // gives back.
+    let address = headers
+        .get(axum::http::header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string)
+        .or_else(|| uri.authority().map(|a| a.to_string()));
+    crate::region::with_region(region, || {
+        crate::request_address::with_address(address, || {
+            crate::number_tokens::with_stand_ins(stand_ins, || {
+                answer(&uri, &db, &headers, body, response_ct)
+            })
+        })
     })
 }
 
@@ -827,6 +867,106 @@ fn dispatch_operation(db: &Database, operation: &str, body: &str) -> crate::Resu
         "ListTagsOfResource" => {
             let req = deserialize(body)?;
             let resp = db.list_tags_of_resource(req)?;
+            serialize(&resp)
+        }
+        "DescribeLimits" => {
+            let req = deserialize(body)?;
+            let resp = db.describe_limits(req)?;
+            serialize(&resp)
+        }
+        "DescribeEndpoints" => {
+            let req = deserialize(body)?;
+            let resp = db.describe_endpoints(req)?;
+            serialize(&resp)
+        }
+        "DescribeContributorInsights" => {
+            let req = deserialize(body)?;
+            let resp = db.describe_contributor_insights(req)?;
+            serialize(&resp)
+        }
+        "UpdateContributorInsights" => {
+            let req = deserialize(body)?;
+            let resp = db.update_contributor_insights(req)?;
+            serialize(&resp)
+        }
+        "ListContributorInsights" => {
+            let req = deserialize(body)?;
+            let resp = db.list_contributor_insights(req)?;
+            serialize(&resp)
+        }
+        "PutResourcePolicy" => {
+            let req = deserialize(body)?;
+            let resp = db.put_resource_policy(req)?;
+            serialize(&resp)
+        }
+        "GetResourcePolicy" => {
+            let req = deserialize(body)?;
+            let resp = db.get_resource_policy(req)?;
+            serialize(&resp)
+        }
+        "DeleteResourcePolicy" => {
+            let req = deserialize(body)?;
+            let resp = db.delete_resource_policy(req)?;
+            serialize(&resp)
+        }
+        "StartBulkPutItems" => {
+            let req = deserialize(body)?;
+            let resp = db.start_bulk_put_items(req)?;
+            serialize(&resp)
+        }
+        "DescribeBulkOperation" => {
+            let req = deserialize(body)?;
+            let resp = db.describe_bulk_operation(req)?;
+            serialize(&resp)
+        }
+        "ListBulkOperations" => {
+            let req = deserialize(body)?;
+            let resp = db.list_bulk_operations(req)?;
+            serialize(&resp)
+        }
+        "CancelBulkOperation" => {
+            let req = deserialize(body)?;
+            let resp = db.cancel_bulk_operation(req)?;
+            serialize(&resp)
+        }
+        "CreateBackup" => {
+            let req = deserialize(body)?;
+            let resp = db.create_backup(req)?;
+            serialize(&resp)
+        }
+        "DescribeBackup" => {
+            let req = deserialize(body)?;
+            let resp = db.describe_backup(req)?;
+            serialize(&resp)
+        }
+        "ListBackups" => {
+            let req = deserialize(body)?;
+            let resp = db.list_backups(req)?;
+            serialize(&resp)
+        }
+        "DeleteBackup" => {
+            let req = deserialize(body)?;
+            let resp = db.delete_backup(req)?;
+            serialize(&resp)
+        }
+        "RestoreTableFromBackup" => {
+            let req = deserialize(body)?;
+            let resp = db.restore_table_from_backup(req)?;
+            serialize(&resp)
+        }
+        "DescribeContinuousBackups" => {
+            let req = deserialize(body)?;
+            let resp = db.describe_continuous_backups(req)?;
+            serialize(&resp)
+        }
+        "UpdateContinuousBackups" => {
+            let req = deserialize(body)?;
+            let resp = db.update_continuous_backups(req)?;
+            serialize(&resp)
+        }
+        "RestoreTableToPointInTime" => {
+            let req = deserialize(body)?;
+            let resp = db.restore_table_to_point_in_time(req)?;
             serialize(&resp)
         }
         _ => {

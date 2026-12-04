@@ -15,6 +15,7 @@ fn make_db() -> Database {
 fn create_hash_only_table(db: &Database, name: &str) {
     db.create_table(CreateTableRequest {
         table_name: name.to_string(),
+        billing_mode: Some("PAY_PER_REQUEST".to_string()),
         key_schema: vec![KeySchemaElement {
             attribute_name: "pk".to_string(),
             key_type: KeyType::HASH,
@@ -31,6 +32,7 @@ fn create_hash_only_table(db: &Database, name: &str) {
 fn create_composite_table(db: &Database, name: &str) {
     db.create_table(CreateTableRequest {
         table_name: name.to_string(),
+        billing_mode: Some("PAY_PER_REQUEST".to_string()),
         key_schema: vec![
             KeySchemaElement {
                 attribute_name: "pk".to_string(),
@@ -904,6 +906,7 @@ const SINGLE_ACTION_EMPTY_BINARY_MSG: &str = "One or more parameter values are n
 fn create_binary_key_table(db: &Database, name: &str) {
     let req: CreateTableRequest = serde_json::from_value(serde_json::json!({
         "TableName": name,
+        "BillingMode": "PAY_PER_REQUEST",
         "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
         "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "B"}]
     }))

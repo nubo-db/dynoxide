@@ -79,31 +79,49 @@ pub async fn execute<S: StorageBackend>(
     storage: &S,
     request: GetRecordsRequest,
 ) -> Result<GetRecordsResponse> {
-    let (table_name, shard_id, position) = super::get_shard_iterator::decode_shard_iterator(
-        &request.shard_iterator,
-    )
-    .ok_or_else(|| DynoxideError::ValidationException("Invalid shard iterator".to_string()))?;
+    let super::get_shard_iterator::StreamIterator {
+        table_name,
+        shard_id,
+        position,
+        stream_label,
+    } = super::get_shard_iterator::decode_stream_iterator(&request.shard_iterator)
+        // DynamoDB's wording for a string that is no iterator and for a real
+        // iterator cut short (eu-west-2, 29 November 2026).
+        .ok_or_else(|| DynoxideError::ValidationException("Invalid ShardIterator".to_string()))?;
 
-    let meta = storage
-        .get_table_metadata(&table_name)
-        .await?
-        .ok_or_else(|| {
-            DynoxideError::ResourceNotFoundException(format!(
-                "Requested resource not found: Table: {table_name}"
-            ))
-        })?;
+    // A stream being read has been served as enabled, and its table as ready.
+    crate::actions::pending_changes::served(&table_name);
 
-    let view_type = meta
-        .stream_view_type
-        .unwrap_or_else(|| "NEW_AND_OLD_IMAGES".to_string());
+    // The stream the iterator reads, which outlives its table. One that names
+    // a stream the table name has never had is answered as GetShardIterator
+    // answers for such a stream; DynamoDB's answer here was not captured.
+    let streams = storage.table_streams(&table_name).await?;
+    let stream = match &stream_label {
+        Some(label) => streams.into_iter().find(|stream| &stream.label == label),
+        None => label_less_stream(streams, position),
+    }
+    .ok_or_else(|| {
+        DynoxideError::ResourceNotFoundException(
+            "Requested resource not found: Stream does not exist".to_string(),
+        )
+    })?;
+
+    // A stream's records are those after its start and, once it has ended,
+    // up to its end, so a stream enabled later doesn't return what an earlier
+    // one holds, and an ended one keeps returning its own. Each record has
+    // the view type of its stream.
+    let after = position.max(stream.starts_after);
+    let up_to = stream.ends_at;
+    let label = stream.label;
+    let view_type = stream.view_type;
 
     let limit = request.limit.unwrap_or(1000).min(1000);
     let raw_records = storage
-        .get_stream_records_with_event_ids(&table_name, &shard_id, position, limit)
+        .get_stream_records_between(&table_name, &shard_id, after, up_to, limit)
         .await?;
 
     let mut records = Vec::with_capacity(raw_records.len());
-    let mut last_seq: i64 = position;
+    let mut last_seq: i64 = after;
 
     for (raw, event_id) in &raw_records {
         let keys: Item = serde_json::from_str(&raw.keys_json).unwrap_or_default();
@@ -148,7 +166,11 @@ pub async fn execute<S: StorageBackend>(
             event_name: raw.event_name.clone(),
             event_version: "1.1".to_string(),
             event_source: "aws:dynamodb".to_string(),
-            aws_region: crate::streams::LOCAL_REGION.to_string(),
+            // The region the request reading the record was signed for. A
+            // record stores no region, and DynamoDB's was captured with the
+            // writer and the reader in one region, so giving the reader's
+            // where the two differ is Dynoxide's choice.
+            aws_region: crate::region::with_current(str::to_string),
             dynamodb: StreamRecord {
                 keys,
                 new_image,
@@ -162,12 +184,45 @@ pub async fn execute<S: StorageBackend>(
         });
     }
 
-    // Build next shard iterator
-    let next_iterator =
-        super::get_shard_iterator::encode_shard_iterator(&table_name, &shard_id, last_seq);
+    // A disabled stream's shard is closed, and a read of it ends: a page
+    // comes back with no NextShardIterator, which is how a reader knows it
+    // has everything. An open shard always returns one, with an empty page
+    // too (both eu-west-2, 29 November 2026). A closed shard with few
+    // records ended on its first read (eu-west-2, 26 November 2026).
+    //
+    // The page that ends it is the one that reaches the shard's last
+    // sequence number, whatever its size, or a page short of its limit,
+    // which can only have run out of records. An iterator handed out while
+    // the shard was open ends the same way, which was not captured.
+    //
+    // The next iterator names its stream, an iterator that named none
+    // included, so the read stays in the stream it began in.
+    let read_to_end = up_to.is_some_and(|end| last_seq >= end || records.len() < limit.max(1));
+    let next_shard_iterator = (!read_to_end).then(|| {
+        super::get_shard_iterator::encode_stream_iterator(&table_name, &shard_id, last_seq, &label)
+    });
 
     Ok(GetRecordsResponse {
         records,
-        next_shard_iterator: Some(next_iterator),
+        next_shard_iterator,
     })
+}
+
+/// The stream an iterator that names none reads: one issued by a release
+/// before 1.9.0, when a table had one stream at a time and kept none it had
+/// disabled. That is the stream whose range holds the iterator's position, so
+/// a reader part way through a stream carries on in it and one at its end
+/// finds it ended; otherwise (a position of 0, from TRIM_HORIZON, or one
+/// before every stream), the table's enabled stream; otherwise, its latest.
+/// No two streams' ranges overlap, so at most one holds the position.
+/// `streams` is newest first.
+fn label_less_stream(
+    streams: Vec<crate::storage::TableStream>,
+    position: i64,
+) -> Option<crate::storage::TableStream> {
+    let holding = streams.iter().position(|stream| stream.holds(position));
+    let index = holding
+        .or_else(|| streams.iter().position(|stream| stream.is_enabled()))
+        .or_else(|| (!streams.is_empty()).then_some(0))?;
+    streams.into_iter().nth(index)
 }

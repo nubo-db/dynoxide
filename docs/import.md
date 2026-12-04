@@ -34,6 +34,13 @@ The `--schema` file contains DescribeTable JSON (the output of `aws dynamodb des
 aws dynamodb describe-table --table-name Users > schema.json
 ```
 
+A table in it with no `BillingModeSummary`, `BillingMode` or
+`ProvisionedThroughput`, as a hand-written schema often has, is made on
+demand. A GSI throughput of 0 and 0 counts as none and is dropped. If one
+of its GSIs has units of its own, the table is refused for its missing
+throughput, naming it. The same holds for `dynoxide --schema`, which skips
+a table already in the `--db-path` file without checking its schema.
+
 ## Table filtering
 
 ```sh
@@ -289,6 +296,11 @@ is reported as `contact`.
   item. A longer one is skipped and reported, and it is never held in memory
   past the limit.
 - **An item** nests at most 32 levels, as in DynamoDB.
+- **An item** is at most 400 KB (409,600 bytes), counting its entries in the
+  table's local secondary indexes, and a secondary index key value is held to
+  the size of a table key, as a PutItem is. An item over either limit fails
+  the import with PutItem's message, or, under `--continue-on-error`, is left
+  out as any other refused item is (see Options).
 
 ### Scoping a rule to tables
 
@@ -547,13 +559,44 @@ from.
 # Overwrite an existing output file
 dynoxide import --source ./export/ --schema schema.json --output snapshot.db --force
 
-# Continue importing when a batch fails instead of aborting
+# Leave out an item the import refuses instead of aborting, and import the rest
 dynoxide import --source ./export/ --schema schema.json --output snapshot.db --continue-on-error
 
 # Compress output with zstd
 dynoxide import --source ./export/ --schema schema.json --output snapshot.db --compress
 # Produces snapshot.db.zst
 ```
+
+Without `--continue-on-error`, an item the import refuses fails the
+whole import, and the error names the table and the item's key:
+
+```text
+error: Batch import error for 'Users': Item size has exceeded the maximum allowed size (the item with key {"pk":{"S":"USER#15"},"sk":{"S":"PROFILE"}})
+```
+
+With it, the import leaves out each item it refuses, writes the rest of that
+item's batch, and exits 0. That covers every reason an item is refused: an
+item over 400 KB, a missing or wrongly typed key, an index key of the wrong
+type or over its size limit, and an attribute value a write would refuse,
+such as an empty set. The summary counts the items left out, and a
+warning names each one by its table and key:
+
+```text
+Import complete:
+  Tables: 1
+  Items:  30
+  Refused: 1 (left out under --continue-on-error; each is named below)
+  Output: snapshot.db
+Warnings:
+  - table 'Users': skipped the item with key {"pk":{"S":"USER#15"},"sk":{"S":"PROFILE"}}, which the import refused: Item size has exceeded the maximum allowed size
+```
+
+The key is printed as the import wrote it, so a rule that rewrites a key
+attribute shows the rewritten value. An item with no usable key is named as
+"an item with no key". A failure that isn't one item's, such as the database
+itself refusing a write, still leaves out that whole batch and is reported as
+a warning. Each table's batches are written in transactions either way, so a
+batch is written whole or, under the flag, whole less the items it refused.
 
 ## Serve mode
 
@@ -585,6 +628,8 @@ instead.
 | `--mcp-port` | `8100` | MCP HTTP port, used with `--serve --mcp`. It can't be the same as `--port`, so `--port 8100` needs another `--mcp-port`. |
 | `--mcp-read-only` | off | Reject write operations over MCP (requires `--mcp`) |
 | `--log quiet` | off | Suppress the started servers' informational lines (conflicts with `--output`) |
+| `--strict-timing` | off | Tables and indexes made through the started servers pass through DynamoDB's transient states (also `DYNOXIDE_STRICT_TIMING`). The imported tables are ready at once either way. See [strict timing](compatibility-summary.md#strict-timing) |
+| `--s3-root <DIR>` | none | Folder that stands in for S3 for StartBulkPutItems on the started servers (also `DYNOXIDE_S3_ROOT`). See [bulk put](bulk-put.md) |
 
 `--log quiet` only quiets the servers. The import's own progress lines, its
 summary and its warnings always print, because they are the record of what was

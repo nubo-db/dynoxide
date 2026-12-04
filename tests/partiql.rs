@@ -23,6 +23,7 @@ fn batch_stmt(statement: String) -> BatchStatementRequest {
 fn create_test_table(db: &Database, table_name: &str) {
     let request = CreateTableRequest {
         table_name: table_name.to_string(),
+        billing_mode: Some("PAY_PER_REQUEST".to_string()),
         key_schema: vec![KeySchemaElement {
             attribute_name: "pk".to_string(),
             key_type: KeyType::HASH,
@@ -3640,6 +3641,7 @@ fn test_select_pagination_walks_a_partition_in_sort_key_order() {
     let db = Database::memory().unwrap();
     let request = CreateTableRequest {
         table_name: "Sorted".to_string(),
+        billing_mode: Some("PAY_PER_REQUEST".to_string()),
         key_schema: vec![
             KeySchemaElement {
                 attribute_name: "pk".to_string(),
@@ -3707,6 +3709,7 @@ fn test_select_pagination_walks_a_partition_in_sort_key_order() {
 fn create_ranged_table(db: &Database, table_name: &str) {
     let request = CreateTableRequest {
         table_name: table_name.to_string(),
+        billing_mode: Some("PAY_PER_REQUEST".to_string()),
         key_schema: vec![
             KeySchemaElement {
                 attribute_name: "pk".to_string(),
@@ -3874,9 +3877,9 @@ fn select_with_common_partition_key_across_or_groups_reads_only_that_partition()
     let table_or = read("SELECT * FROM \"SharedPartition\" WHERE pk = 'k' AND (x = 1 OR x = 2)");
     assert_eq!(table_or.items.as_ref().unwrap().len(), 2);
     let table_or_capacity = table_or.consumed_capacity.as_ref().unwrap().capacity_units;
+    let table_keyed_capacity = table_keyed.consumed_capacity.unwrap().capacity_units;
     assert_eq!(
-        table_or_capacity,
-        table_keyed.consumed_capacity.unwrap().capacity_units,
+        table_or_capacity, table_keyed_capacity,
         "an OR whose branches all pin the same table partition should read only that partition"
     );
 
@@ -3890,19 +3893,24 @@ fn select_with_common_partition_key_across_or_groups_reads_only_that_partition()
         "an OR whose branches all pin the same index partition should read only that partition"
     );
 
-    // If every branch does not pin one shared partition, keep the scan plan.
+    // A branch that pins no partition keeps the scan plan.
     let full_scan = read("SELECT * FROM \"SharedPartition\" WHERE x = 999");
-    for statement in [
-        "SELECT * FROM \"SharedPartition\" WHERE pk = 'k' OR x = 999",
-        "SELECT * FROM \"SharedPartition\" WHERE pk = 'k' OR pk = 'other'",
-    ] {
-        let response = read(statement);
-        assert_eq!(
-            response.consumed_capacity.unwrap().capacity_units,
-            full_scan.consumed_capacity.as_ref().unwrap().capacity_units,
-            "a query without a shared partition key should remain a scan: {statement}"
-        );
-    }
+    let response = read("SELECT * FROM \"SharedPartition\" WHERE pk = 'k' OR x = 999");
+    assert_eq!(
+        response.consumed_capacity.unwrap().capacity_units,
+        full_scan.consumed_capacity.as_ref().unwrap().capacity_units,
+        "a query without a shared partition key should remain a scan"
+    );
+
+    // Branches that pin different partitions read each of them, and cost what
+    // reading each by itself costs.
+    let other_keyed = read("SELECT * FROM \"SharedPartition\" WHERE pk = 'other'");
+    let both = read("SELECT * FROM \"SharedPartition\" WHERE pk = 'k' OR pk = 'other'");
+    assert_eq!(both.items.as_ref().unwrap().len(), 6);
+    assert_eq!(
+        both.consumed_capacity.unwrap().capacity_units,
+        table_keyed_capacity + other_keyed.consumed_capacity.unwrap().capacity_units,
+    );
 
     let page = |next_token| {
         db.execute_statement(ExecuteStatementRequest {
@@ -4345,9 +4353,9 @@ fn partiql_surfaces_reject_an_unknown_return_consumed_capacity() {
 /// The same rejection on a replayed `ClientRequestToken`.
 ///
 /// A same-token call replays the stored result instead of running the
-/// statements, and the token is keyed on the statements alone, so a replay can
-/// carry a capacity mode the first call never did. The check therefore has to
-/// sit ahead of the idempotency cache, not only inside the work it skips.
+/// statements, so the check has to sit ahead of the idempotency cache, not
+/// only inside the work it skips. Ahead of the cache, a mode DynamoDB doesn't
+/// have is refused for what it is, not as a changed request.
 #[test]
 fn a_replayed_transaction_still_rejects_an_unknown_return_consumed_capacity() {
     let db = Database::memory().unwrap();

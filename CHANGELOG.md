@@ -189,8 +189,13 @@ you upgrade. See the second entry under Behaviour changes. The crate moves to
 
   A `NextToken` or `LastEvaluatedKey` issued by an earlier release is still
   accepted, but a walk begun before the upgrade and carried on after it can
-  skip or repeat rows inside a group sharing an index key, because its two
-  halves follow different orders.
+  skip or repeat rows, because its two halves follow different orders. That
+  goes for any Scan, and any PartiQL SELECT that reads a whole table or
+  index, anywhere in the table, since those now follow DynamoDB's digest
+  order (next entry), and for an index Query inside a group sharing an index
+  key. A parallel Scan's `ExclusiveStartKey` from before the upgrade can
+  also be refused as belonging to another segment. Start such walks again
+  after upgrading.
   ([#285](https://github.com/nubo-db/dynoxide/issues/285))
 - **A Scan returns rows in DynamoDB's order, and a parallel Scan splits them
   into DynamoDB's segments.** A Scan of a table, a GSI or an LSI, and a
@@ -320,8 +325,7 @@ you upgrade. See the second entry under Behaviour changes. The crate moves to
   reports when a condition has a wrongly cased name and another fault was
   not captured, so the name is looked at only once everything checked before
   this rule has passed: `BEGINS_WITH(sk, :n)` with a number in a key
-  condition is still refused for the number's type. `UpdateExpression` still
-  reads `LIST_APPEND` in any case, where DynamoDB refuses it. A SearchVectors
+  condition is still refused for the number's type. A SearchVectors
   `SearchConditionExpression` refuses `begins_with`, `contains`,
   `attribute_type` and `size` whatever case they are written in, and names
   them in lower case, so `Size(a) > :v` is refused as `size`.
@@ -452,8 +456,8 @@ you upgrade. See the second entry under Behaviour changes. The crate moves to
   nothing is created, as DynamoDB answered on all three operations in
   eu-west-2 and us-west-2 on 30 November 2026. The expression form
   `NOT contains(a, :v)` still holds of a missing attribute, as it does on
-  DynamoDB, and so does NOT_CONTAINS in a legacy QueryFilter or ScanFilter,
-  which was not part of that run.
+  DynamoDB. NOT_CONTAINS in a legacy QueryFilter or ScanFilter now fails on
+  a missing attribute too (see the entry on legacy `NOT_CONTAINS` below).
 - **UpdateItem no longer creates an item when it has nothing to store.** An
   update made only of REMOVE and DELETE clauses, or only of legacy
   `AttributeUpdates` DELETE actions, against a key with no item used to write
@@ -2661,7 +2665,8 @@ The crate moves to `dynoxide-rs` 5.0.0.
   attribute.** A `ScanFilter` or `QueryFilter` with `NOT_CONTAINS` returned
   items without the attribute. It now returns only items that have it and
   don't contain the value. Captured for a `ScanFilter` in eu-west-2 on
-  2026-11-29; a `QueryFilter` is inferred. `Expected` is unchanged.
+  2026-11-29; a `QueryFilter` is inferred. `Expected` changes the same way
+  (see the entry on `Expected` with `NOT_CONTAINS` above).
 - **A refused key condition is worded as DynamoDB words it.** `sk <> :v`, an
   `OR`, `contains` or `attribute_type` in a `KeyConditionExpression` is
   `Invalid KeyConditionExpression: Invalid operator used in

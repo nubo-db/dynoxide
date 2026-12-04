@@ -2038,6 +2038,8 @@ you upgrade. See the second entry under Behaviour changes. The crate moves to
   the request are checked before the table is looked up, and a table that
   doesn't exist is reported after them, as `Requested resource not found:
   ResourceArn: <arn> not found`. It used to say `ResourcArn`.
+  `Storage::set_tags`, for a Rust caller using `Storage` directly, refuses a
+  merge past 50 tags in the same words, where it still gave the old ones.
 
   All as eu-west-2 and us-west-2 answered on 30 November 2026, after
   eu-west-2 had answered the reserved key and the 51 keys on 29 November.

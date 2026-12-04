@@ -17,7 +17,7 @@ pub struct TagResourceResponse {}
 
 /// How many tags a table can hold, and so how many different keys one
 /// request can carry.
-const MAX_TAGS: usize = 50;
+pub(crate) const MAX_TAGS: usize = 50;
 
 /// The prefix DynamoDB keeps for tags of its own.
 const RESERVED_KEY_PREFIX: &str = "aws:";
@@ -146,7 +146,9 @@ fn too_many_held(held: &[Tag], new: &[Tag]) -> bool {
     keys.len() > MAX_TAGS
 }
 
-fn too_many_tags() -> DynoxideError {
+/// The refusal of more tags than a table or stream can hold. `Storage`
+/// refuses a merge past [`MAX_TAGS`] in the same words.
+pub(crate) fn too_many_tags() -> DynoxideError {
     DynoxideError::ValidationException(
         "Number of Tags exceed the current limit for the provided ResourceArn".to_string(),
     )

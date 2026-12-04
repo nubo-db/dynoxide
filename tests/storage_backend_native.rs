@@ -497,3 +497,34 @@ async fn an_index_cursor_naming_a_base_key_without_its_digest_is_refused() {
         "o1 is last by digest, so nothing follows it either way"
     );
 }
+
+/// `Storage::set_tags` refuses a merge past 50 tags in the words TagResource
+/// uses, and leaves the tags as they were. TagResource counts before it
+/// calls here, so only a caller using `Storage` directly reaches this.
+#[tokio::test(flavor = "current_thread")]
+async fn set_tags_past_fifty_is_refused_as_tag_resource_refuses_it() {
+    use dynoxide::types::Tag;
+
+    let storage = Storage::memory().expect("Storage::memory");
+    seed_table(&storage, "Tagged").await;
+    let tags = |range: std::ops::Range<usize>| -> Vec<Tag> {
+        range
+            .map(|i| Tag {
+                key: format!("k{i}"),
+                value: "v".to_string(),
+            })
+            .collect()
+    };
+    storage.set_tags("Tagged", &tags(0..50)).unwrap();
+
+    let err = storage.set_tags("Tagged", &tags(50..51)).unwrap_err();
+    assert!(
+        matches!(
+            &err,
+            dynoxide::DynoxideError::ValidationException(message)
+                if message == "Number of Tags exceed the current limit for the provided ResourceArn"
+        ),
+        "{err:?}"
+    );
+    assert_eq!(storage.get_tags("Tagged").unwrap().len(), 50);
+}

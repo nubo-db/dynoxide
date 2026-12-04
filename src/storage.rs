@@ -3636,7 +3636,9 @@ impl TableStream {
 }
 
 /// `new_tags` merged over `existing`, in key order. A key in both takes the
-/// new value. More than 50 tags is refused.
+/// new value. More than 50 tags is refused, in TagResource's words. The
+/// actions count the tags before they get here, so only a caller using
+/// `Storage` directly is refused by this check.
 #[cfg(any(feature = "native-sqlite", feature = "_has-encryption"))]
 fn merge_tags(
     existing: Vec<crate::types::Tag>,
@@ -3651,12 +3653,8 @@ fn merge_tags(
         tag_map.insert(tag.key.clone(), tag.value.clone());
     }
 
-    if tag_map.len() > 50 {
-        return Err(DynoxideError::ValidationException(
-            "One or more parameter values were invalid: \
-             Too many tags: tag limit is 50"
-                .to_string(),
-        ));
+    if tag_map.len() > crate::actions::tag_resource::MAX_TAGS {
+        return Err(crate::actions::tag_resource::too_many_tags());
     }
 
     Ok(tag_map

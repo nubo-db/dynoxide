@@ -334,7 +334,11 @@ minors. [versioning.md](docs/versioning.md) has the rules.
   condition is still refused for the number's type. A SearchVectors
   `SearchConditionExpression` refuses `begins_with`, `contains`,
   `attribute_type` and `size` whatever case they are written in, and names
-  them in lower case, so `Size(a) > :v` is refused as `size`.
+  them in lower case, so `Size(a) > :v` is refused as `size`. The two
+  existence functions, which it allows, are held to the rule:
+  `ATTRIBUTE_EXISTS(a)` is refused with `Invalid function name; function:
+  ATTRIBUTE_EXISTS` once the index's own rules have passed. That is
+  inferred too.
 - **A condition or filter is held to 300 operators and an `IN` to 100
   operands.** One with more used to run. It is now refused with `The
   expression contains too many operators; operator count: 301` or `The IN

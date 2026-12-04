@@ -1128,6 +1128,58 @@ async fn shapes_outside_the_grammar_get_their_own_messages_before_the_table_look
     );
 }
 
+/// The two existence functions, which a search condition allows, are held to
+/// the rule every other condition is held to: written in another case they
+/// are not those functions, and are refused as an invalid function name,
+/// named as written. The four functions a search condition refuses are
+/// refused by name in any case, as captured. Inferred from the rule's capture
+/// on a Scan filter: the existence functions in another case were not sent to
+/// SearchVectors. As on a filter, the name is looked at once everything else
+/// has passed, so a table that doesn't exist is answered first.
+#[tokio::test(flavor = "current_thread")]
+async fn an_existence_function_in_another_case_is_refused_by_name() {
+    let storage = Storage::memory().unwrap();
+    create_filters_fixture(&storage, "VecFnCase").await;
+    let invalid = |reason: &str| format!("Invalid SearchConditionExpression: {reason}");
+    for name in [
+        "ATTRIBUTE_EXISTS",
+        "Attribute_Exists",
+        "attribute_EXISTS",
+        "ATTRIBUTE_NOT_EXISTS",
+        "Attribute_Not_Exists",
+    ] {
+        let expression = format!("tenant = :t AND {name}(rating)");
+        assert_eq!(
+            filtered_refusal(&storage, "VecFnCase", "filters", &expression).await,
+            invalid(&format!("Invalid function name; function: {name}")),
+            "{expression}"
+        );
+        assert!(
+            filtered_refusal(&storage, "NoSuchTable", "filters", &expression)
+                .await
+                .contains("not found"),
+            "{expression}"
+        );
+    }
+    assert_eq!(
+        filtered_refusal(
+            &storage,
+            "VecFnCase",
+            "filters",
+            "tenant = :t AND BEGINS_WITH(category, :c)"
+        )
+        .await,
+        invalid("The function is not allowed in a search condition; function: begins_with")
+    );
+    // Written in lower case, both still run.
+    for expression in [
+        "tenant = :t AND attribute_exists(rating)",
+        "tenant = :t AND attribute_not_exists(rating)",
+    ] {
+        filtered_keys(&storage, "VecFnCase", "filters", expression).await;
+    }
+}
+
 /// A comparison needs exactly one attribute: two values, or two attributes,
 /// each have their own message.
 #[tokio::test(flavor = "current_thread")]

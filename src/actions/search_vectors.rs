@@ -1783,6 +1783,18 @@ pub async fn execute<S: StorageBackend>(
     if let Some(e) = condition_rule_error(checked, vix, &attr_defs) {
         return Err(e);
     }
+    // A function name written in another case is not that function, as in
+    // every other condition (see `wrongly_cased_function`), and is looked at
+    // once everything else has passed. The four functions a search condition
+    // refuses were refused by name above in any case, so only the two
+    // existence functions can be met here.
+    if let Some(fault) = request
+        .search_condition_expression
+        .as_deref()
+        .and_then(expressions::condition::wrongly_cased_function)
+    {
+        return Err(prefixed(fault));
+    }
 
     // Candidate load, scoped through the indexed hash_value column when the
     // schema declares a HASH element. The operand is encoded with the same

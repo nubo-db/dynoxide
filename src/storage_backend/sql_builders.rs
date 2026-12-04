@@ -1167,7 +1167,7 @@ pub fn shard_sequence_range<'a>(
 }
 
 /// Every table with its stream enabled, by name, in the column order
-/// [`table_metadata_columns`] gives.
+/// `table_metadata_columns` gives.
 pub fn stream_enabled_tables(physical_names: bool) -> String {
     format!(
         "SELECT {} FROM _tables WHERE stream_enabled = 1 ORDER BY table_name",
@@ -1192,7 +1192,7 @@ pub fn update_ttl_config<'a>(
 }
 
 /// Every table with time to live on, by name, in the column order
-/// [`table_metadata_columns`] gives.
+/// `table_metadata_columns` gives.
 pub fn ttl_enabled_tables(physical_names: bool) -> String {
     format!(
         "SELECT {} FROM _tables WHERE ttl_enabled = 1 ORDER BY table_name",

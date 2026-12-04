@@ -216,6 +216,14 @@ is also when it sees a cancel. So a long run of blank lines, one very long
 line, or compressed data that decompresses to nothing, such as empty gzip
 members, can't hold it up for more than about 10 seconds.
 
+The lease runs by the wall clock, and the worker paces its renewals by a
+clock that stops while the machine sleeps. If the machine sleeps, or its
+clock is set forward, the lease can pass while the worker still runs. The
+worker then renews it and carries on, unless another process has ended the
+operation in the meantime, as a start on the same table does. Until then,
+another process reading the same file reads the operation as `FAILED`, and
+reads it as running again once it is renewed.
+
 The `dynoxide` binary stops its operations when its server shuts down, on
 Ctrl-C or SIGTERM: each reads `FAILED`, `InternalServerError`, `Dynoxide shut
 down before this bulk operation finished. Items it wrote stay in the table.`,

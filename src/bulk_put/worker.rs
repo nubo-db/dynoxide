@@ -502,9 +502,8 @@ impl Worker {
 
     /// One write to the row by the write rule, inside the lock: re-read the
     /// row in a write transaction, stop if it has gone or its nonce isn't the
-    /// one this worker last wrote, store the abandoned ending and stop if
-    /// the lease has passed, and otherwise apply `f`, renew the lease and
-    /// write a new nonce.
+    /// one this worker last wrote, and otherwise apply `f`, renew the lease
+    /// and write a new nonce.
     fn write<T>(
         &mut self,
         s: &Storage,
@@ -527,12 +526,11 @@ impl Worker {
             if row.nonce != nonce {
                 return Ok(None);
             }
+            // A lease the clock says has passed is renewed all the same: the
+            // nonce shows nothing has ended the operation since this worker
+            // last wrote, and a renewal paced by `Instant` falls behind the
+            // wall clock when the machine sleeps or its clock is set forward.
             let now = s.clock().now_unix_secs_f64();
-            if now > row.lease_until {
-                row.settle_abandoned();
-                record::store(s, &row).await?;
-                return Ok(None);
-            }
             let value = f(&mut row, now);
             row.nonce = record::new_nonce(row.nonce);
             row.lease_until = now + record::LEASE_SECS;

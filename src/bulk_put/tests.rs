@@ -702,8 +702,12 @@ fn a_restore_during_a_retried_step_4_stops_the_worker_without_counting_the_page(
     assert_eq!(ended["ProcessedItemCount"], 2);
 }
 
+/// The lease is paced by a monotonic clock and compared with the wall
+/// clock, which a machine's sleep or a clock set forward can move past it
+/// while the worker runs. A worker that still holds the row, which nothing
+/// has ended meanwhile, renews the lease and carries on.
 #[test]
-fn a_lease_that_passes_while_the_worker_is_held_ends_it_as_stopped() {
+fn a_lease_the_clock_passes_while_the_worker_holds_the_row_is_renewed() {
     let clock = crate::storage_backend::ManualClock::new(1_800_000_000);
     let folder = Folder::new();
     let db = Database::memory_with_clock(clock.arc())
@@ -719,27 +723,10 @@ fn a_lease_that_passes_while_the_worker_is_held_ends_it_as_stopped() {
         assert_eq!(describe(&db, &arn)["BulkOperationStatus"], "IN_PROGRESS");
         clock.tick(Duration::from_secs(61));
     });
-    let id = rows(&db)[0].id.clone();
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while db.bulk_put.is_running(&id) {
-        assert!(Instant::now() < deadline);
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    let ended = describe(&db, &arn);
-    assert_failed(
-        &ended,
-        "InternalServerError",
-        super::record::STOPPED_PROCESS,
-    );
-    // Stored so by the worker itself, with the time of its last renewal.
-    let row = &rows(&db)[0];
-    assert_eq!(row.status, "FAILED");
-    assert_eq!(ended["EndTime"].as_f64(), row.end_time);
-    assert_eq!(
-        describe(&db, &arn),
-        ended,
-        "it never reads as running again"
-    );
+    let ended = wait(&db, &arn);
+    assert_eq!(ended["BulkOperationStatus"], "COMPLETED", "{ended}");
+    assert_eq!(ended["ProcessedItemCount"], 4);
+    assert_eq!(count(&db, "Things"), 4);
 }
 
 #[test]

@@ -2335,12 +2335,19 @@ impl StorageBackend for WasmBridgeBackend {
         Ok(next.max(crate::streams::sequence_number_floor(self.clock())))
     }
 
-    // Read from the stream history inside the write's transaction, which is
-    // what the native backend falls back to when its cache may be stale.
+    // A table without a stream needs no query. `meta` was read in the same
+    // dispatch, which holds the backend lock throughout, and the Worker holds
+    // the OPFS file alone, so nothing can have turned a stream on since. A
+    // table with one reads the stream history inside the write's transaction,
+    // which is what the native backend falls back to when its cache may be
+    // stale.
     async fn stream_for_write(
         &self,
         meta: &TableMetadata,
     ) -> Result<Option<(String, i64)>, BackendError> {
+        if !meta.stream_enabled {
+            return Ok(None);
+        }
         let rows = self
             .query(
                 sql_builders::STREAM_FOR_WRITE,

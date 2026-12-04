@@ -61,6 +61,11 @@ pub(crate) const PANICKED: &str = "Dynoxide stopped this bulk operation after an
 pub(crate) const SHUT_DOWN: &str = "Dynoxide shut down before this bulk operation finished. \
      Items it wrote stay in the table.";
 
+/// How long the write that ends an operation is tried again after storage
+/// faults once a shutdown has asked for it to stop, by its worker or by the
+/// shutdown itself. A shutdown waits this long at most for it.
+const SHUTDOWN_WRITE_BUDGET: Duration = Duration::from_secs(2);
+
 /// The failure an operation reads as when its table gains an index while it
 /// runs. DynamoDB's words for an index requested straight after a start
 /// (eu-west-2 and us-west-2, 2 December 2026).
@@ -511,7 +516,11 @@ impl Worker {
         let worker: &Self = self;
         let written = pollster::block_on(with_write_transaction(s, async {
             #[cfg(test)]
-            worker.hook(Point::InRowWrite);
+            if worker.hook(Point::InRowWrite) == Act::StorageFault {
+                return Err(DynoxideError::InternalServerError(
+                    "a storage fault injected by a test".to_string(),
+                ));
+            }
             let Some(mut row) = record::load(s, &id).await? else {
                 return Ok(None);
             };
@@ -598,6 +607,41 @@ impl Worker {
                 Ok(Rule::Lost) => return Err(Halt::Lost),
                 Err(fault) => self.after_fault(&fault)?,
             }
+        }
+    }
+
+    /// The write that ends the operation, by the write rule in its own lock,
+    /// tried again after storage faults for the retry budget, or for
+    /// [`SHUTDOWN_WRITE_BUDGET`] once the worker has been asked to stop, as a
+    /// shutdown waits for it. Unlike [`write_retrying`](Self::write_retrying),
+    /// the stop flag doesn't end the tries, since this write records the stop.
+    fn write_finally(&mut self, mut f: impl FnMut(&mut OperationRow, f64)) {
+        let mut faulting: Option<(Instant, u32)> = None;
+        loop {
+            let result = self
+                .locked(false, |w, s| w.write(s, &mut f))
+                .and_then(|r| r);
+            if result.is_ok() {
+                return;
+            }
+            let (since, count) = *faulting.get_or_insert((Instant::now(), 0));
+            let budget = if self.stop.load(Ordering::SeqCst) {
+                SHUTDOWN_WRITE_BUDGET.min(self.limits.retry_budget)
+            } else {
+                self.limits.retry_budget
+            };
+            let left = budget.saturating_sub(since.elapsed());
+            if left.is_zero() {
+                return;
+            }
+            faulting = Some((since, count + 1));
+            #[cfg(test)]
+            self.hook(Point::RetryPause);
+            std::thread::sleep(
+                Duration::from_millis(50u64 << count.min(5))
+                    .min(Duration::from_secs(1))
+                    .min(left),
+            );
         }
     }
 
@@ -1227,7 +1271,7 @@ impl Worker {
         // stopped.
         self.faulting = None;
         let unstored = self.unstored.take();
-        let _ = self.write_retrying(|row, now| {
+        self.write_finally(|row, now| {
             let mut ending = ending.clone();
             if let Some((output, lines)) = &manifest
                 && let Err(fault) = output.write_manifest(lines)
@@ -1275,21 +1319,33 @@ pub(crate) fn stop_all(db: &crate::Database) -> Result<()> {
     while !engine.all_finished() && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(20));
     }
-    db.with_storage(|s| {
-        pollster::block_on(with_write_transaction(s, async {
-            let now = s.clock().now_unix_secs_f64();
-            for mut row in record::all(s).await? {
-                if row.running() && row.owner == engine.owner() && engine.is_running(&row.id) {
-                    row.end(
-                        FAILED,
-                        Some(("InternalServerError", SHUT_DOWN.to_string())),
-                        now,
-                    );
-                    row.nonce = record::new_nonce(row.nonce);
-                    record::store(s, &row).await?;
+    // Tried again after a storage fault for a short while, as a worker's own
+    // final write is at a shutdown. One that still fails leaves each such
+    // operation to its lease.
+    let give_up = Instant::now() + SHUTDOWN_WRITE_BUDGET;
+    let mut pause = Duration::from_millis(50);
+    loop {
+        let ended = db.with_storage(|s| {
+            pollster::block_on(with_write_transaction(s, async {
+                let now = s.clock().now_unix_secs_f64();
+                for mut row in record::all(s).await? {
+                    if row.running() && row.owner == engine.owner() && engine.is_running(&row.id) {
+                        row.end(
+                            FAILED,
+                            Some(("InternalServerError", SHUT_DOWN.to_string())),
+                            now,
+                        );
+                        row.nonce = record::new_nonce(row.nonce);
+                        record::store(s, &row).await?;
+                    }
                 }
-            }
-            Ok(())
-        }))
-    })
+                Ok(())
+            }))
+        });
+        if ended.is_ok() || Instant::now() + pause >= give_up {
+            return ended;
+        }
+        std::thread::sleep(pause);
+        pause = (pause * 2).min(Duration::from_millis(500));
+    }
 }

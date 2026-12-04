@@ -1628,6 +1628,55 @@ fn a_cancel_is_seen_while_a_run_of_blank_lines_is_read() {
     );
 }
 
+/// The write that ends an operation at a shutdown is tried again after a
+/// storage fault, rather than leaving the operation to read as running until
+/// its lease runs out.
+#[test]
+fn a_shutdowns_final_write_is_tried_again_after_a_storage_fault() {
+    let folder = Folder::new();
+    let db = folder.file_db();
+    table(&db, "Things");
+    folder.items("a.json", 0, 2);
+    set_limits(&db, |l| l.page_records = 1);
+    let stopping = Arc::new(AtomicBool::new(false));
+    let faults = Arc::new(AtomicUsize::new(0));
+    let barrier = Arc::new(Barrier::new(2));
+    let (seen_stop, seen_faults, held_at) = (
+        Arc::clone(&stopping),
+        Arc::clone(&faults),
+        Arc::clone(&barrier),
+    );
+    // Held between the pages until the shutdown has asked the worker to
+    // stop; then its writes to the row fault twice.
+    set_hook(&db, move |point| {
+        match point {
+            Point::BetweenPages { page: 1 } => {
+                held_at.wait();
+                held_at.wait();
+            }
+            Point::InRowWrite
+                if seen_stop.load(Ordering::SeqCst)
+                    && seen_faults.fetch_add(1, Ordering::SeqCst) < 2 =>
+            {
+                return Act::StorageFault;
+            }
+            _ => {}
+        }
+        Act::Go
+    });
+    let arn = start(&db, "Things");
+    barrier.wait();
+    stopping.store(true, Ordering::SeqCst);
+    let other = db.clone();
+    let stopper = std::thread::spawn(move || other.stop_bulk_operations());
+    until(|| db.bulk_put.all_asked_to_stop());
+    barrier.wait();
+    stopper.join().unwrap().unwrap();
+    let ended = describe(&db, &arn);
+    assert_failed(&ended, "InternalServerError", super::worker::SHUT_DOWN);
+    assert!(faults.load(Ordering::SeqCst) >= 3);
+}
+
 #[test]
 fn no_manifest_is_written_once_a_stop_has_ended_the_operation() {
     let folder = Folder::new();

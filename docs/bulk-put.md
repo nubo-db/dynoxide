@@ -220,7 +220,11 @@ The `dynoxide` binary stops its operations when its server shuts down, on
 Ctrl-C or SIGTERM: each reads `FAILED`, `InternalServerError`, `Dynoxide shut
 down before this bulk operation finished. Items it wrote stay in the table.`,
 and a restart can start a new one on the table straight away. A library
-calls `Database::stop_bulk_operations` for the same.
+calls `Database::stop_bulk_operations` for the same. That last write is tried
+again for up to 2 seconds if the database file can't be written. If it still
+can't be, the operation is left as it was: it reads `FAILED` with the message
+for a process that stopped once its lease runs out, and the table can take a
+new operation from then on.
 
 Nothing resumes. PutItem commits each item, so after a crash the counts can
 miss up to one page of items that are in the table.

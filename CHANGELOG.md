@@ -1694,7 +1694,10 @@ minors. [versioning.md](docs/versioning.md) has the rules.
     `LatestRestorableDateTime` is that same second at first, and five
     minutes behind the clock once that is later. A restore accepts any time
     from the earliest to now, so a moment seconds old can be restored to at
-    once.
+    once. The journal starts when recovery is turned on, not at the start of
+    that second, so a restore to a time in that second holds a write made
+    earlier in it, before recovery was on. Refusing those times would
+    refuse the earliest restorable time itself, which the suite restores to.
   - A restored table holds the source's items as they were at that time,
     with its key schema, attribute definitions and billing mode, and
     point-in-time recovery off. The answer says `CREATING`, with a

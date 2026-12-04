@@ -13,7 +13,10 @@
 //! now, and its start is always a whole second. The floor only moves forward:
 //!
 //! - Turning recovery on reads the clock inside the write transaction, takes
-//!   that second as the floor, and removes any rows left for the table.
+//!   that second as the floor, and removes any rows left for the table. A
+//!   write made earlier in that second was never journalled, so a restore to
+//!   a time in the second before the turn-on holds it. The floor stays the
+//!   whole second because DynamoDB reports it and the suite restores to it.
 //! - Trimming, which UpdateContinuousBackups runs and nothing else does,
 //!   removes the rows older than the period and raises the floor to
 //!   match, in one transaction, so a period lengthened later, or a clock set

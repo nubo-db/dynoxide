@@ -52,7 +52,15 @@ pub(crate) async fn run_open_migrations<S: StorageBackend>(
         || plan.fill_hash_prefixes
         || plan.record_physical_names
         || plan.record_stream_history
-        || plan.rewrite_key_digests;
+        || plan.rewrite_key_digests
+        // Indexing the stream records reads each one, so it is said when a
+        // table has or had a stream. Below the stream history's version,
+        // recording that history is said already, and there is no history
+        // yet to look in.
+        || (plan.index_stream_records
+            && !plan.record_stream_history
+            && !plan.read_only
+            && !storage.all_streams().await?.is_empty());
     // A new database, which the wasm open records no version for, has no
     // tables and nothing to upgrade.
     if !plan.read_only && steps_by_version && !storage.list_table_names().await?.is_empty() {

@@ -1681,7 +1681,6 @@ fn mcp_read_only(
 }
 
 /// The schema version the file at `path` records.
-#[cfg(feature = "mcp-server")]
 fn recorded_version(path: &str) -> String {
     rusqlite::Connection::open(path)
         .unwrap()
@@ -1784,6 +1783,51 @@ fn mcp_read_only_refuses_a_file_that_needs_an_upgrade_and_leaves_it_alone() {
     );
     assert_eq!(recorded_version(path), "14");
     assert_eq!(columns(path), before);
+}
+
+/// The step to schema version 18 indexes the stream records, reading each
+/// one, so a start that runs it on a file where a table has or had a stream
+/// says it is upgrading. On a file with no stream it says nothing.
+#[test]
+fn indexing_the_stream_records_is_said_on_stderr_when_there_are_streams() {
+    let dir = tempfile::tempdir().unwrap();
+    for streamed in [true, false] {
+        let path = dir.path().join(format!("streams-{streamed}.db"));
+        let path = path.to_str().unwrap();
+        {
+            let db = dynoxide::Database::new(path).unwrap();
+            let mut table = serde_json::json!({
+                "TableName": "Streamed",
+                "BillingMode": "PAY_PER_REQUEST",
+                "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}],
+                "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}]
+            });
+            if streamed {
+                table["StreamSpecification"] =
+                    serde_json::json!({"StreamEnabled": true, "StreamViewType": "KEYS_ONLY"});
+            }
+            db.create_table(serde_json::from_value(table).unwrap())
+                .unwrap();
+            db.put_item(
+                serde_json::from_value(serde_json::json!({
+                    "TableName": "Streamed",
+                    "Item": {"pk": {"S": "a"}}
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        }
+        rusqlite::Connection::open(path)
+            .unwrap()
+            .execute(
+                "UPDATE _config SET value = '17' WHERE key = 'schema_version'",
+                [],
+            )
+            .unwrap();
+        let stderr = serve_once(path, None);
+        assert_eq!(stderr.contains(UPGRADING), streamed, "{streamed}: {stderr}");
+        assert_eq!(recorded_version(path), "18");
+    }
 }
 
 /// CreateTable lists an index before it makes the index's table, and

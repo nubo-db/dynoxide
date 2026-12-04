@@ -557,7 +557,7 @@ fn an_import_counts_the_lsi_entry_and_fails_whole() {
 fn an_import_holds_an_item_with_no_index_entry_to_400kb() {
     // Not captured. An item over 400KB on its own is refused in PutItem's
     // words, whether or not the table has a local secondary index, and the
-    // import fails whole. Releases up to 1.8.1 stored it.
+    // import fails whole. Releases up to 1.8.2 stored it.
     let db = make_db();
     let over = |pk: &str| {
         let mut item = item_of_size(pk, MAX_ITEM_BYTES + 1);

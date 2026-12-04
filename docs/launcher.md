@@ -343,8 +343,8 @@ ready line. That is usually over in well under a second. On a file with
 millions of secondary index rows it can take a minute or more, which is longer
 than the ready timeout.
 
-From the release after Dynoxide 1.8.1, the server says so first, in one line
-on stderr that starts:
+From Dynoxide 1.9.0, the server says so first, in one line on stderr that
+starts:
 
 ```
 Dynoxide is upgrading this database

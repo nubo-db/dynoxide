@@ -797,9 +797,9 @@ fn a_stream_with_no_stored_label_is_recorded_under_the_empty_one() {
     assert_eq!(read(&db, &second), (keys(&["b"]), false));
 }
 
-/// A build between 1.8.1 and this one kept a table of the same name in
-/// another shape, created on open with no step of its own. The step to schema
-/// version 14 replaces it and records each stream from `_tables`.
+/// An unreleased build between 1.8.1 and this one kept a table of the same
+/// name in another shape, created on open with no step of its own. The step
+/// to schema version 14 replaces it and records each stream from `_tables`.
 #[test]
 fn a_stream_table_in_another_shape_is_replaced() {
     let dir = tempfile::tempdir().unwrap();

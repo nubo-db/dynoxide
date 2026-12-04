@@ -1316,7 +1316,7 @@ fn the_mcp_http_transport_refuses_the_launcher_flags_and_points_to_serve() {
 /// the npm and Python launchers match on it.
 const UPGRADING: &str = "Dynoxide is upgrading this database";
 
-/// Put one index table of the file back the way releases up to 1.8.1 made
+/// Put one index table of the file back the way releases up to 1.8.2 made
 /// it, keeping its rows: no column for the digest that orders rows sharing
 /// an index key, and a primary key of the index key and the table key alone.
 /// `columns` are the index key and table key columns, in that order.

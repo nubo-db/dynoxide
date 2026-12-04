@@ -45,8 +45,8 @@ pub enum BackendError {
     #[error("{0}")]
     Validation(String),
 
-    /// A capability the active backend does not implement (for example streams,
-    /// TTL, or the cross-item `TransactWriteItems` action on the wasm backend).
+    /// A capability the active backend does not implement (for example
+    /// database stats or `vacuum` on the wasm backend).
     /// Carries a static tag so callers can distinguish which capability was
     /// refused. Surfaces as `DynoxideError::UnsupportedCapability` (HTTP 501
     /// with the `UnsupportedOperation` envelope) through

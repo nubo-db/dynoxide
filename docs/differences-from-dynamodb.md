@@ -82,10 +82,6 @@ summary.
   reported, five minutes behind the clock, as the API reference describes
   it. A request naming the source by both `SourceTableArn` and
   `SourceTableName`, or by neither, is refused in Dynoxide's own words.
-- **Point-in-time recovery needs the native engine to write the file.** The
-  wasm engine doesn't serve the three operations, and it can't write a table
-  in a file where the native engine turned recovery on: the write fails with
-  `no such function: dynoxide_journal_ms`.
 
 ## Strict timing
 

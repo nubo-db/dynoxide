@@ -10,9 +10,9 @@ use crate::types::{AttributeValue, Item};
 use std::collections::HashMap;
 
 /// Region used in ARNs, and in a stream record's `awsRegion`, when the request
-/// names none: the typed Rust API, an MCP tool call and the wasm engine. A
-/// request the HTTP server reads is answered for the region in its SigV4
-/// credential scope instead.
+/// names none: the typed Rust API, an MCP tool call and the wasm engine's
+/// `execute`. A request the HTTP server or the wasm engine's `dispatchHttp`
+/// reads is answered for the region in its SigV4 credential scope instead.
 pub const LOCAL_REGION: &str = "dynoxide";
 /// Account ID used in ARNs for the local emulator.
 pub const LOCAL_ACCOUNT: &str = "000000000000";

@@ -148,7 +148,7 @@ pub enum DynoxideError {
     InternalServerError(String),
 
     /// A capability the active storage backend does not implement (for example
-    /// streams or tags on the wasm backend). Serialises with the same
+    /// database stats or `vacuum` on the wasm backend). Serialises with the same
     /// `UnsupportedOperation` type and 501 status as an op the engine does not
     /// serve at all, so a client - and the conformance suite - reads both the
     /// same way: a scope gap, not a server fault. The 501 also keeps AWS SDK
@@ -613,7 +613,7 @@ mod tests {
             "com.amazon.coral.validate#ValidationException"
         );
 
-        // Unsupported (e.g. streams or tags on wasm) surfaces as the same
+        // Unsupported (e.g. `vacuum` on wasm) surfaces as the same
         // typed 501 the op-level envelope uses, with a message the conformance
         // suite classifies as a scope gap ("is not supported") rather than a
         // server fault. A 500 here would be retried by AWS SDKs, and a retry

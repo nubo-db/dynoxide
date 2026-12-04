@@ -54,6 +54,7 @@ additive and ships as a minor; changing or removing one is not.
 | CLI flag removed or renamed | Product | major |
 | HTTP response shape or error string change | Product | major |
 | Worker message protocol or client API change | Product | major |
+| Worker message field or client option added, optional | Product | minor |
 | Container entrypoint or exposed port change | Product | major |
 | `GET /` health status or body change | Product | major |
 | Startup line text, or the stream it goes to | Product | major |

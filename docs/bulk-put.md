@@ -326,9 +326,9 @@ Where DynamoDB's answer hasn't been captured, Dynoxide makes these choices:
 - **The manifest.** The object an operation ended in is
   `PARTIALLY_PROCESSED` with the range of the records written or refused
   before the end, however it ended, or `NOT_PROCESSED` with `[]` when none
-  was; objects never reached are `NOT_PROCESSED` with `[]`. An object that
-  can't be read when it is hashed has no `etag`, and after a cancel or a
-  shutdown the objects not read to their end aren't hashed, so have none.
+  was; objects never reached are `NOT_PROCESSED` with `[]`. Only an object
+  read to its end has an `etag`, so after a failure, a cancel or a shutdown
+  the objects not read to their end have none.
   After an internal error in the worker there is no manifest, and none is
   written once a shutdown has ended the operation without its worker.
 - **A report that can't be written** ends the operation, and the page whose

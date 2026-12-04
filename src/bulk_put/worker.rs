@@ -1201,11 +1201,11 @@ impl Worker {
         let manifest = if self.listed
             && let Some(output) = self.output.take()
         {
-            // After a cancel or a shutdown the unread objects aren't hashed:
-            // they could be most of the input, and the run is meant to stop.
-            if ending.status != CANCELLED && !self.stop.load(Ordering::SeqCst) {
-                self.hash_unread();
-            }
+            // Only an object read to its end has an ETag, so after a failure,
+            // a cancel or a shutdown the objects not read to their end have
+            // none. Hashing them here would read what could be most of the
+            // input while the table waits for the status to take another
+            // operation.
             let bucket = self.bucket.as_ref().map_or("", |b| b.name());
             let lines: Vec<ManifestLine> = self
                 .objects
@@ -1247,49 +1247,6 @@ impl Worker {
             };
             row.end(status, ending.failure, now);
         });
-    }
-
-    /// Work out the ETag of each object not read to its end, for the
-    /// manifest, renewing the lease on time. An object that can't be read
-    /// is left without one. Hashing stops when the stop flag is set or the
-    /// row is no longer this worker's.
-    fn hash_unread(&mut self) {
-        let Some(bucket) = self.bucket.clone() else {
-            return;
-        };
-        let mut buf = vec![0u8; 64 * 1024];
-        for index in 0..self.objects.len() {
-            if self.progress[index].etag.is_some() {
-                continue;
-            }
-            let Ok(mut file) = bucket.open(&self.objects[index]) else {
-                continue;
-            };
-            let mut md5 = md5::Context::new();
-            let mut since_check = u64::MAX;
-            let hashed = loop {
-                if since_check >= self.limits.read_budget {
-                    since_check = 0;
-                    #[cfg(test)]
-                    self.hook(Point::BetweenReads);
-                    if self.stop.load(Ordering::SeqCst) || self.renew_if_due().is_err() {
-                        return;
-                    }
-                }
-                match file.read(&mut buf) {
-                    Ok(0) => break true,
-                    Ok(n) => {
-                        md5.consume(&buf[..n]);
-                        since_check += n as u64;
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                    Err(_) => break false,
-                }
-            };
-            if hashed {
-                self.progress[index].etag = Some(format!("{:x}", md5.compute()));
-            }
-        }
     }
 }
 

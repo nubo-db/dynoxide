@@ -372,6 +372,7 @@ fn a_table_deleted_between_pages_fails_the_operation() {
     let db = folder.file_db();
     table(&db, "Things");
     folder.items("a.json", 0, 4);
+    folder.items("b.json", 4, 2);
     set_limits(&db, |l| l.page_records = 2);
     let barrier = gate(&db, |p| p == Point::BetweenPages { page: 1 });
     let arn = start(&db, "Things");
@@ -386,6 +387,14 @@ fn a_table_deleted_between_pages_fails_the_operation() {
         "Requested resource not found",
     );
     assert_eq!(ended["ProcessedItemCount"], 2);
+    // A failed run, like a cancelled one, doesn't hash the objects it didn't
+    // read to their end, so the failure is seen without waiting on them.
+    let manifest = manifest(&folder, &arn);
+    assert_eq!(manifest.len(), 2, "{manifest:?}");
+    assert!(
+        manifest.iter().all(|l| l.get("etag").is_none()),
+        "{manifest:?}"
+    );
 }
 
 #[test]
@@ -1619,80 +1628,18 @@ fn a_cancel_is_seen_while_a_run_of_blank_lines_is_read() {
     );
 }
 
-/// Start a run whose first object, `a.json`, fails at its second page
-/// because its table is deleted, leaving `b.json`, of a megabyte, to be
-/// hashed for the manifest. `at_hash` is called the third time the hashing
-/// pauses: once before `a.json`, which ended part-way and so has no ETag
-/// yet, once before `b.json`, then after some of `b.json` has been read.
-fn run_ending_with_an_unread_object(
-    folder: &Folder,
-    db: &Database,
-    at_hash: impl Fn() + Send + Sync + 'static,
-) -> String {
-    table(db, "Things");
-    folder.items("a.json", 0, 2);
-    std::fs::write(folder.root().join("in/b.json"), "x".repeat(1 << 20)).unwrap();
-    set_limits(db, |l| {
-        l.page_records = 1;
-        l.read_budget = 4096;
-    });
-    let hashing = AtomicBool::new(false);
-    let pauses = AtomicUsize::new(0);
-    let other = db.clone();
-    set_hook(db, move |point| {
-        match point {
-            Point::BetweenPages { page: 1 } => {
-                other
-                    .delete_table(from(json!({"TableName": "Things"})))
-                    .unwrap();
-                hashing.store(true, Ordering::SeqCst);
-            }
-            Point::BetweenReads
-                if hashing.load(Ordering::SeqCst) && pauses.fetch_add(1, Ordering::SeqCst) == 2 =>
-            {
-                at_hash()
-            }
-            _ => {}
-        }
-        Act::Go
-    });
-    start(db, "Things")
-}
-
-#[test]
-fn a_stop_while_unread_objects_are_hashed_ends_the_hashing() {
-    let folder = Folder::new();
-    let db = folder.file_db();
-    let stopper = Arc::new(std::sync::Mutex::new(None));
-    let (db2, slot) = (db.clone(), Arc::clone(&stopper));
-    let arn = run_ending_with_an_unread_object(&folder, &db, move || {
-        let db3 = db2.clone();
-        *slot.lock().unwrap() = Some(std::thread::spawn(move || {
-            let began = Instant::now();
-            db3.stop_bulk_operations().unwrap();
-            began.elapsed()
-        }));
-        until(|| db2.bulk_put.all_asked_to_stop());
-    });
-    let ended = wait(&db, &arn);
-    assert_eq!(ended["FailureCode"], "DynamoDBResourceNotFoundException");
-    let took = stopper.lock().unwrap().take().unwrap().join().unwrap();
-    assert!(took < Duration::from_secs(5), "{took:?}");
-    let manifest = manifest(&folder, &arn);
-    assert_eq!(manifest[1]["fileProcessingStatus"], "NOT_PROCESSED");
-    assert!(manifest[1].get("etag").is_none(), "{manifest:?}");
-}
-
 #[test]
 fn no_manifest_is_written_once_a_stop_has_ended_the_operation() {
     let folder = Folder::new();
     let db = folder.file_db();
-    let db2 = db.clone();
-    // The worker is held in its hashing until the engine's stop has given
+    table(&db, "Things");
+    folder.items("a.json", 0, 2);
+    set_limits(&db, |l| l.page_records = 1);
+    // The worker is held between its pages until the engine's stop has given
     // up waiting for it and ended the operation itself.
-    let arn = run_ending_with_an_unread_object(&folder, &db, move || {
-        db2.stop_bulk_operations().unwrap();
-    });
+    let barrier = gate(&db, |p| p == Point::BetweenPages { page: 1 });
+    let arn = start(&db, "Things");
+    held(&barrier, || db.stop_bulk_operations().unwrap());
     let ended = wait(&db, &arn);
     assert_failed(&ended, "InternalServerError", super::worker::SHUT_DOWN);
     until(|| db.bulk_put.all_finished());

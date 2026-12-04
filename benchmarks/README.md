@@ -290,7 +290,7 @@ We publish relative claims ("6.9x faster"), never absolute CI wall-clock numbers
 ### What Dynoxide Does Better
 - **Startup time**: No JVM or Docker, and embedded initialisation takes microseconds
 - **CI pipeline speed**: Zero-cost per-test isolation in embedded mode
-- **Resource usage**: a <!-- prose:dynoxide_binary_size -->~4 MB<!-- /bench --> download (<!-- bench:ci_binary_size -->10 MB<!-- /bench --> on disk) against DynamoDB Local's <!-- prose:ci_image_ddb_local_download -->~240 MB<!-- /bench --> image (<!-- bench:ci_image_ddb_local -->230 MB<!-- /bench --> on disk), and <!-- bench:ci_mem_memory_idle -->8.2 MB<!-- /bench --> idle RSS against <!-- bench:ci_mem_ddb_local_idle -->134.9 MB<!-- /bench -->
+- **Resource usage**: a <!-- prose:dynoxide_binary_size -->~5 MB<!-- /bench --> download (<!-- bench:ci_binary_size -->10 MB<!-- /bench --> on disk) against DynamoDB Local's <!-- prose:ci_image_ddb_local_download -->~240 MB<!-- /bench --> image (<!-- bench:ci_image_ddb_local -->230 MB<!-- /bench --> on disk), and <!-- bench:ci_mem_memory_idle -->8.2 MB<!-- /bench --> idle RSS against <!-- bench:ci_mem_ddb_local_idle -->134.9 MB<!-- /bench -->
 - **Embedded mode**: Eliminates HTTP overhead entirely for Rust and iOS consumers
 - **Predictable latency**: No JVM GC pauses, no JIT warmup effects
 

@@ -935,7 +935,7 @@ DynamoDB Local fails a share of the suite that real DynamoDB passes, clustered i
 | Anonymised import with rule-based anonymisation | Import DynamoDB exports with fake/mask/hash/redact rules |
 | SQLCipher encryption at rest | `encryption` feature flag for encrypted databases |
 | iOS/native embedding | No runtime dependencies - runs on platforms where Docker can't |
-| Sub-millisecond startup, ~4 MB download | vs ~2 seconds and a ~240 MB image for DynamoDB Local |
+| Sub-millisecond startup, ~5 MB download | vs 1 to 2 seconds and a ~240 MB image for DynamoDB Local |
 
 ---
 

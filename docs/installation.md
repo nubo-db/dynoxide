@@ -267,7 +267,7 @@ See [action/action.yml](../action/action.yml) for all inputs and outputs.
 
 ## Docker
 
-A 5 MB drop-in replacement for `amazon/dynamodb-local` in containerised test suites, with the same DynamoDB-compatible API, a faster start and a smaller image. The image is packaged as a test fixture, and running it as a production database on Kubernetes is out of scope.
+A drop-in replacement for `amazon/dynamodb-local` in containerised test suites, with the same DynamoDB-compatible API, a faster start and a 10 MB image, about 5 MB to pull. The image is packaged as a test fixture, and running it as a production database on Kubernetes is out of scope.
 
 ```sh
 docker run --rm -p 8000:8000 ghcr.io/nubo-db/dynoxide

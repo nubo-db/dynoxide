@@ -1917,11 +1917,40 @@ mod tests {
             Err(e) => e.to_string(),
         };
         assert!(
-            message.contains("attempt to write a readonly database"),
+            message.contains(&schema::read_only_needs_upgrade()),
             "{message}"
         );
         assert_eq!(std::fs::read(&path).unwrap(), before);
         assert_eq!(recorded(&path), Some("10".to_string()));
+        tidy_read_only(&path);
+    }
+
+    /// A file from before stream records kept an event id of their own has
+    /// a column to gain whatever it holds, so a read-only open refuses it in
+    /// the same words, and the file is left as it was.
+    #[cfg(unix)]
+    #[test]
+    fn a_read_only_file_whose_stream_records_lack_the_event_id_is_refused() {
+        let (_tmp, path, _, _) = fresh_fixture();
+        {
+            let conn = Connection::open(&path).unwrap();
+            set_version(&conn, 11);
+            conn.execute_batch("ALTER TABLE _stream_records DROP COLUMN event_id")
+                .unwrap();
+        }
+        set_mode(&path, 0o444);
+        let before = std::fs::read(&path).unwrap();
+
+        let message = match Database::new(&path) {
+            Ok(_) => panic!("a read-only file without the event id column opened"),
+            Err(e) => e.to_string(),
+        };
+        assert!(
+            message.contains(&schema::read_only_needs_upgrade()),
+            "{message}"
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert_eq!(recorded(&path), Some("11".to_string()));
         tidy_read_only(&path);
     }
 

@@ -132,9 +132,9 @@ bytes for each item where SQLite keeps temporary files. If it is stopped part
 way, the next open carries on.
 
 A file opened read-only, such as one bundled with an app or kept as a CI
-fixture, opens as it is if it's healthy and holds no item, no table in it has
-or had a stream and it has no secondary index an earlier release made. Any
-other is refused and left as it is, with a message saying to open it writable
+fixture, opens as it is if it's healthy, 1.5.0 or later last opened it
+writable, and it holds no item, no table in it has or had a stream and it has
+no secondary index an earlier release made. Any other is refused and left as it is, with a message saying to open it writable
 once to upgrade it and naming the tables whose indexes need copying or whose
 items need writing again. For that writable open, the `-wal` and `-shm` files
 beside the database need to be writable too.

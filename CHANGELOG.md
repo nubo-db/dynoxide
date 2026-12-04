@@ -159,7 +159,10 @@ minors. [versioning.md](docs/versioning.md) has the rules.
   tables whose indexes need copying or whose items need writing again. After
   that it opens read-only as it is. A healthy file with no item, no stream
   and no secondary index an earlier release made opens read-only as it is
-  from the start. A file shipped read-only, such as one bundled with an app
+  from the start, if 1.5.0 or later last opened it writable. One that only an
+  earlier release has opened writable is refused whatever it holds, since the
+  upgrade must first add a column to it, and the refusal says to open it
+  writable once in the same way. A file shipped read-only, such as one bundled with an app
   or kept as a CI fixture, needs that writable open before it is used with
   this release.
 

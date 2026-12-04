@@ -801,8 +801,9 @@ impl Storage {
         // a file a newer build wrote is refused as it was found.
         refuse_newer_schema(&self.conn)?;
         // Enable WAL mode for better concurrency
-        self.switch_to_wal()?;
-        self.migrate_to_current()?;
+        self.switch_to_wal()
+            .and_then(|()| self.migrate_to_current())
+            .map_err(|e| self.read_only_refusal(e))?;
         #[cfg(test)]
         OPENED_WITH_BUSY_TIMEOUT_MS.set(Some(self.conn.query_row(
             "PRAGMA busy_timeout",
@@ -810,6 +811,27 @@ impl Storage {
             |r| r.get(0),
         )?));
         Ok(())
+    }
+
+    /// `err`, or the refusal a read-only open gives when what failed was a
+    /// write the open had to make. The steps that check for a read-only file
+    /// refuse it in their own words before writing; this covers the writes
+    /// that come before them, such as the steps below schema version 11, which
+    /// record their version whatever they find, and a column the stream
+    /// record table gains. Each runs in a transaction that rolls back, so the
+    /// file is left as it was.
+    fn read_only_refusal(&self, err: DynoxideError) -> DynoxideError {
+        // A step run through the storage backend hands the error on as text,
+        // so SQLite's wording for `SQLITE_READONLY` is what both routes share.
+        let write_refused = err
+            .to_string()
+            .contains("attempt to write a readonly database");
+        if write_refused && self.conn.is_readonly(rusqlite::MAIN_DB).unwrap_or(false) {
+            return DynoxideError::InternalServerError(
+                crate::storage_backend::schema::read_only_needs_upgrade(),
+            );
+        }
+        err
     }
 
     /// Switch the database to WAL mode, unless it is in WAL mode already.

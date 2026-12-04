@@ -194,6 +194,23 @@ pub fn refuse_newer_mid_migration(recorded: Option<u32>) -> Result<(), String> {
     }
 }
 
+/// What an open says of a database open read-only that an earlier release
+/// last opened writable, when bringing it up to date writes to it whatever it
+/// holds: a file below [`VECTOR_BILLED_SIZES`], whose steps record their
+/// version, or one whose stream record table lacks a column this build reads.
+///
+/// The `-wal` and `-shm` files need to be writable too, for the reason
+/// [`read_only_needs_hash_prefixes`] gives.
+pub fn read_only_needs_upgrade() -> String {
+    "this database was last opened writable by an earlier release of Dynoxide, \
+     so this build must change it before reading it, and it is open \
+     read-only. Make the database file writable, and its -wal and -shm files \
+     beside it as well: a read-only open gives them the database file's \
+     permissions when it creates them or finds them empty. Then open it once so \
+     this build can bring it up to date. The database has not been changed."
+        .to_string()
+}
+
 /// What an open says of a database open read-only that holds items without a
 /// hash prefix: filling them in is a write.
 ///

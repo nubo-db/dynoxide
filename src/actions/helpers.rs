@@ -1500,8 +1500,10 @@ fn validate_expression_attribute_value(
 /// Matches the request-deserialisation rejection so the in-process API agrees
 /// with HTTP; confirmed against real DynamoDB (eu-west-2). Only PutItem and
 /// UpdateItem call this, for the captured positions (item body, Key,
-/// ExpressionAttributeValues and AttributeUpdates); batch, transact and import
-/// behaviour is unchanged. The error carries the wire-invisible envelope tag,
+/// ExpressionAttributeValues and AttributeUpdates). TransactWriteItems
+/// refuses one in its own walk over the request, in the order the reader
+/// meets it; batch and import behaviour is unchanged. The error carries the
+/// wire-invisible envelope tag,
 /// unwrapped at the operation boundary.
 pub fn validate_no_null_false(values: &HashMap<String, AttributeValue>) -> Result<()> {
     for value in values.values() {

@@ -732,9 +732,18 @@ async fn three_kinds_of_fault_in_a_later_action_come_before_an_earlier_actions_o
     );
 }
 
-/// Every number `"7777"` in `value` given as `number` instead.
+/// Given in place of a number, a `{"NULL": false}` in place of the number
+/// value, which the JSON reader refuses too.
+const NULL_FALSE: &str = "NULL false";
+
+/// Every number `"7777"` in `value` given as `number` instead, or as
+/// `{"NULL": false}` when `number` is [`NULL_FALSE`].
 fn renumber(value: &mut dynoxide::AttributeValue, number: &str) {
     use dynoxide::AttributeValue as V;
+    if number == NULL_FALSE && matches!(value, V::N(n) if n == "7777") {
+        *value = V::NULL(false);
+        return;
+    }
     match value {
         V::N(n) if n == "7777" => *n = number.to_string(),
         V::NS(set) => set
@@ -778,14 +787,14 @@ fn built_in_rust(
     request
 }
 
-/// A request built in Rust holding a number the JSON reader refuses gets the
-/// answer the same request gets over HTTP: the number, refused before any
-/// action is run, ahead of an earlier action's own fault and a later
+/// A request built in Rust holding a number the JSON reader refuses, or a
+/// NULL that isn't true, gets the answer the same request gets over HTTP: the
+/// value, refused before any action is run, ahead of an earlier action's own fault and a later
 /// action's `ReturnValuesOnConditionCheckFailure`, rather than a cancelled
 /// transaction. The HTTP answer to a malformed number in an item was captured
 /// (see above); building the request in Rust is Dynoxide's own path.
 #[tokio::test]
-async fn a_number_refused_over_http_is_refused_alike_in_a_request_built_in_rust() {
+async fn a_value_refused_over_http_is_refused_alike_in_a_request_built_in_rust() {
     let db = Database::memory().unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
@@ -837,9 +846,17 @@ async fn a_number_refused_over_http_is_refused_alike_in_a_request_built_in_rust(
     ];
     let mut compared = 0;
     for actions in actions {
-        for number in ["abc", "", "1e999", "1e-999", "1.2.3", " 5"] {
-            let body = json!({"TransactItems": actions});
-            let wire = body.to_string().replace("\"7777\"", &format!("{number:?}"));
+        let body = json!({"TransactItems": actions});
+        // A number set can't hold a NULL.
+        let null_false = (!body.to_string().contains("\"NS\"")).then_some(NULL_FALSE);
+        let numbers = ["abc", "", "1e999", "1e-999", "1.2.3", " 5"];
+        for number in numbers.into_iter().chain(null_false) {
+            let wire = if number == NULL_FALSE {
+                body.to_string()
+                    .replace(r#"{"N":"7777"}"#, r#"{"NULL":false}"#)
+            } else {
+                body.to_string().replace("\"7777\"", &format!("{number:?}"))
+            };
             let (status, over_http) = send(&url, "TransactWriteItems", wire).await;
             assert_eq!(status, 400, "{number:?} {body}: {over_http}");
             let in_rust = db
@@ -854,6 +871,6 @@ async fn a_number_refused_over_http_is_refused_alike_in_a_request_built_in_rust(
             compared += 1;
         }
     }
-    assert_eq!(compared, 48);
+    assert_eq!(compared, 55);
     assert_eq!(get(&url, "Tab", json!({"pk": {"S": "a"}})).await, None);
 }

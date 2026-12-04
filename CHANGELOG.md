@@ -2448,14 +2448,17 @@ The crate moves to `dynoxide-rs` 5.0.0.
   transactions, the PartiQL operations and SearchVectors already gave
   HTTP's answers.
 
-- **A TransactWriteItems request built in Rust with a number HTTP can't read
+- **A TransactWriteItems request built in Rust with a value HTTP can't read
   is refused as HTTP refuses it.** `Database::transact_write_items` given
   `{"N": "abc"}` in a Put's item, an action's key or its expression values,
   at any depth or in a number set, cancelled the transaction with a
   `ValidationError` reason. It now answers `ValidationException` `The
   parameter cannot be converted to a numeric value: abc`, or the overflow or
   underflow message, before any action is run, as the same request over HTTP
-  is answered.
+  is answered. Given `{"NULL": false}` in the same places, it wrote the
+  value; it now answers `ValidationException` `One or more parameter values
+  were invalid: Null attribute value types must have the value of true`, as
+  HTTP does.
 
 - **UntagResource reads and writes a table's tags in one write
   transaction.** It read them, then wrote back what was left, without one,

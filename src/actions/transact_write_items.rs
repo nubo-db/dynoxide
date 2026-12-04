@@ -409,24 +409,25 @@ pub(crate) fn check_request(request: &TransactWriteItemsRequest) -> Result<()> {
     if let Some(msg) = stages_before_values(request) {
         return refuse(msg);
     }
-    first_unreadable_number(items)?;
+    first_unreadable_value(items)?;
     if let Some(msg) = first_mode_error(items) {
         return refuse(crate::validation::envelope_message(&msg));
     }
     Ok(())
 }
 
-/// The number the request reader would have refused, for a request built in
-/// Rust rather than read from JSON. The reader refuses it as it reads the
-/// request, before any action is run, so a request built in Rust gets the
-/// same top-level `ValidationException` and not a cancelled transaction.
+/// The number or `{"NULL": false}` the request reader would have refused,
+/// for a request built in Rust rather than read from JSON. The reader refuses
+/// it as it reads the request, before any action is run, so a request built
+/// in Rust gets the same top-level `ValidationException` and not a cancelled
+/// transaction or a write.
 ///
-/// It is the number the reader meets first: action by action, each action's
+/// It is the value the reader meets first: action by action, each action's
 /// item or key before its expression values, and the members of each map in
 /// the order a Java `HashMap` iterates them, as the reader takes them. A
 /// request built in Rust can hold no JSON null, so the reader would be on the
 /// current layer, whose number rule is applied.
-fn first_unreadable_number(items: &[TransactWriteItem]) -> Result<()> {
+fn first_unreadable_value(items: &[TransactWriteItem]) -> Result<()> {
     fn in_map(map: &HashMap<String, AttributeValue>) -> Result<()> {
         let names: Vec<&str> = map.keys().map(String::as_str).collect();
         let mut order: Vec<usize> = (0..names.len()).collect();
@@ -445,6 +446,9 @@ fn first_unreadable_number(items: &[TransactWriteItem]) -> Result<()> {
         match value {
             AttributeValue::N(n) => check(n),
             AttributeValue::NS(set) => set.iter().try_for_each(check),
+            AttributeValue::NULL(false) => Err(DynoxideError::EnvelopedValidation(
+                crate::serde_errors::NULL_NOT_TRUE.to_string(),
+            )),
             AttributeValue::L(list) => list.iter().try_for_each(in_value),
             AttributeValue::M(map) => in_map(map),
             _ => Ok(()),

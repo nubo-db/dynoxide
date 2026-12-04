@@ -121,11 +121,18 @@ fn refusal(
     key_schema: &helpers::KeySchema,
     meta: &crate::storage::TableMetadata,
 ) -> Result<Option<Refusal>> {
-    // A NULL that isn't true, which a PutItem's reader refuses before
-    // anything else, keys included, in its enveloped words.
-    if helpers::validate_no_null_false(item).is_err() {
+    // A NULL that isn't true or a malformed number, which a PutItem's reader
+    // refuses before anything else, keys included, in its enveloped words:
+    // whichever the reader meets first. PutItem's reader is on the current
+    // layer.
+    let layer = crate::validation::ValueLayer::Current;
+    if let Err(e) = crate::validation::first_unreadable_in_map(item, layer) {
+        let message = match e {
+            DynoxideError::EnvelopedValidation(m) | DynoxideError::ValidationException(m) => m,
+            other => return Err(other),
+        };
         return Ok(Some(Refusal::Invalid(DynoxideError::ValidationException(
-            crate::validation::envelope_message(crate::serde_errors::NULL_NOT_TRUE),
+            crate::validation::envelope_message(&message),
         ))));
     }
     // The import variant keeps the classic key checks but skips the vector

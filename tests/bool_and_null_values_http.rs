@@ -1197,6 +1197,10 @@ fn falsify(value: &mut dynoxide::AttributeValue, number: &str) {
     match value {
         V::N(n) if n == "7777" => *value = V::NULL(false),
         V::N(n) if n == "9999" => *n = number.to_string(),
+        V::NS(set) => set
+            .iter_mut()
+            .filter(|n| *n == "9999")
+            .for_each(|n| *n = number.to_string()),
         V::L(list) => list.iter_mut().for_each(|v| falsify(v, number)),
         V::M(map) => map.values_mut().for_each(|v| falsify(v, number)),
         _ => {}
@@ -1311,9 +1315,35 @@ async fn a_false_null_built_in_rust_is_refused_as_it_is_over_http() {
         assert_eq!(answer(imported.expect_err("refused")), over_http, "{body}");
         compared += 1;
     }
+    // A malformed number is refused as the NULL is, before the keys are
+    // looked at. With both in one item, HTTP reports the one that comes first
+    // in the request's text, which an item built in Rust doesn't have.
+    for item in [
+        json!({"pk": {"S": "a"}, "n": {"N": "9999"}}),
+        json!({"n": {"N": "9999"}}),
+        json!({"pk": {"N": "1"}, "n": {"N": "9999"}}),
+        json!({"pk": {"S": "a"}, "m": {"M": {"l": {"L": [{"N": "9999"}]}}}}),
+        json!({"pk": {"S": "a"}, "s": {"NS": ["1", "9999"]}}),
+    ] {
+        for number in ["abc", "", "1e999", "1e-999", "1.2.3", " 5"] {
+            let body = json!({"TableName": TABLE, "Item": item});
+            let over_http = send(&url, "PutItem", wire(&body, number)).await;
+            assert_eq!(over_http.0, 400, "{number:?} {body}: {over_http:?}");
+            let mut item: dynoxide::Item = serde_json::from_value(item.clone()).unwrap();
+            item.values_mut().for_each(|v| falsify(v, number));
+            let imported = db.import_items(TABLE, vec![item], dynoxide::ImportOptions::default());
+            assert_eq!(
+                answer(imported.expect_err("refused")),
+                over_http,
+                "{number:?} {body}"
+            );
+            compared += 1;
+        }
+    }
     // Seven batches once each and four with each of six numbers, each with
-    // and without an enum out of its set, then four imports.
-    assert_eq!(compared, (7 + 4 * 6) * 2 + 4);
+    // and without an enum out of its set, then four imports, then five
+    // imports with each of six numbers.
+    assert_eq!(compared, (7 + 4 * 6) * 2 + 4 + 5 * 6);
     let (_, found) = send(
         &url,
         "GetItem",

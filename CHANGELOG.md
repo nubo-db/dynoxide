@@ -2472,7 +2472,9 @@ The crate moves to `dynoxide-rs` 5.0.0.
   number is no longer reported after a fault such as a missing table or an
   empty request list. `Database::import_items` imported such an item; it now
   refuses it with the answer a PutItem of the item gets, `1 validation error
-  detected: ` and the same sentence, before checking its keys.
+  detected: ` and the same sentence, before checking its keys. It refuses a
+  malformed number at the same point, in the same envelope, where it used to
+  check the keys first and give the number's message bare.
 
 - **UntagResource reads and writes a table's tags in one write
   transaction.** It read them, then wrote back what was left, without one,

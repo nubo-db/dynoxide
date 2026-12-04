@@ -345,7 +345,20 @@ fn parse_raw_path(stream: &mut TokenStream) -> Result<Vec<PathElement>, String> 
 /// the value `if_not_exists` falls back to: `if_not_exists(c,
 /// list_append(:a, :b))` is refused in the same words (captured eu-west-2 and
 /// us-west-2, 2026-11-30). `list_append(if_not_exists(a, b), c)` is fine.
+///
+/// Parentheses around the inner `list_append` change nothing, so
+/// `list_append((list_append(a, b)), c)` is refused too (not captured).
 fn refuse_nested_list_append(expr: &UpdateExpr) -> Result<(), String> {
+    /// Whether `operand` is a `list_append`, in any number of parentheses.
+    fn is_list_append(operand: &SetOperand) -> bool {
+        match operand {
+            SetOperand::ListAppend(..) => true,
+            SetOperand::Group(inner) => {
+                matches!(&**inner, SetValue::Operand(operand) if is_list_append(operand))
+            }
+            _ => false,
+        }
+    }
     fn value_nests(value: &SetValue) -> bool {
         match value {
             SetValue::Operand(operand) => operand_nests(operand),
@@ -358,12 +371,10 @@ fn refuse_nested_list_append(expr: &UpdateExpr) -> Result<(), String> {
         match operand {
             SetOperand::Path(_) | SetOperand::ValueRef(_) => false,
             SetOperand::IfNotExists(_, default) => {
-                matches!(**default, SetOperand::ListAppend(..)) || operand_nests(default)
+                is_list_append(default) || operand_nests(default)
             }
             SetOperand::ListAppend(first, second) => {
-                matches!(**first, SetOperand::ListAppend(..))
-                    || operand_nests(first)
-                    || operand_nests(second)
+                is_list_append(first) || operand_nests(first) || operand_nests(second)
             }
             SetOperand::Group(inner) => value_nests(inner),
         }

@@ -321,6 +321,50 @@ fn a_condition_and_a_projection_read_whitespace_in_an_index_the_same_way() {
     );
 }
 
+/// A `list_append` in parentheses is still a `list_append`, so a pair of
+/// parentheses around the inner one doesn't let it through where the bare
+/// form is refused: as the first operand of another, or as the value
+/// `if_not_exists` falls back to. Not captured with the parentheses; the bare
+/// forms were (eu-west-2 and us-west-2, 2026-11-29 and 2026-11-30). Checked
+/// on UpdateItem and on the Update of a transaction, which share the parser.
+#[test]
+fn a_nested_list_append_in_parentheses_is_refused_as_the_bare_one_is() {
+    let wanted = format!(
+        "{LEAD}The function is not allowed to be used this way in an expression; \
+         function: list_append"
+    );
+    let db = setup();
+    for expression in [
+        "SET #l = list_append((list_append(#l, :a)), :b)",
+        "SET #l = if_not_exists(#l, (list_append(:a, :b)))",
+    ] {
+        let update = update_request(expression, r##"{"#l":"l"}"##);
+        let err = db
+            .update_item(request(update.clone()))
+            .expect_err(expression);
+        assert_eq!(err.to_string(), wanted, "{expression}");
+        let err = db
+            .transact_write_items(request(json!({"TransactItems": [{"Update": update}]})))
+            .expect_err(expression);
+        assert!(
+            matches!(&err, dynoxide::DynoxideError::ValidationException(message)
+                if wanted.ends_with(message.as_str())),
+            "{expression}: {err:?}"
+        );
+        assert_eq!(stored(&db), original(), "{expression}");
+    }
+    // One pair around a `list_append` that nests nothing is accepted.
+    apply(
+        &db,
+        "SET l = (list_append(l, :a))",
+        json!({":a": {"L": [{"S": "d"}]}}),
+    );
+    assert_eq!(
+        stored(&db)["l"],
+        json!({"L": [{"S": "a"}, {"S": "b"}, {"S": "c"}, {"S": "d"}]})
+    );
+}
+
 #[test]
 fn a_transacted_update_reads_its_expression_by_the_same_grammar() {
     // Not captured for a transaction: the Update of a TransactWriteItems

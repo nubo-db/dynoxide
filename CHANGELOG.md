@@ -1399,6 +1399,11 @@ you upgrade. See the second entry under Behaviour changes. The crate moves to
   30 November 2026 with `c` present. The Update of a transaction refuses it
   too because it shares the parser, which was not captured.
 
+  A pair of parentheses around the inner `list_append` no longer gets it past
+  either refusal: `list_append((list_append(#l, :a)), :b)` and
+  `if_not_exists(c, (list_append(:a, :b)))` were accepted and are now refused
+  in the same words. DynamoDB wasn't asked about the parenthesised forms.
+
 - **A new index's backfill leaves out items whose key is of the wrong type.**
   An item holding a number where the new index declares a string used to be
   indexed under the number. It is now left out of the index and kept in the

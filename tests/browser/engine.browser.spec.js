@@ -19,6 +19,18 @@ const MUSIC = {
   BillingMode: "PAY_PER_REQUEST",
 };
 
+// The specs tagged @harness call ops only a --harness build has, so each
+// skips against the shipping bundle, which strips them. CI builds the harness
+// bundle after its shipping run and runs `--grep @harness` over it with
+// DYNOXIDE_EXPECT_HARNESS set; there a missing op is a failure, not a skip, so
+// that run can't pass by skipping everything.
+function skipWithoutHarness(result) {
+  if (result.skipped === true && process.env.DYNOXIDE_EXPECT_HARNESS) {
+    throw new Error("this build has no harness ops, and DYNOXIDE_EXPECT_HARNESS says it should");
+  }
+  test.skip(result.skipped === true, "needs a --harness build (npm run build:wasm:harness)");
+}
+
 test.beforeEach(async ({ page }) => {
   await page.goto("/harness/engine-harness.html");
   await page.waitForFunction(() => globalThis.__HARNESS_READY__ === true);
@@ -1108,7 +1120,7 @@ test("a repeated ClientRequestToken does not apply the transaction twice", async
   expect(result.rows).toBe(1);
 });
 
-test("a multi-attribute GSI an earlier version wrote is rebuilt when the database opens (OPFS)", async ({ page }) => {
+test("a multi-attribute GSI an earlier version wrote is rebuilt when the database opens (OPFS)", { tag: "@harness" }, async ({ page }) => {
   // The fixture (a --harness op) writes the index the way versions before
   // schema 10 did: keyed on its first sort key attribute, with the item that has
   // no `b` included, and the database marked as schema 9. Opening it through the
@@ -1116,7 +1128,8 @@ test("a multi-attribute GSI an earlier version wrote is rebuilt when the databas
   // item 3 out. Without the rebuild it returns 1, 2, 3.
   //
   // The shipping bundle strips harness ops, so this runs against a harness build
-  // (npm run build:wasm:harness) and skips against the shipping one CI builds.
+  // (npm run build:wasm:harness) and skips against the shipping one. CI runs it
+  // in a second pass over a harness build.
   // The rebuild itself is shared with the native backend, whose migration test
   // runs everywhere; what this adds is the wasm open path that triggers it.
   const result = await page.evaluate(async () => {
@@ -1143,12 +1156,12 @@ test("a multi-attribute GSI an earlier version wrote is rebuilt when the databas
     return { fixture, pks: query.Items.map((i) => i.pk.S) };
   });
 
-  test.skip(result.skipped === true, "needs a --harness build (npm run build:wasm:harness)");
+  skipWithoutHarness(result);
   expect(result.fixture.legacy_rows).toBe(3);
   expect(result.pks).toEqual(["2", "1"]);
 });
 
-test("a database from before 1.9.0 gives a half-created table names of its own when it opens (OPFS)", async ({ page }) => {
+test("a database from before 1.9.0 gives a half-created table names of its own when it opens (OPFS)", { tag: "@harness" }, async ({ page }) => {
   // The fixture (a --harness op) writes the shape a build before 1.9.0 left
   // after a CreateTable before 1.8.1 failed half way: `_tables` without the
   // physical name columns, schema version 12, `Users` with three items and a
@@ -1205,14 +1218,14 @@ test("a database from before 1.9.0 gives a half-created table names of its own w
     return { fixture, before, after };
   });
 
-  test.skip(result.skipped === true, "needs a --harness build (npm run build:wasm:harness)");
+  skipWithoutHarness(result);
   const users = ["Users k0", "Users k1", "Users k2"];
   expect(result.fixture.items).toBe(3);
   expect(result.before).toEqual({ upper: users, upperByG: users, lower: [], lowerByG: [] });
   expect(result.after).toEqual({ upper: users, lower: ["lower"], lowerByG: ["lower"] });
 });
 
-test("a listed table whose SQLite table is gone is not found, and the reply names no SQLite table (OPFS)", async ({ page }) => {
+test("a listed table whose SQLite table is gone is not found, and the reply names no SQLite table (OPFS)", { tag: "@harness" }, async ({ page }) => {
   // The fixture (a --harness op) lists `Gone` under an encoded name with no
   // SQLite table behind it. GetItem must answer as for a table that isn't
   // there, and the error must not carry the encoded name.
@@ -1240,14 +1253,14 @@ test("a listed table whose SQLite table is gone is not found, and the reply name
     return { fixture, error };
   });
 
-  test.skip(result.skipped === true, "needs a --harness build (npm run build:wasm:harness)");
+  skipWithoutHarness(result);
   expect(result.fixture.physicalName).toMatch(/^t::/);
   expect(result.error).not.toBeNull();
   expect(result.error.type).toContain("ResourceNotFoundException");
   expect(JSON.stringify(result.error)).not.toContain("t::");
 });
 
-test("a table and its GSI made over the bridge each get the index a scan reads them by (OPFS)", async ({ page }) => {
+test("a table and its GSI made over the bridge each get the index a scan reads them by (OPFS)", { tag: "@harness" }, async ({ page }) => {
   // Creating a table or an index table sends two statements over the bridge:
   // the table, then the index a Scan reads it in order by. A scan works
   // without that index, only sorting as it reads, so this checks that both
@@ -1265,12 +1278,12 @@ test("a table and its GSI made over the bridge each get the index a scan reads t
     }
   });
 
-  test.skip(result.skipped === true, "needs a --harness build (npm run build:wasm:harness)");
+  skipWithoutHarness(result);
   expect(result.seg_union).toBe(result.base_scan);
   expect(result.scan_order_indexes).toBe(2);
 });
 
-test("index tables an earlier version wrote gain the tie digest when the database opens (OPFS)", async ({ page }) => {
+test("index tables an earlier version wrote gain the tie digest when the database opens (OPFS)", { tag: "@harness" }, async ({ page }) => {
   // The fixture (a --harness op) leaves a table whose local and global index
   // tables are laid out as versions before the tie digest made them: no
   // column for the digest that orders rows sharing an index key, and the
@@ -1337,7 +1350,7 @@ test("index tables an earlier version wrote gain the tie digest when the databas
     return { fixture, read, check };
   });
 
-  test.skip(result.skipped === true, "needs a --harness build (npm run build:wasm:harness)");
+  skipWithoutHarness(result);
   expect(result.fixture).toEqual({
     rows: 1106,
     index_tables_without_digest: 2,

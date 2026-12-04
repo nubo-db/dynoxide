@@ -634,6 +634,19 @@ jobs:
       - name: Run the browser engine tests
         run: npm run test:browser
 
+      # The specs tagged @harness drive fixtures only a --harness build has,
+      # such as a database an earlier release wrote, so they skip against the
+      # shipping bundle above. Build the harness bundle over it and run just
+      # those. The shipping-only strip test isn't tagged, so it stays out of
+      # this run, and DYNOXIDE_EXPECT_HARNESS turns a skip into a failure.
+      - name: Build the wasm harness bundle
+        run: npm run build:wasm:harness
+
+      - name: Run the harness-gated browser engine tests
+        env:
+          DYNOXIDE_EXPECT_HARNESS: "1"
+        run: npx playwright test --grep @harness
+
   # The npm package's start(), against a binary built here. Node 18 is the
   # oldest the tests run on (node:test); Node 24 also runs the README's AWS SDK
   # example and the type checks, which need Node 20 or later and network

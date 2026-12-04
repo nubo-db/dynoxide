@@ -239,6 +239,12 @@ impl From<Ending> for Halt {
     }
 }
 
+impl From<FolderFault> for Halt {
+    fn from(fault: FolderFault) -> Self {
+        Halt::End(Ending::folder(&fault))
+    }
+}
+
 /// The outcome of one write by the write rule.
 enum Rule<T> {
     Done(T),
@@ -768,9 +774,19 @@ impl Worker {
         let bucket = root
             .bucket(input.s3_bucket.as_deref().unwrap_or_default())
             .map_err(|f| Ending::folder(&f))?;
-        let objects = bucket
-            .list(input.s3_key_prefix.as_deref().unwrap_or(""))
-            .map_err(|f| Ending::folder(&f))?;
+        // A listing past the object limit stops there, and a long one checks
+        // for a shutdown and renews the lease as a long read does.
+        let max_objects = self.limits.max_objects;
+        let objects = bucket.list_within(
+            input.s3_key_prefix.as_deref().unwrap_or(""),
+            max_objects,
+            || {
+                if self.stop.load(Ordering::SeqCst) {
+                    return Err(Ending::shut_down().into());
+                }
+                self.renew_if_due()
+            },
+        )?;
         self.check_limits(&objects, &row.performance_tier)?;
         let out_bucket = root
             .bucket(output.s3_bucket.as_deref().unwrap_or_default())
@@ -842,8 +858,7 @@ impl Worker {
             return Err(Ending::failed(
                 "S3ObjectsCountLimitExceeded",
                 format!(
-                    "The input holds {} S3 objects, more than the {} a bulk operation can read.",
-                    objects.len(),
+                    "The input holds more than the {} S3 objects a bulk operation can read.",
                     limits.max_objects
                 ),
             )

@@ -270,7 +270,9 @@ or are Dynoxide's own choices where DynamoDB's answer hasn't been captured.
 - **The limits checked after the start** (more than 50,000 objects, an object
   over 5 GB, more than 100 GB for Standard or 1 TB for Accelerated) end the
   operation `FAILED` with `S3ObjectsCountLimitExceeded`, `InputObjectTooLarge`
-  or `SizeLimitExceeded` and messages of Dynoxide's own.
+  or `SizeLimitExceeded` and messages of Dynoxide's own. The listing stops
+  as soon as it finds the 50,001st object, and every 1,000 folder entries it
+  checks for a shutdown and renews the lease when it's due, as reading does.
 - **An unreachable bucket or object, or a report that can't be written,**
   ends the operation `FAILED` with `S3AccessDenied` and a message naming the
   bucket and key, starting `Manifest is not available.` when the manifest is

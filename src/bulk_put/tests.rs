@@ -962,6 +962,39 @@ fn each_after_start_limit_fails_the_operation() {
     }
 }
 
+/// The listing stops once it has found one object more than the limit, so
+/// the rest of a large input isn't walked before the operation fails.
+#[cfg(unix)]
+#[test]
+fn a_listing_stops_once_it_finds_more_objects_than_the_limit() {
+    let folder = Folder::new();
+    let db = folder.file_db();
+    table(&db, "Things");
+    for part in ["p1", "p2", "p3", "p4"] {
+        folder.items(&format!("{part}/a.json"), 0, 1);
+    }
+    set_limits(&db, |l| l.max_objects = 1);
+    let walked = Arc::new(AtomicUsize::new(0));
+    for part in ["p1", "p2", "p3", "p4"] {
+        let path = std::fs::canonicalize(folder.root().join("in").join(part)).unwrap();
+        let walked = Arc::clone(&walked);
+        super::folder::seam::at(path, move || {
+            walked.fetch_add(1, Ordering::SeqCst);
+        });
+    }
+    let arn = start(&db, "Things");
+    let ended = wait(&db, &arn);
+    assert_eq!(
+        ended["FailureCode"], "S3ObjectsCountLimitExceeded",
+        "{ended}"
+    );
+    assert_eq!(
+        ended["FailureMessage"],
+        "The input holds more than the 1 S3 objects a bulk operation can read."
+    );
+    assert_eq!(walked.load(Ordering::SeqCst), 2);
+}
+
 #[test]
 fn reports_rotate_at_the_size_limit() {
     let folder = Folder::new();

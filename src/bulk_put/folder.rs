@@ -68,6 +68,10 @@ impl S3Root {
     }
 }
 
+/// How many folder entries [`Bucket::list_within`] reads between calls to
+/// its checkpoint.
+pub(crate) const LIST_CHECK_EVERY: usize = 1_000;
+
 /// One bucket's folder, checked by [`S3Root::bucket`].
 #[derive(Debug, Clone)]
 pub(crate) struct Bucket {
@@ -299,15 +303,37 @@ impl Bucket {
     /// files are objects. Symbolic links are not followed, any path part
     /// starting with `.` is skipped, file or folder, and so is a name that
     /// isn't valid UTF-8, which can't be an S3 key.
-    pub(crate) fn list(&self, prefix: &str) -> Result<Vec<ListedObject>, FolderFault> {
+    ///
+    /// The walk stops once it has found more than `max` objects, returning
+    /// the `max + 1` it has, unsorted: that many is already too many, so the
+    /// rest of a large folder isn't read. `checkpoint` is called after every
+    /// [`LIST_CHECK_EVERY`] entries read, so a long walk can be stopped, and
+    /// an error from it ends the walk.
+    pub(crate) fn list_within<E: From<FolderFault>>(
+        &self,
+        prefix: &str,
+        max: usize,
+        mut checkpoint: impl FnMut() -> Result<(), E>,
+    ) -> Result<Vec<ListedObject>, E> {
         let mut found = Vec::new();
+        let mut read = 0usize;
         let mut folders = vec![(self.path.clone(), String::new(), self.ident)];
         while let Some((folder, folder_key, ident)) = folders.pop() {
+            if found.len() > max {
+                return Ok(found);
+            }
             #[cfg(test)]
             seam::reached(&folder);
             let entries =
                 std::fs::read_dir(&folder).map_err(|e| self.unreadable(&folder_key, e))?;
             for entry in entries {
+                if found.len() > max {
+                    return Ok(found);
+                }
+                read += 1;
+                if read.is_multiple_of(LIST_CHECK_EVERY) {
+                    checkpoint()?;
+                }
                 let entry = entry.map_err(|e| self.unreadable(&folder_key, e))?;
                 let name = entry.file_name();
                 let Some(name) = name.to_str() else {
@@ -344,13 +370,23 @@ impl Bucket {
                 return Err(FolderFault::FolderChanged {
                     bucket: self.name.clone(),
                     key: folder_key,
-                });
+                }
+                .into());
             }
         }
         // The whole key, compared as bytes: a walk sorted folder by folder
         // would put `a/b.json` before `a.json`, since `.` sorts before `/`.
         found.sort_by(|a, b| a.key.as_bytes().cmp(b.key.as_bytes()));
         Ok(found)
+    }
+
+    /// Every object whose key starts with `prefix`, as [`list_within`]
+    /// lists them with no limit.
+    ///
+    /// [`list_within`]: Self::list_within
+    #[cfg(test)]
+    pub(crate) fn list(&self, prefix: &str) -> Result<Vec<ListedObject>, FolderFault> {
+        self.list_within(prefix, usize::MAX, || Ok::<(), FolderFault>(()))
     }
 
     /// Open an object the listing found, checking that the file opened is the
@@ -1022,6 +1058,36 @@ mod tests {
             bucket.open(&listed[0]),
             Err(FolderFault::ObjectChanged { .. })
         ));
+    }
+
+    /// A long listing calls its checkpoint every `LIST_CHECK_EVERY` entries,
+    /// and an error from the checkpoint ends it there.
+    #[test]
+    fn a_long_listing_calls_its_checkpoint_and_stops_on_its_error() {
+        let (dir, root) = root_with(&[]);
+        let folder = dir.path().join("b");
+        std::fs::create_dir_all(&folder).unwrap();
+        for i in 0..LIST_CHECK_EVERY * 2 + 1 {
+            std::fs::write(folder.join(format!("{i}.json")), "").unwrap();
+        }
+        let bucket = root.bucket("b").unwrap();
+        let mut calls = 0;
+        let listed = bucket.list_within("", usize::MAX, || {
+            calls += 1;
+            Ok::<(), FolderFault>(())
+        });
+        assert_eq!(listed.unwrap().len(), LIST_CHECK_EVERY * 2 + 1);
+        assert_eq!(calls, 2);
+
+        let mut calls = 0;
+        let stopped = bucket.list_within("", usize::MAX, || {
+            calls += 1;
+            Err(FolderFault::NoRoot {
+                bucket: "stop".into(),
+            })
+        });
+        assert!(matches!(stopped, Err(FolderFault::NoRoot { .. })));
+        assert_eq!(calls, 1);
     }
 
     /// A named pipe put in a listed file's place is refused without waiting

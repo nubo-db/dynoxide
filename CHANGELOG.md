@@ -1564,7 +1564,8 @@ minors. [versioning.md](docs/versioning.md) has the rules.
   native build has the flag, but one without `bulk-put` refuses it and stops,
   naming the feature.
   `bulk-put` reads DynamoDB JSON input, plain or compressed with GZIP or ZSTD,
-  using the `flate2` and `zstd` crates the import already uses.
+  using the `flate2` and `zstd` crates the import already uses, and `libc`,
+  which the MCP server already uses.
   `bulk-put-ion` adds Amazon Ion text input and the `ion-rs` dependency
   (Apache-2.0). Both are on by default and in `full` and `encrypted-full`, and
   neither builds with `wasm-sqlite`. Build with `--no-default-features` and

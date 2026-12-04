@@ -53,7 +53,9 @@ A bucket folder that is a symbolic link, or missing, ends the operation
 one part at a time below the output bucket's folder, and a symbolic link
 anywhere on the way fails the operation before any folder is made. On Unix
 each input file opened must be the file the listing found (same device and
-inode). Windows has no stable file id in the standard library, so there the
+inode), and it is opened without waiting, so a named pipe put in its place is
+refused at once rather than holding the operation until something writes to
+it. Windows has no stable file id in the standard library, so there the
 path is checked again after the open, which is weaker.
 
 Dynoxide also checks that a path hasn't been swapped for a link between the

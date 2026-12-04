@@ -45,10 +45,11 @@ import = ["cli", "dep:toml", "dep:fake", "dep:sha2", "dep:hmac", "dep:zeroize", 
 
 # StartBulkPutItems: the background worker that loads DynamoDB JSON Lines
 # objects, plain, GZIP or ZSTD, from the folder given by `--s3-root`, and
-# writes its reports there. Native builds only. Both crates are already in the
-# tree for `import`. Without it the four bulk operations still answer, and
+# writes its reports there. Native builds only. `flate2` and `zstd` are already
+# in the tree for `import`, and `libc`, which opens an object without blocking
+# on a named pipe, for `mcp-server`. Without it the four bulk operations still answer, and
 # StartBulkPutItems is refused naming this feature.
-bulk-put = ["dep:flate2", "dep:zstd"]
+bulk-put = ["dep:flate2", "dep:zstd", "dep:libc"]
 # Amazon Ion input for StartBulkPutItems, through `ion-rs`.
 bulk-put-ion = ["bulk-put", "dep:ion-rs"]
 

@@ -363,7 +363,13 @@ impl Bucket {
     /// following links, which is weaker. Either way the size and modification
     /// time must still be the walk's.
     pub(crate) fn open(&self, object: &ListedObject) -> Result<File, FolderFault> {
-        let file = File::open(&object.path).map_err(|e| match e.kind() {
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true);
+        // Without blocking, so a named pipe put in the file's place opens at
+        // once, to be refused below, rather than waiting for a writer.
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NONBLOCK);
+        let file = options.open(&object.path).map_err(|e| match e.kind() {
             ErrorKind::NotFound => self.changed(object),
             _ => self.unreadable(&object.key, e),
         })?;
@@ -373,6 +379,8 @@ impl Bucket {
         if !meta.is_file() || !object.same_file(&meta) {
             return Err(self.changed(object));
         }
+        #[cfg(unix)]
+        clear_non_blocking(&file).map_err(|e| self.unreadable(&object.key, e))?;
         #[cfg(not(unix))]
         match std::fs::symlink_metadata(&object.path) {
             Ok(path_meta) if path_meta.file_type().is_file() => {}
@@ -605,6 +613,25 @@ fn windows_part_fault(part: &str) -> Option<&'static str> {
 #[cfg(not(windows))]
 fn windows_part_fault(_part: &str) -> Option<&'static str> {
     None
+}
+
+/// Clear `O_NONBLOCK` on a file [`Bucket::open`] opened with it, once the
+/// file is known to be a regular one, so it reads as a file opened plainly.
+#[cfg(unix)]
+fn clear_non_blocking(file: &File) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let fd = file.as_raw_fd();
+    // SAFETY: `fd` is the open descriptor `file` owns for this whole call,
+    // and `F_GETFL` and `F_SETFL` only read and set its status flags.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags == -1 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: as above.
+    if unsafe { libc::fcntl(fd, libc::F_SETFL, flags & !libc::O_NONBLOCK) } == -1 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 /// A way for a test to act between a check on the folder and the open it
@@ -995,6 +1022,37 @@ mod tests {
             bucket.open(&listed[0]),
             Err(FolderFault::ObjectChanged { .. })
         ));
+    }
+
+    /// A named pipe put in a listed file's place is refused without waiting
+    /// for a writer: an open that blocked there would hold the worker.
+    #[cfg(unix)]
+    #[test]
+    fn a_pipe_swapped_in_after_the_walk_is_refused_without_blocking() {
+        let (dir, root) = root_with(&[("b/x.json", "hello")]);
+        let bucket = root.bucket("b").unwrap();
+        let listed = bucket.list("").unwrap();
+        let path = dir.path().join("b/x.json");
+        std::fs::remove_file(&path).unwrap();
+        let made = std::process::Command::new("mkfifo")
+            .arg(&path)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let (send, opened) = std::sync::mpsc::channel();
+        let object = listed[0].clone();
+        std::thread::spawn(move || {
+            let _ = send.send(bucket.open(&object).map(|_| ()));
+        });
+        let answer = opened.recv_timeout(std::time::Duration::from_secs(5));
+        if answer.is_err() {
+            // Let the blocked open through before failing.
+            let _ = std::fs::OpenOptions::new().write(true).open(&path);
+        }
+        assert!(
+            matches!(answer, Ok(Err(FolderFault::ObjectChanged { .. }))),
+            "{answer:?}"
+        );
     }
 
     #[test]

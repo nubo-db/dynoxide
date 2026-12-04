@@ -1110,20 +1110,40 @@ fn read_only_uri(path: &str) -> Result<String, Box<dyn std::error::Error>> {
         )
         .into());
     }
-    // `%`, `?` and `#` mean something in a URI, so they are escaped. A path
-    // starting with `/` takes an empty authority, so one starting `//` isn't
-    // read as naming a host.
+    Ok(file_uri(path, cfg!(windows)))
+}
+
+/// The read-only `file:` URI for the file at `path`, a Windows path when
+/// `windows` is set.
+#[cfg(any(feature = "http-server", feature = "mcp-server"))]
+fn file_uri(path: &str, windows: bool) -> String {
+    // `%`, `?` and `#` mean something in a URI, so they are escaped, and a
+    // Windows path's backslashes become the slashes a URI separates with.
     let mut escaped = String::with_capacity(path.len());
     for c in path.chars() {
         match c {
             '%' => escaped.push_str("%25"),
             '?' => escaped.push_str("%3F"),
             '#' => escaped.push_str("%23"),
+            '\\' if windows => escaped.push('/'),
             c => escaped.push(c),
         }
     }
-    let authority = if path.starts_with('/') { "//" } else { "" };
-    Ok(format!("file:{authority}{escaped}?mode=ro"))
+    // A path starting with `/` takes an empty authority, so one starting `//`
+    // isn't read as naming a host. A Windows path starting with a drive
+    // letter takes it too, then the `/` before the drive SQLite expects.
+    let drive = windows && {
+        let bytes = escaped.as_bytes();
+        bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+    };
+    let authority = if escaped.starts_with('/') {
+        "//"
+    } else if drive {
+        "///"
+    } else {
+        ""
+    };
+    format!("file:{authority}{escaped}?mode=ro")
 }
 
 /// Check if an existing database file is unencrypted before attempting
@@ -1854,6 +1874,26 @@ fn validate_key(key: &str) -> Result<(), Box<dyn std::error::Error>> {
 mod tests {
     #[cfg(feature = "encryption")]
     use super::*;
+
+    /// A Windows path takes the form SQLite's URI documentation gives for
+    /// one, `file:///C:/...`, with forward slashes.
+    #[cfg(any(feature = "http-server", feature = "mcp-server"))]
+    #[test]
+    fn a_read_only_uri_names_a_windows_file_as_sqlite_documents() {
+        assert_eq!(
+            super::file_uri(r"C:\Users\a b\data 100%.db", true),
+            "file:///C:/Users/a b/data 100%25.db?mode=ro"
+        );
+        assert_eq!(
+            super::file_uri(r"dir\data#1.db", true),
+            "file:dir/data%231.db?mode=ro"
+        );
+        assert_eq!(
+            super::file_uri("/tmp/a?b.db", false),
+            "file:///tmp/a%3Fb.db?mode=ro"
+        );
+        assert_eq!(super::file_uri(r"C:\x.db", false), r"file:C:\x.db?mode=ro");
+    }
 
     /// clap checks the command's definition only when it's built in a debug
     /// build, and refuses one that names a flag this build doesn't have. Every

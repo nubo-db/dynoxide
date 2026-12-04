@@ -1398,12 +1398,17 @@ you upgrade. See the second entry under Behaviour changes. The crate moves to
   function is not allowed to be used this way in an expression; function:
   list_append`, as DynamoDB refused it in eu-west-2 and us-west-2 on
   30 November 2026 with `c` present. The Update of a transaction refuses it
-  too because it shares the parser, which was not captured.
+  too, as DynamoDB did in eu-west-2 on 4 December 2026: `Invalid
+  UpdateExpression: The function is not allowed to be used this way in an
+  expression; function: list_append`, without the envelope and not wrapped in
+  a `TransactionCanceledException`.
 
   A pair of parentheses around the inner `list_append` no longer gets it past
   either refusal: `list_append((list_append(#l, :a)), :b)` and
   `if_not_exists(c, (list_append(:a, :b)))` were accepted and are now refused
-  in the same words. DynamoDB wasn't asked about the parenthesised forms.
+  in the same words, on UpdateItem and in a transaction. One pair around a
+  `list_append` that nests nothing, `SET #l = (list_append(#l, :a))`, is
+  still accepted. Captured against eu-west-2 on 4 December 2026.
 
 - **A new index's backfill leaves out items whose key is of the wrong type.**
   An item holding a number where the new index declares a string used to be

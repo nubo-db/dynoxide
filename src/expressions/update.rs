@@ -347,7 +347,7 @@ fn parse_raw_path(stream: &mut TokenStream) -> Result<Vec<PathElement>, String> 
 /// us-west-2, 2026-11-30). `list_append(if_not_exists(a, b), c)` is fine.
 ///
 /// Parentheses around the inner `list_append` change nothing, so
-/// `list_append((list_append(a, b)), c)` is refused too (not captured).
+/// `list_append((list_append(a, b)), c)` is refused too (eu-west-2, 2026-12-04).
 fn refuse_nested_list_append(expr: &UpdateExpr) -> Result<(), String> {
     /// Whether `operand` is a `list_append`, in any number of parentheses.
     fn is_list_append(operand: &SetOperand) -> bool {

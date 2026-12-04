@@ -321,48 +321,102 @@ fn a_condition_and_a_projection_read_whitespace_in_an_index_the_same_way() {
     );
 }
 
-/// A `list_append` in parentheses is still a `list_append`, so a pair of
-/// parentheses around the inner one doesn't let it through where the bare
-/// form is refused: as the first operand of another, or as the value
-/// `if_not_exists` falls back to. Not captured with the parentheses; the bare
-/// forms were (eu-west-2 and us-west-2, 2026-11-29 and 2026-11-30). Checked
-/// on UpdateItem and on the Update of a transaction, which share the parser.
-#[test]
-fn a_nested_list_append_in_parentheses_is_refused_as_the_bare_one_is() {
-    let wanted = format!(
-        "{LEAD}The function is not allowed to be used this way in an expression; \
-         function: list_append"
-    );
-    let db = setup();
-    for expression in [
-        "SET #l = list_append((list_append(#l, :a)), :b)",
-        "SET #l = if_not_exists(#l, (list_append(:a, :b)))",
-    ] {
-        let update = update_request(expression, r##"{"#l":"l"}"##);
-        let err = db
-            .update_item(request(update.clone()))
-            .expect_err(expression);
-        assert_eq!(err.to_string(), wanted, "{expression}");
-        let err = db
-            .transact_write_items(request(json!({"TransactItems": [{"Update": update}]})))
-            .expect_err(expression);
-        assert!(
-            matches!(&err, dynoxide::DynoxideError::ValidationException(message)
-                if wanted.ends_with(message.as_str())),
-            "{expression}: {err:?}"
-        );
-        assert_eq!(stored(&db), original(), "{expression}");
+/// The nested `list_append` cases captured against eu-west-2 on 4 December
+/// 2026, on an item whose `l` is `["x"]`, with `:a` `["a"]` and `:b` `["b"]`:
+/// the expression, and whether DynamoDB refused it. A pair of parentheses
+/// around the inner `list_append` doesn't get it past either refusal, and one
+/// around a `list_append` that nests nothing is accepted.
+const CAPTURED_NESTING: [(&str, bool); 5] = [
+    ("SET #l = list_append((list_append(#l, :a)), :b)", true),
+    ("SET #l = if_not_exists(#l, (list_append(:a, :b)))", true),
+    ("SET #l = list_append(list_append(#l, :a), :b)", true),
+    ("SET #l = (list_append(#l, :a))", false),
+    ("SET #l = if_not_exists(#l, list_append(:a, :b))", true),
+];
+
+/// UpdateItem's refusal of a captured nesting case.
+const NESTING_REFUSED: &str = "1 validation error detected: Invalid UpdateExpression: \
+     The function is not allowed to be used this way in an expression; function: list_append";
+
+/// The same refusal for the Update of a TransactWriteItems: without the
+/// envelope, and not wrapped in a TransactionCanceledException.
+const TRANSACTED_NESTING_REFUSED: &str = "Invalid UpdateExpression: The function is not \
+     allowed to be used this way in an expression; function: list_append";
+
+/// The captured item, and the UpdateItem body for a captured expression,
+/// naming `:b` only when it uses it.
+fn captured_item() -> Value {
+    json!({"pk": {"S": "cap"}, "l": {"L": [{"S": "x"}]}})
+}
+
+fn captured_update(expression: &str) -> Value {
+    let mut values = json!({":a": {"L": [{"S": "a"}]}});
+    if expression.contains(":b") {
+        values[":b"] = json!({"L": [{"S": "b"}]});
     }
-    // One pair around a `list_append` that nests nothing is accepted.
-    apply(
-        &db,
-        "SET l = (list_append(l, :a))",
-        json!({":a": {"L": [{"S": "d"}]}}),
-    );
-    assert_eq!(
-        stored(&db)["l"],
-        json!({"L": [{"S": "a"}, {"S": "b"}, {"S": "c"}, {"S": "d"}]})
-    );
+    json!({
+        "TableName": "Tbl",
+        "Key": {"pk": {"S": "cap"}},
+        "UpdateExpression": expression,
+        "ExpressionAttributeNames": {"#l": "l"},
+        "ExpressionAttributeValues": values
+    })
+}
+
+fn captured_l(db: &Database) -> Value {
+    let item = db
+        .get_item(request(json!({
+            "TableName": "Tbl", "Key": {"pk": {"S": "cap"}}, "ConsistentRead": true
+        })))
+        .unwrap()
+        .item
+        .unwrap();
+    serde_json::to_value(item).unwrap()["l"].clone()
+}
+
+#[test]
+fn the_captured_nesting_cases_are_answered_as_dynamodb_answered_them() {
+    let db = setup();
+    let put = || {
+        db.put_item(request(
+            json!({"TableName": "Tbl", "Item": captured_item()}),
+        ))
+        .unwrap();
+    };
+    let mut checked = 0;
+    for (expression, refused) in CAPTURED_NESTING {
+        let update = captured_update(expression);
+
+        put();
+        let answer = db.update_item(request(update.clone()));
+        put();
+        let transacted =
+            db.transact_write_items(request(json!({"TransactItems": [{"Update": update}]})));
+        if refused {
+            let err = answer.expect_err(expression);
+            assert!(
+                matches!(&err, dynoxide::DynoxideError::ValidationException(m) if m == NESTING_REFUSED),
+                "{expression}: {err:?}"
+            );
+            let err = transacted.expect_err(expression);
+            assert!(
+                matches!(&err, dynoxide::DynoxideError::ValidationException(m)
+                    if m == TRANSACTED_NESTING_REFUSED),
+                "{expression} in a transaction: {err:?}"
+            );
+            assert_eq!(captured_l(&db), captured_item()["l"], "{expression}");
+        } else {
+            answer.unwrap_or_else(|e| panic!("{expression}: {e}"));
+            transacted.unwrap_or_else(|e| panic!("{expression} in a transaction: {e}"));
+            assert_eq!(
+                captured_l(&db),
+                json!({"L": [{"S": "x"}, {"S": "a"}]}),
+                "{expression}"
+            );
+        }
+        checked += 1;
+    }
+    assert_eq!(checked, 5);
 }
 
 #[test]
@@ -415,6 +469,57 @@ mod over_http {
         let status = resp.status().as_u16();
         let text = resp.text().await.unwrap();
         (status, serde_json::from_str(&text).unwrap_or(Value::Null))
+    }
+
+    #[tokio::test]
+    async fn the_captured_nesting_cases_are_answered_over_http_as_dynamodb_answered_them() {
+        let url = start().await;
+        assert_eq!(
+            send(&url, "CreateTable", create_table_request()).await.0,
+            200
+        );
+        let put = || {
+            send(
+                &url,
+                "PutItem",
+                json!({"TableName": "Tbl", "Item": captured_item()}),
+            )
+        };
+        let get = json!({"TableName": "Tbl", "Key": {"pk": {"S": "cap"}}, "ConsistentRead": true});
+        let mut checked = 0;
+        for (expression, refused) in CAPTURED_NESTING {
+            let update = captured_update(expression);
+            let transact = json!({"TransactItems": [{"Update": update.clone()}]});
+            for (operation, body, message) in [
+                ("UpdateItem", update, NESTING_REFUSED),
+                ("TransactWriteItems", transact, TRANSACTED_NESTING_REFUSED),
+            ] {
+                assert_eq!(put().await.0, 200);
+                let (status, answer) = send(&url, operation, body).await;
+                let l = send(&url, "GetItem", get.clone()).await.1["Item"]["l"].clone();
+                if refused {
+                    assert_eq!(status, 400, "{operation} {expression}: {answer}");
+                    assert_eq!(
+                        answer,
+                        json!({
+                            "__type": "com.amazon.coral.validate#ValidationException",
+                            "message": message
+                        }),
+                        "{operation} {expression}"
+                    );
+                    assert_eq!(l, captured_item()["l"], "{operation} {expression}");
+                } else {
+                    assert_eq!(status, 200, "{operation} {expression}: {answer}");
+                    assert_eq!(
+                        l,
+                        json!({"L": [{"S": "x"}, {"S": "a"}]}),
+                        "{operation} {expression}"
+                    );
+                }
+                checked += 1;
+            }
+        }
+        assert_eq!(checked, 10);
     }
 
     #[tokio::test]

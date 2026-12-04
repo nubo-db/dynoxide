@@ -883,9 +883,16 @@ async fn execute_inner<S: StorageBackend>(
                 };
                 if stores_nothing {
                     // Nothing else refuses this update either, so its
-                    // condition's operands do.
+                    // condition's operands do, and then the size of its
+                    // values, in the order an update that stores something
+                    // meets them (see below).
                     if let Some(fault) = operand_fault.take() {
                         return Err(fault);
+                    }
+                    if expression_values_bytes > MAX_EXPRESSION_VALUES_BYTES {
+                        return Err(DynoxideError::EnvelopedValidation(
+                            "ExpressionAttributeValues exceeds max size".to_string(),
+                        ));
                     }
                     return Ok((None, HashMap::new(), HashMap::new(), HashMap::new()));
                 }

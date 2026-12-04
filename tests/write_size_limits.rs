@@ -933,6 +933,36 @@ fn update_item_refuses_expression_values_over_2_mb_and_changes_nothing() {
     );
 }
 
+/// An update that would store nothing, REMOVE and DELETE alone at a key with
+/// no item, is held to the same 2 MB: it is refused as it is at a key that
+/// holds an item, and still stores nothing. Not captured: the request
+/// captured over 2 MB updated an item that was there.
+#[test]
+fn an_update_that_stores_nothing_is_held_to_2_mb_of_values_too() {
+    let db = make_db();
+    let request = |pk: &str| {
+        let mut request = update_with_oversized_values(pk);
+        request["UpdateExpression"] = json!("REMOVE marker DELETE tags :m2");
+        request["ConditionExpression"] =
+            json!("attribute_not_exists(nope) OR :o0 = :o1 OR :o2 = :o3 OR :o4 = :o5");
+        request["ExpressionAttributeValues"][":m2"] = json!({"SS": ["written2"]});
+        request
+    };
+    put(
+        &db,
+        HASH_ONLY,
+        json!({"pk": {"S": "row"}, "marker": {"S": "initial"}}),
+    )
+    .unwrap();
+    for pk in ["row", "absent"] {
+        let err = db
+            .update_item(serde_json::from_value(request(pk)).unwrap())
+            .expect_err(pk);
+        assert_eq!(err.to_string(), VALUES_TOO_LARGE, "{pk}");
+    }
+    assert_eq!(stored(&db, HASH_ONLY, json!({"pk": {"S": "absent"}})), None);
+}
+
 #[test]
 fn expression_values_are_held_to_2_mb_of_names_and_values() {
     // Not captured to the byte: DynamoDB documents the limit as the sum of

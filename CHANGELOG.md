@@ -1365,7 +1365,8 @@ minors. [versioning.md](docs/versioning.md) has the rules.
   condition that passed and an update that would otherwise have been applied,
   so the values are sized last, just before the write: a request with another
   fault as well, from an unused value to a failing condition, is still
-  answered for that fault.
+  answered for that fault. An update that would store nothing, REMOVE and
+  DELETE alone at a key with no item, is refused the same way.
 - **An import refuses an item over 400 KB.** An item over 409,600 bytes was
   imported and stored as it was, and any later update that left it over the
   limit was refused. An import (the `import` command, `Database::import_items`

@@ -1011,6 +1011,52 @@ on_both_routes!(
     a_streams_tags_behave_as_a_tables_do_and_stay_with_the_stream
 );
 
+/// Not captured: a deleted table's stream can still be read, but its tags
+/// can't be listed or changed. The tag operations answer its ARN as they
+/// answer a table that doesn't exist.
+async fn a_deleted_tables_stream_has_no_tags_to_work_on(route: Route) {
+    let arn = latest_stream_arn(&route.create("GoneTags", Some("KEYS_ONLY")).await);
+    let tag = json!({"Key": "a", "Value": "1"});
+    route
+        .ok("TagResource", json!({"ResourceArn": arn, "Tags": [tag]}))
+        .await;
+    route
+        .ok("DeleteTable", json!({"TableName": "GoneTags"}))
+        .await;
+    route.ok("DescribeStream", json!({"StreamArn": arn})).await;
+    assert_eq!(
+        route
+            .refused("TagResource", json!({"ResourceArn": arn, "Tags": [tag]}))
+            .await,
+        (
+            "ResourceNotFoundException".to_string(),
+            format!("Requested resource not found: ResourceArn: {arn} not found")
+        )
+    );
+    assert_eq!(
+        route
+            .refused(
+                "UntagResource",
+                json!({"ResourceArn": arn, "TagKeys": ["a"]})
+            )
+            .await,
+        (
+            "ResourceNotFoundException".to_string(),
+            "Requested resource not found".to_string()
+        )
+    );
+    let listed = route
+        .refused("ListTagsOfResource", json!({"ResourceArn": arn}))
+        .await;
+    assert!(listed.0.starts_with("AccessDeniedException"), "{listed:?}");
+}
+
+on_both_routes!(
+    a_deleted_tables_stream_has_no_tags_to_work_on_typed,
+    a_deleted_tables_stream_has_no_tags_to_work_on_over_http,
+    a_deleted_tables_stream_has_no_tags_to_work_on
+);
+
 // ------------------------------------------------------------------
 // Iterators and stream boundaries
 // ------------------------------------------------------------------

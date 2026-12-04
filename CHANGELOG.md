@@ -1171,6 +1171,9 @@ minors. [versioning.md](docs/versioning.md) has the rules.
   - A stream's tags are merged and limited to 50 as a table's are.
   - A disabled stream keeps its tags and can still be tagged, and a stream
     enabled after it starts with none.
+  - A deleted table's stream can still be read, but its tags can't be
+    listed or changed: the three operations answer its ARN as they answer
+    a table that doesn't exist.
 
 - **A Query or Scan of a global secondary index refuses a projection naming
   an attribute the index doesn't hold.** A `ProjectionExpression` or

@@ -65,6 +65,22 @@ fn requests() -> Vec<(&'static str, Value)> {
             }),
         ),
         ("Scan", json!({"TableName": "Tbl"})),
+        // A legacy `Expected` puts PutItem and DeleteItem on the older
+        // validation layer.
+        (
+            "PutItem",
+            json!({
+                "TableName": "Tbl", "Item": {"pk": {"S": "e"}},
+                "Expected": {"pk": {"Exists": false}}
+            }),
+        ),
+        (
+            "DeleteItem",
+            json!({
+                "TableName": "Tbl", "Key": {"pk": {"S": "e"}},
+                "Expected": {"n": {"Exists": false}}
+            }),
+        ),
         (
             "BatchGetItem",
             json!({"RequestItems": {"Tbl": {"Keys": [key]}}}),
@@ -178,7 +194,7 @@ async fn a_typed_request_is_refused_as_the_same_request_over_http() {
     let url = start().await;
     let db = setup();
     let cases = requests();
-    assert_eq!(cases.len(), 10);
+    assert_eq!(cases.len(), 12);
     let mut differ = Vec::new();
     for (operation, body) in &cases {
         let mut sent = body.clone();
@@ -229,6 +245,47 @@ async fn a_bad_table_name_beside_the_mode_reads_the_same_both_ways() {
         }
     }
     assert_eq!(checked, 15);
+    assert!(differ.is_empty(), "{}", differ.join("\n"));
+}
+
+/// A Query whose index name breaks a constraint lists that fault ahead of
+/// the mode, after any table name fault, as over HTTP.
+#[tokio::test]
+async fn a_query_index_name_fault_beside_the_mode_reads_the_same_both_ways() {
+    let url = start().await;
+    let db = setup();
+    let query = requests()
+        .into_iter()
+        .find(|(operation, _)| *operation == "Query")
+        .unwrap()
+        .1;
+    let mut differ = Vec::new();
+    let mut checked = 0;
+    for name in ["Tbl", "a!"] {
+        let mut sent = query.clone();
+        sent["IndexName"] = "ab".into();
+        sent["TableName"] = name.into();
+        sent["ReturnConsumedCapacity"] = BAD.into();
+        let (status, wire) = over_http(&url, "Query", &sent).await;
+        assert_eq!(status, 400, "{name}: {wire}");
+        let wire = wire["message"].as_str().unwrap().to_owned();
+        assert!(
+            wire.contains("'indexName'") || wire.contains("'IndexName'"),
+            "{name}: {wire}"
+        );
+        // Built with a valid request, then given the names the decoder
+        // would refuse.
+        let mut req: dynoxide::actions::query::QueryRequest = request(&query);
+        req.table_name = name.to_string();
+        req.index_name = Some("ab".to_string());
+        req.return_consumed_capacity = Some(BAD.to_string());
+        let typed = db.query(req).err().map(|e| e.to_string());
+        checked += 1;
+        if typed.as_deref() != Some(wire.as_str()) {
+            differ.push(format!("{name}: typed {typed:?}, over HTTP {wire:?}"));
+        }
+    }
+    assert_eq!(checked, 2);
     assert!(differ.is_empty(), "{}", differ.join("\n"));
 }
 

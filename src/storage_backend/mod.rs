@@ -349,6 +349,20 @@ pub trait StorageBackend: private::Sealed {
     /// its injected [`Clock`]; the wasm SQLite backend supplies its own.
     fn clock(&self) -> &dyn Clock;
 
+    /// Whether this backend can record and serve DynamoDB Streams. Every
+    /// backend can, the wasm one included, so this answers `true`; it stays
+    /// for code that asked it before the wasm backend served streams.
+    fn supports_streams(&self) -> bool {
+        true
+    }
+
+    /// Whether this backend stores resource tags. Every backend does, the
+    /// wasm one included, so this answers `true`; it stays for code that
+    /// asked it before the wasm backend stored tags.
+    fn supports_tags(&self) -> bool {
+        true
+    }
+
     // -----------------------------------------------------------------------
     // Table metadata
     // -----------------------------------------------------------------------

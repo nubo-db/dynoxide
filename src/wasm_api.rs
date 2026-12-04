@@ -2969,6 +2969,31 @@ mod tests {
     }
 
     #[test]
+    fn the_engine_serves_every_known_operation_but_bulk_put() {
+        let known = crate::dynamo_ops::KNOWN_OPERATIONS;
+        assert_eq!((known.len(), SUPPORTED_OPS.len()), (48, 44));
+        let unknown: Vec<_> = SUPPORTED_OPS
+            .iter()
+            .filter(|op| !known.contains(op))
+            .collect();
+        assert!(unknown.is_empty(), "{unknown:?}");
+        let unserved: Vec<_> = known
+            .iter()
+            .filter(|op| !SUPPORTED_OPS.contains(op))
+            .copied()
+            .collect();
+        assert_eq!(
+            unserved,
+            [
+                "StartBulkPutItems",
+                "DescribeBulkOperation",
+                "ListBulkOperations",
+                "CancelBulkOperation"
+            ]
+        );
+    }
+
+    #[test]
     fn supported_ops_matches_the_routing_table() {
         // `dispatch` gates on SUPPORTED_OPS before routing, so a drift between
         // the two would silently report a routed op as unsupported. Every

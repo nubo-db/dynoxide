@@ -839,6 +839,46 @@ mod ion {
         assert_eq!(get(&db, "ion0").unwrap()["n"], json!({"N": "1.5"}));
         assert_eq!(get(&db, "ion1").unwrap()["n"], json!({"N": "1"}));
     }
+
+    #[test]
+    fn a_decimal_of_more_than_1000_digits_stops_the_object() {
+        // The Ion reader misreads a decimal of 65,536 digits or so: 65,537
+        // sevens were stored as 7. Every decimal of more than 1,000 digits is
+        // refused before it is read, as text that isn't Ion is. Dynoxide's
+        // own limit; a number DynamoDB stores needs far fewer.
+        let db = table();
+        let invalid = || [stopped("Invalid Ion text.")];
+        let line = |pk: &str, n: &str| format!("{{Item:{{pk:\"{pk}\",n:{n}}}}}");
+        let cases = [
+            (format!("{}.", "7".repeat(65_537)), false),
+            (format!("1.{}", "0".repeat(65_535)), false),
+            (format!("1.{}", "0".repeat(1_000)), false),
+            (format!("1d{}", "0".repeat(1_000)), false),
+            (format!("-1.{}", "0".repeat(1_000)), false),
+            (format!("1.{}", "0".repeat(999)), true),
+            (format!("1d{}", "0".repeat(999)), true),
+            (format!("-1.{}", "0".repeat(999)), true),
+        ];
+        for (i, (n, runs)) in cases.iter().enumerate() {
+            let pk = format!("d{i}");
+            let (outcomes, _) = load_ion(&db, &line(&pk, n));
+            if *runs {
+                assert_eq!(outcomes, [Written(0)], "{i}");
+                let stored = get(&db, &pk).unwrap()["n"]["N"].clone();
+                assert!(stored.as_str().unwrap().len() < 10, "{i}: {stored}");
+            } else {
+                assert_eq!(outcomes, invalid(), "{i}");
+                assert!(get(&db, &pk).is_none(), "{i}");
+            }
+        }
+        // Digits in a string, a blob or a name are not a decimal's.
+        let long = "1".repeat(2_000);
+        let (outcomes, _) = load_ion(
+            &db,
+            &format!("{{Item:{{pk:\"s\",s:\"{long}\",a{long}:\"x\",b:{{{{MTEx}}}}}}}}"),
+        );
+        assert_eq!(outcomes, [Written(0)]);
+    }
 }
 
 /// Step through `reader` with `budget`, counting the pauses before each line

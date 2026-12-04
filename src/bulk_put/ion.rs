@@ -50,12 +50,24 @@ const INVALID_ION: &str = "Invalid Ion text.";
 /// apply.
 const MAX_DEPTH: usize = 128;
 
+/// The most digits one number in a line may have before the line is refused
+/// unread, as text that isn't Ion is. The Ion reader misreads a decimal of
+/// about 65,536 digits or more (65,537 sevens read as 7), so a longer one
+/// could be stored as another number. A number DynamoDB stores has at most 38
+/// significant digits and an exponent of three, so written out in full it
+/// takes under 200; 1,000 leaves room for zeros written before or after it.
+/// Dynoxide's own limit: a DynamoDB JSON record can pad a number with more
+/// zeros than this and have it stored.
+const MAX_NUMBER_DIGITS: usize = 1_000;
+
 /// Read one non-blank line of an Ion object.
 pub(super) fn parse_line(line: &[u8]) -> Parsed {
     let Ok(text) = std::str::from_utf8(line) else {
         return Parsed::Stop(INVALID_ION);
     };
-    if nesting_depth(text.as_bytes()) > MAX_DEPTH {
+    if nesting_depth(text.as_bytes()) > MAX_DEPTH
+        || longest_number(text.as_bytes()) > MAX_NUMBER_DIGITS
+    {
         return Parsed::Stop(INVALID_ION);
     }
     let values = match Element::read_all(text.as_bytes()) {
@@ -397,6 +409,52 @@ fn nesting_depth(text: &[u8]) -> usize {
         }
     }
     deepest
+}
+
+/// The most digits any number in Ion text has, coefficient and exponent
+/// together, outside strings, quoted symbols, comments and blobs. A number is
+/// a run of letters, digits, `_`, `$`, `.`, `+` and `-` starting with a
+/// digit, or with a minus sign before one; a symbol, and so a name, can't
+/// start with a digit, so the digits in one are not counted.
+fn longest_number(text: &[u8]) -> usize {
+    let in_token =
+        |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$' | b'.' | b'+' | b'-');
+    let mut longest = 0usize;
+    let mut i = 0;
+    while i < text.len() {
+        match text[i] {
+            b'"' => i = after_quoted(text, i + 1, b'"'),
+            b'\'' if text[i..].starts_with(b"'''") => i = after_long_string(text, i + 3),
+            b'\'' => i = after_quoted(text, i + 1, b'\''),
+            b'/' if text.get(i + 1) == Some(&b'/') => i = text.len(),
+            b'/' if text.get(i + 1) == Some(&b'*') => {
+                i = text[i + 2..]
+                    .windows(2)
+                    .position(|w| w == b"*/")
+                    .map_or(text.len(), |at| i + 2 + at + 2);
+            }
+            // A blob's base64, or a clob, up to its closing braces.
+            b'{' if text.get(i + 1) == Some(&b'{') => {
+                i = text[i + 2..]
+                    .windows(2)
+                    .position(|w| w == b"}}")
+                    .map_or(text.len(), |at| i + 2 + at + 2);
+            }
+            b if in_token(b) => {
+                let start = i;
+                while i < text.len() && in_token(text[i]) {
+                    i += 1;
+                }
+                let token = &text[start..i];
+                let unsigned = token.strip_prefix(b"-").unwrap_or(token);
+                if unsigned.first().is_some_and(u8::is_ascii_digit) {
+                    longest = longest.max(token.iter().filter(|b| b.is_ascii_digit()).count());
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    longest
 }
 
 /// The index after the closing `quote` of a quoted run starting at `i`,

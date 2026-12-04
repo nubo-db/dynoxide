@@ -291,8 +291,9 @@ or are Dynoxide's own choices where DynamoDB's answer hasn't been captured.
   bytes as `BulkPutVectorBytes`. A condition failure counts the existing
   item's size, or 1,024 bytes when there is none, on the table and no index.
 - **Messages Dynoxide writes itself,** where DynamoDB's haven't been
-  captured: invalid Ion text, two Ion values on a line and a `$ion_1_1`
-  marker (`Invalid Ion text.`), a decompression error (`Unable to decompress
+  captured: invalid Ion text, two Ion values on a line, a `$ion_1_1`
+  marker, and an Ion number of more than 1,000 digits, which the Ion
+  reader can misread (`Invalid Ion text.`), a decompression error (`Unable to decompress
   the object.`), each followed by `Remainder of the file will not be
   processed.`, and a line over 4 MiB, which takes PutItem's `Item size has
   exceeded the maximum allowed size`.

@@ -1695,6 +1695,61 @@ fn the_steps_before_the_index_copy_are_said_on_stderr_too() {
     assert!(!stderr.contains("upgrading"), "{stderr}");
 }
 
+/// An open that finds the file's write lock held by another process waits for
+/// it before it says it is upgrading, as `docs/launcher.md` tells launchers:
+/// while the lock is held there is neither the upgrading line nor the ready
+/// line, and the server is still running. Once the lock is let go, the
+/// upgrade runs and the ready line follows.
+#[test]
+fn an_upgrade_waits_for_the_write_lock_before_it_says_so() {
+    const HELD: Duration = Duration::from_secs(2);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("locked.db");
+    let path = path.to_str().unwrap();
+    ties_file(path);
+    let holder = rusqlite::Connection::open(path).unwrap();
+    let changed = holder
+        .execute(
+            "UPDATE _config SET value = '13' WHERE key = 'schema_version'",
+            [],
+        )
+        .unwrap();
+    assert_eq!(changed, 1);
+    holder.execute_batch("BEGIN IMMEDIATE").unwrap();
+
+    let args = [
+        "--port",
+        "0",
+        "--ready-json",
+        "--exit-with-parent",
+        "--db-path",
+        path,
+    ];
+    let mut server = Launched::spawn(serve(&args), Stdio::piped());
+    let early = server.stdout_lines.recv_timeout(HELD);
+    assert!(
+        early.is_err(),
+        "a ready line while the lock was held: {early:?}; stderr:\n{}",
+        server.stderr_text()
+    );
+    assert!(
+        server.child.try_wait().unwrap().is_none(),
+        "the server gave up on the lock; stderr:\n{}",
+        server.stderr_text()
+    );
+    assert!(
+        !server.stderr_text().contains(UPGRADING),
+        "it said it was upgrading before it had the lock:\n{}",
+        server.stderr_text()
+    );
+
+    holder.execute_batch("COMMIT").unwrap();
+    let endpoint = server.ready_line()["endpoint"].as_str().unwrap().to_owned();
+    let started = server.wait_for_stderr(UPGRADING);
+    assert!(started.starts_with(UPGRADING), "{started}");
+    assert_eq!(list_tables(&endpoint).0, 200);
+}
+
 /// A start with no index table to copy reads no table's metadata, so one it
 /// couldn't read goes unmentioned and the server still gets to the ready
 /// line.

@@ -731,3 +731,129 @@ async fn three_kinds_of_fault_in_a_later_action_come_before_an_earlier_actions_o
             .contains("'transactItems.2.member.put.tableName' failed to satisfy constraint")
     );
 }
+
+/// Every number `"7777"` in `value` given as `number` instead.
+fn renumber(value: &mut dynoxide::AttributeValue, number: &str) {
+    use dynoxide::AttributeValue as V;
+    match value {
+        V::N(n) if n == "7777" => *n = number.to_string(),
+        V::NS(set) => set
+            .iter_mut()
+            .filter(|n| *n == "7777")
+            .for_each(|n| *n = number.to_string()),
+        V::L(list) => list.iter_mut().for_each(|v| renumber(v, number)),
+        V::M(map) => map.values_mut().for_each(|v| renumber(v, number)),
+        _ => {}
+    }
+}
+
+/// The request in `body`, built in Rust with each number `"7777"` given as
+/// `number`, which the JSON reader would have refused.
+fn built_in_rust(
+    body: &Value,
+    number: &str,
+) -> dynoxide::actions::transact_write_items::TransactWriteItemsRequest {
+    let mut request: dynoxide::actions::transact_write_items::TransactWriteItemsRequest =
+        serde_json::from_value(body.clone()).unwrap();
+    type Map = std::collections::HashMap<String, dynoxide::AttributeValue>;
+    let fix = |map: &mut Map, values: &mut Option<Map>| {
+        for map in std::iter::once(map).chain(values.as_mut()) {
+            map.values_mut().for_each(|v| renumber(v, number));
+        }
+    };
+    for item in &mut request.transact_items {
+        if let Some(a) = item.put.as_mut() {
+            fix(&mut a.item, &mut a.expression_attribute_values);
+        }
+        if let Some(a) = item.update.as_mut() {
+            fix(&mut a.key, &mut a.expression_attribute_values);
+        }
+        if let Some(a) = item.delete.as_mut() {
+            fix(&mut a.key, &mut a.expression_attribute_values);
+        }
+        if let Some(a) = item.condition_check.as_mut() {
+            fix(&mut a.key, &mut a.expression_attribute_values);
+        }
+    }
+    request
+}
+
+/// A request built in Rust holding a number the JSON reader refuses gets the
+/// answer the same request gets over HTTP: the number, refused before any
+/// action is run, ahead of an earlier action's own fault and a later
+/// action's `ReturnValuesOnConditionCheckFailure`, rather than a cancelled
+/// transaction. The HTTP answer to a malformed number in an item was captured
+/// (see above); building the request in Rust is Dynoxide's own path.
+#[tokio::test]
+async fn a_number_refused_over_http_is_refused_alike_in_a_request_built_in_rust() {
+    let db = Database::memory().unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(dynoxide::server::serve_on(listener, db.clone()));
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    create_table(&url, "Tab", "S").await;
+
+    let put = |item: Value| json!({"Put": {"TableName": "Tab", "Item": item}});
+    let syntax_error = json!({"Put": {
+        "TableName": "Tab", "Item": {"pk": {"S": "s"}}, "ConditionExpression": "a = = b"
+    }});
+    let bad_mode = json!({"Put": {
+        "TableName": "Tab", "Item": {"pk": {"S": "m"}},
+        "ReturnValuesOnConditionCheckFailure": "BOGUS"
+    }});
+    let actions = [
+        vec![put(json!({"pk": {"S": "a"}, "n": {"N": "7777"}}))],
+        vec![put(
+            json!({"pk": {"S": "a"}, "m": {"M": {"l": {"L": [{"N": "7777"}]}}}}),
+        )],
+        vec![put(json!({"pk": {"S": "a"}, "ns": {"NS": ["1", "7777"]}}))],
+        vec![
+            syntax_error.clone(),
+            put(json!({"pk": {"S": "a"}, "n": {"N": "7777"}})),
+        ],
+        vec![
+            put(json!({"pk": {"S": "a"}, "n": {"N": "7777"}})),
+            bad_mode.clone(),
+        ],
+        vec![json!({"Update": {
+            "TableName": "Tab", "Key": {"pk": {"S": "a"}},
+            "UpdateExpression": "SET n = :v",
+            "ExpressionAttributeValues": {":v": {"N": "7777"}}
+        }})],
+        vec![json!({"ConditionCheck": {
+            "TableName": "Tab", "Key": {"pk": {"S": "a"}},
+            "ConditionExpression": "n = :v",
+            "ExpressionAttributeValues": {":v": {"N": "7777"}}
+        }})],
+        vec![
+            syntax_error,
+            json!({"Delete": {
+                "TableName": "Tab", "Key": {"pk": {"S": "a"}},
+                "ConditionExpression": "n <> :v",
+                "ExpressionAttributeValues": {":v": {"N": "7777"}}
+            }}),
+            bad_mode,
+        ],
+    ];
+    let mut compared = 0;
+    for actions in actions {
+        for number in ["abc", "", "1e999", "1e-999", "1.2.3", " 5"] {
+            let body = json!({"TransactItems": actions});
+            let wire = body.to_string().replace("\"7777\"", &format!("{number:?}"));
+            let (status, over_http) = send(&url, "TransactWriteItems", wire).await;
+            assert_eq!(status, 400, "{number:?} {body}: {over_http}");
+            let in_rust = db
+                .transact_write_items(built_in_rust(&body, number))
+                .expect_err("refused");
+            let in_rust: Value = serde_json::from_str(&in_rust.to_json()).unwrap();
+            assert_eq!(
+                (&in_rust["__type"], &in_rust["message"]),
+                (&over_http["__type"], &over_http["message"]),
+                "{number:?} {body}"
+            );
+            compared += 1;
+        }
+    }
+    assert_eq!(compared, 48);
+    assert_eq!(get(&url, "Tab", json!({"pk": {"S": "a"}})).await, None);
+}

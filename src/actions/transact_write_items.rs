@@ -409,8 +409,65 @@ pub(crate) fn check_request(request: &TransactWriteItemsRequest) -> Result<()> {
     if let Some(msg) = stages_before_values(request) {
         return refuse(msg);
     }
+    first_unreadable_number(items)?;
     if let Some(msg) = first_mode_error(items) {
         return refuse(crate::validation::envelope_message(&msg));
+    }
+    Ok(())
+}
+
+/// The number the request reader would have refused, for a request built in
+/// Rust rather than read from JSON. The reader refuses it as it reads the
+/// request, before any action is run, so a request built in Rust gets the
+/// same top-level `ValidationException` and not a cancelled transaction.
+///
+/// It is the number the reader meets first: action by action, each action's
+/// item or key before its expression values, and the members of each map in
+/// the order a Java `HashMap` iterates them, as the reader takes them. A
+/// request built in Rust can hold no JSON null, so the reader would be on the
+/// current layer, whose number rule is applied.
+fn first_unreadable_number(items: &[TransactWriteItem]) -> Result<()> {
+    fn in_map(map: &HashMap<String, AttributeValue>) -> Result<()> {
+        let names: Vec<&str> = map.keys().map(String::as_str).collect();
+        let mut order: Vec<usize> = (0..names.len()).collect();
+        match crate::validation::java_hash_map_order(&names) {
+            Some(ranks) => order.sort_by_key(|&at| ranks[at]),
+            // Past where the reader follows the map's order it takes the
+            // members as written, which a map built in Rust doesn't keep.
+            None => order.sort_by_key(|&at| names[at]),
+        }
+        order
+            .into_iter()
+            .try_for_each(|at| in_value(&map[names[at]]))
+    }
+    fn in_value(value: &AttributeValue) -> Result<()> {
+        let check = |n: &String| crate::validation::ValueLayer::Current.check_number(n);
+        match value {
+            AttributeValue::N(n) => check(n),
+            AttributeValue::NS(set) => set.iter().try_for_each(check),
+            AttributeValue::L(list) => list.iter().try_for_each(in_value),
+            AttributeValue::M(map) => in_map(map),
+            _ => Ok(()),
+        }
+    }
+    let in_action = |attributes: &HashMap<String, AttributeValue>,
+                     values: &Option<HashMap<String, AttributeValue>>| {
+        in_map(attributes)?;
+        values.as_ref().map_or(Ok(()), in_map)
+    };
+    for item in items {
+        if let Some(a) = &item.put {
+            in_action(&a.item, &a.expression_attribute_values)?;
+        }
+        if let Some(a) = &item.update {
+            in_action(&a.key, &a.expression_attribute_values)?;
+        }
+        if let Some(a) = &item.delete {
+            in_action(&a.key, &a.expression_attribute_values)?;
+        }
+        if let Some(a) = &item.condition_check {
+            in_action(&a.key, &a.expression_attribute_values)?;
+        }
     }
     Ok(())
 }

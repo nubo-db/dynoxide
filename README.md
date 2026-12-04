@@ -8,7 +8,7 @@ A DynamoDB emulator in Rust, backed by SQLite. Runs as an HTTP server or an MCP 
 
 ## Why Dynoxide?
 
-I built Dynoxide because DynamoDB Local is slow and heavy, and you can't embed it. It needs a JVM, and the typical Docker-based setup adds <!-- prose:ddb_local_cold_start -->1–2 seconds<!-- /bench --> of cold start, <!-- prose:ddb_local_idle_memory -->~135 MB<!-- /bench --> of memory at idle, and a <!-- prose:ddb_local_image_size -->~225MB<!-- /bench --> Docker image (<!-- prose:ddb_local_image_size_disk -->~230 MB<!-- /bench --> on disk) before you've done anything useful. In an integration test run, your pipeline waits for Docker to start and the JVM to warm up before the first test runs.
+I built Dynoxide because DynamoDB Local is slow and heavy, and you can't embed it. It needs a JVM, and the typical Docker-based setup adds <!-- prose:ddb_local_cold_start -->1–2 seconds<!-- /bench --> of cold start, <!-- prose:ddb_local_idle_memory -->~135 MB<!-- /bench --> of memory at idle, and a <!-- prose:ddb_local_image_size -->~240 MB<!-- /bench --> Docker image (<!-- prose:ddb_local_image_size_disk -->~230 MB<!-- /bench --> on disk) before you've done anything useful. In an integration test run, your pipeline waits for Docker to start and the JVM to warm up before the first test runs.
 
 Dynoxide is a native binary. It starts in milliseconds, idles at <!-- prose:dynoxide_idle_memory -->~8.2 MB<!-- /bench -->, and ships as a <!-- prose:dynoxide_binary_size -->~5 MB<!-- /bench --> download. Point any DynamoDB SDK at it and run your tests as normal.
 

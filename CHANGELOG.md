@@ -2468,9 +2468,11 @@ The crate moves to `dynoxide-rs` 5.0.0.
   invalid: Null attribute value types must have the value of true`, without
   the envelope, ahead of every other fault in the request, as over HTTP. A
   malformed number in an item or a key is now refused at the same point, so
-  of the two the one HTTP's reader meets first is the one reported, and a
-  number is no longer reported after a fault such as a missing table or an
-  empty request list. `Database::import_items` imported such an item; it now
+  of the two, the one HTTP's reader meets first is reported when they are in
+  different requests or list elements, and a number is no longer reported
+  after a fault such as a missing table or an empty request list. Over HTTP,
+  two in one map are reported in the order the request's text gives them; a
+  request built in Rust has no such order, so Dynoxide picks one. `Database::import_items` imported such an item; it now
   refuses it with the answer a PutItem of the item gets, `1 validation error
   detected: ` and the same sentence, before checking its keys. It refuses a
   malformed number at the same point, in the same envelope, where it used to

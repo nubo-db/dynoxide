@@ -122,9 +122,10 @@ fn refusal(
     meta: &crate::storage::TableMetadata,
 ) -> Result<Option<Refusal>> {
     // A NULL that isn't true or a malformed number, which a PutItem's reader
-    // refuses before anything else, keys included, in its enveloped words:
-    // whichever the reader meets first. PutItem's reader is on the current
-    // layer.
+    // refuses before anything else, keys included, in its enveloped words.
+    // PutItem's reader is on the current layer. With two in one item, HTTP
+    // reports the one first in the request's text, which an item built in
+    // Rust doesn't have, so this reports the one the shared walk meets first.
     let layer = crate::validation::ValueLayer::Current;
     if let Err(e) = crate::validation::first_unreadable_in_map(item, layer) {
         let message = match e {

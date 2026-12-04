@@ -280,7 +280,8 @@ dynoxide mcp --max-items 100 --max-size-bytes 65536
 server changes nothing in it, the upgrade an open of a file from an earlier
 release would run included. The file must already exist. On Windows it must
 be on a drive letter: a network share (`\\server\share\...`) or a device path
-is refused, as SQLite has no read-only form for one. A file that needs
+is refused, as SQLite has no read-only form for one. A snapshot, or any other
+copy made with `VACUUM INTO`, is read as it is. A file that needs
 that upgrade before it can be read is refused with a message saying to open it
 writable once, as a read-only file is; see the
 [changelog](../CHANGELOG.md) for which files need it. Without `--db-path` the

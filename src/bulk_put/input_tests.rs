@@ -167,7 +167,7 @@ fn an_empty_object_has_no_records_unless_it_cant_be_decompressed() {
         );
         let outcomes = drive(&db, &mut reader);
         assert_eq!(reader.processed_ranges(), Vec::<[u64; 2]>::new());
-        assert_eq!(reader.finish().unwrap().bytes, 0);
+        assert_eq!(reader.finish_all().unwrap().bytes, 0);
         outcomes
     };
     assert_eq!(empty_file(Compression::None), []);
@@ -541,14 +541,14 @@ fn the_etag_is_the_md5_of_the_whole_stored_object_however_far_it_was_read() {
             compression,
         );
         drive(&db, &mut reader);
-        assert_eq!(reader.finish().unwrap(), expected, "{compression:?}");
+        assert_eq!(reader.finish_all().unwrap(), expected, "{compression:?}");
         // Never read at all.
         let reader = ObjectReader::new(
             std::io::Cursor::new(bytes.clone()),
             Format::DynamoDbJson,
             compression,
         );
-        assert_eq!(reader.finish().unwrap(), expected, "{compression:?}");
+        assert_eq!(reader.finish_all().unwrap(), expected, "{compression:?}");
     }
     // Read to its end.
     let bytes = compress("{\"Item\":{\"pk\":{\"S\":\"a\"}}}\n", Compression::None);
@@ -561,7 +561,7 @@ fn the_etag_is_the_md5_of_the_whole_stored_object_however_far_it_was_read() {
     assert_eq!(drive(&db, &mut reader), [Written(0)]);
     assert_eq!(reader.records_read(), 1);
     assert_eq!(
-        reader.finish().unwrap().etag,
+        reader.finish_all().unwrap().etag,
         format!("{:x}", md5::compute(&bytes))
     );
 }
@@ -958,6 +958,27 @@ fn a_line_over_the_limit_read_in_steps_is_still_one_record() {
 }
 
 #[test]
+fn finishing_an_object_ends_at_the_first_stop_between_reads() {
+    let bytes = vec![b'x'; 4 << 20];
+    let reader = ObjectReader::new(
+        std::io::Cursor::new(bytes),
+        Format::DynamoDbJson,
+        Compression::None,
+    );
+    let mut calls = 0;
+    let ended = reader.finish(
+        64 * 1024,
+        |e| e.to_string(),
+        || {
+            calls += 1;
+            Err("stopped".to_string())
+        },
+    );
+    assert_eq!(ended, Err("stopped".to_string()));
+    assert_eq!(calls, 1);
+}
+
+#[test]
 fn the_rest_of_an_object_is_drained_a_budget_at_a_time_and_hashed_whole() {
     let mut text = "{\"Item\":{\"pk\":{\"S\":\"a\"}}}\n{\"Item\":\n".to_string();
     text.push_str(&"{\"Item\":{\"pk\":{\"S\":\"b\"}}}\n".repeat(40_000));
@@ -975,7 +996,7 @@ fn the_rest_of_an_object_is_drained_a_budget_at_a_time_and_hashed_whole() {
     }
     assert!(calls >= 10, "{calls}");
     assert_eq!(
-        reader.finish().unwrap(),
+        reader.finish_all().unwrap(),
         ObjectEnd {
             etag: format!("{:x}", md5::compute(&bytes)),
             bytes: bytes.len() as u64,
@@ -1109,7 +1130,7 @@ fn stored_bytes_that_decompress_to_nothing_are_read_a_budget_at_a_time() {
             ));
         }
         assert_eq!(records, whole, "{what}");
-        let end = reader.finish().unwrap();
+        let end = reader.finish_all().unwrap();
         assert_eq!((end.etag, end.bytes), (etag, stored), "{what}");
     }
     assert!(short.is_empty(), "{short:#?}");

@@ -392,14 +392,31 @@ impl<R: Read + 'static> ObjectReader<R> {
 
     /// Read the rest of the stored bytes, so the ETag covers the whole object
     /// however far its lines were read, and return it with the byte count.
-    pub(crate) fn finish(mut self) -> std::io::Result<ObjectEnd> {
-        while !self.drain(u64::MAX)? {}
+    /// The rest is read `budget` bytes at a time, with `between` called after
+    /// each, so a stop or a lost lease ends it as it ends the lines; a read
+    /// that fails is given to `unreadable`.
+    pub(crate) fn finish<E>(
+        mut self,
+        budget: u64,
+        unreadable: impl Fn(std::io::Error) -> E,
+        mut between: impl FnMut() -> Result<(), E>,
+    ) -> Result<ObjectEnd, E> {
+        while !self.drain(budget).map_err(&unreadable)? {
+            between()?;
+        }
         let mut stored = self.stored.borrow_mut();
         let md5 = std::mem::replace(&mut stored.md5, md5::Context::new());
         Ok(ObjectEnd {
             etag: format!("{:x}", md5.compute()),
             bytes: stored.bytes,
         })
+    }
+
+    /// [`finish`](Self::finish) in one read with nothing to stop it, for a
+    /// test that wants only the ETag.
+    #[cfg(test)]
+    pub(crate) fn finish_all(self) -> std::io::Result<ObjectEnd> {
+        self.finish(u64::MAX, |e| e, || Ok(()))
     }
 
     fn take_index(&mut self) -> u64 {

@@ -988,11 +988,8 @@ impl Worker {
             self.write_page(&mut pending, &source_arn, index)?;
         }
         let ranges = reader.processed_ranges();
-        let unreadable = |e| Ending::folder(&bucket.unreadable(&object.key, e));
-        while !reader.drain(self.limits.read_budget).map_err(unreadable)? {
-            self.between_reads()?;
-        }
-        let end = reader.finish().map_err(unreadable)?;
+        let unreadable = |e| Halt::from(Ending::folder(&bucket.unreadable(&object.key, e)));
+        let end = reader.finish(self.limits.read_budget, unreadable, || self.between_reads())?;
         bucket
             .check_unchanged(&object, &check)
             .map_err(|f| Ending::folder(&f))?;

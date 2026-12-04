@@ -1854,6 +1854,43 @@ fn a_stop_is_seen_while_a_run_of_blank_lines_is_read() {
     assert!(took < Duration::from_secs(5), "{took:?}");
 }
 
+#[test]
+fn a_stop_while_the_rest_of_a_stopped_object_is_read_ends_it_promptly() {
+    let folder = Folder::new();
+    let db = folder.file_db();
+    table(&db, "Things");
+    // The first line stops the object; the 4 MiB after it are read only for
+    // the object's ETag.
+    let mut body = b"not json\n".to_vec();
+    body.resize(body.len() + (4 << 20), b'x');
+    std::fs::write(folder.root().join("in/a.json"), body).unwrap();
+    set_limits(&db, |l| l.read_budget = 4096);
+    let pauses = Arc::new(AtomicUsize::new(0));
+    let stopper = Arc::new(std::sync::Mutex::new(None));
+    let (db2, slot, seen) = (db.clone(), Arc::clone(&stopper), Arc::clone(&pauses));
+    set_hook(&db, move |point| {
+        if point == Point::BetweenReads && seen.fetch_add(1, Ordering::SeqCst) == 0 {
+            let db3 = db2.clone();
+            *slot.lock().unwrap() = Some(std::thread::spawn(move || {
+                let began = Instant::now();
+                db3.stop_bulk_operations().unwrap();
+                began.elapsed()
+            }));
+            until(|| db2.bulk_put.all_asked_to_stop());
+        }
+        Act::Go
+    });
+    let arn = start(&db, "Things");
+    let ended = wait(&db, &arn);
+    assert_failed(&ended, "InternalServerError", super::worker::SHUT_DOWN);
+    let took = stopper.lock().unwrap().take().unwrap().join().unwrap();
+    assert!(took < Duration::from_secs(5), "{took:?}");
+    // Asked at the first pause and seen at the next, not after the 1,024
+    // pauses the rest of the object would take.
+    let pauses = pauses.load(Ordering::SeqCst);
+    assert!(pauses <= 2, "{pauses} pauses");
+}
+
 /// Two megabytes of empty gzip members, then a member holding one record.
 fn empty_gzip_members_then_a_record() -> Vec<u8> {
     let gzip = |text: &str| {

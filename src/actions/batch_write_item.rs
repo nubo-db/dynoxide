@@ -574,6 +574,7 @@ pub async fn execute<S: StorageBackend>(
     storage: &S,
     mut request: BatchWriteItemRequest,
 ) -> Result<BatchWriteItemResponse> {
+    first_unreadable_value(&request)?;
     // Tables keyed by ARN are worked on by their bare names from here, and
     // the answer keys each table the way the request did. Another account's
     // ARN is refused here, ahead of every other fault in the request
@@ -589,6 +590,34 @@ pub async fn execute<S: StorageBackend>(
         .map(|metrics| spellings.rekey(metrics));
     spellings.echo(&mut response.consumed_capacity);
     Ok(response)
+}
+
+/// The number or `{"NULL": false}` in an item or a key that the request
+/// reader would have refused, for a request built in Rust rather than read
+/// from JSON. The reader refuses it as it reads the request, so it comes
+/// before every other fault, and the first it meets is the one refused:
+/// table by table in [`reader_order`](crate::validation::reader_order), each
+/// table's requests in order. This reader is on the older layer, whose
+/// number rule is applied, and the NULL's refusal has no envelope here, as
+/// over HTTP.
+fn first_unreadable_value(request: &BatchWriteItemRequest) -> Result<()> {
+    let tables: Vec<&str> = request.request_items.keys().map(String::as_str).collect();
+    for at in crate::validation::reader_order(&tables) {
+        for wr in &request.request_items[tables[at]] {
+            let put = wr.put_request.as_ref().map(|put| &put.item);
+            let delete = wr.delete_request.as_ref().map(|delete| &delete.key);
+            for map in put.into_iter().chain(delete) {
+                let layer = crate::validation::ValueLayer::Older;
+                crate::validation::first_unreadable_in_map(map, layer).map_err(|e| match e {
+                    DynoxideError::EnvelopedValidation(message) => {
+                        DynoxideError::ValidationException(message)
+                    }
+                    other => other,
+                })?;
+            }
+        }
+    }
+    Ok(())
 }
 
 async fn execute_by_name<S: StorageBackend>(

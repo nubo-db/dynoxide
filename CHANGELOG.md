@@ -2461,6 +2461,19 @@ The crate moves to `dynoxide-rs` 5.0.0.
   were invalid: Null attribute value types must have the value of true`, as
   HTTP does.
 
+- **A BatchWriteItem or an import built in Rust with a NULL that isn't true
+  is refused as HTTP refuses it.** `Database::batch_write_item` given
+  `{"NULL": false}` in a put's item or a delete's key, at any depth, wrote
+  it. It now answers `ValidationException` `One or more parameter values were
+  invalid: Null attribute value types must have the value of true`, without
+  the envelope, ahead of every other fault in the request, as over HTTP. A
+  malformed number in an item or a key is now refused at the same point, so
+  of the two the one HTTP's reader meets first is the one reported, and a
+  number is no longer reported after a fault such as a missing table or an
+  empty request list. `Database::import_items` imported such an item; it now
+  refuses it with the answer a PutItem of the item gets, `1 validation error
+  detected: ` and the same sentence, before checking its keys.
+
 - **UntagResource reads and writes a table's tags in one write
   transaction.** It read them, then wrote back what was left, without one,
   so a TagResource from another process between the two could be lost.

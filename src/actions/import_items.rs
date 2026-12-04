@@ -121,6 +121,13 @@ fn refusal(
     key_schema: &helpers::KeySchema,
     meta: &crate::storage::TableMetadata,
 ) -> Result<Option<Refusal>> {
+    // A NULL that isn't true, which a PutItem's reader refuses before
+    // anything else, keys included, in its enveloped words.
+    if helpers::validate_no_null_false(item).is_err() {
+        return Ok(Some(Refusal::Invalid(DynoxideError::ValidationException(
+            crate::validation::envelope_message(crate::serde_errors::NULL_NOT_TRUE),
+        ))));
+    }
     // The import variant keeps the classic key checks but skips the vector
     // write validation: like the UpdateTable backfill, an import
     // sparse-skips exactly the vector shapes a live write rejects, importing

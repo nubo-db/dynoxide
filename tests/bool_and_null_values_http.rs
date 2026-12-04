@@ -1188,3 +1188,137 @@ async fn exists_reads_the_strings_a_bool_reads() {
         }
     }
 }
+
+/// Every `{"N": "7777"}` in `value`, at any depth, given as a NULL that
+/// isn't true, and every `{"N": "9999"}` as `number`, neither of which a
+/// request read from JSON can hold.
+fn falsify(value: &mut dynoxide::AttributeValue, number: &str) {
+    use dynoxide::AttributeValue as V;
+    match value {
+        V::N(n) if n == "7777" => *value = V::NULL(false),
+        V::N(n) if n == "9999" => *n = number.to_string(),
+        V::L(list) => list.iter_mut().for_each(|v| falsify(v, number)),
+        V::M(map) => map.values_mut().for_each(|v| falsify(v, number)),
+        _ => {}
+    }
+}
+
+/// `body` as it goes on the wire, given as [`falsify`] gives it.
+fn wire(body: &Value, number: &str) -> Value {
+    serde_json::from_str(
+        &body
+            .to_string()
+            .replace(r#"{"N":"7777"}"#, r#"{"NULL":false}"#)
+            .replace(r#""9999""#, &format!("{number:?}")),
+    )
+    .unwrap()
+}
+
+/// A BatchWriteItem or an import built in Rust holding a NULL that isn't true
+/// is refused as the same request is over HTTP, where the reader refuses the
+/// value before anything else in the request is looked at: an empty request
+/// list, a table name that can't be one, a table that isn't there, a key left
+/// out, an enum out of its set and a malformed number all come after it. An
+/// import has no wire form, and is answered as a PutItem of the same item is.
+#[tokio::test]
+async fn a_false_null_built_in_rust_is_refused_as_it_is_over_http() {
+    let db = Database::memory().unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(dynoxide::server::serve_on(listener, db.clone()));
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    let (status, _) = send(
+        &url,
+        "CreateTable",
+        json!({
+            "TableName": TABLE,
+            "BillingMode": "PAY_PER_REQUEST",
+            "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}],
+            "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}]
+        }),
+    )
+    .await;
+    assert_eq!(status, 200);
+
+    let answer = |error: dynoxide::DynoxideError| -> (u16, Value) {
+        let body: Value = serde_json::from_str(&error.to_json()).unwrap();
+        (error.status_code(), body)
+    };
+    let put = |item: Value| json!({"PutRequest": {"Item": item}});
+    let with_null = put(json!({"pk": {"S": "a"}, "v": {"N": "7777"}}));
+    let with_number = put(json!({"pk": {"S": "b"}, "n": {"N": "9999"}}));
+    let batches = [
+        json!({TABLE: [with_null]}),
+        json!({TABLE: [put(json!({"pk": {"S": "a"}, "m": {"M": {"l": {"L": [{"N": "7777"}]}}}}))]}),
+        json!({TABLE: [{"DeleteRequest": {"Key": {"pk": {"N": "7777"}}}}]}),
+        json!({TABLE: [with_null], "Other": []}),
+        json!({"Missing": [with_null]}),
+        json!({"ab": [with_null]}),
+        json!({TABLE: [put(json!({"v": {"S": "x"}})), with_null]}),
+        json!({TABLE: [with_number, with_null]}),
+        json!({TABLE: [with_null, with_number]}),
+        json!({TABLE: [with_number]}),
+        json!({"Missing": [with_number]}),
+    ];
+    let mut compared = 0;
+    for items in batches {
+        // A malformed number in each of the forms the reader refuses.
+        let numbers: &[&str] = if items.to_string().contains("9999") {
+            &["abc", "", "1e999", "1e-999", "1.2.3", " 5"]
+        } else {
+            &["-"]
+        };
+        for &number in numbers {
+            for consumed in [None, Some("BOGUS")] {
+                let mut body = json!({"RequestItems": items});
+                if let Some(consumed) = consumed {
+                    body["ReturnConsumedCapacity"] = json!(consumed);
+                }
+                let over_http = send(&url, "BatchWriteItem", wire(&body, number)).await;
+                assert_eq!(over_http.0, 400, "{number:?} {body}: {over_http:?}");
+                let mut request: dynoxide::actions::batch_write_item::BatchWriteItemRequest =
+                    serde_json::from_value(body.clone()).unwrap();
+                for wr in request.request_items.values_mut().flatten() {
+                    for map in [
+                        wr.put_request.as_mut().map(|p| &mut p.item),
+                        wr.delete_request.as_mut().map(|d| &mut d.key),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    {
+                        map.values_mut().for_each(|v| falsify(v, number));
+                    }
+                }
+                let in_rust = answer(db.batch_write_item(request).expect_err("refused"));
+                assert_eq!(in_rust, over_http, "{number:?} {body}");
+                compared += 1;
+            }
+        }
+    }
+
+    for item in [
+        json!({"pk": {"S": "a"}, "v": {"N": "7777"}}),
+        json!({"pk": {"S": "a"}, "m": {"M": {"l": {"L": [{"N": "7777"}]}}}}),
+        json!({"v": {"N": "7777"}}),
+        json!({"pk": {"N": "1"}, "v": {"N": "7777"}}),
+    ] {
+        let body = json!({"TableName": TABLE, "Item": item});
+        let over_http = send(&url, "PutItem", wire(&body, "-")).await;
+        assert_eq!(over_http.0, 400, "{body}: {over_http:?}");
+        let mut item: dynoxide::Item = serde_json::from_value(item.clone()).unwrap();
+        item.values_mut().for_each(|v| falsify(v, "-"));
+        let imported = db.import_items(TABLE, vec![item], dynoxide::ImportOptions::default());
+        assert_eq!(answer(imported.expect_err("refused")), over_http, "{body}");
+        compared += 1;
+    }
+    // Seven batches once each and four with each of six numbers, each with
+    // and without an enum out of its set, then four imports.
+    assert_eq!(compared, (7 + 4 * 6) * 2 + 4);
+    let (_, found) = send(
+        &url,
+        "GetItem",
+        json!({"TableName": TABLE, "Key": {"pk": {"S": "a"}}, "ConsistentRead": true}),
+    )
+    .await;
+    assert_eq!(found.get("Item"), None);
+}

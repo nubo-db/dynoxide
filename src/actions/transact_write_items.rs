@@ -423,37 +423,14 @@ pub(crate) fn check_request(request: &TransactWriteItemsRequest) -> Result<()> {
 /// transaction or a write.
 ///
 /// It is the value the reader meets first: action by action, each action's
-/// item or key before its expression values, and the members of each map in
-/// the order a Java `HashMap` iterates them, as the reader takes them. A
-/// request built in Rust can hold no JSON null, so the reader would be on the
-/// current layer, whose number rule is applied.
+/// item or key before its expression values, each map as
+/// [`first_unreadable_in_map`](crate::validation::first_unreadable_in_map)
+/// walks it. A request built in Rust can hold no JSON null, so the reader
+/// would be on the current layer, whose number rule is applied.
 fn first_unreadable_value(items: &[TransactWriteItem]) -> Result<()> {
-    fn in_map(map: &HashMap<String, AttributeValue>) -> Result<()> {
-        let names: Vec<&str> = map.keys().map(String::as_str).collect();
-        let mut order: Vec<usize> = (0..names.len()).collect();
-        match crate::validation::java_hash_map_order(&names) {
-            Some(ranks) => order.sort_by_key(|&at| ranks[at]),
-            // Past where the reader follows the map's order it takes the
-            // members as written, which a map built in Rust doesn't keep.
-            None => order.sort_by_key(|&at| names[at]),
-        }
-        order
-            .into_iter()
-            .try_for_each(|at| in_value(&map[names[at]]))
-    }
-    fn in_value(value: &AttributeValue) -> Result<()> {
-        let check = |n: &String| crate::validation::ValueLayer::Current.check_number(n);
-        match value {
-            AttributeValue::N(n) => check(n),
-            AttributeValue::NS(set) => set.iter().try_for_each(check),
-            AttributeValue::NULL(false) => Err(DynoxideError::EnvelopedValidation(
-                crate::serde_errors::NULL_NOT_TRUE.to_string(),
-            )),
-            AttributeValue::L(list) => list.iter().try_for_each(in_value),
-            AttributeValue::M(map) => in_map(map),
-            _ => Ok(()),
-        }
-    }
+    let in_map = |map: &HashMap<String, AttributeValue>| {
+        crate::validation::first_unreadable_in_map(map, crate::validation::ValueLayer::Current)
+    };
     let in_action = |attributes: &HashMap<String, AttributeValue>,
                      values: &Option<HashMap<String, AttributeValue>>| {
         in_map(attributes)?;

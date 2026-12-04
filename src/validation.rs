@@ -981,6 +981,50 @@ pub(crate) fn java_hash_map_order(names: &[&str]) -> Option<Vec<usize>> {
     Some(ranks)
 }
 
+/// Indexes into `names` in the order the request reader takes them: a Java
+/// `HashMap`'s, or past where the reader follows that, the order the names
+/// were written in, which a map built in Rust doesn't keep, so name order.
+pub(crate) fn reader_order(names: &[&str]) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..names.len()).collect();
+    match java_hash_map_order(names) {
+        Some(ranks) => order.sort_by_key(|&at| ranks[at]),
+        None => order.sort_by_key(|&at| names[at]),
+    }
+    order
+}
+
+/// The number or `{"NULL": false}` in `map` that the request reader would
+/// have refused, for a request built in Rust rather than read from JSON: the
+/// first it meets, taking each map's members in [`reader_order`] and each
+/// list in order. Numbers are held to `layer`'s rule, the layer the
+/// operation's reader is on. The NULL's refusal carries the envelope tag,
+/// which an operation answering without the envelope takes off.
+pub(crate) fn first_unreadable_in_map(
+    map: &std::collections::HashMap<String, AttributeValue>,
+    layer: ValueLayer,
+) -> Result<()> {
+    let names: Vec<&str> = map.keys().map(String::as_str).collect();
+    reader_order(&names)
+        .into_iter()
+        .try_for_each(|at| first_unreadable_in_value(&map[names[at]], layer))
+}
+
+fn first_unreadable_in_value(value: &AttributeValue, layer: ValueLayer) -> Result<()> {
+    let check = |n: &String| layer.check_number(n);
+    match value {
+        AttributeValue::N(n) => check(n),
+        AttributeValue::NS(set) => set.iter().try_for_each(check),
+        AttributeValue::NULL(false) => Err(DynoxideError::EnvelopedValidation(
+            crate::serde_errors::NULL_NOT_TRUE.to_string(),
+        )),
+        AttributeValue::L(list) => list
+            .iter()
+            .try_for_each(|v| first_unreadable_in_value(v, layer)),
+        AttributeValue::M(map) => first_unreadable_in_map(map, layer),
+        _ => Ok(()),
+    }
+}
+
 /// How many buckets a Java hash table that starts with `initial` (a power of
 /// two) holds once `len` names are in it: it doubles whenever it is more than
 /// three quarters full.

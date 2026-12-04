@@ -1498,13 +1498,15 @@ fn validate_expression_attribute_value(
 /// through lists and maps.
 ///
 /// Matches the request-deserialisation rejection so the in-process API agrees
-/// with HTTP; confirmed against real DynamoDB (eu-west-2). Only PutItem and
+/// with HTTP; confirmed against real DynamoDB (eu-west-2). PutItem and
 /// UpdateItem call this, for the captured positions (item body, Key,
-/// ExpressionAttributeValues and AttributeUpdates). TransactWriteItems
-/// refuses one in its own walk over the request, in the order the reader
-/// meets it; batch and import behaviour is unchanged. The error carries the
-/// wire-invisible envelope tag,
-/// unwrapped at the operation boundary.
+/// ExpressionAttributeValues and AttributeUpdates), and an import calls it
+/// for each item before its other checks, answering as PutItem does.
+/// TransactWriteItems and BatchWriteItem refuse one in their own walk over
+/// the request, [`crate::validation::first_unreadable_in_map`], which takes
+/// it and a malformed number in the order the reader meets them. The error
+/// carries the wire-invisible envelope tag, unwrapped at the operation
+/// boundary.
 pub fn validate_no_null_false(values: &HashMap<String, AttributeValue>) -> Result<()> {
     for value in values.values() {
         validate_no_null_false_value(value)?;

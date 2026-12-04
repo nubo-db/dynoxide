@@ -132,7 +132,9 @@ Even with the setting on, this isn't DynamoDB's timing:
   the setting off. The compatibility summary's
   [Strict timing](compatibility-summary.md#strict-timing) section marks each
   one, and gives every refusal's code and message.
-- **The wasm Worker has no option for it** and runs with the setting off.
+- **The wasm engine turns it on per session**, with `strictTiming: true` on
+  `new EngineClient()` or in the `open` payload ([wasm.md](wasm.md)). Its
+  states end with the Worker, as a restart ends them on the native build.
 
 ## Small differences in edge cases
 

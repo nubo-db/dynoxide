@@ -109,9 +109,9 @@ pub struct BackupItemRow {
 /// One base-table row for a bulk insert via [`StorageBackend::put_base_items`].
 ///
 /// Unlike [`StorageBackend::put_item`], which preserves any existing
-/// `cached_at` value, the bulk path writes `cached_at` verbatim: this mirrors
-/// the import flow, which sets the timestamp explicitly (or clears it) for
-/// every row it loads. The digest of the row's partition key is worked out
+/// `cached_at` value, the bulk path writes `cached_at` verbatim: the import
+/// flow sets the timestamp explicitly (or clears it) for every row it loads,
+/// and a restore from a backup or a point in time clears it. The digest of the row's partition key is worked out
 /// from `pk`, as `put_item` works it out.
 #[derive(Debug, Clone)]
 pub struct BaseItemRow {
@@ -206,11 +206,12 @@ pub struct VectorCandidateRow {
     pub vector_json: String,
     /// INLINE_FILTER attribute values as a wire-shaped JSON object.
     pub filter_json: String,
-    /// The entry's billable size, read back rather than recomputed. The
-    /// projected item is deliberately absent: a search scores from the vector
-    /// and the filter, and only the rows it returns need the item, so carrying
-    /// it here made a scan of a large index materialise every entry to throw
-    /// almost all of them away.
+    /// The entry's billable size as stored. A search does not read it: its
+    /// capacity is costed from the results it returns (see
+    /// [`VectorItemRow::entry_bytes`]). The projected item is deliberately
+    /// absent: a search scores from the vector and the filter, and only the
+    /// rows it returns need the item, so carrying it here made a scan of a
+    /// large index materialise every entry to throw almost all of them away.
     pub entry_bytes: i64,
 }
 
@@ -457,9 +458,8 @@ pub trait StorageBackend: private::Sealed {
     ) -> Result<(), BackendError>;
 
     /// Remove any stored on-demand throughput ceilings. The default stores a
-    /// JSON `null`, which every reader treats as absent, so existing backend
-    /// implementations keep working without changes; the in-tree backends
-    /// override this to clear the underlying value properly.
+    /// JSON `null`, which every reader treats as absent. Both backends
+    /// override it to clear the column instead.
     async fn clear_on_demand_throughput(&self, table_name: &str) -> Result<(), BackendError> {
         self.update_on_demand_throughput(table_name, "null").await
     }
@@ -929,7 +929,7 @@ pub trait StorageBackend: private::Sealed {
     ///
     /// Batch-shaped so a backend can amortise per-row round-trips (the native
     /// backend reuses a single cached prepared statement). Used by the import
-    /// path. Writes `cached_at` verbatim from each [`BaseItemRow`]; see the
+    /// path and by restores from a backup or a point in time. Writes `cached_at` verbatim from each [`BaseItemRow`]; see the
     /// note there for how this differs from
     /// [`put_item`](Self::put_item).
     async fn put_base_items(

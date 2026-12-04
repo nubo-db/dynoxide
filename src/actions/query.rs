@@ -337,6 +337,11 @@ async fn execute_by_name<S: StorageBackend>(
             .as_deref()
             .and_then(crate::validation::first_index_name_error),
     );
+    // An unrecognised ReturnConsumedCapacity joins them, as the wire path
+    // lists it when it reads the body.
+    name_errors.extend(crate::validation::return_consumed_capacity_rejection(
+        request.return_consumed_capacity.as_deref(),
+    ));
     if let Some(msg) = crate::validation::format_validation_errors(&name_errors) {
         return Err(DynoxideError::ValidationException(msg));
     }

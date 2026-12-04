@@ -2350,6 +2350,14 @@ The crate moves to `dynoxide-rs` 5.0.0.
   after. GetRecords reads the records through the index too, and so does
   GetShardIterator's `AT_TIMESTAMP` lookup.
 
+- **A request built in Rust with an unrecognised `ReturnConsumedCapacity` is
+  refused.** `Database::get_item`, `put_item`, `update_item`, `delete_item`
+  and `query` served a request whose `return_consumed_capacity` was outside
+  `INDEXES`, `TOTAL` and `NONE`, which the same request over HTTP is refused
+  for. They now refuse it with the message HTTP gives, beside a bad table
+  name and in the same order. Scan, the batch operations and the
+  transactions already did.
+
 - **GetShardIterator refuses an unknown `ShardIteratorType` in DynamoDB's
   words.** `AT_TIME`, for one, answered `Invalid ShardIteratorType: AT_TIME`.
   It now gets `1 validation error detected: Value at 'shardIteratorType'

@@ -387,6 +387,15 @@ async fn execute_inner<S: StorageBackend>(
     ) {
         return Err(DynoxideError::ValidationException(msg));
     }
+    // An unrecognised ReturnConsumedCapacity next, on its own and without the
+    // envelope, as the request decoder reports it (see
+    // `first_invalid_member_enum`), so a request built in Rust gets the same
+    // answer.
+    if let Some(msg) = crate::validation::return_consumed_capacity_rejection(
+        request.return_consumed_capacity.as_deref(),
+    ) {
+        return Err(DynoxideError::ValidationException(msg));
+    }
 
     // An empty attribute name is refused as the request is read, ahead of every
     // other value check, the expressions and the table lookup (captured in ten

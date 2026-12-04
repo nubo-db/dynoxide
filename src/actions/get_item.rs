@@ -141,8 +141,12 @@ async fn execute_by_name<S: StorageBackend>(
     storage: &S,
     request: GetItemRequest,
 ) -> Result<GetItemResponse> {
-    // Validate table name format before checking existence (DynamoDB validates input first)
-    crate::validation::validate_item_table_name(&request.table_name)?;
+    // The table name and ReturnConsumedCapacity, before the table is looked up
+    // (DynamoDB validates input first), as the request decoder checks them.
+    crate::validation::validate_item_table_name_and_capacity_mode(
+        &request.table_name,
+        request.return_consumed_capacity.as_deref(),
+    )?;
 
     // An empty attribute name in the key, AttributesToGet or the expression
     // names is refused bare, ahead of the table lookup (captured in ten regions).

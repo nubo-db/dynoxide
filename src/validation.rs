@@ -310,11 +310,20 @@ pub(crate) fn item_table_name_errors(table_name: Option<&str>) -> Vec<String> {
     }
 }
 
-/// [`validate_table_name`] for the operations that take
-/// [`item_table_name_errors`], so a request built in Rust gets the same answer
-/// as one decoded from a body.
-pub(crate) fn validate_item_table_name(name: &str) -> Result<()> {
-    match format_validation_errors(&item_table_name_errors(Some(name))) {
+/// [`validate_table_name`] for GetItem, PutItem and DeleteItem, which take
+/// [`item_table_name_errors`], joined by an unrecognised
+/// `ReturnConsumedCapacity` as their request decoders join it, so a request
+/// built in Rust gets the same answer as one decoded from a body. An empty
+/// name is reported on its own, as the decoders report it.
+pub(crate) fn validate_item_table_name_and_capacity_mode(
+    name: &str,
+    return_consumed_capacity: Option<&str>,
+) -> Result<()> {
+    let mut errors = item_table_name_errors(Some(name));
+    if !name.is_empty() {
+        errors.extend(return_consumed_capacity_rejection(return_consumed_capacity));
+    }
+    match format_validation_errors(&errors) {
         Some(msg) => Err(DynoxideError::ValidationException(msg)),
         None => Ok(()),
     }
@@ -448,7 +457,9 @@ pub(crate) fn envelope_message(msg: &str) -> String {
 /// `BatchGetItem`, `BatchWriteItem`, `TransactGetItems` and
 /// `TransactWriteItems`. The batch operations and TransactGetItems check it in
 /// their `execute` once their own request-level constraints have passed;
-/// TransactWriteItems lists it in the stages of its request check.
+/// TransactWriteItems lists it in the stages of its request check. The six
+/// ask in their `execute` too, beside the table name, so a request built in
+/// Rust is refused as one read from a body is.
 ///
 /// Callers that collect several failures push the message onto their own errors
 /// vec, so the multi-error envelope they report is unchanged.

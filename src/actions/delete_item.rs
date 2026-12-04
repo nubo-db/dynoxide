@@ -219,8 +219,12 @@ async fn execute_inner<S: StorageBackend>(
     mut request: DeleteItemRequest,
     layer: crate::validation::ValueLayer,
 ) -> Result<DeleteItemResponse> {
-    // Validate table name format before checking existence (DynamoDB validates input first)
-    crate::validation::validate_item_table_name(&request.table_name)?;
+    // The table name and ReturnConsumedCapacity, before the table is looked up
+    // (DynamoDB validates input first), as the request decoder checks them.
+    crate::validation::validate_item_table_name_and_capacity_mode(
+        &request.table_name,
+        request.return_consumed_capacity.as_deref(),
+    )?;
 
     // A ReturnValues DeleteItem does not honour is a request member error, so
     // it is refused ahead of the expressions, as a decoded request is.

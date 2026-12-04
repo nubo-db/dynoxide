@@ -552,6 +552,9 @@ pub(crate) enum OpenPoint {
     Step(u32),
     /// Before the steps shared with the wasm backend.
     SharedSteps,
+    /// Before an index table's rows are counted for the copy into the tie
+    /// order's layout, outside any lock.
+    IndexRowCount,
 }
 
 #[cfg(any(feature = "native-sqlite", feature = "_has-encryption"))]
@@ -2507,6 +2510,8 @@ impl Storage {
 
     /// Count the rows of an index table.
     pub(crate) fn count_index_rows(&self, index: &IndexTable<'_>) -> Result<i64> {
+        #[cfg(test)]
+        self.reach_open_point(OpenPoint::IndexRowCount);
         let (sql, _) = sql_builders::count_index_rows(index);
         Ok(self.conn.query_row(&sql, [], |row| row.get(0))?)
     }
@@ -5342,6 +5347,83 @@ mod tests {
             IndexKind::Gsi,
         ))
         .unwrap();
+    }
+
+    /// The rows of the index tables an open copies into the tie order's
+    /// layout are counted before it takes the write lock, so another process
+    /// can drop one first, deleting its table. That table is counted as
+    /// empty and passed over, and the open carries on.
+    #[test]
+    fn an_index_table_dropped_before_its_rows_are_counted_is_passed_over() {
+        use crate::storage_backend::IndexKind;
+        let (_dir, path) = v9_snapshot_path();
+        {
+            let db = crate::Database::new(&path).unwrap();
+            db.create_table(
+                serde_json::from_value(serde_json::json!({
+                    "TableName": "Legacy",
+                    "BillingMode": "PAY_PER_REQUEST",
+                    "AttributeDefinitions": [
+                        {"AttributeName": "pk", "AttributeType": "S"},
+                        {"AttributeName": "g", "AttributeType": "S"}
+                    ],
+                    "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
+                    "GlobalSecondaryIndexes": [{
+                        "IndexName": "byG",
+                        "KeySchema": [{"AttributeName": "g", "KeyType": "HASH"}],
+                        "Projection": {"ProjectionType": "ALL"}
+                    }]
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+            db.put_item(
+                serde_json::from_value(serde_json::json!({
+                    "TableName": "Legacy",
+                    "Item": {"pk": {"S": "a"}, "g": {"S": "x"}}
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        }
+        let index_table = {
+            let storage = Storage::new(&path).unwrap();
+            let meta = storage.get_table_metadata("Legacy").unwrap().unwrap();
+            crate::storage_backend::names::index_table(
+                "Legacy",
+                meta.physical_name.as_deref(),
+                meta.index_tables.as_deref(),
+                IndexKind::Gsi,
+                "byG",
+            )
+            .unwrap()
+            .into_owned()
+        };
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch(&sql_builders::index_table_before_tie_order(
+                &index_table,
+                IndexKind::Gsi,
+            ))
+            .unwrap();
+
+        let drop_path = path.clone();
+        let name = index_table.name().to_string();
+        let hook: OpenHook = (
+            OpenPoint::IndexRowCount,
+            Box::new(move || {
+                Connection::open(&drop_path)
+                    .unwrap()
+                    .execute_batch(&format!("DROP TABLE \"{name}\""))
+                    .unwrap();
+            }),
+        );
+        let opened = open_with_hook(&path, None, Some(hook));
+        assert!(opened.is_ok(), "{:?}", opened.err());
+        assert_eq!(
+            opened.unwrap().recorded_schema_version().unwrap(),
+            Some(SCHEMA_VERSION)
+        );
     }
 
     /// A path for a test database inside a fresh temporary directory, so the

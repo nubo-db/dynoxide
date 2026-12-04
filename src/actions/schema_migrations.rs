@@ -431,9 +431,15 @@ async fn rekey_indexes_for_tie_order<S: StorageBackend>(
 ) -> Result<Copied> {
     use crate::storage_backend::sql_builders::COPY_CACHE_SIZE;
 
+    // Counted before the write lock is taken, so another process can have
+    // dropped a table with its index since it was found. Its copy finds it
+    // gone and passes over it, so it counts as empty.
     let mut counts = Vec::with_capacity(old.len());
     for table in old {
-        counts.push(storage.count_index_rows(&table.index_table).await?);
+        counts.push(match storage.count_index_rows(&table.index_table).await {
+            Err(crate::storage_backend::BackendError::MissingTable(_)) => 0,
+            counted => counted?,
+        });
     }
     let rows: i64 = counts.iter().sum();
 

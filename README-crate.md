@@ -43,7 +43,7 @@ db.put_item(req).unwrap();
 Requests and responses are DynamoDB-shaped, so a test written against Dynoxide
 reads like one written against the real thing.
 
-The default features pull in the CLI, HTTP and MCP servers. For the library
+The default features pull in the CLI, the HTTP and MCP servers, the import and bulk put. For the library
 alone:
 
 ```toml

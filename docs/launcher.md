@@ -1,7 +1,8 @@
 # Writing a launcher
 
 **Status: launcher contract 3. Needs Dynoxide 1.7.0 or later. The exit status
-for a taken port needs 1.8.0.**
+for a taken port needs 1.8.0. Strict timing and the upgrading line need
+1.9.0.**
 
 This is for anyone wrapping Dynoxide for another language: an npm `start()`,
 a Composer package for PHPUnit, a pytest fixture, a JVM test helper. Each of

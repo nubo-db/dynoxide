@@ -139,13 +139,13 @@ Wrapping Dynoxide for another language? [Writing a launcher](https://github.com/
 
 ## Supported Operations
 
-Dynoxide implements the DynamoDB API across tables, items, query and scan, batches, transactions, PartiQL, streams, TTL, tags, and bulk put from a local folder, with GSI and LSI support, the full expression syntax, and DynamoDB-compatible pagination, validation, and error codes. For the operation-by-operation breakdown and a comparison, see the [compatibility summary](https://github.com/nubo-db/dynoxide/blob/main/docs/compatibility-summary.md).
+Dynoxide implements the DynamoDB API across tables, items, query and scan, batches, transactions, PartiQL, streams, TTL, tags, on-demand backups and point-in-time recovery, resource policies, Contributor Insights, DescribeLimits and DescribeEndpoints, and bulk put from a local folder, with GSI and LSI support, the full expression syntax, and DynamoDB-compatible pagination, validation, and error codes. For the operation-by-operation breakdown and a comparison, see the [compatibility summary](https://github.com/nubo-db/dynoxide/blob/main/docs/compatibility-summary.md).
 
 ## Limitations
 
 Dynoxide is built for local development, testing and CI. It isn't a production DynamoDB replacement, so two kinds of thing are missing on purpose.
 
-The first is cloud-only operations with no local equivalent: global tables, Kinesis streaming, and capacity management. Call one and you get an `UnknownOperationException`.
+The first is cloud-only operations with no local equivalent: global tables and their replica auto scaling, Kinesis streaming, and table import and export. Call one and you get an `UnknownOperationException`.
 
 The second is a few behaviours that differ from DynamoDB, which are worth knowing when you test against Dynoxide:
 

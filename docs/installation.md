@@ -141,8 +141,20 @@ once to upgrade it and naming the tables whose indexes need copying or whose
 items need writing again. For that writable open, the `-wal` and `-shm` files
 beside the database need to be writable too.
 
-**Depending on the `dynoxide-rs` crate?** It's now 5.0.0. The storage layer
-takes the stored SQLite names of a table and its indexes, and `TableMetadata`
+**Depending on the `dynoxide-rs` crate?** It's now 5.0.0.
+`GetShardIteratorRequest`, `TableDescription`, `StreamDescription`,
+`CreateGsiAction`, `GlobalSecondaryIndexDescription` and `TableClassSummary`
+gained fields, so a struct literal of one needs the new field or
+`..Default::default()`. `import::ImportSummary` and `import::TableImportResult`
+have no `Default`, so a literal of either must set `total_refused` or
+`items_refused`. `Database::create_table` refuses a request with neither
+`billing_mode` nor `provisioned_throughput`, as CreateTable over the wire does:
+set `billing_mode` to `Some("PAY_PER_REQUEST".into())` for an on-demand table.
+`delete_table`'s description leaves the key schema, attribute definitions,
+creation time and indexes empty, so read them with `describe_table` first. The
+storage layer takes the stored SQLite names of a table and its indexes, and a
+table created by 1.9.0 is stored under an encoded name, so SQL run through
+`Storage::conn()` reads it from `TableMetadata::data_table()`. `TableMetadata`
 is `#[non_exhaustive]`. The changelog's Breaking (Rust API) section lists each
 change.
 

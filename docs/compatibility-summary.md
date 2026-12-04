@@ -2,7 +2,7 @@
 
 Dynoxide is an embeddable DynamoDB emulator backed by SQLite. It is designed for local development, testing, and CI pipelines - not as a production DynamoDB replacement.
 
-**What "not applicable" means:** Dynoxide does not emulate capacity management, throttling, global replication, backup infrastructure, or Kinesis integration. These features are meaningless for a local emulator and are marked as "not applicable" rather than "not implemented."
+**What "not applicable" means:** Dynoxide does not emulate capacity management, throttling, global replication, table import and export, or Kinesis integration. These features are meaningless for a local emulator and are marked as "not applicable" rather than "not implemented."
 
 **Consistency model:** SQLite provides strong consistency. `ConsistentRead` is accepted but has no effect - all reads are strongly consistent.
 
@@ -125,6 +125,21 @@ Conformance fixes ship as patch releases (minor releases up to 1.8.0), so behavi
   UpdateItem on such an item is refused with `The update expression attempted
   to update the secondary index key to unsupported type` until the update sets
   the key to the declared type or removes it.
+- **ARNs name the request's region.** Over HTTP, `TableArn`, `IndexArn`,
+  `LatestStreamArn`, ListStreams' `StreamArn`, a generated `KMSMasterKeyArn`
+  and each stream record's `awsRegion` carry the region the request was signed
+  for, where they held the fixed region `dynoxide`. Code comparing an ARN with
+  `arn:aws:dynamodb:dynoxide:...` needs updating. The Rust API, the MCP tools
+  and the wasm engine's `execute` keep `dynoxide`; its `dispatchHttp` uses the
+  signed region, as the server does.
+- **`mcp --read-only --db-path` opens the file read-only**, so it never
+  upgrades it. A file that needs the 1.9.0 upgrade is refused until it has
+  been opened writable once.
+
+The CHANGELOG's 1.9.0 Behaviour changes section lists every other answer that
+moved, among them the 1 MB page cut, updates that only REMOVE or DELETE no
+longer creating an item, the TransactGetItems projection and 4 MB refusal, the
+new condition and index projection refusals, and the Scan and PartiQL charges.
 
 ### 1.8.2
 
@@ -352,6 +367,30 @@ the ones worth knowing.
 | **`SearchVectors` (COSINE, EUCLIDEAN, DOT_PRODUCT)** | Supported |
 | **Per-vector-index ConsumedCapacity (INDEXES mode)** | Supported |
 
+### SearchVectors conditions
+
+A `SearchConditionExpression` follows the rules DynamoDB gave in eu-west-2 and
+us-west-2 on 30 November and 2 December 2026:
+
+- The SearchSchema's HASH attribute takes exactly one `=`, never inside OR,
+  NOT, IN or BETWEEN. Any other operator on it, or a second `=`, is refused,
+  and the second `=` answer tells you to make one SearchVectors call for each
+  value.
+- An INLINE_FILTER attribute takes `=`, `<>`, IN, `attribute_exists` and
+  `attribute_not_exists`, with OR and NOT around them. Ranges and BETWEEN are
+  accepted on a Number attribute only, and a range on any other type is
+  refused, naming the operator, the attribute and its type.
+- INLINE_FILTER numbers compare as doubles, so `price = :v` with 20 matches a
+  stored 20.000000000000001. The HASH attribute's `=` compares exactly, as
+  Query and Scan do.
+- A value of a type other than the attribute's declared one is refused.
+- `begins_with`, `contains`, `attribute_type` and `size` are refused, naming
+  the function.
+- An item without the attribute fails `=`, a range, BETWEEN, IN and
+  `attribute_exists`, and passes `<>` and `attribute_not_exists`.
+
+The CHANGELOG's 1.9.0 entry gives every refusal's wording.
+
 ### Four things about vector search that will never match AWS
 
 Everything else on this page is either the same as DynamoDB or a bug waiting to
@@ -427,13 +466,8 @@ bytes per dimension.
 *What to do:* a search that comes to less than 1,024 bytes reports exactly
 1,024 on both. Above the floor, compare two searches of the same index rather
 than an absolute figure: the difference matches AWS, the figure itself won't.
-This part isn't built in. The figures recorded so far don't settle how much AWS
-adds for the projection, and a capture that did would let Dynoxide follow it.
-
-*What to do:* use it to compare one search against another within Dynoxide,
-where it is meaningful. Do not compare it to a figure from AWS, and do not
-assert an exact value in a test that also runs against AWS. The write-side
-figure, `VectorWriteRequestBytes`, is captured from real DynamoDB and does match.
+The write-side figure, `VectorWriteRequestBytes`, is captured from real
+DynamoDB and does match.
 
 A vector index added to a live table goes through the creation lifecycle from
 difference 3. One created as part of `CreateTable` reports `ACTIVE` at once,
@@ -814,7 +848,9 @@ Two limits run on the database's clock rather than on a count of requests.
 Each change's time is stored in the database whether or not strict timing is
 on, so a restart doesn't clear them, deleting the table does, and switching
 strict timing on applies them to changes already made. With strict timing off
-neither refuses anything.
+neither refuses anything. A test that changes time to live twice on one table
+can open it with `Database::memory_with_clock` and move a `ManualClock`
+(`dynoxide::storage_backend::ManualClock`) forward an hour.
 
 | Request | Answer | Source |
 |---|---|---|
@@ -847,7 +883,7 @@ Supports `SELECT`, `INSERT`, `UPDATE`, `DELETE` with full WHERE clause support:
 - **Literals:** Set literals (`<< >>`), negative numbers, escaped quotes
 - **Mutations:** `INSERT` (with IF NOT EXISTS, rejects duplicates), `UPDATE` (SET with expressions, REMOVE, supports `RETURNING`), `DELETE` (requires sort key, supports `RETURNING ALL OLD *`)
 - **Transactions:** `ExecuteTransaction` with all-or-nothing semantics. An `EXISTS(SELECT ...)` statement naming one item by its whole key and a further condition is a condition check beside the writes: the transaction is cancelled with `ConditionalCheckFailed` when the item does not meet it, and that reason carries no item whatever `ReturnValuesOnConditionCheckFailure` asks for. One naming the key and nothing more is refused. The rest of what an EXISTS does here has not been captured: an item that isn't there fails the check, a partial key is refused as a key alone is, a read of an index is refused, and the check is charged as a `TransactWriteItems` ConditionCheck is. A cancelled transaction lists a reason for every statement that failed, not only the first. A key of the wrong type on any statement is reported alone, with `None` for every other statement. A `DELETE` with a condition, of an item that isn't there, does nothing when the transaction commits and is reported as a failed condition when it is cancelled. Captured against eu-west-2 and us-east-1
-- **Index qualifier:** `SELECT * FROM "table"."index"` is served from the named GSI or LSI. The read follows the index, so items the index does not hold are absent and a `KEYS_ONLY` or `INCLUDE` projection returns only what it projects. An unknown index name, a path of more than two components, an empty path component and a strongly consistent read of a GSI are each rejected with DynamoDB's own wording. A GSI rejects a projection naming an attribute it does not carry; either kind rejects a filter on one when the read is keyed on the index partition key, and matches nothing when it is not. `INSERT` rejects a qualifier at parse, `UPDATE` and `DELETE` reject it in execution. Captured against eu-west-2
+- **Index qualifier:** `SELECT * FROM "table"."index"` is served from the named GSI or LSI. The read follows the index, so items the index does not hold are absent and a `KEYS_ONLY` or `INCLUDE` projection returns only what it projects. An unknown index name, a path of more than two components, an empty path component and a strongly consistent read of a GSI are each rejected with DynamoDB's own wording. A GSI rejects a projection naming an attribute it does not carry; either kind rejects a filter on one when the index partition key sits beside it, joined to the rest of the clause by AND, and matches nothing when the key isn't named. On a local index, a clause that names the key only inside each OR branch runs, and a branch filtering on the missing attribute matches nothing there (one such statement captured against eu-west-2; a global index still refuses it). `INSERT` rejects a qualifier at parse, `UPDATE` and `DELETE` reject it in execution. Captured against eu-west-2
 
   An index-qualified `SELECT` inside `ExecuteTransaction` is rejected, as it is on DynamoDB. An LSI serves a projection naming an unprojected attribute from the base table, as a Query or a Scan of one does
 
@@ -877,7 +913,7 @@ Parameter placeholders (`?`) supported in all positions including nested list/ma
 | Key value size (2,048 bytes for a partition key, 1,024 for a sort key) | Enforced for table keys. Also enforced for a key attribute of a global or local secondary index that is not one of the table's own key attributes, on every route that writes an item: captured for a global index's partition key on `BatchWriteItem` and `UpdateItem`, inferred for the other routes and for the sort key's 1,024. A table key attribute that an index reuses keeps the table's limit. An update is held to it for the attributes its statement names |
 | Unused ExpressionAttributeNames/Values | Rejected with ValidationException |
 | ReturnValues parameter validation | Enforced (PutItem, DeleteItem accept only NONE/ALL_OLD) |
-| Key attribute protection | UpdateItem rejects REMOVE/ADD/DELETE on key attributes |
+| Key attribute protection | UpdateItem, a TransactWriteItems Update and PartiQL UPDATE reject SET, REMOVE, ADD and DELETE on key attributes |
 | BatchWriteItem duplicate key detection | Enforced |
 
 ---
@@ -1011,6 +1047,6 @@ All 10 DynamoDB types fully supported: `S`, `N`, `B`, `BOOL`, `NULL`, `SS`, `NS`
 
 ## Error Codes
 
-Dynoxide returns DynamoDB-compatible error codes with the `com.amazonaws.dynamodb.v20120810#` prefix:
+Dynoxide returns DynamoDB's error codes, with the `__type` prefix DynamoDB uses for each: `com.amazon.coral.validate#` for `ValidationException`, `com.amazon.coral.service#` for `SerializationException`, and `com.amazonaws.dynamodb.v20120810#` for the rest:
 
-`ResourceNotFoundException` · `ResourceInUseException` · `ValidationException` · `ConditionalCheckFailedException` (with optional Item) · `TransactionCanceledException` · `ItemCollectionSizeLimitExceededException` · `ProvisionedThroughputExceededException` · `LimitExceededException` · `DuplicateItemException` · `InternalServerError`
+`ResourceNotFoundException` · `ResourceInUseException` · `ValidationException` · `ConditionalCheckFailedException` (with optional Item) · `TransactionCanceledException` · `ItemCollectionSizeLimitExceededException` · `ProvisionedThroughputExceededException` · `LimitExceededException` · `DuplicateItemException` · `TableInUseException` · `TableAlreadyExistsException` · `TableNotFoundException` · `BackupInUseException` · `BackupNotFoundException` · `PointInTimeRecoveryUnavailableException` · `InvalidRestoreTimeException` · `PolicyNotFoundException` · `IdempotentParameterMismatchException` · `AccessDeniedException` · `SerializationException` · `InternalServerError`

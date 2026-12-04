@@ -21,7 +21,8 @@ every item again, so `Database::new` takes longer on a large file. After that,
 1.3.0 to 1.8.x refuse the file with `this database was written by a newer
 version of Dynoxide`, and earlier releases must not open it. Copy the file
 first if you might go back. [Upgrading to 1.9.0](installation.md#upgrading-to-190)
-has the details.
+has the details. Crate 5.0.0 also changes the Rust API; the same section
+summarises it.
 
 With the `encryption` or `encryption-cc` feature, SQLCipher keeps SQLite's
 temporary files in memory, so that upgrade holds in memory what other builds

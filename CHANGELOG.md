@@ -2346,7 +2346,7 @@ The crate moves to `dynoxide-rs` 5.0.0.
   the new field.
 - `mcp::ImportReport` gains a public `refused` field, the same count, which
   `get_database_info` reports. Code that builds one with a struct literal
-  must set it.
+  needs to set it or add `..Default::default()`.
 - `actions::update_table::CreateGsiAction` gains a public
   `provisioned_throughput` field, so code that builds one with a struct
   literal needs to set it or add `..Default::default()`.

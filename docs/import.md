@@ -628,6 +628,8 @@ instead.
 | `--mcp-port` | `8100` | MCP HTTP port, used with `--serve --mcp`. It can't be the same as `--port`, so `--port 8100` needs another `--mcp-port`. |
 | `--mcp-read-only` | off | Reject write operations over MCP (requires `--mcp`) |
 | `--log quiet` | off | Suppress the started servers' informational lines (conflicts with `--output`) |
+| `--strict-timing` | off | Tables and indexes made through the started servers pass through DynamoDB's transient states (also `DYNOXIDE_STRICT_TIMING`). The imported tables are ready at once either way. See [strict timing](compatibility-summary.md#strict-timing) |
+| `--s3-root <DIR>` | none | Folder that stands in for S3 for StartBulkPutItems on the started servers (also `DYNOXIDE_S3_ROOT`). See [bulk put](bulk-put.md) |
 
 `--log quiet` only quiets the servers. The import's own progress lines, its
 summary and its warnings always print, because they are the record of what was

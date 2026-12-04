@@ -38,9 +38,10 @@ has the details. Without `--db-path` the data lives in memory and is gone when
 the process stops, which is usually what tests want.
 
 Before pointing Dynoxide at an existing database file with `--db-path`, note
-that 1.7.0's first writable open moves the file to schema version 12, which
-1.3.0 to 1.6.0 refuse to open. Copy the file first if anyone may go back to an
-older version.
+that 1.9.0's first writable open moves the file to schema version 18, which
+1.3.0 to 1.8.x refuse to open, and rewrites its index tables and items, which
+can take seconds on a large file. Copy the file first if anyone may go back to
+an older version.
 
 In GitHub Actions, use the `nubo-db/dynoxide/action` Action, pinned to a
 release tag. The current pin is in the installation guide:

@@ -10,8 +10,8 @@ detail behind each one.
 
 Dynoxide serves every DynamoDB operation that makes sense on one machine. The
 rest are cloud infrastructure: global
-tables, Kinesis streaming, table import and export, reserved capacity and a
-few more. Calling one returns `UnknownOperationException`. The
+tables and their replica auto scaling, Kinesis streaming, and table import
+and export. Calling one returns `UnknownOperationException`. The
 [full list](compatibility-summary.md#not-implemented) is in the compatibility
 summary.
 
@@ -71,7 +71,10 @@ summary.
   the table, so it holds every write since the last such call. A point-in-time restore holds the database as a restore from
   a backup does. Times are read from the database's clock: set it back and
   a restore follows the order the writes were made in, holding every write
-  up to the last one stamped at or before the time asked for.
+  up to the last one stamped at or before the time asked for. The journal is
+  written by triggers that call a function only Dynoxide's own connections
+  register, so a write to such a table from the `sqlite3` shell or any other
+  SQLite tool fails with `no such function: dynoxide_journal_ms`.
 - **A point-in-time restore takes the source's settings as they are now.**
   The restored table gets the source's indexes and throughput as they are
   when the restore runs, as the API reference's `RestoreTableToPointInTime`
@@ -82,6 +85,13 @@ summary.
   reported, five minutes behind the clock, as the API reference describes
   it. A request naming the source by both `SourceTableArn` and
   `SourceTableName`, or by neither, is refused in Dynoxide's own words.
+- **Some account and governance operations keep the setting and do nothing
+  else.** Resource policies are stored with their revisions and enforced
+  nowhere. Contributor Insights keeps its switch and publishes nothing, as
+  there is no CloudWatch. DescribeLimits gives DynamoDB's default quotas, and
+  nothing is held to them. DescribeEndpoints gives the address the request was
+  sent to, where DynamoDB gives its regional endpoint, and `localhost` through
+  the Rust API, the MCP tools and the wasm engine.
 
 ## Strict timing
 

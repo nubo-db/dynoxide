@@ -310,22 +310,58 @@ pub(crate) fn item_table_name_errors(table_name: Option<&str>) -> Vec<String> {
     }
 }
 
-/// [`validate_table_name`] for GetItem, PutItem and DeleteItem, which take
+/// [`validate_table_name`] for GetItem, which takes
 /// [`item_table_name_errors`], joined by an unrecognised
-/// `ReturnConsumedCapacity` as their request decoders join it, so a request
+/// `ReturnConsumedCapacity` as its request decoder joins it, so a request
 /// built in Rust gets the same answer as one decoded from a body. An empty
-/// name is reported on its own, as the decoders report it.
+/// name is reported on its own, as the decoder reports it. PutItem and
+/// DeleteItem list more members, through their own `member_errors`.
 pub(crate) fn validate_item_table_name_and_capacity_mode(
     name: &str,
     return_consumed_capacity: Option<&str>,
 ) -> Result<()> {
+    refuse_empty_table_name(name)?;
     let mut errors = item_table_name_errors(Some(name));
-    if !name.is_empty() {
-        errors.extend(return_consumed_capacity_rejection(return_consumed_capacity));
-    }
+    errors.extend(return_consumed_capacity_rejection(return_consumed_capacity));
     match format_validation_errors(&errors) {
         Some(msg) => Err(DynoxideError::ValidationException(msg)),
         None => Ok(()),
+    }
+}
+
+/// Refuse an empty table name on its own, as GetItem's, PutItem's and
+/// DeleteItem's request decoders do, ahead of every other member.
+pub(crate) fn refuse_empty_table_name(name: &str) -> Result<()> {
+    if name.is_empty() {
+        return Err(DynoxideError::ValidationException(envelope_message(
+            EMPTY_TABLE_NAME_REJECTION,
+        )));
+    }
+    Ok(())
+}
+
+/// The four Return members of a single-item write, as the request has them.
+pub(crate) struct ReturnMembers<'a> {
+    pub(crate) consumed_capacity: Option<&'a str>,
+    pub(crate) values: Option<&'a str>,
+    pub(crate) item_collection_metrics: Option<&'a str>,
+    pub(crate) values_on_condition_check_failure: Option<&'a str>,
+}
+
+impl<'a> ReturnMembers<'a> {
+    /// The members of a typed request, in the order their fields are named.
+    pub(crate) fn of(
+        consumed_capacity: &'a Option<String>,
+        values: &'a Option<String>,
+        item_collection_metrics: &'a Option<String>,
+        values_on_condition_check_failure: &'a Option<String>,
+    ) -> Self {
+        ReturnMembers {
+            consumed_capacity: consumed_capacity.as_deref(),
+            values: values.as_deref(),
+            item_collection_metrics: item_collection_metrics.as_deref(),
+            values_on_condition_check_failure: values_on_condition_check_failure.as_deref(),
+        }
     }
 }
 
@@ -522,9 +558,10 @@ pub(crate) fn conditional_operator_rejection(operator: Option<&str>) -> Option<S
 }
 
 /// The rejection for a `ReturnItemCollectionMetrics` outside the enum, or
-/// `None` when the value is one DynamoDB accepts. `BatchWriteItem` and
-/// `TransactWriteItems` ask here; PutItem, UpdateItem and DeleteItem spell the
-/// same check out in their own deserialisation.
+/// `None` when the value is one DynamoDB accepts. Every operation that takes
+/// the member asks here: PutItem, UpdateItem and DeleteItem, both as a body is
+/// read and for a request built in Rust, `BatchWriteItem` and
+/// `TransactWriteItems`.
 pub(crate) fn return_item_collection_metrics_rejection(mode: Option<&str>) -> Option<String> {
     let mode = mode?;
     if ["SIZE", "NONE"].contains(&mode) {

@@ -86,62 +86,20 @@ impl<'de> serde::Deserialize<'de> for PutItemRequest {
                 crate::validation::envelope_message(crate::validation::EMPTY_TABLE_NAME_REJECTION)
             )));
         }
-        // A missing name hands the request to the older layer, which lists a
-        // ConditionalOperator outside its enum ahead of the name (captured
-        // eu-west-2 and us-east-1, 2026-11-11).
-        let mut errors = Vec::new();
-        if raw.table_name.is_none() {
-            errors.extend(crate::validation::conditional_operator_rejection(
-                raw.conditional_operator.as_deref(),
-            ));
-        }
-        errors.extend(crate::validation::item_table_name_errors(
+        let errors = member_errors(
             raw.table_name.as_deref(),
-        ));
+            item.is_none(),
+            raw.conditional_operator.as_deref(),
+            &crate::validation::ReturnMembers {
+                consumed_capacity: raw.return_consumed_capacity.as_deref(),
+                values: raw.return_values.as_deref(),
+                item_collection_metrics: raw.return_item_collection_metrics.as_deref(),
+                values_on_condition_check_failure: raw
+                    .return_values_on_condition_check_failure
+                    .as_deref(),
+            },
+        );
         let table_name = raw.table_name.unwrap_or_default();
-
-        // Item constraint validation
-        if item.is_none() {
-            errors.push(
-                "Value null at 'item' failed to satisfy constraint: \
-                 Member must not be null"
-                    .to_string(),
-            );
-        }
-
-        // ReturnConsumedCapacity enum validation
-        if let Some(msg) = crate::validation::return_consumed_capacity_rejection(
-            raw.return_consumed_capacity.as_deref(),
-        ) {
-            errors.push(msg);
-        }
-
-        // ReturnValues enum validation
-        if let Some(ref rv) = raw.return_values
-            && !crate::validation::RETURN_VALUES.contains(&rv.as_str())
-        {
-            errors.push(crate::validation::RETURN_VALUES_REJECTION.to_string());
-        }
-
-        // ReturnItemCollectionMetrics enum validation
-        if let Some(ref ricm) = raw.return_item_collection_metrics
-            && !["SIZE", "NONE"].contains(&ricm.as_str())
-        {
-            errors.push(format!(
-                "Value '{}' at 'returnItemCollectionMetrics' failed to satisfy constraint: \
-                     Member must satisfy enum value set: [SIZE, NONE]",
-                ricm
-            ));
-        }
-
-        // ReturnValuesOnConditionCheckFailure enum, after the others
-        // (captured 2026-10-09).
-        if let Some(msg) = crate::validation::return_values_on_condition_check_failure_rejection(
-            raw.return_values_on_condition_check_failure.as_deref(),
-            "returnValuesOnConditionCheckFailure",
-        ) {
-            errors.push(msg);
-        }
 
         if let Some(msg) = format_validation_errors(&errors) {
             return Err(serde::de::Error::custom(format!("VALIDATION:{}", msg)));
@@ -161,6 +119,54 @@ impl<'de> serde::Deserialize<'de> for PutItemRequest {
             conditional_operator: raw.conditional_operator,
         })
     }
+}
+
+/// PutItem's member errors once an empty table name is ruled out, in the
+/// order the request decoder lists them. The decoder and [`execute_inner`]
+/// both ask here, so a request built in Rust is refused in the same words and
+/// order as the same request read from a body.
+pub(crate) fn member_errors(
+    table_name: Option<&str>,
+    item_missing: bool,
+    conditional_operator: Option<&str>,
+    members: &crate::validation::ReturnMembers<'_>,
+) -> Vec<String> {
+    // A missing name hands the request to the older layer, which lists a
+    // ConditionalOperator outside its enum ahead of the name (captured
+    // eu-west-2 and us-east-1, 2026-11-11).
+    let mut errors = Vec::new();
+    if table_name.is_none() {
+        errors.extend(crate::validation::conditional_operator_rejection(
+            conditional_operator,
+        ));
+    }
+    errors.extend(crate::validation::item_table_name_errors(table_name));
+    if item_missing {
+        errors.push(
+            "Value null at 'item' failed to satisfy constraint: Member must not be null"
+                .to_string(),
+        );
+    }
+    // The enums, ReturnValuesOnConditionCheckFailure after the others
+    // (captured 2026-10-09).
+    errors.extend(crate::validation::return_consumed_capacity_rejection(
+        members.consumed_capacity,
+    ));
+    if let Some(rv) = members.values
+        && !crate::validation::RETURN_VALUES.contains(&rv)
+    {
+        errors.push(crate::validation::RETURN_VALUES_REJECTION.to_string());
+    }
+    errors.extend(crate::validation::return_item_collection_metrics_rejection(
+        members.item_collection_metrics,
+    ));
+    errors.extend(
+        crate::validation::return_values_on_condition_check_failure_rejection(
+            members.values_on_condition_check_failure,
+            "returnValuesOnConditionCheckFailure",
+        ),
+    );
+    errors
 }
 
 #[derive(Debug, Default, Serialize)]
@@ -253,12 +259,23 @@ async fn execute_inner<S: StorageBackend>(
     layer: crate::validation::ValueLayer,
     pinned: Option<&crate::storage::TableMetadata>,
 ) -> Result<PutItemResponse> {
-    // The table name and ReturnConsumedCapacity, before the table is looked up
+    // The table name and the Return members, before the table is looked up
     // (DynamoDB validates input first), as the request decoder checks them.
-    crate::validation::validate_item_table_name_and_capacity_mode(
-        &request.table_name,
-        request.return_consumed_capacity.as_deref(),
-    )?;
+    crate::validation::refuse_empty_table_name(&request.table_name)?;
+    let errors = member_errors(
+        Some(&request.table_name),
+        false,
+        None,
+        &crate::validation::ReturnMembers::of(
+            &request.return_consumed_capacity,
+            &request.return_values,
+            &request.return_item_collection_metrics,
+            &request.return_values_on_condition_check_failure,
+        ),
+    );
+    if let Some(msg) = crate::validation::format_validation_errors(&errors) {
+        return Err(DynoxideError::ValidationException(msg));
+    }
 
     // An empty attribute name is refused as the request is read, ahead of every
     // other value check and the table lookup (captured in ten regions).

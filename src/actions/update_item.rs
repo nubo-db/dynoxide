@@ -387,14 +387,23 @@ async fn execute_inner<S: StorageBackend>(
     ) {
         return Err(DynoxideError::ValidationException(msg));
     }
-    // An unrecognised ReturnConsumedCapacity next, on its own and without the
-    // envelope, as the request decoder reports it (see
+    // The first Return member outside its enum next, with or without the
+    // envelope as the request decoder reports it (see
     // `first_invalid_member_enum`), so a request built in Rust gets the same
     // answer.
-    if let Some(msg) = crate::validation::return_consumed_capacity_rejection(
+    match first_invalid_member_enum(
+        request.return_values.as_deref(),
+        request.return_values_on_condition_check_failure.as_deref(),
+        request.return_item_collection_metrics.as_deref(),
         request.return_consumed_capacity.as_deref(),
     ) {
-        return Err(DynoxideError::ValidationException(msg));
+        Some((msg, true)) => {
+            return Err(DynoxideError::ValidationException(
+                crate::validation::envelope_message(&msg),
+            ));
+        }
+        Some((msg, false)) => return Err(DynoxideError::ValidationException(msg)),
+        None => {}
     }
 
     // An empty attribute name is refused as the request is read, ahead of every
@@ -722,21 +731,6 @@ async fn execute_inner<S: StorageBackend>(
 
     let meta = helpers::require_table_for_item_op(storage, &request.table_name).await?;
     let key_schema = helpers::parse_key_schema(&meta)?;
-
-    // Validate ReturnValues parameter. The constraint text is tagged without
-    // the envelope prefix; the operation boundary applies it, so the prefix
-    // has a single producer. It is the same text first_invalid_return_enum
-    // gives, so the in-process message matches the request deserialiser.
-    if let Some(ref rv) = request.return_values {
-        let rv_upper = rv.to_uppercase();
-        if !["NONE", "ALL_OLD", "ALL_NEW", "UPDATED_OLD", "UPDATED_NEW"]
-            .contains(&rv_upper.as_str())
-        {
-            return Err(DynoxideError::EnvelopedValidation(
-                crate::validation::RETURN_VALUES_REJECTION.to_string(),
-            ));
-        }
-    }
 
     // Validate key
     helpers::validate_key_only(&request.key, &key_schema)?;

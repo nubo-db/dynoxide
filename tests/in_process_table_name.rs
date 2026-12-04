@@ -157,7 +157,17 @@ fn delete_item_refuses_return_values_it_does_not_honour_in_process() {
         request.return_values = Some(return_values.to_string());
         request
     };
-    for value in ["ALL_NEW", "UPDATED_NEW", "UPDATED_OLD", "all_new"] {
+    // A value outside the enum, which is read case by case, is refused as one,
+    // as over HTTP, ahead of the expressions too.
+    for condition in [None, Some("")] {
+        let err = db.delete_item(build("all_new", condition)).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("Member must satisfy enum value set: [ALL_OLD, UPDATED_OLD"),
+            "all_new: {err}"
+        );
+    }
+    for value in ["ALL_NEW", "UPDATED_NEW", "UPDATED_OLD"] {
         let err = db.delete_item(build(value, None)).unwrap_err();
         assert!(
             err.to_string()

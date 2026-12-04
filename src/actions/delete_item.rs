@@ -93,70 +93,20 @@ impl<'de> serde::Deserialize<'de> for DeleteItemRequest {
                 crate::validation::envelope_message(crate::validation::EMPTY_TABLE_NAME_REJECTION)
             )));
         }
-        let mut errors = crate::validation::item_table_name_errors(raw.table_name.as_deref());
+        let errors = member_errors(
+            raw.table_name.as_deref(),
+            raw.key.is_none(),
+            raw.conditional_operator.as_deref(),
+            &crate::validation::ReturnMembers {
+                consumed_capacity: raw.return_consumed_capacity.as_deref(),
+                values: raw.return_values.as_deref(),
+                item_collection_metrics: raw.return_item_collection_metrics.as_deref(),
+                values_on_condition_check_failure: raw
+                    .return_values_on_condition_check_failure
+                    .as_deref(),
+            },
+        );
         let table_name = raw.table_name.unwrap_or_default();
-
-        // A missing key hands the request to the older layer, which lists a
-        // ConditionalOperator outside its enum just ahead of the key, as
-        // UpdateItem does (captured eu-west-2 and us-east-1, 2026-11-11).
-        if raw.key.is_none() {
-            errors.extend(crate::validation::conditional_operator_rejection(
-                raw.conditional_operator.as_deref(),
-            ));
-            errors.push(
-                "Value null at 'key' failed to satisfy constraint: \
-                 Member must not be null"
-                    .to_string(),
-            );
-        }
-
-        // ReturnConsumedCapacity enum
-        if let Some(msg) = crate::validation::return_consumed_capacity_rejection(
-            raw.return_consumed_capacity.as_deref(),
-        ) {
-            errors.push(msg);
-        }
-
-        // ReturnValues enum
-        if let Some(ref rv) = raw.return_values
-            && !crate::validation::RETURN_VALUES.contains(&rv.as_str())
-        {
-            errors.push(crate::validation::RETURN_VALUES_REJECTION.to_string());
-        }
-
-        // ReturnItemCollectionMetrics enum
-        if let Some(ref ricm) = raw.return_item_collection_metrics
-            && !["SIZE", "NONE"].contains(&ricm.as_str())
-        {
-            errors.push(format!(
-                "Value '{}' at 'returnItemCollectionMetrics' failed to satisfy constraint: \
-                     Member must satisfy enum value set: [SIZE, NONE]",
-                ricm
-            ));
-        }
-
-        // ReturnValuesOnConditionCheckFailure enum, after the others
-        // (captured 2026-10-09).
-        if let Some(msg) = crate::validation::return_values_on_condition_check_failure_rejection(
-            raw.return_values_on_condition_check_failure.as_deref(),
-            "returnValuesOnConditionCheckFailure",
-        ) {
-            errors.push(msg);
-        }
-
-        // DeleteItem honours only NONE and ALL_OLD. Another value the enum
-        // allows is a member error too, joined after the others, and, with a
-        // key to go with it, ahead of every expression check (captured
-        // eu-west-2 and us-east-1, 2026-10-09; a missing key is reported
-        // alone).
-        if raw.key.is_some()
-            && raw
-                .return_values
-                .as_deref()
-                .is_some_and(|rv| ["ALL_NEW", "UPDATED_OLD", "UPDATED_NEW"].contains(&rv))
-        {
-            errors.push(RETURN_VALUES_NOT_HONOURED.to_string());
-        }
 
         if let Some(msg) = format_validation_errors(&errors) {
             return Err(serde::de::Error::custom(format!("VALIDATION:{}", msg)));
@@ -177,6 +127,61 @@ impl<'de> serde::Deserialize<'de> for DeleteItemRequest {
             expression_attribute_values_raw: raw.expression_attribute_values_raw,
         })
     }
+}
+
+/// DeleteItem's member errors once an empty table name is ruled out, in the
+/// order the request decoder lists them. The decoder and [`execute_inner`]
+/// both ask here, so a request built in Rust is refused in the same words and
+/// order as the same request read from a body.
+pub(crate) fn member_errors(
+    table_name: Option<&str>,
+    key_missing: bool,
+    conditional_operator: Option<&str>,
+    members: &crate::validation::ReturnMembers<'_>,
+) -> Vec<String> {
+    let mut errors = crate::validation::item_table_name_errors(table_name);
+    // A missing key hands the request to the older layer, which lists a
+    // ConditionalOperator outside its enum just ahead of the key, as
+    // UpdateItem does (captured eu-west-2 and us-east-1, 2026-11-11).
+    if key_missing {
+        errors.extend(crate::validation::conditional_operator_rejection(
+            conditional_operator,
+        ));
+        errors.push(
+            "Value null at 'key' failed to satisfy constraint: Member must not be null".to_string(),
+        );
+    }
+    // The enums, ReturnValuesOnConditionCheckFailure after the others
+    // (captured 2026-10-09).
+    errors.extend(crate::validation::return_consumed_capacity_rejection(
+        members.consumed_capacity,
+    ));
+    if let Some(rv) = members.values
+        && !crate::validation::RETURN_VALUES.contains(&rv)
+    {
+        errors.push(crate::validation::RETURN_VALUES_REJECTION.to_string());
+    }
+    errors.extend(crate::validation::return_item_collection_metrics_rejection(
+        members.item_collection_metrics,
+    ));
+    errors.extend(
+        crate::validation::return_values_on_condition_check_failure_rejection(
+            members.values_on_condition_check_failure,
+            "returnValuesOnConditionCheckFailure",
+        ),
+    );
+    // DeleteItem honours only NONE and ALL_OLD. Another value the enum
+    // allows is a member error too, joined after the others, and, with a key
+    // to go with it, ahead of every expression check (captured eu-west-2 and
+    // us-east-1, 2026-10-09; a missing key is reported alone).
+    if !key_missing
+        && members
+            .values
+            .is_some_and(|rv| ["ALL_NEW", "UPDATED_OLD", "UPDATED_NEW"].contains(&rv))
+    {
+        errors.push(RETURN_VALUES_NOT_HONOURED.to_string());
+    }
+    errors
 }
 
 #[derive(Debug, Default, Serialize)]
@@ -219,12 +224,27 @@ async fn execute_inner<S: StorageBackend>(
     mut request: DeleteItemRequest,
     layer: crate::validation::ValueLayer,
 ) -> Result<DeleteItemResponse> {
-    // The table name and ReturnConsumedCapacity, before the table is looked up
+    // The table name and the Return members, before the table is looked up
     // (DynamoDB validates input first), as the request decoder checks them.
-    crate::validation::validate_item_table_name_and_capacity_mode(
-        &request.table_name,
-        request.return_consumed_capacity.as_deref(),
-    )?;
+    // An unhonoured ReturnValues on its own is left to the check below, which
+    // gives it the envelope only on the current layer, as the wire does.
+    crate::validation::refuse_empty_table_name(&request.table_name)?;
+    let errors = member_errors(
+        Some(&request.table_name),
+        false,
+        None,
+        &crate::validation::ReturnMembers::of(
+            &request.return_consumed_capacity,
+            &request.return_values,
+            &request.return_item_collection_metrics,
+            &request.return_values_on_condition_check_failure,
+        ),
+    );
+    if errors != [RETURN_VALUES_NOT_HONOURED]
+        && let Some(msg) = crate::validation::format_validation_errors(&errors)
+    {
+        return Err(DynoxideError::ValidationException(msg));
+    }
 
     // A ReturnValues DeleteItem does not honour is a request member error, so
     // it is refused ahead of the expressions, as a decoded request is.

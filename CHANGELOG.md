@@ -2368,6 +2368,19 @@ The crate moves to `dynoxide-rs` 5.0.0.
   name and in the same order. Scan, the batch operations and the
   transactions already did.
 
+- **A request built in Rust with another Return member outside its enum is
+  refused too.** `Database::put_item` and `delete_item` served a
+  `return_item_collection_metrics` outside `SIZE` and `NONE` or a
+  `return_values_on_condition_check_failure` outside `ALL_OLD` and `NONE`,
+  and refused a `return_values` outside the enum in other words than HTTP's.
+  `update_item` served the first two. Each now refuses what HTTP refuses, in
+  HTTP's words and order: PutItem and DeleteItem list every faulty member
+  beside the table name, and UpdateItem reports the first. A lower-case
+  `return_values` such as `all_old`, which PutItem and UpdateItem took as
+  its upper-case form, is refused as over HTTP. The batch operations, the
+  transactions, the PartiQL operations and SearchVectors already gave
+  HTTP's answers.
+
 - **GetShardIterator refuses an unknown `ShardIteratorType` in DynamoDB's
   words.** `AT_TIME`, for one, answered `Invalid ShardIteratorType: AT_TIME`.
   It now gets `1 validation error detected: Value at 'shardIteratorType'

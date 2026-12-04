@@ -163,6 +163,16 @@ minors. [versioning.md](docs/versioning.md) has the rules.
   or kept as a CI fixture, needs that writable open before it is used with
   this release.
 
+- **`dynoxide mcp --read-only --db-path` opens the file read-only.** It used
+  to open it writable and refuse only the agent's write tools, so the server
+  upgraded a file from an earlier release on its way in. It now changes
+  nothing in the file, so a file the upgrade has something to change in is
+  refused as the entry above describes, and needs one writable open, for
+  example `dynoxide serve --db-path` stopped once it is ready. The file must
+  exist: a path with no file is refused rather than made into an empty
+  database. `serve --mcp-read-only` and `import --mcp --mcp-read-only` open
+  the database writable as before.
+
 - **Rows that share a secondary index key come back in the order recorded
   from DynamoDB.** A Query or Scan of a local or global secondary index, and
   a PartiQL SELECT qualified by one, used to return rows with the same index

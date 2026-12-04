@@ -276,6 +276,17 @@ dynoxide mcp --read-only --db-path prod-snapshot.db
 dynoxide mcp --max-items 100 --max-size-bytes 65536
 ```
 
+`dynoxide mcp --read-only` with `--db-path` opens the file read-only, so the
+server changes nothing in it, the upgrade an open of a file from an earlier
+release would run included. The file must already exist. A file that needs
+that upgrade before it can be read is refused with a message saying to open it
+writable once, as a read-only file is; see the
+[changelog](../CHANGELOG.md) for which files need it. Without `--db-path` the
+read-only server runs on an empty in-memory database. `dynoxide serve --mcp
+--mcp-read-only` and `dynoxide import --mcp --mcp-read-only` still open the
+database writable, since the HTTP server or the import writes to it; only the
+agent's tools are refused writes.
+
 ## Snapshots
 
 The MCP server supports database snapshots for safe experimentation:

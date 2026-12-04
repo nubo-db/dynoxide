@@ -778,16 +778,20 @@ async fn run_serve(args: ServeArgs) -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(not(feature = "mcp-server"))]
     let listener = dynoxide::server::bind(&args.host, args.port).await?;
 
-    let db = open_database(&args.db_path, {
-        #[cfg(feature = "encryption")]
+    let db = open_database(
+        &args.db_path,
         {
-            encryption_key.as_deref().map(|s| s.as_str())
-        }
-        #[cfg(not(feature = "encryption"))]
-        {
-            None::<&str>
-        }
-    })?;
+            #[cfg(feature = "encryption")]
+            {
+                encryption_key.as_deref().map(|s| s.as_str())
+            }
+            #[cfg(not(feature = "encryption"))]
+            {
+                None::<&str>
+            }
+        },
+        false,
+    )?;
 
     #[cfg(feature = "import")]
     if let Some(schema_path) = &args.schema {
@@ -1062,22 +1066,64 @@ fn load_data_model(
 }
 
 /// Open the database, selecting the right constructor based on path and encryption key.
+///
+/// With `read_only` a file is opened read-only, so the open writes nothing to
+/// it: a file an earlier release wrote is read as it is where it can be, and
+/// refused where an upgrade must change it first, as for a read-only file.
 #[cfg(any(feature = "http-server", feature = "mcp-server"))]
 fn open_database(
     db_path: &Option<String>,
     #[allow(unused_variables)] encryption_key: Option<&str>,
+    read_only: bool,
 ) -> Result<Database, Box<dyn std::error::Error>> {
-    match db_path {
-        #[cfg(feature = "encryption")]
-        Some(path) if encryption_key.is_some() => {
-            let key = encryption_key.unwrap();
-            check_db_not_plaintext(path)?;
-            Ok(Database::new_encrypted(path, key)
-                .map_err(|e| wrap_encrypted_open_error(e, path))?)
-        }
-        Some(path) => Ok(Database::new(path)?),
-        None => Ok(Database::memory()?),
+    let Some(path) = db_path else {
+        return Ok(Database::memory()?);
+    };
+    let target = if read_only {
+        read_only_uri(path)?
+    } else {
+        path.clone()
+    };
+    #[cfg(feature = "encryption")]
+    if let Some(key) = encryption_key {
+        check_db_not_plaintext(path)?;
+        return Database::new_encrypted(&target, key)
+            .map_err(|e| wrap_encrypted_open_error(e, path));
     }
+    Ok(Database::new(&target)?)
+}
+
+/// The SQLite URI that opens the database at `path` read-only. A `path` that
+/// is a `file:` URI already gains `mode=ro`; any other must name a file that
+/// is there, since a read-only open can't create one.
+#[cfg(any(feature = "http-server", feature = "mcp-server"))]
+fn read_only_uri(path: &str) -> Result<String, Box<dyn std::error::Error>> {
+    if path.starts_with("file:") {
+        let (uri, fragment) = path.split_at(path.find('#').unwrap_or(path.len()));
+        let joiner = if uri.contains('?') { '&' } else { '?' };
+        return Ok(format!("{uri}{joiner}mode=ro{fragment}"));
+    }
+    if !std::path::Path::new(path).is_file() {
+        return Err(format!(
+            "--read-only opens an existing database file, and there is none at {path}. \
+             Leave out --read-only to create one."
+        )
+        .into());
+    }
+    // `%`, `?` and `#` mean something in a URI, so they are escaped. A path
+    // starting with `/` takes an empty authority, so one starting `//` isn't
+    // read as naming a host.
+    let mut escaped = String::with_capacity(path.len());
+    for c in path.chars() {
+        match c {
+            '%' => escaped.push_str("%25"),
+            '?' => escaped.push_str("%3F"),
+            '#' => escaped.push_str("%23"),
+            c => escaped.push(c),
+        }
+    }
+    let authority = if path.starts_with('/') { "//" } else { "" };
+    Ok(format!("file:{authority}{escaped}?mode=ro"))
 }
 
 /// Check if an existing database file is unencrypted before attempting
@@ -1355,16 +1401,20 @@ async fn run_mcp(args: McpArgs) -> Result<(), Box<dyn std::error::Error>> {
         None
     };
 
-    let db = open_database(&args.db_path, {
-        #[cfg(feature = "encryption")]
+    let db = open_database(
+        &args.db_path,
         {
-            encryption_key.as_deref().map(|s| s.as_str())
-        }
-        #[cfg(not(feature = "encryption"))]
-        {
-            None::<&str>
-        }
-    })?;
+            #[cfg(feature = "encryption")]
+            {
+                encryption_key.as_deref().map(|s| s.as_str())
+            }
+            #[cfg(not(feature = "encryption"))]
+            {
+                None::<&str>
+            }
+        },
+        args.read_only,
+    )?;
 
     let db = db.with_strict_timing(args.strict_timing);
     let db = with_s3_root(db, args.s3_root.as_deref())?;

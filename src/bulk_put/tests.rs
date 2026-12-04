@@ -328,6 +328,44 @@ fn a_cancel_after_the_last_page_leaves_the_operation_completed() {
     assert!(ended.get("FailureCode").is_none());
 }
 
+/// A page's bytes count the whole record, its condition, names and values
+/// as well as its item, so records with small items and large values make
+/// pages of fewer records.
+#[test]
+fn a_pages_bytes_count_the_condition_names_and_values_too() {
+    let folder = Folder::new();
+    let db = folder.file_db();
+    table(&db, "Things");
+    let filler = "v".repeat(400);
+    let lines: Vec<Value> = (0..4)
+        .map(|i| {
+            json!({
+                "Item": {"pk": {"S": format!("p{i}")}},
+                "ConditionExpression": "attribute_not_exists(#k) OR #k <> :v",
+                "ExpressionAttributeNames": {"#k": "pk"},
+                "ExpressionAttributeValues": {":v": {"S": filler}}
+            })
+        })
+        .collect();
+    folder.object("a.json", &lines);
+    // Each record's item is far under the page's bytes; the whole record is
+    // over them, so each page holds one record.
+    set_limits(&db, |l| l.page_bytes = 300);
+    let pages = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::clone(&pages);
+    set_hook(&db, move |point| {
+        if let Point::BetweenPages { page } = point {
+            seen.fetch_max(usize::try_from(page).unwrap(), Ordering::SeqCst);
+        }
+        Act::Go
+    });
+    let arn = start(&db, "Things");
+    let ended = wait(&db, &arn);
+    assert_eq!(ended["BulkOperationStatus"], "COMPLETED", "{ended}");
+    assert_eq!(count(&db, "Things"), 4);
+    assert_eq!(pages.load(Ordering::SeqCst), 4);
+}
+
 #[test]
 fn a_table_deleted_between_pages_fails_the_operation() {
     let folder = Folder::new();

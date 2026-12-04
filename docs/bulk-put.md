@@ -150,7 +150,8 @@ status. `ProcessedItemCount` counts every record read, including condition
 failures and refused records; `FailedItemCount` counts the refused ones and
 each stopped object, and not condition failures.
 
-The worker writes up to 100 records, or 1 MiB of them, while it holds the
+The worker writes up to 100 records, or 1 MiB of them counting each
+record's condition, names and values as well as its item, while it holds the
 database's write lock, then lets other requests in, so a request waits at
 most one page for it. Each record goes through PutItem, so it writes stream
 records, index entries and, with point-in-time recovery on, the restore

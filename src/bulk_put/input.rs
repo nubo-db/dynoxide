@@ -519,6 +519,24 @@ impl Record {
     pub(crate) fn item_json(&self) -> &str {
         &self.fields.item
     }
+
+    /// The bytes of the record's four members as held: its item, condition,
+    /// names and values. A page is limited by this, so a record's values
+    /// count towards it as its item does.
+    pub(crate) fn held_bytes(&self) -> usize {
+        let Fields {
+            item,
+            condition_expression,
+            names,
+            values,
+        } = &self.fields;
+        item.len()
+            + [condition_expression, names, values]
+                .into_iter()
+                .flatten()
+                .map(String::len)
+                .sum::<usize>()
+    }
 }
 
 /// Read a PutItem request body through the decoder the MCP tools share with

@@ -2,7 +2,8 @@
 //!
 //! The worker reads the operation's input outside the engine lock and writes
 //! it a page at a time inside it, a page being at most 100 records or 1 MiB of
-//! items. Between pages it hands the lock on, as a TTL sweep does, so a
+//! them, each record's condition, names and values counted with its item.
+//! Between pages it hands the lock on, as a TTL sweep does, so a
 //! request waits for one page at most. Each page:
 //!
 //! 1. checks the operation's row (see [`record`](super::record)), that its
@@ -909,7 +910,7 @@ impl Worker {
                         break;
                     };
                     bytes += match &line {
-                        Line::Record(record) => record.item_json().len(),
+                        Line::Record(record) => record.held_bytes(),
                         Line::RecordFault { message, .. } => message.len(),
                         Line::Stop { message } => {
                             stopped = true;

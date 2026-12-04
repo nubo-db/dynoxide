@@ -1831,3 +1831,66 @@ async fn an_index_override_leaves_out_items_whose_new_key_has_the_wrong_type() {
     .await;
     assert_eq!(queried["Count"], 1, "{queried}");
 }
+
+/// A restore's `TargetTableName` is the name of a table to create, which a
+/// table's ARN can't be: it is refused at `targetTableName` before the
+/// backup or the source is looked up, as a name outside the pattern is, and
+/// no table is made. Both restores take the ARN of the table they restore
+/// from, so only the target's member is held to the name's pattern. Inferred
+/// from CreateTable, which refuses an ARN as its `TableName`.
+#[tokio::test]
+async fn a_restore_refuses_a_table_arn_as_its_target_before_looking_anything_up() {
+    let db = Database::memory().unwrap();
+    let url = start(db.clone()).await;
+    let arn = "arn:aws:dynamodb:us-east-1:000000000000:table/via_arn";
+    let refusal = format!(
+        "1 validation error detected: Value '{arn}' at 'targetTableName' failed to satisfy \
+         constraint: Member must satisfy regular expression pattern: [a-zA-Z0-9_.-]+"
+    );
+    let absent_backup =
+        "arn:aws:dynamodb:us-east-1:000000000000:table/nothing/backup/01700000000000-abcdefgh";
+    refused(
+        &url,
+        "RestoreTableFromBackup",
+        json!({"TargetTableName": arn, "BackupArn": absent_backup}),
+        "ValidationException",
+        &refusal,
+    )
+    .await;
+    refused(
+        &url,
+        "RestoreTableToPointInTime",
+        json!({
+            "SourceTableName": "nothing",
+            "TargetTableName": arn,
+            "UseLatestRestorableTime": true
+        }),
+        "ValidationException",
+        &refusal,
+    )
+    .await;
+
+    use dynoxide::actions::backups::RestoreTableFromBackupRequest;
+    use dynoxide::actions::continuous_backups::RestoreTableToPointInTimeRequest;
+    let from_backup = db
+        .restore_table_from_backup(RestoreTableFromBackupRequest {
+            target_table_name: arn.to_string(),
+            backup_arn: absent_backup.to_string(),
+            ..Default::default()
+        })
+        .unwrap_err();
+    assert_eq!(from_backup.to_string(), refusal);
+    let to_time = db
+        .restore_table_to_point_in_time(RestoreTableToPointInTimeRequest {
+            source_table_name: Some("nothing".to_string()),
+            target_table_name: arn.to_string(),
+            use_latest_restorable_time: Some(true),
+            ..Default::default()
+        })
+        .unwrap_err();
+    assert_eq!(to_time.to_string(), refusal);
+    assert_eq!(
+        ok(&url, "ListTables", json!({})).await["TableNames"],
+        json!([])
+    );
+}

@@ -50,7 +50,7 @@ use serde::{Deserialize, Serialize};
 
 use super::backups::{
     OverridesRaw, RestoreOverrides, faults_to_error, required, resolve_table_name,
-    table_already_exists, table_name_faults, table_not_found,
+    table_already_exists, table_name_faults, table_not_found, target_table_name_faults,
 };
 use super::helpers::with_write_transaction;
 use super::pending_changes;
@@ -576,7 +576,7 @@ impl<'de> Deserialize<'de> for RestoreTableToPointInTimeRequest {
         let Some(target_table_name) = raw.target_table_name else {
             return Err(serde::de::Error::custom(required("TargetTableName")));
         };
-        if let Some(msg) = table_name_faults(&target_table_name, "targetTableName") {
+        if let Some(msg) = target_table_name_faults(&target_table_name) {
             return Err(serde::de::Error::custom(format!("VALIDATION:{msg}")));
         }
         if let Some(name) = &raw.source_table_name
@@ -625,7 +625,7 @@ pub async fn restore_to_point_in_time<S: StorageBackend>(
     request: RestoreTableToPointInTimeRequest,
 ) -> Result<RestoreTableToPointInTimeResponse> {
     let target = request.target_table_name.as_str();
-    if let Some(msg) = table_name_faults(target, "targetTableName") {
+    if let Some(msg) = target_table_name_faults(target) {
         return Err(DynoxideError::ValidationException(msg));
     }
     let requested = time_of(

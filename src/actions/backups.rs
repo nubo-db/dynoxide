@@ -532,6 +532,17 @@ pub(crate) fn table_name_faults(name: &str, path: &str) -> Option<String> {
         .map(|msg| msg.replace("'tableName'", &format!("'{path}'")))
 }
 
+/// The faults in a restore's `TargetTableName`. It names a table to create,
+/// so a table's ARN is held to the name's length and pattern, as CreateTable
+/// holds its `TableName`, rather than read as an ARN.
+pub(crate) fn target_table_name_faults(name: &str) -> Option<String> {
+    if name.is_empty() {
+        return table_name_faults(name, "targetTableName");
+    }
+    crate::validation::format_validation_errors(&crate::validation::control_table_name_errors(name))
+        .map(|msg| msg.replace("'tableName'", "'targetTableName'"))
+}
+
 pub(crate) fn resolve_table_name(table_name: &mut String) -> Result<()> {
     crate::table_arn::resolve(table_name, crate::table_arn::Plane::Control)?;
     crate::validation::validate_control_table_name(table_name)
@@ -1049,7 +1060,7 @@ impl<'de> Deserialize<'de> for RestoreTableFromBackupRequest {
         let Some(backup_arn) = raw.backup_arn else {
             return Err(serde::de::Error::custom(required("BackupArn")));
         };
-        if let Some(msg) = table_name_faults(&target_table_name, "targetTableName") {
+        if let Some(msg) = target_table_name_faults(&target_table_name) {
             return Err(serde::de::Error::custom(format!("VALIDATION:{msg}")));
         }
         if let Some(e) = de_fault(&backup_arn_faults(&backup_arn, "backupArn")) {
@@ -1078,7 +1089,7 @@ pub async fn restore<S: StorageBackend>(
     request: RestoreTableFromBackupRequest,
 ) -> Result<RestoreTableFromBackupResponse> {
     let target = request.target_table_name.as_str();
-    if let Some(msg) = table_name_faults(target, "targetTableName") {
+    if let Some(msg) = target_table_name_faults(target) {
         return Err(DynoxideError::ValidationException(msg));
     }
     faults_to_error(&backup_arn_faults(&request.backup_arn, "backupArn"))?;

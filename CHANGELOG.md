@@ -1721,6 +1721,10 @@ minors. [versioning.md](docs/versioning.md) has the rules.
   writes the shorter one let go. `SourceTableArn` names the source as
   `SourceTableName` does, and a request naming the source both ways, or
   neither, is refused with `ValidationException` in Dynoxide's own words.
+  `TargetTableName` takes a name only, on both restores: a table's ARN there
+  is refused at `targetTableName` for the name's pattern, before the backup
+  or the source is looked up, as CreateTable refuses an ARN as its
+  `TableName`. That is inference.
   The restore overrides are those of a restore from a backup, applied and
   checked the same way. The restored table takes the source's indexes and
   throughput as they are when the restore runs, which the API reference's

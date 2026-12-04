@@ -178,7 +178,8 @@ minors. [versioning.md](docs/versioning.md) has the rules.
   refused as the entry above describes, and needs one writable open, for
   example `dynoxide serve --db-path` stopped once it is ready. The file must
   exist: a path with no file is refused rather than made into an empty
-  database. `serve --mcp-read-only` and `import --mcp --mcp-read-only` open
+  database. On Windows a path on a network share or a device is refused too.
+  `serve --mcp-read-only` and `import --mcp --mcp-read-only` open
   the database writable as before.
 
 - **Rows that share a secondary index key come back in the order recorded

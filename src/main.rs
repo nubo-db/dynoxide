@@ -1110,13 +1110,33 @@ fn read_only_uri(path: &str) -> Result<String, Box<dyn std::error::Error>> {
         )
         .into());
     }
-    Ok(file_uri(path, cfg!(windows)))
+    Ok(file_uri(path, cfg!(windows))?)
 }
 
 /// The read-only `file:` URI for the file at `path`, a Windows path when
 /// `windows` is set.
 #[cfg(any(feature = "http-server", feature = "mcp-server"))]
-fn file_uri(path: &str, windows: bool) -> String {
+fn file_uri(path: &str, windows: bool) -> Result<String, String> {
+    let given = path;
+    let mut path = path;
+    if windows {
+        // A verbatim path to a drive names the file the rest of it names.
+        if let Some(rest) = path.strip_prefix(r"\\?\")
+            && rest.as_bytes().get(1) == Some(&b':')
+        {
+            path = rest;
+        }
+        // SQLite's URIs have no documented form for a network share or a
+        // device: an authority other than `localhost` is an error, and an
+        // absolute path begins with a drive.
+        if path.starts_with(r"\\") || path.starts_with("//") {
+            return Err(format!(
+                "--read-only can't open a network or device path such as {given}. \
+                 Give the file's path on a drive letter, mapping the share to one if \
+                 need be, or leave out --read-only."
+            ));
+        }
+    }
     // `%`, `?` and `#` mean something in a URI, so they are escaped, and a
     // Windows path's backslashes become the slashes a URI separates with.
     let mut escaped = String::with_capacity(path.len());
@@ -1143,7 +1163,7 @@ fn file_uri(path: &str, windows: bool) -> String {
     } else {
         ""
     };
-    format!("file:{authority}{escaped}?mode=ro")
+    Ok(format!("file:{authority}{escaped}?mode=ro"))
 }
 
 /// Check if an existing database file is unencrypted before attempting
@@ -1880,19 +1900,45 @@ mod tests {
     #[cfg(any(feature = "http-server", feature = "mcp-server"))]
     #[test]
     fn a_read_only_uri_names_a_windows_file_as_sqlite_documents() {
+        let uri = |path, windows| super::file_uri(path, windows).unwrap();
         assert_eq!(
-            super::file_uri(r"C:\Users\a b\data 100%.db", true),
+            uri(r"C:\Users\a b\data 100%.db", true),
             "file:///C:/Users/a b/data 100%25.db?mode=ro"
         );
+        assert_eq!(uri(r"dir\data#1.db", true), "file:dir/data%231.db?mode=ro");
+        assert_eq!(uri("/tmp/a?b.db", false), "file:///tmp/a%3Fb.db?mode=ro");
+        assert_eq!(uri(r"C:\x.db", false), r"file:C:\x.db?mode=ro");
+        // A verbatim path names the same file as the path after its prefix.
         assert_eq!(
-            super::file_uri(r"dir\data#1.db", true),
-            "file:dir/data%231.db?mode=ro"
+            uri(r"\\?\C:\Users\a\data.db", true),
+            "file:///C:/Users/a/data.db?mode=ro"
         );
+        // On Unix a path starting `//` is an ordinary absolute path.
         assert_eq!(
-            super::file_uri("/tmp/a?b.db", false),
-            "file:///tmp/a%3Fb.db?mode=ro"
+            uri("//srv/share/data.db", false),
+            "file:////srv/share/data.db?mode=ro"
         );
-        assert_eq!(super::file_uri(r"C:\x.db", false), r"file:C:\x.db?mode=ro");
+    }
+
+    /// SQLite's URI documentation gives no form for a network path: an
+    /// authority other than `localhost` is an error, and an absolute path
+    /// begins with a drive. So a UNC path, plain or verbatim, and a device
+    /// path are refused under `--read-only` in words that say what to do.
+    #[cfg(any(feature = "http-server", feature = "mcp-server"))]
+    #[test]
+    fn a_read_only_uri_refuses_a_windows_network_path() {
+        for path in [
+            r"\\server\share\data.db",
+            "//server/share/data.db",
+            r"\\?\UNC\server\share\data.db",
+            r"\\.\C:\data.db",
+        ] {
+            let refused = super::file_uri(path, true).expect_err(path);
+            assert!(
+                refused.contains("network or device path") && refused.contains(path),
+                "{refused}"
+            );
+        }
     }
 
     /// clap checks the command's definition only when it's built in a debug

@@ -55,7 +55,7 @@ For Floci that means mounting the Docker socket, which its CLI also does by defa
 
 ## Results: Local Development (Apple Silicon)
 
-Results from a Mac Studio (M-series). These reflect the experience of a developer running Dynoxide locally as a dev server or running tests directly.
+Results from a Mac Studio (M-series), measured between March and November 2026, before 1.9.0; the CI results below are from 1.9.0. These reflect the experience of a developer running Dynoxide locally as a dev server or running tests directly.
 
 ### Cold Startup
 

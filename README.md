@@ -18,6 +18,8 @@ For Rust projects, there's also an **embedded mode**: direct API calls via `Data
 
 #### Local Development (Apple Silicon)
 
+Measured on a Mac Studio between March and November 2026, before 1.9.0. The CI figures below are from 1.9.0.
+
 | Metric | Dynoxide (embedded) | Dynoxide (HTTP) | DynamoDB Local |
 |---|---|---|---|
 | Cold startup | <!-- bench:local_startup_embedded -->**~0.2ms**<!-- /bench --> | <!-- bench:local_startup_http -->**~15ms**<!-- /bench --> | <!-- bench:local_startup_ddb_local -->~2,287ms<!-- /bench --> |

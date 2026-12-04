@@ -294,8 +294,8 @@ how to wait on it from a test suite.
 
 The first start against a `--db-path` file an earlier release wrote upgrades
 the file before the server answers (see [Upgrading to 1.9.0](#upgrading-to-190)).
-On a large file that can outlast the start period and the three failed
-30-second probes after it, about 100 seconds in all. The container then
+On a large file that can outlast the ten-second start period and then three
+failed probes, 30 seconds apart. The container then
 reports unhealthy, and a `depends_on` with `condition: service_healthy` or
 `docker compose up --wait` gives up on it, though the upgrade carries on.
 For that first start, give the container a longer start period, with

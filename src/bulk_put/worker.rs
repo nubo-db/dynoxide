@@ -13,8 +13,8 @@
 //! 3. appends the page's report lines;
 //! 4. adds the page's counts and usage to the row.
 //!
-//! Every write to the row re-reads it and checks its nonce and lease first,
-//! and stops the worker if either shows the row was changed under it.
+//! Every write to the row re-reads it and checks its nonce first, and stops
+//! the worker if the nonce shows the row was changed under it.
 //!
 //! Reading returns to the worker after each 16 MiB of an object, give or
 //! take a buffer, counted both as stored and as decompressed. There it

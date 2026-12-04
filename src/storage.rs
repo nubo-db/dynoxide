@@ -861,6 +861,12 @@ impl Storage {
         if mode.eq_ignore_ascii_case("wal") {
             return Ok(());
         }
+        // Changing the journal mode is a write. A read-only connection reads
+        // the file in the mode it is in, which is how a snapshot or any other
+        // `VACUUM INTO` copy is found: in rollback mode, not WAL.
+        if self.conn.is_readonly(rusqlite::MAIN_DB)? {
+            return Ok(());
+        }
         if timeout.is_zero() {
             // No busy timeout to wait within, so one try, as SQLite would.
             self.conn.pragma_update(None, "journal_mode", "WAL")?;

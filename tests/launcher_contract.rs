@@ -1749,6 +1749,45 @@ fn mcp_read_only_reads_an_earlier_file_without_upgrading_it() {
     assert!(!std::path::Path::new(missing).exists());
 }
 
+/// A snapshot, like any `VACUUM INTO` copy, is in rollback mode rather than
+/// WAL. `dynoxide mcp --read-only` reads it in that mode, since switching it
+/// to WAL would be a write, and leaves the file as it was.
+#[cfg(feature = "mcp-server")]
+#[test]
+fn mcp_read_only_reads_a_snapshot_in_rollback_mode() {
+    let dir = tempfile::tempdir().unwrap();
+    let live = dir.path().join("live.db");
+    let snapshot = dir.path().join("snapshot.db");
+    let snapshot = snapshot.to_str().unwrap();
+    ties_file(live.to_str().unwrap());
+    rusqlite::Connection::open(&live)
+        .unwrap()
+        .execute("VACUUM INTO ?1", [snapshot])
+        .unwrap();
+    let journal_mode = || -> String {
+        rusqlite::Connection::open_with_flags(snapshot, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .unwrap()
+            .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+            .unwrap()
+    };
+    assert_eq!(journal_mode(), "delete");
+
+    let query = serde_json::json!({
+        "table_name": "Ties",
+        "index_name": "l-all",
+        "key_condition_expression": "pk = :p AND l = :l",
+        "expression_attribute_values": {":p": {"S": "tie"}, ":l": {"S": "t"}}
+    });
+    let (results, status, stderr) = mcp_read_only(snapshot, &[("query", query)]);
+    assert!(status.success(), "{stderr}");
+    assert_eq!(results.len(), 1, "{stderr}");
+    assert_ne!(results[0]["isError"], true, "{}", results[0]);
+    let answer: serde_json::Value =
+        serde_json::from_str(results[0]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(answer["Count"], 6, "{answer}");
+    assert_eq!(journal_mode(), "delete");
+}
+
 /// A file that must be upgraded before it can be read is refused as a
 /// read-only file is, and left as it was.
 #[cfg(feature = "mcp-server")]

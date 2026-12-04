@@ -126,10 +126,15 @@ minors. [versioning.md](docs/versioning.md) has the rules.
     writes temporary files of about 207 bytes for each row of that index
     between them, wherever SQLite keeps temporary files (the directory
     `SQLITE_TMPDIR` or `TMPDIR` names, or else the system's temporary
-    directory). Builds with encryption keep those in memory instead. Writing
-    a table's items again takes free space of about 1.7 times the size of
-    the table, 106 MB for that file's table of 66 MB, and temporary files of
-    about 75 bytes for each item. The database ends up larger than it began,
+    directory). Writing a table's items again takes free space of about 1.7
+    times the size of the table, 106 MB for that file's table of 66 MB, and
+    temporary files of about 75 bytes for each item. Builds with encryption
+    keep those temporary files in memory instead (SQLCipher is built with
+    `SQLITE_TEMP_STORE=2`), so there the copy needs about 207 bytes of memory
+    for each row of the largest index, 41 MB for 200,000 rows, on top of what
+    the process already uses. A process killed for running out of memory
+    leaves that index in the old layout, and the next open copies it again
+    and needs the same memory. The database ends up larger than it began,
     412 MB in that case, part of the difference being free pages that later
     writes reuse. If either place fills, the open fails with an error that
     names the index or table it was working on and the room it needs in

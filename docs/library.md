@@ -23,6 +23,14 @@ version of Dynoxide`, and earlier releases must not open it. Copy the file
 first if you might go back. [Upgrading to 1.9.0](installation.md#upgrading-to-190)
 has the details.
 
+With the `encryption` or `encryption-cc` feature, SQLCipher keeps SQLite's
+temporary files in memory, so that upgrade holds in memory what other builds
+write to temporary files: about 207 bytes for each row of the file's largest
+index while it is copied (41 MB for 200,000 rows), and about 75 bytes for each
+item of a table while its items are written again. If the process is killed
+for running out of memory, the next open does that index or table again and
+needs the same memory, so give it the room before opening a large encrypted file.
+
 Operations use DynamoDB-compatible request/response types:
 
 ```rust

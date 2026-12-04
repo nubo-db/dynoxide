@@ -128,8 +128,10 @@ giving up at their ready timeout. The copy needs free space of about 3.1 times
 the size of the largest index beside the database while it runs, and about 207
 bytes for each row of that index where SQLite keeps temporary files. Writing a
 table's items again needs about 1.7 times the size of the table, and about 75
-bytes for each item where SQLite keeps temporary files. If it is stopped part
-way, the next open carries on.
+bytes for each item where SQLite keeps temporary files. Builds with encryption
+keep temporary files in memory, so there those are memory the process needs
+(see [encryption](library.md)). If it is stopped part way, the next open
+carries on.
 
 A file opened read-only, such as one bundled with an app or kept as a CI
 fixture, opens as it is if it's healthy, 1.5.0 or later last opened it

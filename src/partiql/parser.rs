@@ -428,40 +428,123 @@ pub(crate) enum WrittenClause {
 }
 
 impl WrittenClause {
+    /// The clause as written. The terms of an AND or an OR are followed by
+    /// the operator's refusal of the first term that is a value, after them
+    /// all.
+    ///
+    /// The ANDs, ORs and NOTs still open are kept in a list rather than in
+    /// one call each, so the stack this uses doesn't grow with the nesting.
     fn of(expr: &BoolExpr) -> Self {
-        match expr {
-            BoolExpr::Leaf(cond) => WrittenClause::Leaf(Arc::new(cond.clone())),
-            BoolExpr::And(terms) => Self::joined(terms, "AND", WrittenClause::And),
-            BoolExpr::Or(terms) => Self::joined(terms, "OR", WrittenClause::Or),
-            BoolExpr::Not(inner) => match inner.as_ref() {
-                BoolExpr::NonBoolean(kind, operand) => {
-                    Self::non_boolean(vec![Self::Operand(operand.clone())], Some("NOT"), kind)
-                }
-                inner => WrittenClause::Not(Box::new(Self::of(inner))),
+        enum Open<'a> {
+            Not,
+            Joined {
+                terms: std::slice::Iter<'a, BoolExpr>,
+                operator: &'static str,
+                join: fn(Vec<WrittenClause>) -> WrittenClause,
+                written: Vec<WrittenClause>,
+                kind: Option<&'static str>,
             },
-            BoolExpr::NonBoolean(kind, operand) => {
-                Self::non_boolean(vec![Self::Operand(operand.clone())], None, kind)
-            }
         }
-    }
-
-    /// The terms of an AND or an OR, with the operator's refusal of the first
-    /// term that is a value after them all.
-    fn joined(terms: &[BoolExpr], operator: &'static str, join: fn(Vec<Self>) -> Self) -> Self {
-        let mut written = Vec::with_capacity(terms.len());
-        let mut kind = None;
-        for term in terms {
-            match term {
-                BoolExpr::NonBoolean(term_kind, operand) => {
-                    kind.get_or_insert(*term_kind);
-                    written.push(Self::Operand(operand.clone()));
+        let mut open: Vec<Open> = Vec::new();
+        let mut next = Some(expr);
+        loop {
+            // Start on the next term, which finishes it unless it opens an
+            // AND, an OR or a NOT.
+            let mut done = None;
+            if let Some(expr) = next.take() {
+                match expr {
+                    BoolExpr::Leaf(cond) => {
+                        done = Some(WrittenClause::Leaf(Arc::new(cond.clone())))
+                    }
+                    BoolExpr::And(terms) | BoolExpr::Or(terms) => {
+                        let (operator, join): (_, fn(Vec<Self>) -> Self) =
+                            if matches!(expr, BoolExpr::And(_)) {
+                                ("AND", WrittenClause::And)
+                            } else {
+                                ("OR", WrittenClause::Or)
+                            };
+                        open.push(Open::Joined {
+                            terms: terms.iter(),
+                            operator,
+                            join,
+                            written: Vec::with_capacity(terms.len()),
+                            kind: None,
+                        });
+                    }
+                    BoolExpr::Not(inner) => match inner.as_ref() {
+                        BoolExpr::NonBoolean(kind, operand) => {
+                            done = Some(Self::non_boolean(
+                                vec![Self::Operand(operand.clone())],
+                                Some("NOT"),
+                                kind,
+                            ));
+                        }
+                        inner => {
+                            open.push(Open::Not);
+                            next = Some(inner);
+                            continue;
+                        }
+                    },
+                    BoolExpr::NonBoolean(kind, operand) => {
+                        done = Some(Self::non_boolean(
+                            vec![Self::Operand(operand.clone())],
+                            None,
+                            kind,
+                        ));
+                    }
                 }
-                term => written.push(Self::of(term)),
             }
-        }
-        match kind {
-            Some(kind) => Self::non_boolean(written, Some(operator), kind),
-            None => join(written),
+            // Hand what is finished to what is open above it, closing each
+            // one its last term finishes, until one has a term left to start.
+            loop {
+                match open.last_mut() {
+                    None => return done.expect("the clause is finished"),
+                    Some(Open::Not) => {
+                        let inner = done.take().expect("a NOT's term is finished");
+                        open.pop();
+                        done = Some(WrittenClause::Not(Box::new(inner)));
+                    }
+                    Some(Open::Joined {
+                        terms,
+                        written,
+                        kind,
+                        ..
+                    }) => {
+                        if let Some(term) = done.take() {
+                            written.push(term);
+                        }
+                        for term in terms.by_ref() {
+                            match term {
+                                BoolExpr::NonBoolean(term_kind, operand) => {
+                                    kind.get_or_insert(*term_kind);
+                                    written.push(Self::Operand(operand.clone()));
+                                }
+                                term => {
+                                    next = Some(term);
+                                    break;
+                                }
+                            }
+                        }
+                        if next.is_some() {
+                            break;
+                        }
+                        let Some(Open::Joined {
+                            operator,
+                            join,
+                            written,
+                            kind,
+                            ..
+                        }) = open.pop()
+                        else {
+                            unreachable!("the AND or OR just read is open");
+                        };
+                        done = Some(match kind {
+                            Some(kind) => Self::non_boolean(written, Some(operator), kind),
+                            None => join(written),
+                        });
+                    }
+                }
+            }
         }
     }
 
@@ -485,6 +568,41 @@ impl WrittenClause {
     }
 }
 
+/// Dropped from a list rather than one call per level, so a deeply nested
+/// clause doesn't run out of stack as it is freed.
+impl Drop for WrittenClause {
+    fn drop(&mut self) {
+        fn children(clause: &mut WrittenClause, out: &mut Vec<WrittenClause>) {
+            match clause {
+                WrittenClause::And(terms) | WrittenClause::Or(terms) => out.append(terms),
+                WrittenClause::Not(inner) => out.push(std::mem::replace(
+                    &mut **inner,
+                    WrittenClause::And(Vec::new()),
+                )),
+                WrittenClause::Leaf(_) | WrittenClause::Operand(_) => {}
+            }
+        }
+        let nested = |clause: &WrittenClause| match clause {
+            WrittenClause::And(terms) | WrittenClause::Or(terms) => !terms.is_empty(),
+            WrittenClause::Not(_) => true,
+            WrittenClause::Leaf(_) | WrittenClause::Operand(_) => false,
+        };
+        let shallow = match self {
+            WrittenClause::And(terms) | WrittenClause::Or(terms) => !terms.iter().any(nested),
+            WrittenClause::Not(inner) => !nested(inner),
+            WrittenClause::Leaf(_) | WrittenClause::Operand(_) => true,
+        };
+        if shallow {
+            return;
+        }
+        let mut rest = Vec::new();
+        children(self, &mut rest);
+        while let Some(mut clause) = rest.pop() {
+            children(&mut clause, &mut rest);
+        }
+    }
+}
+
 /// A WHERE clause as written, with every `NOT` pushed down to a condition.
 ///
 /// Its leaves are the conditions `groups` shares, so the tree costs the clause
@@ -496,56 +614,130 @@ pub(crate) enum ConditionTree {
     Or(Vec<ConditionTree>),
 }
 
+/// The walks of a condition tree keep the ANDs and ORs they have open in a
+/// list rather than in one call each, so the stack they use doesn't grow with
+/// the nesting.
 impl ConditionTree {
     /// The tree of an expression `push_not_down` has already run over.
     fn of(expr: BoolExpr) -> Self {
-        match expr {
-            BoolExpr::Leaf(cond) => ConditionTree::Leaf(Arc::new(cond)),
-            BoolExpr::And(terms) => ConditionTree::And(terms.into_iter().map(Self::of).collect()),
-            BoolExpr::Or(terms) => ConditionTree::Or(terms.into_iter().map(Self::of).collect()),
-            BoolExpr::Not(_) => {
-                unreachable!("push_not_down removes every Not before the tree is kept")
+        struct Open {
+            and: bool,
+            terms: std::vec::IntoIter<BoolExpr>,
+            built: Vec<ConditionTree>,
+        }
+        let mut open: Vec<Open> = Vec::new();
+        let mut next = Some(expr);
+        loop {
+            let mut done = None;
+            if let Some(mut expr) = next.take() {
+                match &mut expr {
+                    BoolExpr::Leaf(cond) => {
+                        done = Some(ConditionTree::Leaf(Arc::new(std::mem::replace(
+                            cond,
+                            WhereCondition::Exists(String::new()),
+                        ))));
+                    }
+                    BoolExpr::And(terms) | BoolExpr::Or(terms) => {
+                        let terms = std::mem::take(terms);
+                        open.push(Open {
+                            and: matches!(expr, BoolExpr::And(_)),
+                            built: Vec::with_capacity(terms.len()),
+                            terms: terms.into_iter(),
+                        });
+                    }
+                    BoolExpr::Not(_) => {
+                        unreachable!("push_not_down removes every Not before the tree is kept")
+                    }
+                    // A clause holding one is refused before it is flattened.
+                    BoolExpr::NonBoolean(..) => {
+                        unreachable!("a clause with a value for a condition is never flattened")
+                    }
+                }
             }
-            // A clause holding one is refused before it is flattened.
-            BoolExpr::NonBoolean(..) => {
-                unreachable!("a clause with a value for a condition is never flattened")
+            loop {
+                let Some(top) = open.last_mut() else {
+                    return done.expect("the tree is finished");
+                };
+                if let Some(term) = done.take() {
+                    top.built.push(term);
+                }
+                if let Some(term) = top.terms.next() {
+                    next = Some(term);
+                    break;
+                }
+                let Open { and, built, .. } = open.pop().expect("an AND or an OR is open");
+                done = Some(if and {
+                    ConditionTree::And(built)
+                } else {
+                    ConditionTree::Or(built)
+                });
             }
         }
     }
 
     /// Every condition, once, in statement order, without distributing AND.
     pub(crate) fn conditions(&self) -> Vec<&WhereCondition> {
-        fn visit<'a>(tree: &'a ConditionTree, out: &mut Vec<&'a WhereCondition>) {
+        let mut out = Vec::new();
+        // The trees still to be read, the next one last.
+        let mut todo = vec![self];
+        while let Some(tree) = todo.pop() {
             match tree {
-                ConditionTree::Leaf(condition) => out.push(condition),
+                ConditionTree::Leaf(condition) => out.push(&**condition),
                 ConditionTree::And(terms) | ConditionTree::Or(terms) => {
-                    for term in terms {
-                        visit(term, out);
-                    }
+                    todo.extend(terms.iter().rev())
                 }
             }
         }
-        let mut out = Vec::new();
-        visit(self, &mut out);
         out
     }
 
     /// Conditions that hold on every matching row. Used as a conservative
     /// read plan when the exact OR-of-ANDs would exceed the expansion budget.
+    ///
+    /// An AND requires what each of its terms does, and an OR what all of its
+    /// terms do; an OR with no terms requires nothing.
     fn required_conditions(&self) -> Vec<Arc<WhereCondition>> {
-        match self {
-            Self::Leaf(condition) => vec![condition.clone()],
-            Self::And(terms) => terms.iter().flat_map(Self::required_conditions).collect(),
-            Self::Or(terms) => {
-                let Some((first, rest)) = terms.split_first() else {
-                    return Vec::new();
-                };
-                let mut common = first.required_conditions();
-                for term in rest {
-                    let required = term.required_conditions();
-                    common.retain(|condition| required.contains(condition));
+        struct Open<'a> {
+            or: bool,
+            terms: std::slice::Iter<'a, ConditionTree>,
+            first: bool,
+            required: Vec<Arc<WhereCondition>>,
+        }
+        let mut open: Vec<Open> = Vec::new();
+        let mut next = Some(self);
+        loop {
+            let mut done = None;
+            if let Some(tree) = next.take() {
+                match tree {
+                    Self::Leaf(condition) => done = Some(vec![condition.clone()]),
+                    Self::And(terms) | Self::Or(terms) => open.push(Open {
+                        or: matches!(tree, Self::Or(_)),
+                        terms: terms.iter(),
+                        first: true,
+                        required: Vec::new(),
+                    }),
                 }
-                common
+            }
+            loop {
+                let Some(top) = open.last_mut() else {
+                    return done.expect("the tree is finished");
+                };
+                if let Some(required) = done.take() {
+                    if !top.or {
+                        top.required.extend(required);
+                    } else if top.first {
+                        top.required = required;
+                    } else {
+                        top.required
+                            .retain(|condition| required.contains(condition));
+                    }
+                    top.first = false;
+                }
+                if let Some(term) = top.terms.next() {
+                    next = Some(term);
+                    break;
+                }
+                done = Some(open.pop().expect("an AND or an OR is open").required);
             }
         }
     }
@@ -554,11 +746,36 @@ impl ConditionTree {
     /// counted once: every leaf is its own condition, and flattening only
     /// shares them. Saturates rather than overflowing.
     fn bytes(&self) -> usize {
-        match self {
-            ConditionTree::Leaf(cond) => condition_bytes(cond),
-            ConditionTree::And(terms) | ConditionTree::Or(terms) => terms
-                .iter()
-                .fold(0usize, |total, term| total.saturating_add(term.bytes())),
+        let mut total = 0usize;
+        let mut todo = vec![self];
+        while let Some(tree) = todo.pop() {
+            match tree {
+                ConditionTree::Leaf(cond) => total = total.saturating_add(condition_bytes(cond)),
+                ConditionTree::And(terms) | ConditionTree::Or(terms) => todo.extend(terms),
+            }
+        }
+        total
+    }
+}
+
+/// Dropped from a list rather than one call per level, so a deeply nested
+/// tree doesn't run out of stack as it is freed.
+impl Drop for ConditionTree {
+    fn drop(&mut self) {
+        let nested = |tree: &ConditionTree| match tree {
+            ConditionTree::And(terms) | ConditionTree::Or(terms) => !terms.is_empty(),
+            ConditionTree::Leaf(_) => false,
+        };
+        let mut rest = match self {
+            ConditionTree::And(terms) | ConditionTree::Or(terms) if terms.iter().any(nested) => {
+                std::mem::take(terms)
+            }
+            _ => return,
+        };
+        while let Some(mut tree) = rest.pop() {
+            if let ConditionTree::And(terms) | ConditionTree::Or(terms) = &mut tree {
+                rest.append(terms);
+            }
         }
     }
 }
@@ -3481,26 +3698,32 @@ struct ParsedConditions {
 /// `AND` alone. Parentheses leave no node of their own, so a parenthesised
 /// conjunction counts; an `OR` or a `NOT` hides everything under it.
 fn collect_top_level_equalities(expr: &BoolExpr, out: &mut Vec<Condition>) {
-    match expr {
-        BoolExpr::And(terms) => terms
-            .iter()
-            .for_each(|term| collect_top_level_equalities(term, out)),
-        BoolExpr::Leaf(WhereCondition::Comparison(cond)) if cond.op == CompOp::Eq => {
-            out.push(cond.clone())
+    // The expressions still to be read, the next one last.
+    let mut todo = vec![expr];
+    while let Some(expr) = todo.pop() {
+        match expr {
+            BoolExpr::And(terms) => todo.extend(terms.iter().rev()),
+            BoolExpr::Leaf(WhereCondition::Comparison(cond)) if cond.op == CompOp::Eq => {
+                out.push(cond.clone())
+            }
+            _ => {}
         }
-        _ => {}
     }
 }
 
 /// Whether a value stands anywhere in an expression where a condition
 /// should.
 fn holds_non_boolean(expr: &BoolExpr) -> bool {
-    match expr {
-        BoolExpr::NonBoolean(..) => true,
-        BoolExpr::And(terms) | BoolExpr::Or(terms) => terms.iter().any(holds_non_boolean),
-        BoolExpr::Not(inner) => holds_non_boolean(inner),
-        BoolExpr::Leaf(_) => false,
+    let mut todo = vec![expr];
+    while let Some(expr) = todo.pop() {
+        match expr {
+            BoolExpr::NonBoolean(..) => return true,
+            BoolExpr::And(terms) | BoolExpr::Or(terms) => todo.extend(terms),
+            BoolExpr::Not(inner) => todo.push(inner),
+            BoolExpr::Leaf(_) => {}
+        }
     }
+    false
 }
 
 /// A WHERE clause as written, before it is flattened.
@@ -3517,6 +3740,46 @@ enum BoolExpr {
     /// A value standing where a condition should, by its DynamoDB type: refused
     /// once its own operands are checked, naming the operator it stands under.
     NonBoolean(&'static str, Operand),
+}
+
+/// Dropped from a list rather than one call per level, so a deeply nested
+/// expression doesn't run out of stack as it is freed.
+impl Drop for BoolExpr {
+    fn drop(&mut self) {
+        fn children(expr: &mut BoolExpr, out: &mut Vec<BoolExpr>) {
+            match expr {
+                BoolExpr::And(terms) | BoolExpr::Or(terms) => out.append(terms),
+                BoolExpr::Not(inner) => out.push(inner.take()),
+                BoolExpr::Leaf(_) | BoolExpr::NonBoolean(..) => {}
+            }
+        }
+        let nested = |expr: &BoolExpr| match expr {
+            BoolExpr::And(terms) | BoolExpr::Or(terms) => !terms.is_empty(),
+            BoolExpr::Not(_) => true,
+            BoolExpr::Leaf(_) | BoolExpr::NonBoolean(..) => false,
+        };
+        let shallow = match self {
+            BoolExpr::And(terms) | BoolExpr::Or(terms) => !terms.iter().any(nested),
+            BoolExpr::Not(inner) => !nested(inner),
+            BoolExpr::Leaf(_) | BoolExpr::NonBoolean(..) => true,
+        };
+        if shallow {
+            return;
+        }
+        let mut rest = Vec::new();
+        children(self, &mut rest);
+        while let Some(mut expr) = rest.pop() {
+            children(&mut expr, &mut rest);
+        }
+    }
+}
+
+impl BoolExpr {
+    /// The expression, leaving an empty AND in its place. With `Drop`
+    /// implemented, this is how an expression is taken apart.
+    fn take(&mut self) -> BoolExpr {
+        std::mem::replace(self, BoolExpr::And(Vec::new()))
+    }
 }
 
 /// One bracket level of a WHERE clause as it is read: the terms of its OR so
@@ -4518,40 +4781,68 @@ fn skip_comparison(t: &mut Tokenizer, depth: usize) -> Result<(), String> {
 
 /// Drive `NOT` down to the leaves by De Morgan, so the tree that reaches
 /// `to_dnf` is a plain AND/OR of conditions.
+///
+/// The ANDs and ORs still open are kept in a list rather than in one call
+/// each, so the stack this uses doesn't grow with the nesting. Terms are
+/// taken in the order written, so the first refusal is the one a recursive
+/// walk would give.
 fn push_not_down(expr: BoolExpr, negated: bool) -> Result<BoolExpr, String> {
-    match expr {
-        BoolExpr::Not(inner) => push_not_down(*inner, !negated),
-        BoolExpr::And(terms) => {
-            let terms = terms
-                .into_iter()
-                .map(|e| push_not_down(e, negated))
-                .collect::<Result<Vec<_>, _>>()?;
-            Ok(if negated {
-                BoolExpr::Or(terms)
-            } else {
-                BoolExpr::And(terms)
-            })
-        }
-        BoolExpr::Or(terms) => {
-            let terms = terms
-                .into_iter()
-                .map(|e| push_not_down(e, negated))
-                .collect::<Result<Vec<_>, _>>()?;
-            Ok(if negated {
-                BoolExpr::And(terms)
-            } else {
-                BoolExpr::Or(terms)
-            })
-        }
-        BoolExpr::Leaf(cond) => {
-            if negated {
-                negate_condition(cond)
-            } else {
-                Ok(BoolExpr::Leaf(cond))
+    /// An AND or an OR being rebuilt: whether it comes out as an AND, whether
+    /// its terms are negated, the terms still to do and those done.
+    struct Open {
+        and: bool,
+        negated: bool,
+        terms: std::vec::IntoIter<BoolExpr>,
+        built: Vec<BoolExpr>,
+    }
+    let mut open: Vec<Open> = Vec::new();
+    let mut next = Some((expr, negated));
+    loop {
+        let mut done = None;
+        if let Some((mut expr, mut negated)) = next.take() {
+            while let BoolExpr::Not(inner) = &mut expr {
+                let inner = inner.take();
+                expr = inner;
+                negated = !negated;
+            }
+            match &mut expr {
+                BoolExpr::And(terms) | BoolExpr::Or(terms) => {
+                    let terms = std::mem::take(terms);
+                    open.push(Open {
+                        and: matches!(expr, BoolExpr::And(_)) != negated,
+                        negated,
+                        built: Vec::with_capacity(terms.len()),
+                        terms: terms.into_iter(),
+                    });
+                }
+                BoolExpr::Leaf(cond) if negated => {
+                    let cond = std::mem::replace(cond, WhereCondition::Exists(String::new()));
+                    done = Some(negate_condition(cond)?);
+                }
+                BoolExpr::Leaf(_) => done = Some(expr),
+                BoolExpr::Not(_) => unreachable!("every NOT in front has been read"),
+                BoolExpr::NonBoolean(..) => {
+                    unreachable!("a clause with a value for a condition is never flattened")
+                }
             }
         }
-        BoolExpr::NonBoolean(..) => {
-            unreachable!("a clause with a value for a condition is never flattened")
+        loop {
+            let Some(top) = open.last_mut() else {
+                return Ok(done.expect("the expression is finished"));
+            };
+            if let Some(term) = done.take() {
+                top.built.push(term);
+            }
+            if let Some(term) = top.terms.next() {
+                next = Some((term, top.negated));
+                break;
+            }
+            let Open { and, built, .. } = open.pop().expect("an AND or an OR is open");
+            done = Some(if and {
+                BoolExpr::And(built)
+            } else {
+                BoolExpr::Or(built)
+            });
         }
     }
 }
@@ -4751,70 +5042,112 @@ fn slots(groups: &Groups) -> usize {
 /// slots to `MAX_OR_SLOTS` between them, checking each arm before adding it.
 /// The conditions themselves are shared, so a slot costs a pointer however
 /// long the path or literal it names.
+///
+/// The ANDs and ORs still open are kept in a list rather than in one call
+/// each, so the stack this uses doesn't grow with the nesting. Each term is
+/// flattened before it is joined, in the order written, so a budget is
+/// checked at the same point a recursive walk would check it.
 pub(crate) fn to_dnf(tree: &ConditionTree) -> Result<Groups, String> {
-    let too_complex = || Err(TOO_COMPLEX.to_string());
-    match tree {
-        ConditionTree::Leaf(cond) => Ok(vec![vec![Arc::clone(cond)]]),
-        ConditionTree::Or(terms) => {
-            // Each arm has already held its own slots to the per-product
-            // budget, and alternatives side by side are no reason to refuse:
-            // DynamoDB runs far wider alternations (captured eu-west-2,
-            // 2026-10-10). Together they are held to the looser `MAX_OR_SLOTS`,
-            // checked before each arm is added.
-            let mut out: Groups = Vec::new();
-            let mut held = 0usize;
-            for term in terms {
-                let term_groups = to_dnf(term)?;
-                let term_slots = slots(&term_groups);
-                if out.len().saturating_add(term_groups.len()) > MAX_OR_GROUPS
-                    || held.saturating_add(term_slots) > MAX_OR_SLOTS
-                {
-                    return too_complex();
-                }
-                held += term_slots;
-                out.extend(term_groups);
+    /// An AND or an OR being flattened: its terms still to do, the groups so
+    /// far and the slots they hold.
+    struct Open<'a> {
+        or: bool,
+        terms: std::slice::Iter<'a, ConditionTree>,
+        out: Groups,
+        held: usize,
+    }
+    let mut open: Vec<Open> = Vec::new();
+    let mut next = Some(tree);
+    loop {
+        let mut done = None;
+        if let Some(tree) = next.take() {
+            match tree {
+                ConditionTree::Leaf(cond) => done = Some(vec![vec![Arc::clone(cond)]]),
+                ConditionTree::Or(terms) => open.push(Open {
+                    or: true,
+                    terms: terms.iter(),
+                    out: Vec::new(),
+                    held: 0,
+                }),
+                ConditionTree::And(terms) => open.push(Open {
+                    or: false,
+                    terms: terms.iter(),
+                    out: vec![Vec::new()],
+                    held: 0,
+                }),
             }
-            Ok(out)
         }
-        ConditionTree::And(terms) => {
-            let mut out: Groups = vec![Vec::new()];
-            let mut held = 0usize;
-            for term in terms {
-                let term_groups = to_dnf(term)?;
-                let term_slots = slots(&term_groups);
-                // Every group in hand meets every group of the term, so the
-                // product holds each held slot once per term group and each
-                // term slot once per group in hand.
-                let next_groups = out.len().saturating_mul(term_groups.len());
-                let next_slots = held
-                    .saturating_mul(term_groups.len())
-                    .saturating_add(term_slots.saturating_mul(out.len()));
-                if next_groups > MAX_OR_GROUPS || next_slots > MAX_TOTAL_CONDITIONS {
-                    return too_complex();
-                }
-                // The common shape: the term is a single conjunction, so the
-                // cross product is just an append onto every group in hand.
-                if let [only] = term_groups.as_slice() {
-                    for group in out.iter_mut() {
-                        group.extend(only.iter().cloned());
-                    }
+        loop {
+            let Some(top) = open.last_mut() else {
+                return Ok(done.expect("the tree is finished"));
+            };
+            if let Some(term_groups) = done.take() {
+                if top.or {
+                    join_arm(&mut top.out, &mut top.held, term_groups)?;
                 } else {
-                    let mut next = Vec::with_capacity(next_groups);
-                    for existing in &out {
-                        for group in &term_groups {
-                            let mut combined = Vec::with_capacity(existing.len() + group.len());
-                            combined.extend(existing.iter().cloned());
-                            combined.extend(group.iter().cloned());
-                            next.push(combined);
-                        }
-                    }
-                    out = next;
+                    join_term(&mut top.out, &mut top.held, term_groups)?;
                 }
-                held = next_slots;
             }
-            Ok(out)
+            if let Some(term) = top.terms.next() {
+                next = Some(term);
+                break;
+            }
+            done = Some(open.pop().expect("an AND or an OR is open").out);
         }
     }
+}
+
+/// Add an OR's next arm, flattened, to the groups `out` holding `held` slots.
+fn join_arm(out: &mut Groups, held: &mut usize, term_groups: Groups) -> Result<(), String> {
+    // Each arm has already held its own slots to the per-product budget, and
+    // alternatives side by side are no reason to refuse: DynamoDB runs far
+    // wider alternations (captured eu-west-2, 2026-10-10). Together they are
+    // held to the looser `MAX_OR_SLOTS`, checked before each arm is added.
+    let term_slots = slots(&term_groups);
+    if out.len().saturating_add(term_groups.len()) > MAX_OR_GROUPS
+        || held.saturating_add(term_slots) > MAX_OR_SLOTS
+    {
+        return Err(TOO_COMPLEX.to_string());
+    }
+    *held += term_slots;
+    out.extend(term_groups);
+    Ok(())
+}
+
+/// Join an AND's next term, flattened, to the groups `out` holding `held`
+/// slots.
+fn join_term(out: &mut Groups, held: &mut usize, term_groups: Groups) -> Result<(), String> {
+    let term_slots = slots(&term_groups);
+    // Every group in hand meets every group of the term, so the product holds
+    // each held slot once per term group and each term slot once per group in
+    // hand.
+    let next_groups = out.len().saturating_mul(term_groups.len());
+    let next_slots = held
+        .saturating_mul(term_groups.len())
+        .saturating_add(term_slots.saturating_mul(out.len()));
+    if next_groups > MAX_OR_GROUPS || next_slots > MAX_TOTAL_CONDITIONS {
+        return Err(TOO_COMPLEX.to_string());
+    }
+    // The common shape: the term is a single conjunction, so the cross
+    // product is just an append onto every group in hand.
+    if let [only] = term_groups.as_slice() {
+        for group in out.iter_mut() {
+            group.extend(only.iter().cloned());
+        }
+    } else {
+        let mut next = Vec::with_capacity(next_groups);
+        for existing in out.iter() {
+            for group in &term_groups {
+                let mut combined = Vec::with_capacity(existing.len() + group.len());
+                combined.extend(existing.iter().cloned());
+                combined.extend(group.iter().cloned());
+                next.push(combined);
+            }
+        }
+        *out = next;
+    }
+    *held = next_slots;
+    Ok(())
 }
 
 /// Look through the groups [`to_dnf`] would give for a tree, in its order,

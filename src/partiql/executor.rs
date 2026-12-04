@@ -323,18 +323,26 @@ fn reject_negated_key_filters(
     };
 
     // The groups joined to the rest of the clause by AND: each OR, and each
-    // AND under a `NOT`, with whether a `NOT` is written above it.
-    fn groups(clause: &WrittenClause, under_not: bool) -> Vec<(&[WrittenClause], bool)> {
-        match clause {
-            WrittenClause::And(terms) if !under_not => {
-                terms.iter().flat_map(|term| groups(term, false)).collect()
+    // AND under a `NOT`, with whether a `NOT` is written above it. Like the
+    // other walks of a clause here, it keeps what is still to be read in a
+    // list rather than in one call per level.
+    fn groups(clause: &WrittenClause) -> Vec<(&[WrittenClause], bool)> {
+        let mut out = Vec::new();
+        // The clauses still to be read, the next one last.
+        let mut todo = vec![(clause, false)];
+        while let Some((clause, under_not)) = todo.pop() {
+            match clause {
+                WrittenClause::And(terms) if !under_not => {
+                    todo.extend(terms.iter().rev().map(|term| (term, false)))
+                }
+                WrittenClause::And(branches) | WrittenClause::Or(branches) => {
+                    out.push((branches.as_slice(), under_not))
+                }
+                WrittenClause::Not(inner) => todo.push((inner, true)),
+                WrittenClause::Leaf(_) | WrittenClause::Operand(_) => {}
             }
-            WrittenClause::And(branches) | WrittenClause::Or(branches) => {
-                vec![(branches.as_slice(), under_not)]
-            }
-            WrittenClause::Not(inner) => groups(inner, true),
-            WrittenClause::Leaf(_) | WrittenClause::Operand(_) => Vec::new(),
         }
+        out
     }
     // Each condition in a clause, with whether a `NOT` is written over it or
     // in it.
@@ -343,30 +351,33 @@ fn reject_negated_key_filters(
         under_not: bool,
         out: &mut Vec<(&'a WhereCondition, bool)>,
     ) {
-        match clause {
-            WrittenClause::Leaf(cond) => {
-                let spelt_with_not = matches!(
-                    **cond,
-                    WhereCondition::NotComparison(_)
-                        | WhereCondition::NotBeginsWith(..)
-                        | WhereCondition::NotBetween(..)
-                        | WhereCondition::NotContains(..)
-                        | WhereCondition::IsNotMissing(_)
-                        | WhereCondition::IsNotType(..)
-                        | WhereCondition::Not(_)
-                );
-                out.push((cond, under_not || spelt_with_not));
+        let mut todo = vec![(clause, under_not)];
+        while let Some((clause, under_not)) = todo.pop() {
+            match clause {
+                WrittenClause::Leaf(cond) => {
+                    let spelt_with_not = matches!(
+                        **cond,
+                        WhereCondition::NotComparison(_)
+                            | WhereCondition::NotBeginsWith(..)
+                            | WhereCondition::NotBetween(..)
+                            | WhereCondition::NotContains(..)
+                            | WhereCondition::IsNotMissing(_)
+                            | WhereCondition::IsNotType(..)
+                            | WhereCondition::Not(_)
+                    );
+                    out.push((cond, under_not || spelt_with_not));
+                }
+                WrittenClause::And(terms) | WrittenClause::Or(terms) => {
+                    todo.extend(terms.iter().rev().map(|term| (term, under_not)))
+                }
+                WrittenClause::Not(inner) => todo.push((inner, true)),
+                // Only a clause refused before it runs holds one.
+                WrittenClause::Operand(_) => {}
             }
-            WrittenClause::And(terms) | WrittenClause::Or(terms) => {
-                terms.iter().for_each(|term| leaves(term, under_not, out))
-            }
-            WrittenClause::Not(inner) => leaves(inner, true, out),
-            // Only a clause refused before it runs holds one.
-            WrittenClause::Operand(_) => {}
         }
     }
 
-    for (branches, negated) in groups(&wc.written, false) {
+    for (branches, negated) in groups(&wc.written) {
         let branch_leaves: Vec<Vec<(&WhereCondition, bool)>> = branches
             .iter()
             .map(|branch| {
@@ -416,11 +427,17 @@ fn partition_key_given(wc: &WhereClause, read_pk: &str) -> bool {
 /// The conditions joined to the rest of a clause as written by AND alone,
 /// outside any OR or NOT. Brackets leave no node, so they don't matter.
 fn top_level_conditions(written: &WrittenClause) -> Vec<&Arc<WhereCondition>> {
-    match written {
-        WrittenClause::Leaf(condition) => vec![condition],
-        WrittenClause::And(terms) => terms.iter().flat_map(top_level_conditions).collect(),
-        WrittenClause::Or(_) | WrittenClause::Not(_) | WrittenClause::Operand(_) => Vec::new(),
+    let mut out = Vec::new();
+    // The clauses still to be read, the next one last.
+    let mut todo = vec![written];
+    while let Some(written) = todo.pop() {
+        match written {
+            WrittenClause::Leaf(condition) => out.push(condition),
+            WrittenClause::And(terms) => todo.extend(terms.iter().rev()),
+            WrittenClause::Or(_) | WrittenClause::Not(_) | WrittenClause::Operand(_) => {}
+        }
     }
+    out
 }
 
 /// Whether a read is planned on the partition key as the clause is written:
@@ -470,18 +487,27 @@ fn partition_key_read(wc: &WhereClause, read_pk: &str, parameters: &[AttributeVa
 /// OR n = 5)` runs, and `NOT NOT pk = 'a' ORDER BY sk` is refused for having no
 /// partition key condition).
 fn read_planned_by_key(wc: &WhereClause, read_pk: &str, parameters: &[AttributeValue]) -> bool {
-    fn names_key(written: &WrittenClause, read_pk: &str, in_or: bool) -> bool {
-        match written {
-            WrittenClause::Leaf(condition) => {
-                in_or
-                    && condition_paths(condition)
-                        .into_iter()
-                        .any(|path| names_attribute(path, read_pk))
+    fn names_key(written: &WrittenClause, read_pk: &str) -> bool {
+        // The clauses still to be read, the next one last, with whether an
+        // OR is written above each.
+        let mut todo = vec![(written, false)];
+        while let Some((written, in_or)) = todo.pop() {
+            match written {
+                WrittenClause::Leaf(condition) => {
+                    if in_or
+                        && condition_paths(condition)
+                            .into_iter()
+                            .any(|path| names_attribute(path, read_pk))
+                    {
+                        return true;
+                    }
+                }
+                WrittenClause::And(terms) => todo.extend(terms.iter().rev().map(|t| (t, in_or))),
+                WrittenClause::Or(terms) => todo.extend(terms.iter().rev().map(|t| (t, true))),
+                WrittenClause::Not(_) | WrittenClause::Operand(_) => {}
             }
-            WrittenClause::And(terms) => terms.iter().any(|t| names_key(t, read_pk, in_or)),
-            WrittenClause::Or(terms) => terms.iter().any(|t| names_key(t, read_pk, true)),
-            WrittenClause::Not(_) | WrittenClause::Operand(_) => false,
         }
+        false
     }
     let at_top = top_level_conditions(&wc.written)
         .into_iter()
@@ -493,7 +519,7 @@ fn read_planned_by_key(wc: &WhereClause, read_pk: &str, parameters: &[AttributeV
     if at_top {
         partition_key_read(wc, read_pk, parameters)
     } else {
-        names_key(&wc.written, read_pk, false)
+        names_key(&wc.written, read_pk)
     }
 }
 
@@ -1143,26 +1169,75 @@ fn key_tree(
             ) && condition_path(cond).is_some_and(keyed)
         }
     };
+    // Both walks keep what is still to be read in a list rather than in one
+    // call per level, so a deeply nested clause doesn't run out of stack.
     fn mentions_key(tree: &ConditionTree, is_key: &dyn Fn(&WhereCondition) -> bool) -> bool {
-        match tree {
-            ConditionTree::Leaf(cond) => is_key(cond),
-            ConditionTree::And(terms) | ConditionTree::Or(terms) => {
-                terms.iter().any(|t| mentions_key(t, is_key))
+        let mut todo = vec![tree];
+        while let Some(tree) = todo.pop() {
+            match tree {
+                ConditionTree::Leaf(cond) => {
+                    if is_key(cond) {
+                        return true;
+                    }
+                }
+                ConditionTree::And(terms) | ConditionTree::Or(terms) => todo.extend(terms),
             }
         }
+        false
     }
     fn project(tree: &ConditionTree, is_key: &dyn Fn(&WhereCondition) -> bool) -> ConditionTree {
-        match tree {
-            ConditionTree::Leaf(cond) if is_key(cond) => ConditionTree::Leaf(cond.clone()),
-            ConditionTree::Leaf(_) => ConditionTree::And(Vec::new()),
-            // Keep the branch structure when any alternative names a key.
-            // An empty alternative then still represents a scan branch.
-            ConditionTree::Or(terms) if terms.iter().any(|t| mentions_key(t, is_key)) => {
-                ConditionTree::Or(terms.iter().map(|t| project(t, is_key)).collect())
+        /// An AND or an OR being projected: its terms still to do and those
+        /// done.
+        struct Open<'a> {
+            or: bool,
+            terms: std::slice::Iter<'a, ConditionTree>,
+            built: Vec<ConditionTree>,
+        }
+        let mut open: Vec<Open> = Vec::new();
+        let mut next = Some(tree);
+        loop {
+            let mut done = None;
+            if let Some(tree) = next.take() {
+                match tree {
+                    ConditionTree::Leaf(cond) if is_key(cond) => {
+                        done = Some(ConditionTree::Leaf(cond.clone()))
+                    }
+                    ConditionTree::Leaf(_) => done = Some(ConditionTree::And(Vec::new())),
+                    // Keep the branch structure when any alternative names a
+                    // key. An empty alternative then still represents a scan
+                    // branch.
+                    ConditionTree::Or(terms) if terms.iter().any(|t| mentions_key(t, is_key)) => {
+                        open.push(Open {
+                            or: true,
+                            terms: terms.iter(),
+                            built: Vec::with_capacity(terms.len()),
+                        })
+                    }
+                    ConditionTree::Or(_) => done = Some(ConditionTree::And(Vec::new())),
+                    ConditionTree::And(terms) => open.push(Open {
+                        or: false,
+                        terms: terms.iter(),
+                        built: Vec::with_capacity(terms.len()),
+                    }),
+                }
             }
-            ConditionTree::Or(_) => ConditionTree::And(Vec::new()),
-            ConditionTree::And(terms) => {
-                ConditionTree::And(terms.iter().map(|t| project(t, is_key)).collect())
+            loop {
+                let Some(top) = open.last_mut() else {
+                    return done.expect("the tree is finished");
+                };
+                if let Some(term) = done.take() {
+                    top.built.push(term);
+                }
+                if let Some(term) = top.terms.next() {
+                    next = Some(term);
+                    break;
+                }
+                let Open { or, built, .. } = open.pop().expect("an AND or an OR is open");
+                done = Some(if or {
+                    ConditionTree::Or(built)
+                } else {
+                    ConditionTree::And(built)
+                });
             }
         }
     }
@@ -1825,15 +1900,22 @@ fn validate_operand_types(
 
     // The clause as written, through AND, OR, NOT and brackets, so the first
     // fault written is the one reported (captured eu-west-2, 2026-11-11).
+    // What is still to be read is kept in a list rather than in one call per
+    // level, so a deeply nested clause doesn't run out of stack.
     fn walk(clause: &WrittenClause, parameters: &[AttributeValue]) -> Result<()> {
-        match clause {
-            WrittenClause::Leaf(condition) => check(condition, parameters),
-            WrittenClause::And(terms) | WrittenClause::Or(terms) => {
-                terms.iter().try_for_each(|term| walk(term, parameters))
+        // The clauses still to be read, the next one last.
+        let mut todo = vec![clause];
+        while let Some(clause) = todo.pop() {
+            match clause {
+                WrittenClause::Leaf(condition) => check(condition, parameters)?,
+                WrittenClause::And(terms) | WrittenClause::Or(terms) => {
+                    todo.extend(terms.iter().rev())
+                }
+                WrittenClause::Not(inner) => todo.push(inner),
+                WrittenClause::Operand(operand) => check_operand(operand, parameters)?,
             }
-            WrittenClause::Not(inner) => walk(inner, parameters),
-            WrittenClause::Operand(operand) => check_operand(operand, parameters),
         }
+        Ok(())
     }
 
     match where_clause {
@@ -2852,10 +2934,16 @@ enum ScanShape {
 fn scan_shape(wc: &WhereClause, read_pk: &str, read_sk: Option<&str>) -> Option<ScanShape> {
     use crate::partiql::parser::ConditionTree;
     let read_sk = read_sk?;
+    // The terms an AND joins, through any ANDs nested in it, in the order
+    // written. What is still to be read is kept in a list rather than in one
+    // call per level.
     fn terms<'a>(tree: &'a ConditionTree, out: &mut Vec<&'a ConditionTree>) {
-        match tree {
-            ConditionTree::And(inner) => inner.iter().for_each(|t| terms(t, out)),
-            other => out.push(other),
+        let mut todo = vec![tree];
+        while let Some(tree) = todo.pop() {
+            match tree {
+                ConditionTree::And(inner) => todo.extend(inner.iter().rev()),
+                other => out.push(other),
+            }
         }
     }
     let leaf = |tree: &'_ ConditionTree| match tree {
@@ -4210,11 +4298,15 @@ fn ends_on_last_row(
 
 /// Whether a clause as written holds a `NOT` anywhere.
 fn written_with_not(written: &WrittenClause) -> bool {
-    match written {
-        WrittenClause::Not(_) => true,
-        WrittenClause::And(terms) | WrittenClause::Or(terms) => terms.iter().any(written_with_not),
-        WrittenClause::Leaf(_) | WrittenClause::Operand(_) => false,
+    let mut todo = vec![written];
+    while let Some(written) = todo.pop() {
+        match written {
+            WrittenClause::Not(_) => return true,
+            WrittenClause::And(terms) | WrittenClause::Or(terms) => todo.extend(terms),
+            WrittenClause::Leaf(_) | WrittenClause::Operand(_) => {}
+        }
     }
+    false
 }
 
 /// Split each group's multi-value `IN` on the sort key into one group per
@@ -6250,22 +6342,60 @@ fn matches_where(
     {
         return false;
     }
+    // An AND stops at its first term that fails and an OR at its first that
+    // holds, the terms read in the order written. The ANDs and ORs open are
+    // kept in a list rather than in one call each, so the stack this uses
+    // doesn't grow with the nesting.
     fn matches_tree(
         item: &Item,
         tree: &crate::partiql::parser::ConditionTree,
         parameters: &[AttributeValue],
     ) -> bool {
         use crate::partiql::parser::ConditionTree;
-        match tree {
-            ConditionTree::Leaf(condition) => {
-                matches_conditions(item, std::slice::from_ref(condition), parameters)
+        let leaf = |condition: &Arc<WhereCondition>| {
+            matches_conditions(item, std::slice::from_ref(condition), parameters)
+        };
+        if let ConditionTree::Leaf(condition) = tree {
+            return leaf(condition);
+        }
+        /// An AND or an OR being decided, with its terms still to read.
+        struct Open<'a> {
+            and: bool,
+            terms: std::slice::Iter<'a, ConditionTree>,
+        }
+        let mut open: Vec<Open> = Vec::new();
+        let mut next = Some(tree);
+        loop {
+            let mut decided = None;
+            if let Some(tree) = next.take() {
+                match tree {
+                    ConditionTree::Leaf(condition) => decided = Some(leaf(condition)),
+                    ConditionTree::And(terms) | ConditionTree::Or(terms) => open.push(Open {
+                        and: matches!(tree, ConditionTree::And(_)),
+                        terms: terms.iter(),
+                    }),
+                }
             }
-            ConditionTree::And(terms) => terms
-                .iter()
-                .all(|term| matches_tree(item, term, parameters)),
-            ConditionTree::Or(terms) => terms
-                .iter()
-                .any(|term| matches_tree(item, term, parameters)),
+            loop {
+                let Some(top) = open.last_mut() else {
+                    return decided.expect("the tree is decided");
+                };
+                // A term that fails an AND, or holds for an OR, decides it.
+                if let Some(holds) = decided
+                    && holds != top.and
+                {
+                    open.pop();
+                    continue;
+                }
+                if let Some(term) = top.terms.next() {
+                    next = Some(term);
+                    break;
+                }
+                // Every term read without one deciding it: an AND holds and
+                // an OR fails, with no terms as with many.
+                decided = Some(top.and);
+                open.pop();
+            }
         }
     }
     matches_tree(item, &wc.tree, parameters)

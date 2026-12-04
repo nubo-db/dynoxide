@@ -1,0 +1,48 @@
+{
+  "os": "Linux",
+  "kernel": "7.0.0-1020-azure",
+  "arch": "x86_64",
+  "cpu_model": "AMD EPYC 9V74 80-Core Processor",
+  "cpu_cores": "4",
+  "total_ram_gb": "15.6",
+  "rust_version": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+  "dynoxide_version": "5.0.0",
+  "dynoxide_commit": "56143ab",
+  "dynamodb_local_image_id": "sha256:6ada6",
+  "dynoxide_binary_bytes": 10564848,
+  "dynamodb_local_image_bytes": 240983331,
+  "localstack_image_bytes": 356005316,
+  "floci_image_bytes": 87567747,
+  "ministack_image_bytes": 68801072,
+  "images": {
+    "dynamodb_local": {
+      "ref": "amazon/dynamodb-local:latest",
+      "id": "sha256:6ada631ec7aa5fc83446855eb17233e3dad184fec47477e8140c6c569cfe0c86",
+      "digest": "sha256:6ada631ec7aa5fc83446855eb17233e3dad184fec47477e8140c6c569cfe0c86",
+      "version": null,
+      "bytes": 240983331
+    },
+    "localstack": {
+      "ref": "localstack/localstack:latest",
+      "id": "sha256:6d30142d1c8ed9af2dd91f37f6fff21fda8bbd53919483026bb955c084509d20",
+      "digest": "sha256:6d30142d1c8ed9af2dd91f37f6fff21fda8bbd53919483026bb955c084509d20",
+      "version": null,
+      "bytes": 356005316
+    },
+    "floci": {
+      "ref": "floci/floci:latest",
+      "id": "sha256:8e4febf54c41f18b68d7970e81143fea68ed5f50c54688fae0f23a122587a7b5",
+      "digest": "sha256:8e4febf54c41f18b68d7970e81143fea68ed5f50c54688fae0f23a122587a7b5",
+      "version": "2.6.0",
+      "bytes": 87567747
+    },
+    "ministack": {
+      "ref": "ministackorg/ministack:latest",
+      "id": "sha256:bdd080baba64f2062a512dac90398006460ce3a529b348681537a1c32efe36c0",
+      "digest": "sha256:bdd080baba64f2062a512dac90398006460ce3a529b348681537a1c32efe36c0",
+      "version": "1.5.46",
+      "bytes": 68801072
+    }
+  },
+  "timestamp": "2026-12-04T20:54:05.525484+00:00"
+}

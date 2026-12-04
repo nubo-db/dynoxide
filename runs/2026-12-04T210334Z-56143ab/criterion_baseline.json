@@ -1,0 +1,15 @@
+{
+  "put_item/put_item/small": 10448,
+  "put_item/put_item/medium": 24587,
+  "put_item/put_item/large": 199384,
+  "get_item": 10811,
+  "query_base_table": 1035103,
+  "query_gsi": 22929,
+  "scan_with_filter": 8389050,
+  "update_item": 241844,
+  "delete_item": 52582,
+  "batch_write_item_25": 694013,
+  "batch_get_item_100": 1083962,
+  "batch_execute_statement_25": 347735,
+  "transact_write_items_4": 183750
+}

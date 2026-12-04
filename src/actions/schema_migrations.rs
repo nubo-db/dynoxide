@@ -10,7 +10,7 @@ use crate::errors::{DynoxideError, Result};
 use crate::storage::TableMetadata;
 use crate::storage_backend::schema::{self, OpenMigrations};
 use crate::storage_backend::sql_builders::{self, IndexKind};
-use crate::storage_backend::{DataTable, IndexTable, StorageBackend};
+use crate::storage_backend::{BackendError, DataTable, IndexTable, StorageBackend};
 
 /// Bring a database an earlier build wrote up to date, as `plan` says: rebuild
 /// its multi-attribute GSIs, recompute the stored sizes of its vector tables,
@@ -60,7 +60,7 @@ pub(crate) async fn run_open_migrations<S: StorageBackend>(
         || (plan.index_stream_records
             && !plan.record_stream_history
             && !plan.read_only
-            && !storage.all_streams().await?.is_empty());
+            && any_streams(storage.all_streams().await)?);
     // A new database, which the wasm open records no version for, has no
     // tables and nothing to upgrade.
     if !plan.read_only && steps_by_version && !storage.list_table_names().await?.is_empty() {
@@ -250,6 +250,18 @@ struct Copied {
 fn announce_upgrade() -> web_time::Instant {
     crate::stderr_line(format_args!("{}", schema::upgrading_line()));
     web_time::Instant::now()
+}
+
+/// Whether a table has or had a stream, from the backend's list of streams. A
+/// backend without streams, as the browser build is, has none.
+fn any_streams(
+    found: std::result::Result<Vec<crate::storage::TableStream>, BackendError>,
+) -> Result<bool> {
+    match found {
+        Ok(streams) => Ok(!streams.is_empty()),
+        Err(BackendError::Unsupported { .. }) => Ok(false),
+        Err(e) => Err(e.into()),
+    }
 }
 
 /// An index table an earlier build made, with what working out its rows'
@@ -1142,6 +1154,21 @@ mod tests {
     /// Every item of every parallel scan of every table, by table, then total,
     /// then segment, in the order the scan returned them.
     type Segments = Vec<Vec<Vec<Item>>>;
+
+    /// The browser build has no streams, and says so as an unsupported
+    /// capability. An open there of a file between schema versions 14 and 17
+    /// asks whether a table has a stream, and has to hear "no" rather than
+    /// fail.
+    #[test]
+    fn a_backend_without_streams_has_none_to_index() {
+        use crate::storage_backend::BackendError;
+        let unsupported = Err(BackendError::Unsupported {
+            capability: "streams",
+        });
+        assert!(!super::any_streams(unsupported).unwrap());
+        assert!(!super::any_streams(Ok(Vec::new())).unwrap());
+        assert!(super::any_streams(Err(BackendError::Other("disk I/O error".into()))).is_err());
+    }
 
     /// Every row of every SQLite table but `_config`, by table name, in key
     /// order: what the file holds, column for column.

@@ -200,7 +200,9 @@ pub fn refuse_newer_mid_migration(recorded: Option<u32>) -> Result<(), String> {
 /// version, or one whose stream record table lacks a column this build reads.
 ///
 /// The `-wal` and `-shm` files need to be writable too, for the reason
-/// [`read_only_needs_hash_prefixes`] gives.
+/// [`read_only_needs_hash_prefixes`] gives. Only the native open reaches
+/// those writes read-only.
+#[cfg(any(feature = "native-sqlite", feature = "_has-encryption"))]
 pub fn read_only_needs_upgrade() -> String {
     "this database was last opened writable by an earlier release of Dynoxide, \
      so this build must change it before reading it, and it is open \

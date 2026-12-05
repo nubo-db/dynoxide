@@ -450,9 +450,11 @@ creates the tables from the schema above, saved as `tests/schema.json`:
 </phpunit>
 ```
 
-The extension sets `AWS_ENDPOINT_URL_DYNAMODB` but not the Streams variable,
-so the test gives the Streams client its endpoint. Without it, the client
-goes to AWS.
+From `nubo-db/dynoxide` 1.8.2 the extension also sets
+`AWS_ENDPOINT_URL_DYNAMODB_STREAMS`, so `new DynamoDbStreamsClient([])` finds
+Dynoxide too. This page was run with 1.8.1, whose extension sets only
+`AWS_ENDPOINT_URL_DYNAMODB`, so the test gives the Streams client its
+endpoint. On 1.8.1 or earlier, a Streams client without it goes to AWS.
 
 ### In local development
 

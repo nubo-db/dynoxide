@@ -319,6 +319,13 @@ pub struct PutItemParams {
     )]
     #[serde(default)]
     pub return_consumed_capacity: Option<String>,
+
+    #[schemars(
+        description = RETURN_ITEM_COLLECTION_METRICS,
+        extend("enum" = RETURN_ITEM_COLLECTION_METRICS_VALUES)
+    )]
+    #[serde(default)]
+    pub return_item_collection_metrics: Option<String>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -398,6 +405,13 @@ pub struct UpdateItemParams {
     )]
     #[serde(default)]
     pub return_consumed_capacity: Option<String>,
+
+    #[schemars(
+        description = RETURN_ITEM_COLLECTION_METRICS,
+        extend("enum" = RETURN_ITEM_COLLECTION_METRICS_VALUES)
+    )]
+    #[serde(default)]
+    pub return_item_collection_metrics: Option<String>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -477,6 +491,15 @@ pub struct QueryParams {
     )]
     pub scan_index_forward: Option<serde_json::Value>,
 
+    /// Passed to Query's own decoder as given, so it is read as the HTTP API
+    /// reads it; the schema still advertises a boolean.
+    #[schemars(
+        description = "Whether to use strongly consistent reads",
+        with = "Option<bool>"
+    )]
+    #[serde(default)]
+    pub consistent_read: Option<serde_json::Value>,
+
     /// Passed to Query's own decoder as given, so a negative, a fraction or a
     /// value past 32 bits is read as the HTTP API reads it; the schema still
     /// advertises the unsigned integer it always has.
@@ -531,6 +554,15 @@ pub struct ScanParams {
         with = "Option<usize>"
     )]
     pub limit: Option<serde_json::Value>,
+
+    /// Passed to Scan's own decoder as given, as `consistent_read` is on
+    /// `get_item`.
+    #[schemars(
+        description = "Whether to use strongly consistent reads",
+        with = "Option<bool>"
+    )]
+    #[serde(default)]
+    pub consistent_read: Option<serde_json::Value>,
 
     #[schemars(description = "Exclusive start key for pagination, in DynamoDB JSON format")]
     pub exclusive_start_key: Option<serde_json::Value>,
@@ -602,6 +634,13 @@ pub struct DeleteItemParams {
     )]
     #[serde(default)]
     pub return_consumed_capacity: Option<String>,
+
+    #[schemars(
+        description = RETURN_ITEM_COLLECTION_METRICS,
+        extend("enum" = RETURN_ITEM_COLLECTION_METRICS_VALUES)
+    )]
+    #[serde(default)]
+    pub return_item_collection_metrics: Option<String>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -2003,6 +2042,10 @@ impl McpServer {
                     "ReturnConsumedCapacity",
                     string_member(params.return_consumed_capacity),
                 ),
+                (
+                    "ReturnItemCollectionMetrics",
+                    string_member(params.return_item_collection_metrics),
+                ),
             ],
         ) {
             Ok(request) => request,
@@ -2093,6 +2136,10 @@ impl McpServer {
                 ("TableName", Some(params.table_name.into())),
                 ("Key", Some(params.key)),
                 ("UpdateExpression", string_member(params.update_expression)),
+                (
+                    "ReturnItemCollectionMetrics",
+                    string_member(params.return_item_collection_metrics),
+                ),
                 (
                     "ConditionExpression",
                     string_member(params.condition_expression),
@@ -2218,6 +2265,7 @@ impl McpServer {
                 ("ExclusiveStartKey", params.exclusive_start_key),
                 ("IndexName", string_member(params.index_name)),
                 ("Select", string_member(params.select)),
+                ("ConsistentRead", params.consistent_read),
                 (
                     "ReturnConsumedCapacity",
                     string_member(params.return_consumed_capacity),
@@ -2266,6 +2314,7 @@ impl McpServer {
                 ("ExclusiveStartKey", params.exclusive_start_key),
                 ("IndexName", string_member(params.index_name)),
                 ("Select", string_member(params.select)),
+                ("ConsistentRead", params.consistent_read),
                 ("Segment", params.segment),
                 ("TotalSegments", params.total_segments),
                 (
@@ -2336,6 +2385,10 @@ impl McpServer {
                 (
                     "ReturnConsumedCapacity",
                     string_member(params.return_consumed_capacity),
+                ),
+                (
+                    "ReturnItemCollectionMetrics",
+                    string_member(params.return_item_collection_metrics),
                 ),
             ],
         ) {

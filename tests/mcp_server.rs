@@ -277,6 +277,246 @@ fn the_capacity_parameter_lists_its_values_in_the_schema() {
 }
 
 #[test]
+fn put_item_returns_item_collection_metrics_when_asked() {
+    let mut child = spawn_mcp();
+    init_mcp(&mut child);
+
+    call_tool(
+        &mut child,
+        1,
+        "create_table",
+        json!({
+            "table_name": "Cap",
+            "key_schema": [
+                {"attribute_name": "pk", "key_type": "HASH"},
+                {"attribute_name": "sk", "key_type": "RANGE"}
+            ],
+            "attribute_definitions": [
+                {"attribute_name": "pk", "attribute_type": "S"},
+                {"attribute_name": "sk", "attribute_type": "S"},
+                {"attribute_name": "l", "attribute_type": "S"}
+            ],
+            "local_secondary_indexes": [{
+                "IndexName": "byL",
+                "KeySchema": [
+                    {"AttributeName": "pk", "KeyType": "HASH"},
+                    {"AttributeName": "l", "KeyType": "RANGE"}
+                ],
+                "Projection": {"ProjectionType": "ALL"}
+            }]
+        }),
+    );
+
+    let resp = call_tool(
+        &mut child,
+        2,
+        "put_item",
+        json!({
+            "table_name": "Cap",
+            "item": {"pk": {"S": "p"}, "sk": {"S": "s9"}, "l": {"S": "l9"}},
+            "return_item_collection_metrics": "SIZE"
+        }),
+    );
+    assert!(!is_tool_error(&resp), "{resp}");
+    let body = tool_content(&resp);
+    assert!(
+        !body["ItemCollectionMetrics"].is_null(),
+        "the tool returned no ItemCollectionMetrics: {body}"
+    );
+
+    drop(child.stdin.take());
+    let _ = child.wait();
+}
+
+/// Create a table with a local secondary index on `l`, for the metrics tests.
+fn create_table_with_lsi(child: &mut std::process::Child, id: u64, name: &str) {
+    let resp = call_tool(
+        child,
+        id,
+        "create_table",
+        json!({
+            "table_name": name,
+            "key_schema": [
+                {"attribute_name": "pk", "key_type": "HASH"},
+                {"attribute_name": "sk", "key_type": "RANGE"}
+            ],
+            "attribute_definitions": [
+                {"attribute_name": "pk", "attribute_type": "S"},
+                {"attribute_name": "sk", "attribute_type": "S"},
+                {"attribute_name": "l", "attribute_type": "S"}
+            ],
+            "local_secondary_indexes": [{
+                "IndexName": "byL",
+                "KeySchema": [
+                    {"AttributeName": "pk", "KeyType": "HASH"},
+                    {"AttributeName": "l", "KeyType": "RANGE"}
+                ],
+                "Projection": {"ProjectionType": "ALL"}
+            }]
+        }),
+    );
+    assert!(!is_tool_error(&resp), "{resp}");
+}
+
+#[test]
+fn update_item_returns_item_collection_metrics_when_asked() {
+    let mut child = spawn_mcp();
+    init_mcp(&mut child);
+    create_table_with_lsi(&mut child, 1, "CapU");
+
+    let resp = call_tool(
+        &mut child,
+        2,
+        "update_item",
+        json!({
+            "table_name": "CapU",
+            "key": {"pk": {"S": "p"}, "sk": {"S": "s9"}},
+            "update_expression": "SET l = :l",
+            "expression_attribute_values": {":l": {"S": "l9"}},
+            "return_item_collection_metrics": "SIZE"
+        }),
+    );
+    assert!(!is_tool_error(&resp), "{resp}");
+    let body = tool_content(&resp);
+    assert!(
+        !body["ItemCollectionMetrics"].is_null(),
+        "the tool returned no ItemCollectionMetrics: {body}"
+    );
+
+    drop(child.stdin.take());
+    let _ = child.wait();
+}
+
+#[test]
+fn delete_item_returns_item_collection_metrics_when_asked() {
+    let mut child = spawn_mcp();
+    init_mcp(&mut child);
+    create_table_with_lsi(&mut child, 1, "CapD");
+
+    let resp = call_tool(
+        &mut child,
+        2,
+        "put_item",
+        json!({
+            "table_name": "CapD",
+            "item": {"pk": {"S": "p"}, "sk": {"S": "s9"}, "l": {"S": "l9"}}
+        }),
+    );
+    assert!(!is_tool_error(&resp), "{resp}");
+
+    let resp = call_tool(
+        &mut child,
+        3,
+        "delete_item",
+        json!({
+            "table_name": "CapD",
+            "key": {"pk": {"S": "p"}, "sk": {"S": "s9"}},
+            "return_item_collection_metrics": "SIZE"
+        }),
+    );
+    assert!(!is_tool_error(&resp), "{resp}");
+    let body = tool_content(&resp);
+    assert!(
+        !body["ItemCollectionMetrics"].is_null(),
+        "the tool returned no ItemCollectionMetrics: {body}"
+    );
+
+    drop(child.stdin.take());
+    let _ = child.wait();
+}
+
+/// Put one item into `table`, then return the capacity units a read of it
+/// reports. `read` is the tool name; `extra` adds its arguments.
+fn read_capacity_units(
+    child: &mut std::process::Child,
+    first_id: u64,
+    table: &str,
+    read: &str,
+    extra: Value,
+) -> f64 {
+    let resp = call_tool(
+        child,
+        first_id,
+        "put_item",
+        json!({"table_name": table, "item": {"pk": {"S": "a"}}}),
+    );
+    assert!(!is_tool_error(&resp), "{resp}");
+
+    let mut args = json!({"table_name": table, "return_consumed_capacity": "TOTAL"});
+    args.as_object_mut()
+        .unwrap()
+        .extend(extra.as_object().unwrap().clone());
+    let resp = call_tool(child, first_id + 1, read, args);
+    assert!(!is_tool_error(&resp), "{resp}");
+    tool_content(&resp)["ConsumedCapacity"]["CapacityUnits"]
+        .as_f64()
+        .unwrap()
+}
+
+#[test]
+fn query_and_scan_pass_consistent_read_to_the_capacity_it_reports() {
+    let mut child = spawn_mcp();
+    init_mcp(&mut child);
+    call_tool(
+        &mut child,
+        1,
+        "create_table",
+        json!({
+            "table_name": "Cons",
+            "key_schema": [{"attribute_name": "pk", "key_type": "HASH"}],
+            "attribute_definitions": [{"attribute_name": "pk", "attribute_type": "S"}]
+        }),
+    );
+
+    let query_key = json!({
+        "key_condition_expression": "pk = :p",
+        "expression_attribute_values": {":p": {"S": "a"}}
+    });
+    let eventual = read_capacity_units(
+        &mut child,
+        2,
+        "Cons",
+        "query",
+        merge(&query_key, json!({"consistent_read": false})),
+    );
+    let strong = read_capacity_units(
+        &mut child,
+        4,
+        "Cons",
+        "query",
+        merge(&query_key, json!({"consistent_read": true})),
+    );
+    assert_eq!(strong, 2.0 * eventual, "query ignored consistent_read");
+
+    let eventual = read_capacity_units(
+        &mut child,
+        6,
+        "Cons",
+        "scan",
+        json!({"consistent_read": false}),
+    );
+    let strong = read_capacity_units(
+        &mut child,
+        8,
+        "Cons",
+        "scan",
+        json!({"consistent_read": true}),
+    );
+    assert_eq!(strong, 2.0 * eventual, "scan ignored consistent_read");
+
+    drop(child.stdin.take());
+    let _ = child.wait();
+}
+
+fn merge(base: &Value, extra: Value) -> Value {
+    let mut out = base.clone();
+    out.as_object_mut()
+        .unwrap()
+        .extend(extra.as_object().unwrap().clone());
+    out
+}
+
+#[test]
 fn a_tool_returns_the_capacity_block_and_refuses_an_unknown_mode() {
     let mut child = spawn_mcp();
     init_mcp(&mut child);
@@ -718,9 +958,9 @@ fn all_old_reaches_the_batch_and_transaction_tools_as_over_http() {
 /// `SIZE` the reply carries each item collection the call wrote to on a table
 /// with a local secondary index, as the HTTP API's does for the same request
 /// on this build. Left out, or `NONE`, the reply has none, and any other value
-/// is refused with DynamoDB's validation error. Only these two tools take it.
+/// is refused with DynamoDB's validation error. These five tools take it.
 #[test]
-fn the_multi_item_write_tools_take_return_item_collection_metrics() {
+fn the_write_tools_take_return_item_collection_metrics() {
     let mut child = spawn_mcp();
     init_mcp(&mut child);
 
@@ -737,7 +977,13 @@ fn the_multi_item_write_tools_take_return_item_collection_metrics() {
     taking.sort_unstable();
     assert_eq!(
         taking,
-        ["batch_write_item", "transact_write_items"],
+        [
+            "batch_write_item",
+            "delete_item",
+            "put_item",
+            "transact_write_items",
+            "update_item"
+        ],
         "out of {} tools",
         tools.len()
     );

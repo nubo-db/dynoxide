@@ -1,10 +1,11 @@
 # Testcontainers
 
-Dynoxide's image runs under Testcontainers in every language, but two things
-have to be right first: the wait strategy, and the fact that no existing
-DynamoDB module will drive it. Both have specific causes and short fixes.
+Dynoxide's image runs under Testcontainers in every language as a plain
+container. Wait on `GET /` returning `200`, as every recipe below does, and
+don't point an existing DynamoDB module at the image, because none of them can
+drive it.
 
-If you arrived here from a timeout error, skip to
+If you arrived here from an error or a warning, skip to
 [Troubleshooting](#troubleshooting).
 
 ## The contract
@@ -41,8 +42,11 @@ dynoxide.start();
 String endpoint = "http://" + dynoxide.getHost() + ":" + dynoxide.getMappedPort(8000);
 ```
 
-Setting `waitingFor` is not optional here. Without it the default strategy runs
-and fails, for the reason in [Troubleshooting](#troubleshooting).
+Without `waitingFor` the container still starts, because the default strategy
+waits for the port to open, but it logs a warning about a missing shell. See
+[Troubleshooting](#an-exception-while-executing-the-internal-check). The HTTP
+wait avoids the warning, and a `200` from `GET /` means the engine will serve,
+not just that the socket is open.
 
 ### Node
 
@@ -102,33 +106,51 @@ a second. Needs Docker Engine 25.0 or newer.
 
 ## Troubleshooting
 
+### `An exception while executing the internal check`
+
+Java, using the default wait strategy. The warning comes from
+`InternalCommandPortListeningCheck` and carries
+`Container.ExecResult(exitCode=127, stdout=OCI runtime exec failed ... exec: "/bin/sh": stat /bin/sh: no such file or directory`.
+
+The container still starts. The image is built `FROM scratch`, so it contains
+the binary and nothing else: no shell, no busybox, no libc. Java's default
+`HostPortWaitStrategy` runs two checks side by side: one execs `/bin/sh` inside
+the container to read `/proc/net/tcp`, and one connects to the mapped port from
+outside. The first fails with exit code 127 and logs this warning, the second
+passes, and the wait goes ahead on that.
+
+To stop the warning, set the HTTP wait strategy, as in the
+[Java recipe](#java).
+
 ### `Timed out waiting for container port to open`
 
-Java, using the default wait strategy. The full message names the host and the
-port it expected to be listening.
+Java, using the default wait strategy, when the container runtime refuses the
+`/bin/sh` exec outright rather than reporting exit code 127. Testcontainers
+wraps that failure in an `IllegalStateException`, the wait gives up, and what
+surfaces is a timeout that says nothing about the missing shell. Docker reports
+the exit code, as in the section above, so this is the less likely of the two.
+The fix is the same: set the HTTP wait strategy, as in the
+[Java recipe](#java).
 
-The image is built `FROM scratch`, so it contains the binary and nothing else:
-no shell, no busybox, no libc. Java's default `HostPortWaitStrategy` checks
-liveness partly by running `/bin/sh` inside the container to read
-`/proc/net/tcp`. That exec fails, the failure is wrapped in an
-`IllegalStateException`, and what surfaces is a timeout that says nothing about
-the real cause.
+### `Port 8000/tcp not bound`
 
-Set an explicit wait strategy, as in the [Java recipe](#java).
+Node, using the port wait strategy. The full message is
+`Port 8000/tcp not bound after <timeout>ms`, once the startup timeout runs out.
+That's the default up to testcontainers 11, and from 12 it's what you get with
+`Wait.forListeningPorts()` set or the container's health check disabled. With
+`DEBUG=testcontainers*` set, it's preceded by `The HostPortWaitStrategy will
+not work on a distroless image, use an alternate wait strategy`.
 
-### `The HostPortWaitStrategy will not work on a distroless image`
+Node's port wait checks from inside the container as well as from outside, and
+the inside check needs a shell. It works out from exit codes 126 and 127 that
+there isn't one and returns false, which the caller retries until it gives up.
+Unlike Java, Node needs both checks to pass.
 
-Node, using the default wait strategy. The full line is `The
-HostPortWaitStrategy will not work on a distroless image, use an alternate wait
-strategy`, logged at error level, and the container then times out anyway.
-
-Same cause as the Java case. Node's internal port check works out from exit
-codes 126 and 127 that there is no shell, logs this, and returns false, which
-the caller retries until it gives up.
-
-The message says "distroless". The image is `FROM scratch`, which is emptier
-still, but the fix is the same: set an explicit wait strategy, as in the
-[Node recipe](#node).
+From testcontainers 12, a container with no wait strategy set uses the image's
+`HEALTHCHECK` instead, which works, but on a Docker Engine older than 25.0 the
+first probe waits for the 30-second interval (see
+[Other languages](#other-languages)). On any version, use the HTTP wait from
+the [Node recipe](#node).
 
 ### An existing DynamoDB module does not work with the image swapped
 

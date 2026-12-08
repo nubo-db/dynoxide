@@ -48,6 +48,8 @@ release tag. The current pin is in the installation guide:
 <https://github.com/nubo-db/dynoxide/blob/main/docs/installation.md#github-actions>.
 For Docker Compose and Testcontainers, see the same guide and
 <https://github.com/nubo-db/dynoxide/blob/main/docs/testcontainers.md>.
+In a Java project already using Testcontainers, add the
+`dev.dynoxide:dynoxide-testcontainers` module and start `DynoxideContainer`.
 
 ## Point a client at it
 

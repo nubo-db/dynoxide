@@ -11,6 +11,18 @@ I aim to acknowledge reports within 5 business days. How quickly a fix follows d
 - Critical issues affecting the loopback-only boundary: within 30 days.
 - Other confirmed issues: best effort, typically within 90 days.
 
+## Supported versions
+
+Security fixes go to the latest minor release line. When 1.9 is current, a fix
+ships as a 1.9 patch, and on crates.io as the matching `dynoxide-rs` release.
+Older lines don't get back-ports, so to pick up a fix, move to the latest
+release. A project on an older line that is pinned by a lockfile, as test
+tooling in CI usually is, only gets a fix when the lockfile changes, so check
+your lockfile when an advisory is published.
+
+The 0.9, 0.12 and 0.13 lines received the fix for GHSA-9hqg-j4p2-jj98 before
+this policy was written. They get nothing further.
+
 ## Threat model
 
 dynoxide's MCP HTTP transport is meant for local, single-user development. Exposing it more widely takes an explicit opt-in.

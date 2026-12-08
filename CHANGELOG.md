@@ -7,6 +7,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.9.1] - 2026-12-08
+
+The crate moves to `dynoxide-rs` 5.0.1. Its only change is a higher minimum
+`serde_json`, so it's a patch. Everything else a user installs carries 1.9.1.
+
+### Security
+
+- **One crafted request could crash the HTTP server**
+  ([GHSA-PLACEHOLDER](https://github.com/nubo-db/dynoxide/security/advisories/GHSA-PLACEHOLDER),
+  Moderate). `serde_json` before 1.0.157 could overflow the stack on a request
+  body built to get round its nesting limit
+  ([RUSTSEC-2026-0650](https://rustsec.org/advisories/RUSTSEC-2026-0650)).
+  Dynoxide parses every request body with it, so a single request to the
+  DynamoDB listener, with no valid credentials, aborted the whole process.
+  The MCP listener was open to the same request only when started with
+  `--mcp-no-auth`; with its token check on, a request without the token is
+  refused before its body is read. Every release tested from 0.9.6 to 1.9.0
+  crashes, and every earlier crate version (`dynoxide-rs` 0.9.5 to 5.0.0)
+  allows an affected `serde_json`. Dynoxide now requires `serde_json`
+  1.0.157, which also fixes
+  [RUSTSEC-2026-0649](https://rustsec.org/advisories/RUSTSEC-2026-0649) and
+  [RUSTSEC-2026-0659](https://rustsec.org/advisories/RUSTSEC-2026-0659).
+  There are no back-ports, so from an older line move to 1.9.1, or to crate
+  5.0.1. A Rust project that embeds the engine gets the fix from
+  `cargo update -p serde_json` too.
+- **Which releases get security fixes is now written down.**
+  [SECURITY.md](SECURITY.md#supported-versions) says fixes go to the latest
+  minor line only, with no back-ports to older lines.
+
 ## [1.9.0] - 2026-12-04
 
 The first writable open by this release moves a database to schema version

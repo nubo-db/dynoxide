@@ -110,7 +110,7 @@ a second. Needs Docker Engine 25.0 or newer.
 
 Java, using the default wait strategy. The warning comes from
 `InternalCommandPortListeningCheck` and carries
-`ExecResult(exitCode=127, stdout=OCI runtime exec failed ... exec: "/bin/sh": stat /bin/sh: no such file or directory`.
+`Container.ExecResult(exitCode=127, stdout=OCI runtime exec failed ... exec: "/bin/sh": stat /bin/sh: no such file or directory`.
 
 The container still starts. The image is built `FROM scratch`, so it contains
 the binary and nothing else: no shell, no busybox, no libc. Java's default
@@ -133,9 +133,12 @@ Node's internal port check needs a shell too. It works out from exit codes 126
 and 127 that there isn't one, logs this, and returns false, which the caller
 retries until it gives up. Unlike Java, Node needs both checks to pass.
 
-Node only uses that strategy when you ask for it. With no wait strategy set, it
-uses the image's `HEALTHCHECK`, which works. Use the HTTP wait from the
-[Node recipe](#node), or leave the wait strategy unset.
+Node only uses that strategy when you ask for it, or when the container's
+health check is disabled. With no wait strategy set, it uses the image's
+`HEALTHCHECK`, which works, but on a Docker Engine older than 25.0 the first
+probe waits for the 30-second interval (see
+[Other languages](#other-languages)). Use the HTTP wait from the
+[Node recipe](#node).
 
 ### An existing DynamoDB module does not work with the image swapped
 

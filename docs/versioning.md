@@ -215,7 +215,7 @@ and why listing it as a behaviour change was not enough.
 `^1.0.0` accepts every 1.x release. It does not freeze behaviour.
 
 Behaviour moves inside 1.x, even between patches, because conformance fixes
-ship as patches and a security fix may. A test passing against 1.9.0 can fail against 1.9.1 if 1.9.1
+ship as patches and a security fix may. A test passing against 1.9.1 can fail against 1.9.2 if 1.9.2
 corrected a divergence that test had come to depend on. That is the deliberate
 trade of this policy:
 for an emulator, an answer closer to DynamoDB is usually the one you wanted, and

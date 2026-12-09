@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [1.9.1] - 2026-12-08
+## [1.9.1] - 2026-12-09
 
 The crate moves to `dynoxide-rs` 5.0.1. Its only change is a higher minimum
 `serde_json`, so it's a patch. Everything else a user installs carries 1.9.1.
@@ -20,7 +20,7 @@ The crate moves to `dynoxide-rs` 5.0.1. Its only change is a higher minimum
   body built to get round its nesting limit
   ([RUSTSEC-2026-0650](https://rustsec.org/advisories/RUSTSEC-2026-0650)).
   Dynoxide parses every request body with it, so a single request to the
-  DynamoDB listener, with no valid credentials, aborted the whole process.
+  DynamoDB listener, with any credentials or none, aborted the whole process.
   The MCP listener was open to the same request only when started with
   `--mcp-no-auth`; with its token check on, a request without the token is
   refused before its body is read. Every release tested from 0.9.6 to 1.9.0
@@ -6261,7 +6261,9 @@ The wire API and the CLI, server and MCP surfaces are unaffected by all of these
 - HTTP server (axum-based, DynamoDB JSON wire protocol)
 - 300+ tests
 
-[Unreleased]: https://github.com/nubo-db/dynoxide/compare/v1.8.2...HEAD
+[Unreleased]: https://github.com/nubo-db/dynoxide/compare/v1.9.1...HEAD
+[1.9.1]: https://github.com/nubo-db/dynoxide/compare/v1.9.0...v1.9.1
+[1.9.0]: https://github.com/nubo-db/dynoxide/compare/v1.8.2...v1.9.0
 [1.8.2]: https://github.com/nubo-db/dynoxide/compare/v1.8.1...v1.8.2
 [1.8.1]: https://github.com/nubo-db/dynoxide/compare/v1.8.0...v1.8.1
 [1.8.0]: https://github.com/nubo-db/dynoxide/compare/v1.7.0...v1.8.0

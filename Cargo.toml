@@ -1,6 +1,6 @@
 [package]
 name = "dynoxide-rs"
-version = "5.0.0"
+version = "5.0.1"
 edition = "2024"
 description = "An embeddable DynamoDB emulator backed by SQLite. Starts in under a millisecond, and is verified against real AWS by a public conformance suite."
 license = "MIT OR Apache-2.0"
@@ -70,7 +70,7 @@ full = ["native-sqlite", "http-server", "mcp-server", "import", "cli", "bulk-put
 [dependencies]
 rusqlite = { version = "0.43", features = ["backup", "functions"], optional = true }
 serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["raw_value"] }
+serde_json = { version = "1.0.157", features = ["raw_value"] }
 thiserror = "2"
 base64 = "0.22"
 bigdecimal = "0.4"

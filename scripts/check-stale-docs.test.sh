@@ -71,6 +71,20 @@ expect 1 "a stale pin from an earlier minor of this major is caught"
 fixture 2.3.0 3.0.0
 expect 0 "a clean tree at a later release passes"
 
+# A patch release moves the exact pins too. Only the third loop reaches an
+# earlier patch of the current minor; the minor-level pins stay current.
+fixture 2.3.2 3.0.1
+echo "npm install dynoxide@2.3.1 --save-exact" >> "$FIXTURE/docs/index.md"
+expect 1 "a stale pin from an earlier patch of this minor is caught"
+
+fixture 2.3.2 3.0.1
+expect 0 "a clean tree at a patch release passes"
+
+# The earlier patch 2.3.1 is a prefix of the current 2.3.12, which the fixture
+# pins in every file.
+fixture 2.3.12 3.0.1
+expect 0 "a current patch is not read as an earlier patch it starts with"
+
 # An XML declaration's `version="1.0"` is the XML version, not a Dynoxide pin,
 # and PHPUnit configs in the docs start with one. The quoted-number branch of
 # the pattern would read it as a stale `1.0` once the product passed 1.0.

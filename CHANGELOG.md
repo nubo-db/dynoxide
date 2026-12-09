@@ -15,7 +15,7 @@ The crate moves to `dynoxide-rs` 5.0.1. Its only change is a higher minimum
 ### Security
 
 - **One crafted request could crash the HTTP server**
-  ([GHSA-PLACEHOLDER](https://github.com/nubo-db/dynoxide/security/advisories/GHSA-PLACEHOLDER),
+  ([GHSA-6qwp-pf5q-m4x4](https://github.com/nubo-db/dynoxide/security/advisories/GHSA-6qwp-pf5q-m4x4),
   Moderate). `serde_json` before 1.0.157 could overflow the stack on a request
   body built to get round its nesting limit
   ([RUSTSEC-2026-0650](https://rustsec.org/advisories/RUSTSEC-2026-0650)).

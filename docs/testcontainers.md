@@ -1,9 +1,11 @@
 # Testcontainers
 
-Dynoxide's image runs under Testcontainers in every language as a plain
-container. Wait on `GET /` returning `200`, as every recipe below does, and
-don't point an existing DynamoDB module at the image, because none of them can
-drive it.
+For Java there's a Testcontainers module,
+[`dev.dynoxide:dynoxide-testcontainers`](https://github.com/nubo-db/dynoxide-testcontainers),
+which sets the image, port and wait strategy for you. In every other language
+the image runs as a plain container. Wait on `GET /` returning `200`, as every
+recipe below does, and don't point an existing DynamoDB module at the image,
+because none of them can drive it.
 
 If you arrived here from an error or a warning, skip to
 [Troubleshooting](#troubleshooting).
@@ -31,6 +33,31 @@ as patches. See [installation](installation.md) for the full tag semantics.
 ## Recipes
 
 ### Java
+
+Add the module:
+
+```xml
+<dependency>
+    <groupId>dev.dynoxide</groupId>
+    <artifactId>dynoxide-testcontainers</artifactId>
+    <version>1.0.1</version>
+    <scope>test</scope>
+</dependency>
+```
+
+```java
+try (DynoxideContainer dynoxide = new DynoxideContainer()) {
+    dynoxide.start();
+    String endpoint = dynoxide.getEndpoint();
+}
+```
+
+It also hands back the region and a credential pair for your SDK, and can
+create tables at startup from a schema file. Its
+[README](https://github.com/nubo-db/dynoxide-testcontainers#java) has the
+options. It runs on Java 8 and later.
+
+Without the module, use a plain container:
 
 ```java
 GenericContainer<?> dynoxide = new GenericContainer<>(

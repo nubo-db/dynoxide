@@ -24,7 +24,7 @@ serve, not just that the socket is open. `docs/versioning.md` names it as part
 of the CLI and wire contract, so it will not move inside 1.x, and
 `tests/container_contract.rs` holds it.
 
-Pin an exact tag such as `:1.9.0` for a test fixture. `:1.9` and `:1` both
+Pin an exact tag such as `:1.9.1` for a test fixture. `:1.9` and `:1` both
 float and pick up conformance fixes, which change behaviour on purpose and ship
 as patches. See [installation](installation.md) for the full tag semantics.
 

@@ -69,6 +69,15 @@ carries each release's checksums, so every engine release gets one.
 its own version and needs a release only when its own code or its core
 requirement changes. Each repository's `RELEASING.md` has the steps.
 
+The Java Testcontainers module in
+[`nubo-db/dynoxide-testcontainers`](https://github.com/nubo-db/dynoxide-testcontainers)
+pins the image tag it starts by default, so an engine release doesn't reach
+its users until the pin moves. Once the image is published, open a PR there
+that sets `DEFAULT_TAG` in `DynoxideContainer.java` to the new version and
+bumps the version in `java/pom.xml`, then tag the merge `java/vX.Y.Z`. Its
+README has the steps. A patch release can be skipped, because users can pass
+any tag, but don't let the default fall more than a release or two behind.
+
 ## Verifying a release
 
 - **sha256sums.txt** is attached to every GitHub Release. Download it

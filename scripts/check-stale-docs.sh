@@ -31,13 +31,17 @@ if [ -z "$CRATE" ]; then
 fi
 MAJOR=${CURRENT%%.*}
 MINOR=${CURRENT#*.}; MINOR=${MINOR%%.*}
+PATCH=${CURRENT##*.}
 
-# Every release line below the current one: earlier majors whole, then the
-# earlier minors of this major. At 1.0.0 that is `0.x`; at 2.3.0 it is `0.x`,
-# `1.x`, `2.0`, `2.1` and `2.2`.
+# Every release below the current one: earlier majors whole, then the earlier
+# minors of this major, then the earlier patches of this minor. At 1.0.0 that
+# is `0.x`; at 2.3.2 it is `0.x`, `1.x`, `2.0`, `2.1`, `2.2`, `2.3.0` and
+# `2.3.1`. A patch needs a trailing boundary, or the stale `2.3.1` would match
+# inside a current `2.3.12`.
 stale=()
 for ((m = 0; m < MAJOR; m++)); do stale+=("${m}\\.[0-9]+"); done
 for ((n = 0; n < MINOR; n++)); do stale+=("${MAJOR}\\.${n}"); done
+for ((p = 0; p < PATCH; p++)); do stale+=("${MAJOR}\\.${MINOR}\\.${p}([^0-9]|\$)"); done
 STALE_ALT=$(IFS='|'; echo "${stale[*]}")
 
 # Only where a version is actually being pinned: a `v`-prefixed tag, or a

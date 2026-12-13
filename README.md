@@ -95,7 +95,7 @@ docker run --rm -p 8000:8000 ghcr.io/nubo-db/dynoxide
 Or start it in a GitHub Actions job:
 
 ```yaml
-- uses: nubo-db/dynoxide/action@v1.9.0
+- uses: nubo-db/dynoxide/action@v1.9.1
   with:
     port: 8000
 ```
@@ -111,7 +111,7 @@ unchanged.
 
 - [Installation](https://github.com/nubo-db/dynoxide/blob/main/docs/installation.md) - npm, pip, Homebrew, Cargo, binaries, GitHub Actions, and Docker
 - [HTTP server](https://github.com/nubo-db/dynoxide/blob/main/docs/http-server.md) - running the DynamoDB-compatible HTTP API
-- [Testcontainers](https://github.com/nubo-db/dynoxide/blob/main/docs/testcontainers.md) - driving the container from a test suite, and the wait strategy it needs
+- [Testcontainers](https://github.com/nubo-db/dynoxide/blob/main/docs/testcontainers.md) - the Java module, and driving the container from a test suite in other languages
 - [Writing a launcher](https://github.com/nubo-db/dynoxide/blob/main/docs/launcher.md) - how a wrapper for another language finds, starts and stops the binary
 - [Laravel](https://github.com/nubo-db/dynoxide/blob/main/docs/laravel.md) - the DynamoDB cache, locks, sessions and failed jobs, run locally
 - [Bref](https://github.com/nubo-db/dynoxide/blob/main/docs/bref.md) - Laravel, Symfony and DynamoDB Streams handlers on Bref, run locally

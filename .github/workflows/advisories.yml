@@ -1,0 +1,40 @@
+# Daily dependency advisory check.
+#
+# cargo-deny already runs in ci.yml, but only on pull requests that change
+# code. A new advisory arrives without anything in this repository changing,
+# so this checks main against the advisory database every day as well. A
+# failed run is emailed to the maintainer. Needs no build: cargo-deny reads
+# the lockfile, with the policy in deny.toml.
+
+name: advisories
+
+on:
+  schedule:
+    - cron: "23 6 * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: advisories
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  advisories:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      # The release binary pinned by its checksum, the same version the
+      # cargo-deny action in ci.yml installs.
+      - name: Install cargo-deny 0.22.2
+        run: |
+          name=cargo-deny-0.22.2-x86_64-unknown-linux-musl
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/$name.tar.gz" \
+            "https://github.com/EmbarkStudios/cargo-deny/releases/download/0.22.2/$name.tar.gz"
+          sha256sum --check --strict <<< "9f831cfb5d03a5093c0810091a7bd3b5e4724a1288cbe5718d8ce8cef2590adf  $RUNNER_TEMP/$name.tar.gz"
+          tar -xzf "$RUNNER_TEMP/$name.tar.gz" -C "$RUNNER_TEMP"
+          install -m 0755 "$RUNNER_TEMP/$name/cargo-deny" "$HOME/.cargo/bin/cargo-deny"
+      - name: Check advisories
+        run: cargo deny --locked check advisories

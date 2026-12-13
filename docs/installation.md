@@ -257,7 +257,7 @@ became `#[non_exhaustive]`:
 ## GitHub Actions
 
 ```yaml
-- uses: nubo-db/dynoxide/action@v1.9.0
+- uses: nubo-db/dynoxide/action@v1.9.1
   with:
     snapshot-url: https://example.com/test-data.db.zst  # optional
     port: 8000
@@ -282,7 +282,7 @@ docker run --rm -p 8000:8000 \
   serve --host 0.0.0.0 --port 8000 --db-path /data/dynoxide.sqlite
 ```
 
-Image tags follow the version: `dynoxide:1.9.0` is exact, `dynoxide:1.9` floats
+Image tags follow the version: `dynoxide:1.9.1` is exact, `dynoxide:1.9` floats
 across patches, and `dynoxide:1` floats across the whole 1.x line. Both floating
 tags receive conformance fixes, which change behaviour within a major and, from
 1.8.1, ship as patches. Pin the exact tag to hold behaviour still. See

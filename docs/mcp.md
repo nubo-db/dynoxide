@@ -228,7 +228,7 @@ When `--max-items` caps a `query` or `scan`, the figure is for the capped read, 
 
 ## Item collection metrics
 
-`batch_write_item` and `transact_write_items` take an optional `return_item_collection_metrics`, with the values `ReturnItemCollectionMetrics` takes on the wire: `SIZE` or `NONE`. With `SIZE` the reply gains an `ItemCollectionMetrics` key, with an entry for each item collection the call wrote to on a table that has a local secondary index:
+`put_item`, `update_item`, `delete_item`, `batch_write_item` and `transact_write_items` take an optional `return_item_collection_metrics`, with the values `ReturnItemCollectionMetrics` takes on the wire: `SIZE` or `NONE`. With `SIZE`, the reply to a write to a table that has a local secondary index gains an `ItemCollectionMetrics` key. On `batch_write_item` and `transact_write_items` it holds an entry for each item collection the call wrote to, grouped under the table's name:
 
 ```json
 {
@@ -238,7 +238,15 @@ When `--max-items` caps a `query` or `scan`, the figure is for the capped read, 
 }
 ```
 
-On `batch_write_item` a call with `SIZE` whose tables have no local secondary index gets `"ItemCollectionMetrics": {}`, as DynamoDB answers. Leaving it out is the same as `NONE`, and any other value is refused with DynamoDB's validation error. The single-item write tools (`put_item`, `update_item` and `delete_item`) don't take it.
+On `put_item`, `update_item` and `delete_item` it is the one item collection the write touched:
+
+```json
+{
+  "ItemCollectionMetrics": {"ItemCollectionKey": {"pk": {"S": "user#1"}}, "SizeEstimateRangeGB": [0.0, 1.0]}
+}
+```
+
+On `batch_write_item` a call with `SIZE` whose tables have no local secondary index gets `"ItemCollectionMetrics": {}`, as DynamoDB answers. Leaving it out is the same as `NONE`, and any other value is refused with DynamoDB's validation error.
 
 ## Failed conditions
 

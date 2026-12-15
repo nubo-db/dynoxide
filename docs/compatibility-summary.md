@@ -14,6 +14,17 @@ Dynoxide is an embeddable DynamoDB emulator backed by SQLite. It is designed for
 
 Conformance fixes ship as patch releases (minor releases up to 1.8.0), so behaviour moves within a major line, and within a minor. This is the cumulative record: if something answers differently after an upgrade, look here first. `docs/versioning.md` explains the rule and how to pin if you would rather behaviour held still.
 
+### Unreleased
+
+- **The MCP `query` and `scan` tools check `consistent_read`**, as the HTTP
+  operations do. `consistent_read: true` on a global secondary index is
+  refused with `Consistent reads are not supported on global secondary
+  indexes`, and a value that isn't a boolean with `SerializationException`.
+  Both used to be ignored and the read succeeded.
+- **The MCP `put_item`, `update_item` and `delete_item` tools check
+  `return_item_collection_metrics`.** A value other than `SIZE` or `NONE` is
+  refused with DynamoDB's validation error, where it used to be ignored.
+
 ### 1.9.0
 
 - **Requests that used to be refused are now accepted**, matching DynamoDB

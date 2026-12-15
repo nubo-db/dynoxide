@@ -189,8 +189,8 @@ const RETURN_CONSUMED_CAPACITY: &str = "What consumed capacity to return: TOTAL 
 const RETURN_CONSUMED_CAPACITY_VALUES: [Option<&str>; 4] =
     [Some("INDEXES"), Some("TOTAL"), Some("NONE"), None];
 
-/// What `return_item_collection_metrics` asks for, on the two tools that
-/// write more than one item.
+/// What `return_item_collection_metrics` asks for, on `put_item`, `update_item`,
+/// `delete_item`, `batch_write_item` and `transact_write_items`.
 const RETURN_ITEM_COLLECTION_METRICS: &str = "Whether to return item collection metrics: SIZE \
     for the size estimate of each item collection the call wrote to, on tables with a local \
     secondary index, or NONE (the default) for none.";

@@ -7,8 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Behaviour changes
+
+- **The MCP `query` and `scan` tools refuse some `consistent_read` values they
+  used to ignore**, as the HTTP operations do. `consistent_read: true` on a
+  global secondary index is refused with `Consistent reads are not supported
+  on global secondary indexes`, and a value that isn't a boolean, such as
+  `"yes"`, with `SerializationException`. Both reads used to succeed. The
+  `put_item`, `update_item` and `delete_item` tools now refuse a
+  `return_item_collection_metrics` other than `SIZE` or `NONE` with
+  DynamoDB's validation error. (#345)
+
 ### Fixed
 
+- **The `put_item`, `update_item` and `delete_item` MCP tools take
+  `return_item_collection_metrics`, and `query` and `scan` take
+  `consistent_read`.** The tools accepted both arguments and ignored them, so
+  `SIZE` returned no `ItemCollectionMetrics` on a table with a local secondary
+  index, and `consistent_read: true` reported the eventually consistent
+  capacity. (#345)
 - **A `Query` on an index refuses an empty string or binary in one of the
   index's key attributes in `ExclusiveStartKey`** with the empty key-value
   message, as it already did for the table's keys: `One or more parameter

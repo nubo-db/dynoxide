@@ -204,6 +204,17 @@ fn an_invalid_attribute_value_in_a_start_key_keeps_its_own_message() {
 }
 
 #[test]
+fn an_empty_index_key_value_in_a_gsi_start_key_is_refused() {
+    let db = setup();
+    let body =
+        on_gsi(json!({"pk": {"S": "a"}, "sk": {"N": "1"}, "gpk": {"S": ""}, "gsk": {"S": "s"}}));
+    assert_eq!(
+        query(&db, body),
+        Err("One or more parameter values are not valid. The AttributeValue for a key attribute cannot contain an empty string value. Key: gpk".to_string())
+    );
+}
+
+#[test]
 fn a_start_key_outside_the_key_condition_is_refused() {
     let db = setup();
     assert_eq!(
@@ -1025,4 +1036,45 @@ fn underscore_names_need_an_alias_in_every_expression() {
         "ExpressionAttributeNames": {"#x": "_x"}
     }))
     .unwrap();
+}
+
+#[test]
+fn an_empty_table_key_in_a_gsi_start_key_is_refused() {
+    let db = setup();
+    let body =
+        on_gsi(json!({"pk": {"S": ""}, "sk": {"N": "1"}, "gpk": {"S": "g"}, "gsk": {"S": "s"}}));
+    assert_eq!(
+        query(&db, body),
+        Err("One or more parameter values are not valid. The AttributeValue for a key attribute cannot contain an empty string value. Key: pk".to_string())
+    );
+}
+
+#[test]
+fn an_empty_range_key_value_in_a_gsi_start_key_is_refused() {
+    let db = setup();
+    let body =
+        on_gsi(json!({"pk": {"S": "a"}, "sk": {"N": "1"}, "gpk": {"S": "g"}, "gsk": {"S": ""}}));
+    assert_eq!(
+        query(&db, body),
+        Err("One or more parameter values are not valid. The AttributeValue for a key attribute cannot contain an empty string value. Key: gsk".to_string())
+    );
+}
+
+#[test]
+fn an_empty_index_or_table_key_in_an_lsi_start_key_is_refused() {
+    let db = wide();
+    let lsi = |esk: Value| {
+        query(
+            &db,
+            on_wide(Some("lsi"), "pk = :pk", json!({":pk": s("a")}), esk),
+        )
+    };
+    assert_eq!(
+        lsi(json!({"pk": s("a"), "sk": s("x"), "lsk": s("")})),
+        Err("One or more parameter values are not valid. The AttributeValue for a key attribute cannot contain an empty string value. Key: lsk".to_string())
+    );
+    assert_eq!(
+        lsi(json!({"pk": s("a"), "sk": s(""), "lsk": s("q")})),
+        Err("One or more parameter values are not valid. The AttributeValue for a key attribute cannot contain an empty string value. Key: sk".to_string())
+    );
 }

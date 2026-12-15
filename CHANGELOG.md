@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **A `Query` on an index refuses an empty string or binary in one of the
+  index's key attributes in `ExclusiveStartKey`** with the empty key-value
+  message, as it already did for the table's keys: `One or more parameter
+  values are not valid. The AttributeValue for a key attribute cannot contain
+  an empty string value. Key: gpk`, or `an empty binary value` for a binary
+  key. It used to answer `The provided starting key is outside query
+  boundaries based on provided conditions`. When a table key and an index key
+  are both empty, the table key is named. (#233)
+
 ## [1.9.1] - 2026-12-09
 
 The crate moves to `dynoxide-rs` 5.0.1. Its only change is a higher minimum

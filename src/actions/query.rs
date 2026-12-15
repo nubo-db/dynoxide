@@ -764,11 +764,14 @@ async fn execute_by_name<S: StorageBackend>(
         .map_err(bare_start_key_mismatch)?;
         // Stage 3: table key type check
         helpers::validate_esk_table_keys(esk, &meta).map_err(bare_start_key_mismatch)?;
-        // Stage 4: an empty string or binary key value has its own message.
+        // Stage 4: an empty string or binary key value has its own message. The
+        // table's keys are checked as well as the index's, so a GSI or LSI start
+        // key is still refused when its table key is empty.
+        let table_keys = std::iter::once(table_key_schema.partition_key.as_str())
+            .chain(table_key_schema.sort_key.as_deref());
         check_start_key_not_empty(
             esk,
-            &table_key_schema.partition_key,
-            table_key_schema.sort_key.as_deref(),
+            table_keys.chain(key_hash.iter().chain(&key_range).map(String::as_str)),
         )?;
     }
 
@@ -1789,17 +1792,23 @@ fn check_legacy_key_condition_types(
     Ok(())
 }
 
-/// A starting key whose table key value is an empty string or empty binary is
+/// A starting key whose table or index key value is an empty string or empty binary is
 /// refused with the empty key-value message, ahead of the check against the key
-/// condition. Captured for an empty partition key in eu-west-2, us-east-1,
-/// us-west-2 and eu-central-1, 2026-10-09; the binary wording is the one item
-/// keys already use.
-fn check_start_key_not_empty(
+/// condition. The table's keys are checked before the index's, so the first empty
+/// one in that order is the one named.
+///
+/// Captured for an empty partition key in eu-west-2, us-east-1, us-west-2 and
+/// eu-central-1, 2026-10-09; the binary wording is the one item keys already use.
+/// Captured for an empty string in a GSI key attribute in eu-west-2 and us-east-1,
+/// 9 and 10 October 2026.
+///
+/// Inferred, not captured: the binary case, the LSI case, and which key is named
+/// when two are empty.
+fn check_start_key_not_empty<'a>(
     esk: &Item,
-    partition_key: &str,
-    sort_key: Option<&str>,
+    key_names: impl IntoIterator<Item = &'a str>,
 ) -> Result<()> {
-    for name in std::iter::once(partition_key).chain(sort_key) {
+    for name in key_names {
         let kind = match esk.get(name) {
             Some(AttributeValue::S(s)) if s.is_empty() => "string",
             Some(AttributeValue::B(b)) if b.is_empty() => "binary",

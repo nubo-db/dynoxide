@@ -151,7 +151,7 @@ The first is cloud-only operations with no local equivalent: global tables and t
 
 The second is a few behaviours that differ from DynamoDB, which are worth knowing when you test against Dynoxide:
 
-- `ConsistentRead` is accepted but changes nothing. SQLite is strongly consistent, so every read already is - you can't reproduce eventually-consistent reads.
+- `ConsistentRead` doesn't change what a read returns. SQLite is strongly consistent, so every read already is - you can't reproduce eventually-consistent reads. It is still checked and counted as DynamoDB does: a consistent read reports twice the read capacity, and a query or scan on a global secondary index refuses it.
 - Streams expose a single shard. `DescribeStream` returns one shard, and its `ExclusiveStartShardId` and `Limit` paging parameters are accepted but ignored.
 - Transaction-contention errors (`TransactionConflictException`, `TransactionInProgressException`) aren't emulated - there's no concurrent contention in a single process.
 

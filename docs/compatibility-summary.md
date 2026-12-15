@@ -4,7 +4,7 @@ Dynoxide is an embeddable DynamoDB emulator backed by SQLite. It is designed for
 
 **What "not applicable" means:** Dynoxide does not emulate capacity management, throttling, global replication, table import and export, or Kinesis integration. These features are meaningless for a local emulator and are marked as "not applicable" rather than "not implemented."
 
-**Consistency model:** SQLite provides strong consistency. `ConsistentRead` is accepted but has no effect - all reads are strongly consistent.
+**Consistency model:** SQLite provides strong consistency, so every read is strongly consistent and `ConsistentRead` doesn't change what a read returns. It does change the consumed capacity, which doubles, and a query or scan on a global secondary index refuses it, as DynamoDB does.
 
 > Behaviour validated by the [conformance suite](https://github.com/paritysuite/dynamodb-conformance). Pass rates move as the suite grows, so this page links to the [live results](https://paritysuite.org) rather than pinning a snapshot.
 

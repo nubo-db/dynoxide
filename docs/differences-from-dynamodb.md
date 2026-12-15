@@ -17,9 +17,11 @@ summary.
 
 ## Behaviour that differs because it's one process
 
-- **Every read is strongly consistent.** `ConsistentRead` is accepted and
-  changes nothing, because SQLite is consistent anyway. You can't reproduce a
-  stale, eventually consistent read.
+- **Every read is strongly consistent.** SQLite is consistent anyway, so
+  `ConsistentRead` doesn't change what a read returns, and you can't reproduce a
+  stale, eventually consistent read. It is still checked and counted as
+  DynamoDB does: a consistent read reports twice the read capacity, and a query
+  or scan on a global secondary index refuses it.
 - **Transactions never conflict.** There's no concurrent contention inside one
   process, so `TransactionConflictException` and
   `TransactionInProgressException` don't happen.

@@ -116,6 +116,8 @@ pub(crate) enum Point {
     BeforeFirstStep,
     /// While listing the input, outside the lock.
     Listing,
+    /// At a listing's checkpoint, every `LIST_CHECK_EVERY` entries read.
+    ListingCheck,
     /// After the listing has been stored, before the first page.
     AfterListing,
     /// After a line has been read, outside the lock.
@@ -666,6 +668,12 @@ impl Worker {
         if self.stop.load(Ordering::SeqCst) {
             return Err(Ending::shut_down().into());
         }
+        self.renew_or_cancel()
+    }
+
+    /// Renew the lease if it is due, ending the operation if a cancel has
+    /// been asked for.
+    fn renew_or_cancel(&mut self) -> std::result::Result<(), Halt> {
         if self.last_renewal.elapsed() >= self.limits.renew_every
             && self.write_retrying(|row, _| row.cancel_requested)?
         {
@@ -775,16 +783,18 @@ impl Worker {
             .bucket(input.s3_bucket.as_deref().unwrap_or_default())
             .map_err(|f| Ending::folder(&f))?;
         // A listing past the object limit stops there, and a long one checks
-        // for a shutdown and renews the lease as a long read does.
+        // for a shutdown, and for a cancel, as a long read does.
         let max_objects = self.limits.max_objects;
         let objects = bucket.list_within(
             input.s3_key_prefix.as_deref().unwrap_or(""),
             max_objects,
             || {
+                #[cfg(test)]
+                self.hook(Point::ListingCheck);
                 if self.stop.load(Ordering::SeqCst) {
                     return Err(Ending::shut_down().into());
                 }
-                self.renew_if_due()
+                self.renew_or_cancel()
             },
         )?;
         self.check_limits(&objects, &row.performance_tier)?;

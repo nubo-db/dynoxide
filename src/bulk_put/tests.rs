@@ -1648,6 +1648,41 @@ fn a_cancel_is_seen_while_a_run_of_blank_lines_is_read() {
     );
 }
 
+#[test]
+fn a_cancel_is_seen_at_a_listing_checkpoint() {
+    let folder = Folder::new();
+    let db = folder.file_db();
+    table(&db, "Things");
+    folder.items("a.json", 0, 2);
+    for i in 0..super::folder::LIST_CHECK_EVERY {
+        std::fs::write(folder.root().join("in").join(format!("e{i}.json")), "").unwrap();
+    }
+    set_limits(&db, |l| l.renew_every = Duration::ZERO);
+    let barrier = Arc::new(Barrier::new(2));
+    let (hold, listed) = (Arc::clone(&barrier), Arc::new(AtomicBool::new(false)));
+    let past_listing = Arc::clone(&listed);
+    let used = AtomicBool::new(false);
+    set_hook(&db, move |point| {
+        match point {
+            Point::Listing if !used.swap(true, Ordering::SeqCst) => {
+                hold.wait();
+                hold.wait();
+            }
+            Point::AfterListing => past_listing.store(true, Ordering::SeqCst),
+            _ => {}
+        }
+        Act::Go
+    });
+    let arn = start(&db, "Things");
+    held(&barrier, || {
+        db.cancel_bulk_operation(from(json!({"BulkOperationArn": arn})))
+            .unwrap();
+    });
+    let ended = wait(&db, &arn);
+    assert_eq!(ended["BulkOperationStatus"], "CANCELLED", "{ended}");
+    assert!(!listed.load(Ordering::SeqCst), "the listing ran to its end");
+}
+
 /// The write that ends an operation at a shutdown is tried again after a
 /// storage fault, rather than leaving the operation to read as running until
 /// its lease runs out.

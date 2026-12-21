@@ -830,11 +830,24 @@ impl Storage {
             .to_string()
             .contains("attempt to write a readonly database");
         if write_refused && self.conn.is_readonly(rusqlite::MAIN_DB).unwrap_or(false) {
-            return DynoxideError::InternalServerError(
-                crate::storage_backend::schema::read_only_needs_upgrade(),
-            );
+            let message = if self.read_only_by_request() {
+                crate::storage_backend::schema::read_only_needs_upgrade_by_request()
+            } else {
+                crate::storage_backend::schema::read_only_needs_upgrade()
+            };
+            return DynoxideError::InternalServerError(message);
         }
         err
+    }
+
+    /// Whether this connection is read-only because a read-only open was
+    /// asked for, rather than forced by the file's permissions: the file is
+    /// writable on disk, so only the open's mode can account for it.
+    fn read_only_by_request(&self) -> bool {
+        self.conn
+            .path()
+            .and_then(|path| std::fs::metadata(path).ok())
+            .is_some_and(|meta| !meta.permissions().readonly())
     }
 
     /// Switch the database to WAL mode, unless it is in WAL mode already.
@@ -939,9 +952,17 @@ impl Storage {
         // so `block_on` returns as soon as they do.
         let mut plan = crate::storage_backend::schema::open_migrations(Some(version));
         plan.read_only = self.conn.is_readonly(rusqlite::MAIN_DB)?;
+        let by_request = plan.read_only && self.read_only_by_request();
         pollster::block_on(crate::actions::schema_migrations::run_open_migrations(
             self, plan,
         ))
+        .map_err(|err| {
+            if by_request {
+                refusal_by_request(err)
+            } else {
+                err
+            }
+        })
     }
 
     /// Create the metadata tables if they are missing and, on a new database,
@@ -3540,6 +3561,36 @@ impl Storage {
             })?
             .collect::<std::result::Result<Vec<_>, _>>()?;
         Ok(rows)
+    }
+}
+
+/// Name `--read-only` in a refusal that a read-only open of a writable file
+/// gets in the file's words, which tell the user to make the file writable.
+/// Only the messages the open's steps give for a file that needs a write are
+/// changed; any other error is returned as it is.
+#[cfg(any(feature = "native-sqlite", feature = "_has-encryption"))]
+fn refusal_by_request(err: DynoxideError) -> DynoxideError {
+    use crate::storage_backend::schema as s;
+    let DynoxideError::InternalServerError(message) = &err else {
+        return err;
+    };
+    let requested = [
+        (
+            s::read_only_needs_hash_prefixes(),
+            s::read_only_needs_hash_prefixes_by_request(),
+        ),
+        (
+            s::read_only_needs_physical_names(),
+            s::read_only_needs_physical_names_by_request(),
+        ),
+        (
+            s::read_only_needs_stream_history(),
+            s::read_only_needs_stream_history_by_request(),
+        ),
+    ];
+    match requested.into_iter().find(|(file, _)| file == message) {
+        Some((_, request)) => DynoxideError::InternalServerError(request),
+        None => err,
     }
 }
 

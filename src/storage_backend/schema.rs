@@ -248,6 +248,7 @@ pub fn read_only_needs_hash_prefixes() -> String {
 
 /// [`read_only_needs_hash_prefixes`] for a read-only open that was asked for,
 /// as `--read-only` asks, on a file that is writable.
+#[cfg(any(feature = "native-sqlite", feature = "_has-encryption"))]
 pub fn read_only_needs_hash_prefixes_by_request() -> String {
     format!(
         "this database holds items written before Dynoxide 0.9.5 that need their \
@@ -280,6 +281,7 @@ pub fn read_only_needs_physical_names() -> String {
 
 /// [`read_only_needs_physical_names`] for a read-only open that was asked for,
 /// as `--read-only` asks, on a file that is writable.
+#[cfg(any(feature = "native-sqlite", feature = "_has-encryption"))]
 pub fn read_only_needs_physical_names_by_request() -> String {
     format!(
         "this database lists a table or an index that has no SQLite table of its \
@@ -312,6 +314,7 @@ pub fn read_only_needs_stream_history() -> String {
 
 /// [`read_only_needs_stream_history`] for a read-only open that was asked for,
 /// as `--read-only` asks, on a file that is writable.
+#[cfg(any(feature = "native-sqlite", feature = "_has-encryption"))]
 pub fn read_only_needs_stream_history_by_request() -> String {
     format!(
         "this database has a table with a stream, from a release before Dynoxide \

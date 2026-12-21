@@ -1995,6 +1995,29 @@ mod tests {
         tidy_read_only(&path);
     }
 
+    /// A writable file opened read-only, as `mcp --read-only` opens it, is
+    /// refused in words that name `--read-only`, since the file's permissions
+    /// are not what stops the write.
+    #[cfg(unix)]
+    #[test]
+    fn a_writable_file_opened_read_only_is_refused_naming_read_only() {
+        let (_tmp, path, _, _) = fresh_fixture();
+        age(&path, Some(11));
+        let before = std::fs::read(&path).unwrap();
+
+        let message = match Database::new(&format!("file:{path}?mode=ro")) {
+            Ok(_) => panic!("a read-only open of a file with items to fill opened"),
+            Err(e) => e.to_string(),
+        };
+        assert!(message.contains("--read-only"), "{message}");
+        assert!(
+            !message.contains("Make the database file writable"),
+            "{message}"
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        tidy_read_only(&path);
+    }
+
     /// A read-only file with items to fill is refused, and doing what the
     /// refusal says, each open in a process of its own as a user's would be,
     /// brings it up to date.

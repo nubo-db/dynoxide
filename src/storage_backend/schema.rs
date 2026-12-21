@@ -213,6 +213,19 @@ pub fn read_only_needs_upgrade() -> String {
         .to_string()
 }
 
+/// [`read_only_needs_upgrade`] for a read-only open that was asked for, as
+/// `--read-only` asks, on a file that is writable: the message names the
+/// request, since making the file writable is not what would fix it.
+#[cfg(any(feature = "native-sqlite", feature = "_has-encryption"))]
+pub fn read_only_needs_upgrade_by_request() -> String {
+    "this database was last opened writable by an earlier release of Dynoxide, \
+     so this build must change it before reading it, and it was opened with \
+     --read-only. Open it once without --read-only so this build can bring it up \
+     to date, or make the file writable first if it isn't. The database has not \
+     been changed."
+        .to_string()
+}
+
 /// What an open says of a database open read-only that holds items without a
 /// hash prefix: filling them in is a write.
 ///
@@ -230,6 +243,19 @@ pub fn read_only_needs_hash_prefixes() -> String {
          permissions when it creates them or finds them empty. Then open it once \
          so this build can bring it up to schema version {HASH_PREFIXES}. The \
          database has not been changed."
+    )
+}
+
+/// [`read_only_needs_hash_prefixes`] for a read-only open that was asked for,
+/// as `--read-only` asks, on a file that is writable.
+#[cfg(any(feature = "native-sqlite", feature = "_has-encryption"))]
+pub fn read_only_needs_hash_prefixes_by_request() -> String {
+    format!(
+        "this database holds items written before Dynoxide 0.9.5 that need their \
+         hash prefix filled in before a parallel scan can return them, and it was \
+         opened with --read-only. Open it once without --read-only so this build \
+         can bring it up to schema version {HASH_PREFIXES}, or make the file \
+         writable first if it isn't. The database has not been changed."
     )
 }
 
@@ -253,6 +279,21 @@ pub fn read_only_needs_physical_names() -> String {
     )
 }
 
+/// [`read_only_needs_physical_names`] for a read-only open that was asked for,
+/// as `--read-only` asks, on a file that is writable.
+#[cfg(any(feature = "native-sqlite", feature = "_has-encryption"))]
+pub fn read_only_needs_physical_names_by_request() -> String {
+    format!(
+        "this database lists a table or an index that has no SQLite table of its \
+         own, or one whose name SQLite can confuse with another's, as a CreateTable \
+         or UpdateTable that failed part way in a release before Dynoxide 1.8.1 can \
+         leave, and it was opened with --read-only. Open it once without \
+         --read-only so this build can give each of them a name of its own and \
+         bring the database up to schema version {PHYSICAL_NAMES}, or make the file \
+         writable first if it isn't. The database has not been changed."
+    )
+}
+
 /// What an open says of a database open read-only that has a table with a
 /// stream, enabled or disabled, and no record of its streams: making one is a
 /// write.
@@ -268,6 +309,20 @@ pub fn read_only_needs_stream_history() -> String {
          permissions when it creates them or finds them empty. Then open it once so \
          this build can record each table's stream and bring the database up to \
          schema version {STREAM_HISTORY}. The database has not been changed."
+    )
+}
+
+/// [`read_only_needs_stream_history`] for a read-only open that was asked for,
+/// as `--read-only` asks, on a file that is writable.
+#[cfg(any(feature = "native-sqlite", feature = "_has-encryption"))]
+pub fn read_only_needs_stream_history_by_request() -> String {
+    format!(
+        "this database has a table with a stream, from a release before Dynoxide \
+         1.9.0, which kept no record of a table's earlier streams, and it was \
+         opened with --read-only. Open it once without --read-only so this build \
+         can record each table's stream and bring the database up to schema \
+         version {STREAM_HISTORY}, or make the file writable first if it isn't. \
+         The database has not been changed."
     )
 }
 

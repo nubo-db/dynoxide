@@ -421,7 +421,7 @@ async fn execute_inner<S: StorageBackend>(
         }
     }
 
-    let meta = helpers::require_table_for_item_op(storage, &request.table_name).await?;
+    let mut meta = helpers::require_table_for_item_op(storage, &request.table_name).await?;
     let key_schema = helpers::parse_key_schema(&meta)?;
 
     // Validate key
@@ -468,6 +468,9 @@ async fn execute_inner<S: StorageBackend>(
     // the atomicity guarantee applies to every single-item write.
     let (old_item, gsi_units, lsi_units, vector_bytes) =
         helpers::with_write_transaction(storage, async {
+            if let Some(current) = helpers::changed_table_in_write(storage, &meta).await? {
+                meta = current;
+            }
             // Evaluate ConditionExpression against existing item
             if let Some(ref cond_expr) = request.condition_expression {
                 let existing_json = storage.get_item(meta.data_table(), &pk, &sk).await?;

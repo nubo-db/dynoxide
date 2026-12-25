@@ -72,6 +72,8 @@ pub(crate) mod vector_index;
 // themselves public, the way `TokenCaches` is public for the transactional
 // ones. Only the handle is exposed; the phase derivation stays internal.
 pub mod vector_lifecycle;
+#[cfg(all(test, any(feature = "native-sqlite", feature = "_has-encryption")))]
+mod write_metadata_tests;
 
 use crate::types::{
     AttributeDefinition, GlobalSecondaryIndex, KeySchemaElement, LocalSecondaryIndex, Projection,

@@ -429,7 +429,7 @@ async fn execute_inner<S: StorageBackend>(
             .map_err(crate::validation::tag_for_envelope)?;
     }
 
-    let meta = helpers::require_table_for_item_op(storage, &request.table_name).await?;
+    let mut meta = helpers::require_table_for_item_op(storage, &request.table_name).await?;
     let key_schema = helpers::parse_key_schema(&meta)?;
 
     // A condition present from here on with none in the request was written
@@ -484,8 +484,8 @@ async fn execute_inner<S: StorageBackend>(
     // table without vector indexes the two are the same figure, because a
     // number is sized by its significant digits and normalising does not change
     // those.
-    let vector_defs = super::vector_index::parse_vector_defs(&meta)?;
-    let size = types::billed_item_size(&request.item, &vector_defs);
+    let mut vector_defs = super::vector_index::parse_vector_defs(&meta)?;
+    let mut size = types::billed_item_size(&request.item, &vector_defs);
 
     // Extract key values
     // TODO: validation must precede this call -- if reaching this line, caller has already validated keys.
@@ -527,8 +527,18 @@ async fn execute_inner<S: StorageBackend>(
     // single-item write.
     let (old_item, gsi_units, lsi_units, vector_bytes) =
         helpers::with_write_transaction(storage, async {
-            if let Some(pinned) = pinned {
-                check_pinned_table(storage, &meta, pinned).await?;
+            let changed = match pinned {
+                Some(pinned) => {
+                    check_pinned_table(storage, &meta, pinned).await?;
+                    None
+                }
+                None => helpers::changed_table_in_write(storage, &meta).await?,
+            };
+            if let Some(current) = changed {
+                helpers::validate_item_keys(&request.item, &key_schema, &current)?;
+                vector_defs = super::vector_index::parse_vector_defs(&current)?;
+                size = types::billed_item_size(&request.item, &vector_defs);
+                meta = current;
             }
             // Evaluate ConditionExpression against existing item (if any)
             let old_json = if request.condition_expression.is_some() {

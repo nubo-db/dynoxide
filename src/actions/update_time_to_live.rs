@@ -147,28 +147,7 @@ pub async fn execute<S: StorageBackend>(
     // - a disable while it is off is refused as already disabled, whatever
     //   attribute it names.
     let enabled = request.time_to_live_specification.enabled;
-    let enabled_on = meta
-        .ttl_enabled
-        .then(|| meta.ttl_attribute.as_deref().unwrap_or(attribute_name));
-    match enabled_on {
-        Some(current) if current != attribute_name => {
-            return Err(DynoxideError::ValidationException(format!(
-                "TimeToLive is active on a different AttributeName: current AttributeName is \
-                 {current}"
-            )));
-        }
-        Some(_) if enabled => {
-            return Err(DynoxideError::ValidationException(
-                "TimeToLive is already enabled".to_string(),
-            ));
-        }
-        None if !enabled => {
-            return Err(DynoxideError::ValidationException(
-                "TimeToLive is already disabled".to_string(),
-            ));
-        }
-        _ => {}
-    }
+    refuse_no_change(&meta, attribute_name, enabled)?;
 
     // What is left turns time to live on or off, so every accepted call is a
     // change, and starts the wait.
@@ -194,7 +173,10 @@ pub async fn execute<S: StorageBackend>(
         //
         // The record is read inside the write transaction, so that a second
         // process on the same file can't read it between this one's read and
-        // its write and lose a change's time.
+        // its write and lose a change's time. The row is read again there
+        // too, and the call checked against it, for the same reason.
+        let meta = helpers::require_current_table(storage, &request.table_name).await?;
+        refuse_no_change(&meta, attribute_name, enabled)?;
         let mut changes = SettingChanges::load(storage, &meta).await?;
         let now = setting_changes::now(storage);
         if crate::actions::pending_changes::strict_timing()
@@ -216,4 +198,31 @@ pub async fn execute<S: StorageBackend>(
     Ok(UpdateTimeToLiveResponse {
         time_to_live_specification: request.time_to_live_specification,
     })
+}
+
+/// Refuse a call that would leave time to live as `meta` has it (see the
+/// first call in [`execute`]).
+fn refuse_no_change(
+    meta: &crate::storage::TableMetadata,
+    attribute_name: &str,
+    enabled: bool,
+) -> Result<()> {
+    let enabled_on = meta
+        .ttl_enabled
+        .then(|| meta.ttl_attribute.as_deref().unwrap_or(attribute_name));
+    match enabled_on {
+        Some(current) if current != attribute_name => {
+            Err(DynoxideError::ValidationException(format!(
+                "TimeToLive is active on a different AttributeName: current AttributeName is \
+                 {current}"
+            )))
+        }
+        Some(_) if enabled => Err(DynoxideError::ValidationException(
+            "TimeToLive is already enabled".to_string(),
+        )),
+        None if !enabled => Err(DynoxideError::ValidationException(
+            "TimeToLive is already disabled".to_string(),
+        )),
+        _ => Ok(()),
+    }
 }

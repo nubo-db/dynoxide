@@ -570,6 +570,24 @@ fn request_items_json_echo(request_items: &HashMap<String, Vec<WriteRequest>>) -
     bound_echo(crate::sorted_json(serde_json::Value::Object(echo)).to_string())
 }
 
+/// A table's secondary index definitions, and the attribute definitions its
+/// vector indexes are read with, as a batch's writes to it use them.
+type IndexDefs = (
+    Vec<super::gsi::GsiDef>,
+    Vec<super::lsi::LsiDef>,
+    Vec<types::VectorIndex>,
+    Vec<types::AttributeDefinition>,
+);
+
+fn parse_index_defs(meta: &crate::storage::TableMetadata) -> Result<IndexDefs> {
+    Ok((
+        super::gsi::parse_gsi_defs(meta)?,
+        super::lsi::parse_lsi_defs(meta)?,
+        super::vector_index::parse_vector_defs(meta)?,
+        super::vector_index::parse_attr_defs(meta)?,
+    ))
+}
+
 pub async fn execute<S: StorageBackend>(
     storage: &S,
     mut request: BatchWriteItemRequest,
@@ -783,20 +801,25 @@ async fn execute_by_name<S: StorageBackend>(
     let mut affected_partitions: Vec<(String, String, String, AttributeValue)> = Vec::new();
 
     for (table_name, write_requests) in &mut request.request_items {
-        let meta = helpers::require_table_for_item_op(storage, table_name).await?;
+        let mut meta = helpers::require_table_for_item_op(storage, table_name).await?;
         let key_schema = helpers::parse_key_schema(&meta)?;
         // Parse the index definitions once per table: the maintain helpers'
         // meta-accepting forms deserialise the JSON on every call, which for
         // a 25-item batch against one table would repeat the work per item.
-        let gsi_defs = super::gsi::parse_gsi_defs(&meta)?;
-        let lsi_defs = super::lsi::parse_lsi_defs(&meta)?;
-        let vector_defs = super::vector_index::parse_vector_defs(&meta)?;
-        let attr_defs = super::vector_index::parse_attr_defs(&meta)?;
+        // They are parsed again, for this item and the rest, when a write
+        // finds the table's indexes changed since.
+        let (mut gsi_defs, mut lsi_defs, mut vector_defs, mut attr_defs) = parse_index_defs(&meta)?;
+        // Whether `meta` is no longer the row the checks before this loop
+        // were made against.
+        let mut reread = false;
 
         for wr in write_requests {
             if let Some(ref mut put_req) = wr.put_request {
                 // Validate keys
                 helpers::validate_item_keys_for_batch(&put_req.item, &key_schema, &meta)?;
+                if reread {
+                    helpers::refuse_oversized_index_keys(&put_req.item, &meta, &key_schema, None)?;
+                }
 
                 // Validate attribute values (empty strings, empty sets)
                 crate::validation::validate_item_attribute_values(&put_req.item)?;
@@ -812,7 +835,7 @@ async fn execute_by_name<S: StorageBackend>(
                 }
                 // What the row records and the write is charged: the billed
                 // size, with a vector attribute at 4 bytes per dimension.
-                let size = types::billed_item_size(&put_req.item, &vector_defs);
+                let mut size = types::billed_item_size(&put_req.item, &vector_defs);
 
                 // TODO: validation must precede this call -- if reaching this line, caller has already validated keys.
                 let (pk, sk) = helpers::extract_key_strings(&put_req.item, &key_schema)?;
@@ -824,6 +847,26 @@ async fn execute_by_name<S: StorageBackend>(
                 // transaction per write request.
                 let (old_size, gsi_units, lsi_units, vector_bytes) =
                     helpers::with_write_transaction(storage, async {
+                        if let Some(current) =
+                            helpers::changed_table_in_write(storage, &meta).await?
+                        {
+                            helpers::validate_item_keys_for_batch(
+                                &put_req.item,
+                                &key_schema,
+                                &current,
+                            )?;
+                            helpers::refuse_oversized_index_keys(
+                                &put_req.item,
+                                &current,
+                                &key_schema,
+                                None,
+                            )?;
+                            (gsi_defs, lsi_defs, vector_defs, attr_defs) =
+                                parse_index_defs(&current)?;
+                            size = types::billed_item_size(&put_req.item, &vector_defs);
+                            meta = current;
+                            reread = true;
+                        }
                         let old_json = storage
                             .put_item(meta.data_table(), &pk, &sk, &item_json, size)
                             .await?;
@@ -906,6 +949,14 @@ async fn execute_by_name<S: StorageBackend>(
                 // Base delete + index fan-out + stream are one atomic unit per item.
                 let (old_item, gsi_units, lsi_units, vector_bytes) =
                     helpers::with_write_transaction(storage, async {
+                        if let Some(current) =
+                            helpers::changed_table_in_write(storage, &meta).await?
+                        {
+                            (gsi_defs, lsi_defs, vector_defs, attr_defs) =
+                                parse_index_defs(&current)?;
+                            meta = current;
+                            reread = true;
+                        }
                         let old_json = storage.delete_item(meta.data_table(), &pk, &sk).await?;
                         let old_item: Option<Item> =
                             old_json.as_ref().and_then(|j| serde_json::from_str(j).ok());

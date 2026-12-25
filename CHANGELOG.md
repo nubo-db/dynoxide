@@ -34,6 +34,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   key. It used to answer `The provided starting key is outside query
   boundaries based on provided conditions`. When a table key and an index key
   are both empty, the table key is named. (#233)
+- **A write made while another process sharing the database file adds or
+  drops an index works from the table as it now is.** `PutItem`,
+  `UpdateItem`, `DeleteItem` and `BatchWriteItem` looked the table up before
+  their write transaction and wrote to the indexes the table had then, so an
+  item written as another process's `UpdateTable` added a global secondary
+  index could be left out of it until the item was written again, and a
+  deleted item could stay in it. They now read the table again once the
+  transaction is open, and write to the indexes it has. `UpdateTimeToLive`
+  checks the setting again there too, so two processes can no longer turn
+  time to live on for different attributes at once. (#380)
 
 ## [1.9.1] - 2026-12-09
 

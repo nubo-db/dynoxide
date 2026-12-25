@@ -729,7 +729,7 @@ async fn execute_inner<S: StorageBackend>(
         }
     }
 
-    let meta = helpers::require_table_for_item_op(storage, &request.table_name).await?;
+    let mut meta = helpers::require_table_for_item_op(storage, &request.table_name).await?;
     let key_schema = helpers::parse_key_schema(&meta)?;
 
     // Validate key
@@ -809,6 +809,9 @@ async fn execute_inner<S: StorageBackend>(
     // through the GSI/LSI fan-out and stream record.
     let (work, gsi_units, lsi_units, vector_bytes) =
         helpers::with_write_transaction(storage, async {
+            if let Some(current) = helpers::changed_table_in_write(storage, &meta).await? {
+                meta = current;
+            }
             // Fetch existing item (or create empty one for upsert)
             let existing_json = storage.get_item(meta.data_table(), &pk, &sk).await?;
             let existing_item: HashMap<String, AttributeValue> = existing_json

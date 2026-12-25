@@ -29,6 +29,10 @@ where
     S: StorageBackend,
     F: Future<Output = Result<T>>,
 {
+    #[cfg(test)]
+    if let Some(pause) = BEFORE_BEGIN.with(|pause| pause.borrow_mut().take()) {
+        pause();
+    }
     storage.begin_transaction().await?;
     match body.await {
         Ok(value) => match storage.commit().await {
@@ -61,6 +65,15 @@ where
             _ => Err(e),
         },
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Run by the next [`with_write_transaction`] on this thread, before its
+    /// BEGIN: where a write has looked its table up and not yet taken the
+    /// write lock, for a test to have another connection change the table.
+    pub(crate) static BEFORE_BEGIN: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// Whether a commit or rollback failed only because no transaction was
@@ -135,6 +148,33 @@ pub fn same_table_and_indexes(a: &TableMetadata, b: &TableMetadata) -> bool {
         && a.vector_index_definitions == b.vector_index_definitions
         && a.physical_name == b.physical_name
         && a.index_tables == b.index_tables
+}
+
+/// The table's row read again inside an item write's transaction, before
+/// anything else, when it is no longer the one `looked_up` describes.
+///
+/// A write looks its table up before it takes the write lock, and another
+/// process sharing the file can commit an UpdateTable in between. An index
+/// added then was backfilled before the item was written, so the write has to
+/// give it the item's entry itself, and an index dropped then is no longer
+/// there to write to. So the write works from the row this returns, checking
+/// the item against it as it would had it looked the table up afterwards. A
+/// table that has gone, or is now another table of the same name, is
+/// `ResourceNotFoundException`, as bulk put's pinned-table check has it.
+pub async fn changed_table_in_write<S: StorageBackend>(
+    storage: &S,
+    looked_up: &TableMetadata,
+) -> Result<Option<TableMetadata>> {
+    let gone =
+        || DynoxideError::ResourceNotFoundException("Requested resource not found".to_string());
+    let current = storage
+        .fresh_table_metadata(&looked_up.table_name)
+        .await?
+        .ok_or_else(gone)?;
+    if super::table_id_of(&current) != super::table_id_of(looked_up) {
+        return Err(gone());
+    }
+    Ok((!same_table_and_indexes(looked_up, &current)).then_some(current))
 }
 
 /// Like `require_table`, but uses the shorter error message format that DynamoDB
